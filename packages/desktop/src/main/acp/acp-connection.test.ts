@@ -105,6 +105,33 @@ describe("acp connection fencing (fence 1: process lifetime)", () => {
     await expect(pending).rejects.toBeInstanceOf(AcpHostError)
   })
 
+  test("generation() reports no generation once the connection is invalidated", async () => {
+    // A name that overstates its authority is the defect. `generation()` is
+    // documented as null "when down", so an invalidated connection must not keep
+    // reporting a number: a caller could otherwise stamp work with a generation
+    // no live process ever held, and a later request would believe it was already
+    // current and skip adoption entirely.
+    const { transport, lines } = recorder()
+    let generation = 1
+    const connection = createAcpConnection({ generation: () => generation, transport: () => transport })
+    const first = connection.request(1, "initialize", {}, { timeoutMs: 5_000 })
+    expect(connection.generation()).toBe(1)
+    connection.receive('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
+    await first
+
+    connection.invalidate("process exited")
+    expect(connection.generation()).toBeNull()
+
+    // The next request must re-adopt rather than assume it is already current.
+    const before = lines.length
+    generation = 2
+    const second = connection.request(2, "initialize", {}, { timeoutMs: 5_000 })
+    expect(connection.generation()).toBe(2)
+    expect(lines.length).toBe(before + 1)
+    connection.receive('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}\n')
+    expect(await second).toEqual({ protocolVersion: 1 })
+  })
+
   test("refuses every request when no connection is active", async () => {
     const connection = createAcpConnection({ generation: () => null, transport: () => null })
     await expect(connection.request(1, "initialize", {}, { timeoutMs: 1000 })).rejects.toBeInstanceOf(AcpHostError)

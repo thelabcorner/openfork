@@ -145,6 +145,14 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
       settle(entry, refuse("stale-connection", `connection superseded: ${reason}`))
     }
     decoder.reset()
+    // Clear the binding. Leaving `bound` set would let `generation()` report a
+    // number for a connection that is down, contradicting its own contract and
+    // inviting exactly the unsound comparison this value exists to fence: a
+    // caller could stamp work with a generation no live process ever held. It
+    // would also make the next `request()` believe it was already current and
+    // skip adoption. A name that overstates its authority is the defect; a
+    // missing number is merely inconvenient.
+    bound = null
   }
 
   const dispatch = (frame: AcpInboundFrame) => {
