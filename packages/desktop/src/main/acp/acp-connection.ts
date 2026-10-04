@@ -37,6 +37,22 @@
  * There is no accessor that returns a raw frame or a raw line. Callers get
  * validated results and validated notifications. That is the mechanism by which
  * "no raw ACP frames to renderer" is enforced rather than merely intended.
+ *
+ * LIFECYCLE HAS TWO TERMINALS, AND THE DISTINCTION IS LOAD-BEARING:
+ * `invalidate()` means THIS GENERATION is finished — in-flight work is refused
+ * and the binding is cleared, but a later request may re-adopt a fresh
+ * generation. `close()` means THIS CONNECTION IS FINISHED — terminal and
+ * permanent, every later request refused, and the transport closed. Without the
+ * second state there is no way to say "this host is done", and a stray request
+ * after shutdown would quietly re-establish a connection nobody intended.
+ *
+ * PROTOCOL NEGOTIATION IS NOT INTERPRETED HERE, deliberately. ACP negotiates in
+ * its own `initialize` exchange, which belongs to the SDK and to the caller.
+ * This seam deliberately does not read a protocol version, compare one, or
+ * refuse on mismatch: doing so would duplicate the SDK's negotiation and create
+ * a second place where protocol compatibility is decided. The seam's only
+ * version-related refusal is the frozen `ACP_PROTOCOL_VERSION` constant, which
+ * identifies the framing and not the conversation.
  */
 
 import {
@@ -97,8 +113,14 @@ export type AcpConnection = {
   /**
    * Refuse everything currently in flight because the connection was replaced
    * or closed. Called by the host on process replacement; safe to call twice.
+   * Re-adoptable: a later request may bind a fresh generation.
    */
   invalidate(reason?: string): void
+  /**
+   * Terminal close. Refuses in-flight work, closes the transport, and refuses
+   * every later request permanently. Idempotent.
+   */
+  close(reason?: string): void
   /** Feed a chunk of agent stdout. Called by the host's transport. */
   receive(chunk: string): void
   /** Current generation this connection is bound to, or null when down. */
@@ -122,6 +144,7 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
   const inFlight = new Map<string | number, InFlight>()
   let decoder: AcpDecoder = createAcpDecoder()
   let bound: number | null = options.generation()
+  let closed = false
 
   const refuse = (code: AcpErrorCode, message: string) => {
     options.onRefusal?.({ code, message: redactAcpText(message) })
@@ -153,6 +176,20 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
     // skip adoption. A name that overstates its authority is the defect; a
     // missing number is merely inconvenient.
     bound = null
+  }
+
+  const close = (reason = "connection closed") => {
+    if (closed) return
+    closed = true
+    invalidate(reason)
+    // Closing the stream is a connection-level act and belongs here. Killing the
+    // process does not: process lifetime stays with the host supervisor and the
+    // embed API, so this never escalates beyond the transport it was handed.
+    try {
+      options.transport()?.close()
+    } catch {
+      // The transport may already be gone, which is the normal reason to close.
+    }
   }
 
   const dispatch = (frame: AcpInboundFrame) => {
@@ -209,6 +246,9 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
 
   return {
     async request(id, method, params, requestOptions): Promise<unknown> {
+      // Checked before anything else so a closed connection refuses uniformly,
+      // including when the host still reports a live generation.
+      if (closed) throw refuse("transport-closed", "this ACP connection is closed")
       const generation = options.generation()
       if (generation === null) throw refuse("transport-closed", "no ACP connection is active")
       if (bound === null || bound !== generation) {
@@ -262,6 +302,7 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
       })
     },
     invalidate,
+    close,
     receive,
     generation: () => bound,
     inFlight: () => inFlight.size,

@@ -248,3 +248,63 @@ describe("acp connection request discipline", () => {
     expect(seen).toEqual(["agent/sessionUpdate"])
   })
 })
+
+describe("acp connection terminal states", () => {
+  test("invalidate is re-adoptable, close is terminal and closes the transport", async () => {
+    let generation = 1
+    let transportClosed = false
+    const lines: Line[] = []
+    const connection = createAcpConnection({
+      generation: () => generation,
+      transport: () => ({
+        send: (line) => lines.push({ text: line }),
+        close: () => {
+          transportClosed = true
+        },
+      }),
+    })
+
+    // invalidate: this generation is done, but a new one may be adopted.
+    const adopted = connection.request(1, "initialize", {}, { timeoutMs: 5_000 })
+    connection.invalidate("process replaced")
+    await expect(adopted).rejects.toBeInstanceOf(AcpHostError)
+    expect(connection.generation()).toBeNull()
+    expect(transportClosed).toBe(false)
+
+    generation = 2
+    const second = connection.request(2, "initialize", {}, { timeoutMs: 5_000 })
+    expect(connection.generation()).toBe(2)
+    connection.receive('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}\n')
+    expect(await second).toEqual({ protocolVersion: 1 })
+
+    // close: terminal, and it closes the transport it was handed.
+    const third = connection.request(3, "session/prompt", {}, { timeoutMs: "turn" })
+    connection.close("host shutting down")
+    await expect(third).rejects.toBeInstanceOf(AcpHostError)
+    expect(transportClosed).toBe(true)
+    expect(connection.generation()).toBeNull()
+
+    // Terminal means terminal: a host still reporting a live generation cannot
+    // revive it, and close stays idempotent without re-closing the transport.
+    const linesBefore = lines.length
+    await expect(connection.request(4, "initialize", {}, { timeoutMs: 5_000 })).rejects.toBeInstanceOf(AcpHostError)
+    connection.close()
+    expect(lines.length).toBe(linesBefore)
+    expect(transportClosed).toBe(true)
+  })
+
+  test("close survives a transport that throws while closing", async () => {
+    const connection = createAcpConnection({
+      generation: () => 1,
+      transport: () => ({
+        send: () => {},
+        close: () => {
+          throw new Error("EPIPE")
+        },
+      }),
+    })
+    connection.close("already gone")
+    await expect(connection.request(1, "initialize", {}, { timeoutMs: 1_000 })).rejects.toBeInstanceOf(AcpHostError)
+    expect(connection.generation()).toBeNull()
+  })
+})
