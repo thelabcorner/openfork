@@ -42,12 +42,29 @@ const APP_IDS = {
 } as const
 const packagedIcons = "icons/prod"
 
+/**
+ * Assemble the embedded runtime artifact immediately before packing.
+ *
+ * `beforePack` is the only correct hook: the artifact's entrypoint is
+ * `out/main/sidecar.js`, which electron-vite produces during `build`, i.e. after
+ * `prebuild`. Running this from prebuild would always fail closed on a missing
+ * entrypoint. Running it here guarantees the artifact exists before
+ * electron-builder copies it into the install tree.
+ *
+ * Dev-channel packaging stays unblocked, matching the existing worktree-store
+ * precedent, so a local test package cannot be held hostage by an artifact build.
+ */
+async function buildEmbeddedRuntimeArtifact() {
+  await execFileAsync("bun", ["./scripts/build-embedded-runtime-artifact.ts", "--clean"], { cwd: packageDir })
+}
+
 const getBase = (appId: string): Configuration => ({
   artifactName: "openfork-desktop-${os}-${arch}.${ext}",
   directories: {
     output: "dist",
     buildResources: "resources",
   },
+  ...(channel === "dev" ? {} : { beforePack: buildEmbeddedRuntimeArtifact }),
   // OpenFork now publishes installers. Without a provider, electron-builder's
   // update-info step (`computeChannelNames`) dereferences a null publish config
   // and throws after the artifacts are already built. Point the feed at the
@@ -77,6 +94,10 @@ const getBase = (appId: string): Configuration => ({
     "!resources/opencode-cli*",
     "!resources/tunnel/**/*",
     "!resources/worktree-store/**/*",
+    // The embedded runtime artifact ships only through extraResources, never
+    // inside app.asar. Excluding it here keeps a single copy in the install tree
+    // and guarantees the asar copy cannot be mistaken for the deliverable.
+    "!resources/openfork-runtime/**/*",
   ],
   extraResources: [
     {
@@ -118,6 +139,16 @@ const getBase = (appId: string): Configuration => ({
       // with its VERSION/STAGE.json stamps so the packaged verifier can check it.
       from: "resources/worktree-store/",
       to: "worktree-store/",
+    },
+    {
+      // Self-contained embedded OpenFork runtime artifact (spec section 11).
+      // A foreign Electron host such as PresGen Desktop consumes this directly,
+      // so it must remain real files on disk outside app.asar: the sidecar
+      // entrypoint is executed as a filesystem entry and its native/WASM
+      // dependencies are loaded by path. Verified after packaging by
+      // scripts/verify-embedded-runtime-package.ts.
+      from: "resources/openfork-runtime/",
+      to: "openfork-runtime/",
     },
   ],
   mac: {

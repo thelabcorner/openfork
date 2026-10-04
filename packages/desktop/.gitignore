@@ -29,6 +29,7 @@ resources/opencode-cli*
 resources/openfork-cli*
 resources/tunnel
 resources/worktree-store
+resources/openfork-runtime
 resources/icons
 resources/*.metainfo.xml
 

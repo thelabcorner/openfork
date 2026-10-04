@@ -21,6 +21,8 @@
     "package:win": "electron-builder --win --config electron-builder.config.ts",
     "package:linux": "electron-builder --linux --config electron-builder.config.ts",
     "native:build": "bun install --cwd native",
+    "build:embedded-runtime": "bun ./scripts/build-embedded-runtime-artifact.ts --clean",
+    "verify:embedded-runtime-package": "bun ./scripts/verify-embedded-runtime-package.ts dist",
     "verify:oxp-package": "bun ./scripts/verify-oxp-package.ts dist",
     "stage:worktree-store": "bun ./scripts/fetch-worktree-store.ts",
     "lock:worktree-store": "bun ./scripts/worktree-store-lock-update.ts",
