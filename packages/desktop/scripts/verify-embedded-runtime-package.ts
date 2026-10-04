@@ -29,7 +29,7 @@ const packageDir = path.dirname(fileURLToPath(import.meta.url))
 const desktopDir = path.resolve(packageDir, "..")
 
 /** Roles an embedded runtime artifact must never be empty in. */
-const REQUIRED_ROLES: readonly EmbeddedRuntimeFileRole[] = ["entrypoint", "server", "wasm", "native"]
+const REQUIRED_ROLES: readonly EmbeddedRuntimeFileRole[] = ["executable"]
 
 async function findArtifactRoots(dist: string, depth = 0): Promise<string[]> {
   if (depth > 8 || !existsSync(dist)) return []
@@ -87,7 +87,7 @@ export async function verifyPackagedEmbeddedRuntimeArtifact(
   console.log(
     `Packaged embedded runtime artifact verified at ${relative} ` +
       `target=${result.manifest.target.platform}/${result.manifest.target.arch} ` +
-      `entrypoint=${result.manifest.entrypoint} files=${result.verifiedFiles} bytes=${result.verifiedBytes} ` +
+      `command=${result.manifest.launch.command} acp=${result.manifest.launch.protocolVersion} files=${result.verifiedFiles} bytes=${result.verifiedBytes} ` +
       `contentSha256=${result.manifest.contentSha256}`,
   )
   return result

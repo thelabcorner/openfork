@@ -25,8 +25,14 @@ export interface VerifyEmbeddedRuntimeOptions {
 
 export interface VerifyEmbeddedRuntimeResult {
   manifest: EmbeddedRuntimeManifest
-  /** Absolute path of the resolved entrypoint, for a host to spawn. */
-  entrypointAbsolutePath: string
+  /**
+   * Absolute path of the ACP executable, for a host to spawn.
+   *
+   * A host still owns lifecycle policy (single-flight start, health, restart
+   * generation, shutdown), which lives with DR02. This artifact states only what
+   * to execute and with which arguments.
+   */
+  commandAbsolutePath: string
   verifiedFiles: number
   verifiedBytes: number
 }
@@ -124,7 +130,7 @@ export async function verifyEmbeddedRuntimeArtifact(
 
   return {
     manifest,
-    entrypointAbsolutePath: resolveArtifactPath(root, manifest.entrypoint),
+    commandAbsolutePath: resolveArtifactPath(root, manifest.launch.command),
     verifiedFiles: manifest.files.length,
     verifiedBytes,
   }

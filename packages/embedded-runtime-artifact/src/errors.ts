@@ -33,8 +33,8 @@ export type EmbeddedRuntimeArtifactErrorCode =
   | "unknown-capability"
   /** A declared file role is outside the closed vocabulary. */
   | "unknown-file-role"
-  /** entrypoint / entrypointSha256 / serverBundle disagree with files[]. */
-  | "entrypoint-mismatch"
+  /** launch.command / commandSha256 / args disagree with files[]. */
+  | "launch-mismatch"
 
 export class EmbeddedRuntimeArtifactError extends Error {
   constructor(
