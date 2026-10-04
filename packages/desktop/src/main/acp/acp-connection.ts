@@ -181,6 +181,14 @@ export type AcpConnection = {
    * with `child-exit` so a crash is never mistaken for an orderly shutdown.
    */
   exit(info: { code?: number | null; signal?: string | null; reason?: string }): void
+  /**
+   * Propagate child stdout closing WITHOUT an exit signal. Terminal like exit,
+   * because a child that stops producing output can no longer answer anything,
+   * and leaving requests pending would hang them until their deadlines.
+   */
+  eof(reason?: string): void
+  /** Send a fire-and-forget notification, e.g. `session/cancel`. */
+  notify(method: string, params?: unknown): void
   /** Feed a chunk of child STDOUT. This is the only protocol input. */
   receiveStdout(chunk: string): void
   /** Feed a chunk of child STDERR. Never parsed as protocol. */
@@ -494,6 +502,17 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
   }
 
   const receiveStdout = (chunk: string) => {
+    // No live connection: a frame arriving now belongs to a generation that is
+    // gone. Refuse it rather than delivering an event into whatever now occupies
+    // this slot. Without this a crashed or closed child could still push updates
+    // that a restarted runtime would silently inherit.
+    if (bound === null) {
+      options.onRefusal?.({
+        code: "stale-connection",
+        message: redactAcpText("inbound frame refused: no active connection generation"),
+      })
+      return
+    }
     const generation = bound
     // Backpressure is measured PER CHUNK, so a steady stream is never throttled
     // while a single burst is bounded.
@@ -592,6 +611,22 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
     invalidate,
     close,
     exit,
+    eof: (reason = "child closed its output stream") => {
+      if (closed || exited) return
+      exit({ code: null, signal: null, reason })
+    },
+    notify: (method: string, params?: unknown) => {
+      if (closed) throw refuse("transport-closed", "this ACP connection is closed")
+      if (exited) throw refuse("child-exit", "the ACP child has exited")
+      if (!negotiation && !isNegotiationMethod(method))
+        throw refuse("not-negotiated", `refusing ${method} before the host has recorded a negotiated ACP outcome`)
+      if (verdict && !verdict.ok) throw refuse("incompatible-runtime", `refusing ${method}: ${verdict.message}`)
+      if (typeof method !== "string" || method.length === 0 || method.length > 256)
+        throw refuse("malformed-frame", "notification method must be a non-empty string of at most 256 characters")
+      const transport = options.transport()
+      if (!transport) throw refuse("transport-closed", "no ACP transport is available for the active generation")
+      transport.send(encodeAcpFrame({ jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) }))
+    },
     receiveStdout,
     receiveStderr: (chunk: string) => {
       diagnostics.push(chunk)
