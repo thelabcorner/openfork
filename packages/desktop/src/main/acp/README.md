@@ -115,3 +115,30 @@ Stated once:
   seam.
 - **Two budgets are asserted as constants, not measured.** No evidence yet that
   8 MiB / 4 MiB / 32-in-flight match real agent traffic.
+- **Typecheck provenance, stated precisely.** This worktree's dependency tree is
+  truncated: `@agentclientprotocol/sdk@0.21.0` is declared but not extracted, and
+  there is no root `node_modules`. The package typecheck therefore reports large
+  volumes of errors in files nobody here touched, and its value for this lane is
+  limited to "no diagnostics were attributed to these five files".
+
+  The load-bearing check is different. These files import nothing but each other
+  and `bun:test`, so they were typechecked in full isolation — a standalone
+  tsconfig, no `extends`, `include` naming only the two source files — which
+  returned exit 0. Because `include` covers only these files and a config with no
+  `extends` inherits nothing, an unresolvable `node_modules` import would have
+  failed that run loudly instead of passing quietly, so the exit 0 is itself
+  evidence that the seam is dependency-free rather than a bare assertion.
+
+  Three honest limits on that. It covers the two **source** files only; the test
+  files need bun's ambient types and were execution-verified by `bun test`, which
+  type-strips rather than type-checks. The isolated config uses TypeScript's
+  **default** `lib`/`target` rather than the repo's configured values, so "exit 0
+  in isolation" is not strictly equivalent to "exit 0 under the package
+  tsconfig". And `bunx tsgo` may have resolved the compiler from bun's global
+  cache, so the binary's provenance — as opposed to its version — is
+  unestablished.
+- **The isolation control is the import surface, not `types`.** `"types": []`
+  only suppresses automatic `@types/*` inclusion; it does not block module
+  resolution of an explicit import. Keeping this module free of `node_modules`
+  imports is what makes the isolated gate meaningful, and adding an ACP SDK
+  import here should break that gate loudly rather than be quietly tolerated.

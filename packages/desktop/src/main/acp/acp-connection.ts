@@ -20,6 +20,13 @@
  *   belong to `@agentclientprotocol/sdk` and `packages/opencode/src/acp/`.
  * - Process spawning. The transport is injected, so DR02/DR09 keep lifetime
  *   authority and this module stays testable against a plain byte stream.
+ *   NOTE the control here is the IMPORT SURFACE, not any compiler `types`
+ *   setting: `"types": []` only suppresses automatic `@types/*` inclusion and
+ *   does not stop module resolution of an explicit import. This file and its
+ *   sibling must keep importing nothing but each other, because that is what
+ *   makes the seam typecheckable in isolation from a possibly truncated
+ *   dependency tree. Adding `import ... from "@agentclientprotocol/sdk"` here
+ *   will fail that isolated gate loudly, which is the intended behaviour.
  * - EVENT CURSOR / EPOCH IDENTITY (fence 2). This module has no cursor, no
  *   resume token, and no epoch field, by design. A cursor is valid only within
  *   one runtime epoch; a host generation is not an epoch. Conflating them is
