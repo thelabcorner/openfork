@@ -124,21 +124,27 @@ Stated once:
   attributed to these five files".
 
   The load-bearing check is different, and it works *because* there is no store.
-  These files import nothing but each other and `bun:test`, so they were
-  typechecked in full isolation — a standalone tsconfig, no `extends`, `include`
-  naming only the two source files — which returned exit 0. Because `include`
-  covers only these files and a config with no `extends` inherits nothing, an
-  unresolvable `node_modules` import would have failed that run loudly instead of
-  passing quietly, so the exit 0 is itself evidence that the seam is
-  dependency-free rather than a bare assertion. `bun test` likewise ran with no
-  local store; the runtime and compiler come from bun itself.
+  The two source files import nothing but each other, so they were typechecked in
+  full isolation — a standalone tsconfig, no `extends`, `include` naming only
+  those two files — which returned exit 0. Because `include` covers only those
+  files and a config with no `extends` inherits nothing, an unresolvable
+  `node_modules` import would have failed that run loudly instead of passing
+  quietly, so the exit 0 is itself evidence that the seam is dependency-free
+  rather than a bare assertion. `bun test` likewise ran with no local store; the
+  runtime and compiler come from bun itself.
 
-  Three honest limits on that. It covers the two **source** files only; the test
-  files need bun's ambient types and were execution-verified by `bun test`, which
-  type-strips rather than type-checks. The isolated config uses TypeScript's
-  **default** `lib`/`target` rather than the repo's configured values, so "exit 0
-  in isolation" is not strictly equivalent to "exit 0 under the package
-  tsconfig". And the compiler came from bun's global cache rather than a
+  That config is deliberately **stricter** than `tsconfig.json`, following the
+  principle that a gate which only re-runs what already passed is not a gate: it
+  matches the project's `target`/`module`/`moduleResolution` and adds
+  `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`,
+  `noFallthroughCasesInSwitch`, and `forceConsistentCasingInFileNames`.
+
+  Three honest limits on that. **The test files are not type-checked by any
+  gate**: `tsconfig.json` sets `exclude: ["src/**/*.test.ts"]`, so they are
+  outside the project entirely, and `bun test` type-strips rather than
+  type-checks. Their only evidence is execution (30/30). The isolated config
+  also cannot cover them, because `types: []` cannot supply the runner's ambient
+  types. And the compiler came from bun's global cache rather than a
   repo-pinned install, so its binary provenance — as opposed to its version — is
   unestablished.
 - **The isolation control is the import surface, not `types`.** `"types": []`
