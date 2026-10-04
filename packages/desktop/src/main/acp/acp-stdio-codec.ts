@@ -67,6 +67,7 @@ export type AcpErrorCode =
   | "late-response"
   | "unknown-response-id"
   | "not-negotiated"
+  | "incompatible-runtime"
   | "deadline-too-large"
   | "unsupported-method"
   | "remote-error"

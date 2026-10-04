@@ -35,6 +35,9 @@ export type FakeChildScript =
   | { kind: "unknownId"; id: string | number; result: unknown }
   | { kind: "lateAfterCancel"; id: string | number; result: unknown }
   | { kind: "clientRequest"; id: string | number; method: string; params?: unknown }
+  | { kind: "sessionUpdate"; sessionId: string; variant: string; extra?: Record<string, unknown> }
+  | { kind: "sessionUpdateFlood"; sessionId: string; variant: string; count: number }
+  | { kind: "elicitation"; id: string | number; message: string }
   | { kind: "stderrNoise"; text: string }
   | { kind: "exit"; code?: number | null; signal?: string | null }
 
@@ -87,6 +90,39 @@ export function createFakeAcpChild(): FakeChild {
           const frame: Record<string, unknown> = { jsonrpc: "2.0", id: script.id, method: script.method }
           if (script.params !== undefined) frame.params = script.params
           return `${JSON.stringify(frame)}\n`
+        }
+        case "sessionUpdate": {
+          return `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: script.sessionId,
+              // Spreading `undefined` is legal and yields nothing, so no fallback
+              // object is needed — and an empty fallback in a spread is a lint
+              // error that exists precisely because it reads as intent.
+              update: { sessionUpdate: script.variant, ...script.extra },
+            },
+          })}\n`
+        }
+        case "sessionUpdateFlood": {
+          return `${Array.from({ length: script.count }, (_, i) =>
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: script.sessionId,
+                update: { sessionUpdate: script.variant, seq: i, content: { type: "text", text: `chunk-${i}` } },
+              },
+            }),
+          ).join("\n")}\n`
+        }
+        case "elicitation": {
+          return `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: script.id,
+            method: "elicitation/create",
+            params: { message: script.message },
+          })}\n`
         }
         case "stderrNoise":
           return script.text

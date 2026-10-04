@@ -20,6 +20,16 @@
  *    `initialize` decides WHAT was agreed. It never reads a protocol version.
  * 6. AUTHORITY HYGIENE. Host authority refused outbound and redacted inbound.
  *
+ * NAMING, TO AVOID A DOCUMENTED CLASS OF BUG. This module's `generation()` is a
+ * CONNECTION generation and nothing else: a host-owned counter that changes when
+ * this ACP child is replaced. It is deliberately NOT any of the several
+ * similarly named tokens in this campaign - not a runtime generation number, not
+ * a runtime epoch string, not a runtime instance id, not a per-stream nonce, not
+ * a view generation, and not a PresGen logical session id. Multiple lanes have
+ * already read one another's token as their own, so the rule here is that this
+ * counter fences process lifetime ONLY and must never be used as a cursor scope,
+ * a leg identity, or a session identifier.
+ *
  * WHAT IT DELIBERATELY DOES NOT OWN:
  *
  * - ACP semantics. No method names, session lifecycle, or capabilities.
@@ -56,11 +66,28 @@ import {
   type AcpInboundFrame,
   type AcpNotificationFrame,
 } from "./acp-stdio-codec"
+import {
+  ACP_SESSION_UPDATE_METHOD,
+  evaluateAcpNegotiation,
+  normalizeAcpSessionUpdate,
+  type AcpNegotiationPolicy,
+  type AcpNormalizedUpdate,
+} from "./acp-normalize"
 
 export const DEFAULT_MAX_IN_FLIGHT_ACP = 32
 
 /** Connection-wide deadline ceiling. A request may not claim more than this. */
 export const DEFAULT_MAX_DEADLINE_MS = 15 * 60_000
+
+/**
+ * Inbound backpressure: how many session updates one stdout chunk may deliver.
+ *
+ * A flooding agent must not be able to make the host do unbounded work between
+ * two reads. The cap is per chunk rather than global so a steady stream still
+ * works, and the excess is REPORTED rather than silently dropped — a host that
+ * cannot keep up has to be able to know it is behind.
+ */
+export const DEFAULT_MAX_UPDATES_PER_CHUNK = 1024
 
 /**
  * Timeout policy is explicit per request. `number` is a host deadline in
@@ -116,6 +143,11 @@ export type AcpConnectionOptions = {
   /** Connection-wide deadline ceiling. A larger per-request claim is refused. */
   maxDeadlineMs?: number
   onNotification?: (notification: AcpNotification) => void
+  /** Normalized `session/update` delivery. Prefer this over onNotification for state. */
+  onSessionUpdate?: (update: AcpNormalizedUpdate) => void
+  /** Host-declared negotiation policy. The seam ENFORCES it; the host DECIDES it. */
+  negotiationPolicy?: AcpNegotiationPolicy
+  maxUpdatesPerChunk?: number
   /** Services agent-to-client requests, e.g. permission prompts. */
   onClientRequest?: AcpClientRequestHandler
   /** Methods the host will service. Anything else is refused, never ignored. */
@@ -156,6 +188,8 @@ export type AcpConnection = {
   /** Record the host's negotiation outcome, opening the gate. */
   negotiate(outcome: AcpNegotiated): void
   negotiated(): AcpNegotiated | null
+  /** The seam's verdict on the recorded outcome against the host's policy. */
+  negotiationVerdict(): ReturnType<typeof evaluateAcpNegotiation> | null
   /** Bounded, redacted tail of child diagnostics. */
   diagnostics(): string
   generation(): number | null
@@ -177,6 +211,7 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
   const maxInFlight = Math.max(1, options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT_ACP)
   const maxDeadlineMs = Math.max(1, options.maxDeadlineMs ?? DEFAULT_MAX_DEADLINE_MS)
   const maxClientRequests = Math.max(1, Math.floor(maxInFlight / 2))
+  const maxUpdatesPerChunk = Math.max(1, options.maxUpdatesPerChunk ?? DEFAULT_MAX_UPDATES_PER_CHUNK)
   const inFlight = new Map<string | number, InFlight>()
   const inFlightClient = new Map<string | number, InFlight>()
   let decoder: AcpDecoder = createAcpDecoder()
@@ -185,6 +220,11 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
   let closed = false
   let exited = false
   let negotiation: AcpNegotiated | null = null
+  let verdict: ReturnType<typeof evaluateAcpNegotiation> | null = null
+  // Backpressure is counted per inbound chunk. The counter lives at closure
+  // scope because dispatch is a separate function from receiveStdout, and
+  // receiveStdout is synchronous, so resetting it on entry is exact.
+  let updatesThisChunk = 0
 
   /**
    * Recently used request ids, bounded and FIFO-evicted.
@@ -382,7 +422,33 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
 
   const dispatch = (frame: AcpInboundFrame, kind: "response" | "notification" | "client-request", generation: number) => {
     if (kind === "notification") {
-      options.onNotification?.(frame as AcpNotificationFrame)
+      const notification = frame as AcpNotificationFrame
+      options.onNotification?.(notification)
+      // Normalization is a separate channel from the raw notification, not a
+      // replacement: the raw form stays available for a consumer that needs a
+      // field this build never heard of, and the normalized form is what a host
+      // should use for state.
+      if (options.onSessionUpdate && notification.method === ACP_SESSION_UPDATE_METHOD) {
+        if (updatesThisChunk >= maxUpdatesPerChunk) {
+          options.onRefusal?.({
+            code: "busy",
+            message: redactAcpText(
+              `session updates exceeded the per-chunk cap of ${maxUpdatesPerChunk}; host is behind and the excess was not delivered`,
+            ),
+          })
+       return
+      }
+        const normalized = normalizeAcpSessionUpdate(notification.params)
+        if (!normalized.ok) {
+          options.onRefusal?.({
+            code: "malformed-frame",
+            message: redactAcpText(`session/update was not normalizable: ${normalized.reason}`),
+          })
+          return
+        }
+        updatesThisChunk++
+        options.onSessionUpdate(normalized.value)
+      }
       return
     }
     if (kind === "client-request") {
@@ -429,6 +495,9 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
 
   const receiveStdout = (chunk: string) => {
     const generation = bound
+    // Backpressure is measured PER CHUNK, so a steady stream is never throttled
+    // while a single burst is bounded.
+    updatesThisChunk = 0
     const decoded = decoder.push(chunk)
     if (!decoded.ok) {
       options.onRefusal?.({ code: decoded.code, message: redactAcpText(decoded.message) })
@@ -463,6 +532,9 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
       // whether anything else may be sent yet.
       if (!negotiation && !isNegotiationMethod(method))
         throw refuse("not-negotiated", `refusing ${method} before the host has recorded a negotiated ACP outcome`)
+      // A recorded outcome the host's own policy rejects must not open the gate.
+      if (verdict && !verdict.ok)
+        throw refuse("incompatible-runtime", `refusing ${method}: ${verdict.message}`)
       if (!Number.isSafeInteger(id) && (typeof id !== "string" || id.length === 0 || id.length > 128))
         throw refuse("malformed-frame", "request id must be a non-empty string of at most 128 characters or an integer")
       if (typeof method !== "string" || method.length === 0 || method.length > 256)
@@ -526,8 +598,16 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
     },
     negotiate: (outcome: AcpNegotiated) => {
       negotiation = { version: outcome.version, capabilities: outcome.capabilities }
+      // The seam does not DECIDE compatibility; it ENFORCES the host's declared
+      // policy. Recording an outcome the host cannot speak would open the gate on
+      // a protocol this build does not support, so the verdict is computed here
+      // and the gate stays shut when it fails.
+      verdict = options.negotiationPolicy
+        ? evaluateAcpNegotiation(negotiation, options.negotiationPolicy)
+        : null
     },
     negotiated: () => negotiation,
+    negotiationVerdict: () => verdict,
     diagnostics: () => diagnostics.snapshot(),
     generation: () => bound,
     inFlight: () => inFlight.size,
