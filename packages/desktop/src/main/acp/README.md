@@ -152,3 +152,30 @@ Stated once:
   resolution of an explicit import. Keeping this module free of `node_modules`
   imports is what makes the isolated gate meaningful, and adding an ACP SDK
   import here should break that gate loudly rather than be quietly tolerated.
+
+## What these gates do NOT verify
+
+Recorded deliberately, because a passing suite reads as broader coverage than it
+ is. A green gate cannot see a wrong claim about intent, naming, or precedence,
+ and most of what this project has had to correct is of that kind.
+
+- **My stricter isolated config has not yet earned its place.** It exits 0 both
+  before and after tightening, so unlike the equivalent configs in other lanes —
+  which caught a dead import and a stale barrel re-export — it has found nothing.
+  It is currently a cheap, honest restatement of "these two files are clean",
+  not a gate that has demonstrated it can fail.
+- **Timeout policy is a claim about callers, not a check.** The seam refuses a
+  malformed policy, but nothing here can tell whether a caller passed `"turn"`
+  to a bounded operation and left it hanging forever. That is an intent decision
+  at the call site.
+- **"No raw frames to renderer" is structural here but behavioural there.** The
+  seam exposes no raw frame, line, or decoder, and a test pins that. Whether the
+  main-process composer then forwards a *validated result* rather than
+  reconstructing frames is a claim about DR03's code, which nothing in this lane
+  can observe.
+- **The ownership split is a precedence claim.** That framing belongs here and
+  ACP semantics belong to the SDK is an architectural assertion. It is enforced
+  only in the weak sense that a method allowlist would break a test — if someone
+  added ACP semantics *and* removed that test, no remaining check would notice.
+- **The budgets are unvalidated.** 8 MiB / 4 MiB / 32-in-flight have never been
+  compared against real agent traffic, so "correct" is currently an assertion.
