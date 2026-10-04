@@ -26,6 +26,13 @@
  *     sessions (spec §5); session creation stays OpenFork's existing client API.
  */
 export {
+  ACP_FORBIDDEN_HOST_FIELDS,
+  ACP_SUBCOMMAND,
+  acpLaunchSpec,
+  type AcpLaunchDescriptor,
+  type AcpLaunchSpec,
+} from "./acp.ts"
+export {
   defaultRuntimeHostname,
   inspectEmbeddedRuntimeArtifact,
   isLoopbackHostname,
