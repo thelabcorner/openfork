@@ -102,11 +102,16 @@ export type SpawnRuntimeOptions = {
   startTimeoutMs?: number
   stopTimeoutMs?: number
   /**
-   * Optional pre-spawn artifact verification hook. This package does not
-   * verify checksums itself; the host owns verification (spec §2.3) and passes
-   * its verifier here when it wants verification and spawn fused.
+   * Artifact verification. REQUIRED, and called unconditionally.
+   *
+   * This is deliberately not optional. An optional verifier means integrity
+   * checking depends on the host remembering a flag, and a host that omits it
+   * receives a fully validated artifact IDENTITY with an unverified PAYLOAD —
+   * a silent downgrade in an API that looks like it checked the artifact.
+   * Identity and integrity are not separable when the artifact is the thing
+   * being executed. Hosts pass DR10's `verifyEmbeddedRuntimeArtifact`.
    */
-  verify?: (artifact: EmbeddedRuntimeArtifact) => void | Promise<void>
+  verify: (artifact: EmbeddedRuntimeArtifact) => void | Promise<void>
   /** Start the liveness supervisor. Defaults to true. */
   liveness?: boolean | Partial<RuntimeLivenessOptions>
   onStdout?: (message: string) => void
@@ -249,8 +254,17 @@ export type EmbeddedRuntimeArtifact = {
   artifactKind: "openfork-embedded-runtime"
   runtimeVersion: string
   runtimeBuild: string
-  platform: string
-  arch: string
+  /**
+   * Platform/arch identity.
+   *
+   * Read from the nested `target` when present, matching DR10's
+   * `EmbeddedRuntimeManifest`, and from the flat fields otherwise so a host may
+   * hand us an already-projected view. DR10 owns the on-disk schema; this is a
+   * tolerant read of the identity fields only, not a second schema.
+   */
+  target?: { platform: string; arch: string }
+  platform?: string
+  arch?: string
   hostProtocol: RuntimeHostProtocol
   capabilities: readonly string[]
   /** Posix, artifact-relative path to the runtime entry module. */
@@ -260,4 +274,16 @@ export type EmbeddedRuntimeArtifact = {
   root: string
   /** Optional local resolution hint for dev hosts. */
   runtimeModule?: string
+}
+
+/** Platform/arch identity read from either accepted artifact shape. */
+export function artifactTarget(artifact: EmbeddedRuntimeArtifact): {
+  platform: string | undefined
+  arch: string | undefined
+} {
+  const target = artifact?.target
+  return {
+    platform: target?.platform ?? artifact?.platform,
+    arch: target?.arch ?? artifact?.arch,
+  }
 }

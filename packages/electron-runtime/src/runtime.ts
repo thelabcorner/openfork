@@ -118,15 +118,22 @@ export async function spawnRuntime(options: SpawnRuntimeOptions): Promise<Runtim
       problems,
     })
   }
-  if (verify) {
-    try {
-      await verify(artifact)
-    } catch (error) {
-      throw new RuntimeSpawnError(
-        `Embedded runtime artifact verification failed: ${error instanceof Error ? error.message : String(error)}`,
-        { reason: "verification-failed", cause: error },
-      )
-    }
+  // Unconditional. Identity and integrity are not separable when the artifact is
+  // the thing being executed, so an omitted verifier is a hard error rather than
+  // a silent downgrade to identity-only validation.
+  if (typeof verify !== "function") {
+    throw new RuntimeSpawnError(
+      "spawnRuntime requires an artifact verifier; integrity checking cannot be skipped",
+      { reason: "verification-failed" },
+    )
+  }
+  try {
+    await verify(artifact)
+  } catch (error) {
+    throw new RuntimeSpawnError(
+      `Embedded runtime artifact verification failed: ${error instanceof Error ? error.message : String(error)}`,
+      { reason: "verification-failed", cause: error },
+    )
   }
 
   const childEnv = createRuntimeEnv({

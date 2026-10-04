@@ -5,7 +5,7 @@ import {
   resolveRuntimeModule,
   type EmbeddedRuntimeManifestCompatibility,
 } from "../src/artifact.ts"
-import type { EmbeddedRuntimeArtifact } from "../src/types.ts"
+import { artifactTarget, type EmbeddedRuntimeArtifact } from "../src/types.ts"
 
 const HOST = { platform: process.platform, arch: process.arch }
 const DIGEST = "a".repeat(64)
@@ -79,6 +79,43 @@ describe("inspectEmbeddedRuntimeArtifact", () => {
   test("survives a malformed artifact without throwing", () => {
     expect(inspectEmbeddedRuntimeArtifact({} as EmbeddedRuntimeArtifact, HOST).length).toBeGreaterThan(0)
     expect(inspectEmbeddedRuntimeArtifact(undefined as never, HOST).length).toBeGreaterThan(0)
+  })
+})
+
+describe("artifactTarget", () => {
+  test("reads identity from DR10's nested target shape", () => {
+    expect(
+      artifactTarget({
+        ...artifact(),
+        platform: undefined,
+        arch: undefined,
+        target: { platform: HOST.platform, arch: HOST.arch },
+      }),
+    ).toEqual({ platform: HOST.platform, arch: HOST.arch })
+  })
+
+  test("reads identity from a flat host projection", () => {
+    expect(artifactTarget(artifact())).toEqual({ platform: HOST.platform, arch: HOST.arch })
+  })
+
+  test("prefers the nested target when both are present", () => {
+    expect(
+      artifactTarget({
+        ...artifact(),
+        platform: "plan9",
+        arch: "mips",
+        target: { platform: HOST.platform, arch: HOST.arch },
+      }),
+    ).toEqual({ platform: HOST.platform, arch: HOST.arch })
+  })
+
+  test("a nested target matching the host passes validation end to end", () => {
+    const nested = { ...artifact(), platform: undefined, arch: undefined, target: { platform: HOST.platform, arch: HOST.arch } }
+    expect(inspectEmbeddedRuntimeArtifact(nested, HOST)).toEqual([])
+    // A nested target that disagrees is still caught fail-closed.
+    expect(
+      inspectEmbeddedRuntimeArtifact({ ...nested, target: { platform: "plan9", arch: "mips" } }, HOST),
+    ).toEqual(["platform", "arch"])
   })
 })
 

@@ -1,7 +1,7 @@
 import { posix, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 import { isLoopbackHostname, RUNTIME_HOST_PROTOCOL } from "./protocol.ts"
-import type { EmbeddedRuntimeArtifact } from "./types.ts"
+import { artifactTarget, type EmbeddedRuntimeArtifact } from "./types.ts"
 
 export type ArtifactProblem =
   | "artifactKind"
@@ -29,9 +29,10 @@ export function inspectEmbeddedRuntimeArtifact(
   host: { platform: string; arch: string },
 ): ArtifactProblem[] {
   const problems: ArtifactProblem[] = []
+  const target = artifactTarget(artifact)
   if (artifact?.artifactKind !== "openfork-embedded-runtime") problems.push("artifactKind")
-  if (artifact?.platform !== host.platform) problems.push("platform")
-  if (artifact?.arch !== host.arch) problems.push("arch")
+  if (target.platform !== host.platform) problems.push("platform")
+  if (target.arch !== host.arch) problems.push("arch")
   if (typeof artifact?.hostProtocol !== "number" || artifact.hostProtocol !== RUNTIME_HOST_PROTOCOL) {
     problems.push("hostProtocol")
   }

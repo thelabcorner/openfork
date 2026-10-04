@@ -44,6 +44,8 @@ async function start(overrides: Record<string, unknown> = {}) {
     entry: BOOTSTRAP_ENTRY,
     stateRoot: join(HERE, ".state", `instance-${Math.random().toString(36).slice(2)}`),
     liveness: false,
+    // Integrity is not optional; most cases here only need identity validated.
+    verify: () => undefined,
     ...overrides,
   } as Parameters<typeof spawnRuntime>[0])
   live.push(handle)
@@ -102,6 +104,7 @@ describe("spawnRuntime lifecycle", () => {
       entry: BOOTSTRAP_ENTRY,
       stateRoot: join(HERE, ".state", "rejected"),
       liveness: false,
+      verify: () => undefined,
     })
     await expect(promise).rejects.toBeInstanceOf(RuntimeSpawnError)
     await promise.catch((error: RuntimeSpawnError) => {
@@ -128,6 +131,36 @@ describe("spawnRuntime lifecycle", () => {
       },
     })
     expect(seen).toMatchObject({ artifactKind: "openfork-embedded-runtime" })
+  })
+
+  /**
+   * Regression guard for a silent downgrade. `verify` used to be optional, so a
+   * host that forgot it received a fully validated artifact IDENTITY with an
+   * unverified PAYLOAD — an API that looks like it checked the artifact while
+   * only having checked its name. Identity and integrity are not separable when
+   * the artifact is the thing being executed.
+   */
+  test("refuses to spawn when no verifier is supplied", async () => {
+    const options = {
+      launcher: nodeSpawnLauncher,
+      artifact: artifact(),
+      entry: BOOTSTRAP_ENTRY,
+      stateRoot: join(HERE, ".state", "unverified"),
+      liveness: false,
+    } as unknown as Parameters<typeof spawnRuntime>[0]
+    await expect(spawnRuntime(options)).rejects.toThrow(/requires an artifact verifier/)
+  })
+
+  test("an async verifier is awaited before any process is launched", async () => {
+    let completed = false
+    const promise = start({
+      verify: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        completed = true
+      },
+    })
+    await promise
+    expect(completed).toBe(true)
   })
 
   test("surfaces a runtime listen failure and preserves the address-in-use code", async () => {
