@@ -2,24 +2,29 @@
  * Bounded ACP v1 stdio framing for an Electron main host.
  *
  * SCOPE, STATED PLAINLY BECAUSE IT IS THE WHOLE POINT: this module is a
- * *transport pipe*, not an ACP implementation. It frames newline-delimited JSON,
- * validates the JSON-RPC envelope, and enforces budgets. It deliberately does
- * NOT know ACP method names, session semantics, capabilities, or lifecycle —
- * those belong to `@agentclientprotocol/sdk` and `packages/opencode/src/acp/`.
- * Enumerating ACP methods here would create a second protocol that drifts, so
- * the codec stays opaque to ACP and only the envelope is checked.
+ * *transport pipe*, not an ACP implementation. It knows no ACP method names,
+ * session semantics, capabilities, or lifecycle. Those belong to
+ * `@agentclientprotocol/sdk` and `packages/opencode/src/acp/`. Enumerating ACP
+ * methods here would create a second protocol that drifts from the SDK, so the
+ * codec stays opaque to ACP and validates only the JSON-RPC envelope.
  *
- * The ACP SDK connection is INJECTED through the structural `AcpWire` type
- * rather than imported. That keeps this module free of a hard dependency on
- * the SDK's transport, makes it testable against a plain byte stream, and lets
- * the host own process lifetime instead of this file owning a spawn.
+ * The SDK connection is INJECTED through the structural `AcpTransport` type
+ * rather than imported. That keeps this module free of a hard dependency on the
+ * SDK's transport, makes it testable against a plain byte stream, and lets the
+ * host own process lifetime instead of this file owning a spawn.
+ *
+ * PROTOCOL AND DIAGNOSTICS ARE DIFFERENT STREAMS. A child's stderr is
+ * agent-authored, untrusted text. If it ever reached the frame decoder it could
+ * inject a protocol frame, and a chatty child would grow an unbounded buffer.
+ * There is therefore no API here that accepts stderr as protocol: diagnostics
+ * get their own bounded sink and are never parsed.
  *
  * Refuse, never truncate. An oversized frame is an error, because a truncated
  * JSON envelope is worse than a refusal: downstream consumers commonly swallow
  * parse failures and continue with silently missing content.
  */
 
-/** Frozen ACP wire protocol identity. */
+/** Frozen ACP wire protocol identity for the framing this module implements. */
 export const ACP_PROTOCOL_VERSION = 1
 
 /** Largest single ndjson line accepted in either direction. */
@@ -34,6 +39,21 @@ export const ACP_MAX_FRAME_BYTES = 8 * 1024 * 1024
  */
 export const ACP_MAX_RESULT_BYTES = 4 * 1024 * 1024
 
+/**
+ * Largest payload accepted on an agent-to-client request (permission prompts,
+ * filesystem callbacks). Separate from the frame cap because the two have
+ * different trust shapes: a client request is something the HOST must service,
+ * so it gets its own bound rather than inheriting the frame budget.
+ */
+export const ACP_MAX_CLIENT_REQUEST_BYTES = 1024 * 1024
+
+/** Bytes of child stderr retained for diagnostics before oldest-first trimming. */
+export const ACP_MAX_DIAGNOSTIC_BYTES = 64 * 1024
+
+/** Agent methods that are known to arrive as agent-to-client requests. */
+export const ACP_PERMISSION_METHOD_PREFIX = "session/request_permission"
+export const ACP_AUTH_METHODS: ReadonlySet<string> = new Set(["authenticate"])
+
 export type AcpErrorCode =
   | "frame-too-large"
   | "malformed-frame"
@@ -42,6 +62,13 @@ export type AcpErrorCode =
   | "timeout"
   | "busy"
   | "transport-closed"
+  | "child-exit"
+  | "duplicate-response"
+  | "late-response"
+  | "unknown-response-id"
+  | "not-negotiated"
+  | "deadline-too-large"
+  | "unsupported-method"
   | "remote-error"
   | "internal"
 
@@ -157,7 +184,18 @@ export type AcpNotificationFrame = {
   params?: unknown
 }
 
-export type AcpInboundFrame = AcpResponseFrame | AcpNotificationFrame
+/** An agent-to-client request the host must service, e.g. a permission prompt. */
+export type AcpClientRequestFrame = {
+  jsonrpc: "2.0"
+  id: string | number
+  method: string
+  params?: unknown
+}
+
+export type AcpInboundFrame = AcpResponseFrame | AcpNotificationFrame | AcpClientRequestFrame
+
+/** Which of the three inbound shapes a frame is, without interpreting ACP. */
+export type AcpInboundKind = "response" | "notification" | "client-request"
 
 const MAX_ID_LENGTH = 128
 const MAX_METHOD_LENGTH = 256
@@ -172,26 +210,74 @@ function validMethod(value: unknown): value is string {
     typeof value === "string" &&
     value.length > 0 &&
     value.length <= MAX_METHOD_LENGTH &&
-    // eslint-disable-next-line no-control-regex
     !/[\x00-\x1f\x7f]/.test(value)
   )
 }
 
+export type AcpParseResult =
+  | { ok: true; kind: AcpInboundKind; frame: AcpInboundFrame }
+  | { ok: false; code: AcpErrorCode; message: string }
+
 /**
- * Validate one decoded inbound frame. Checks the JSON-RPC envelope only; ACP
- * method semantics are the SDK's business, not this file's.
+ * Validate one decoded inbound frame, classifying which of the three shapes it
+ * is. Checks the JSON-RPC envelope only.
  *
- * Returns a discriminated result rather than throwing so the connection layer
- * can count and surface refusals without exception-driven control flow.
+ * The three-way classification is what makes agent-to-client requests legible
+ * instead of looking malformed: a frame carrying BOTH an id and a method is the
+ * agent asking the host to do something, which is legal ACP and must not be
+ * confused with a broken response.
  */
-export function parseAcpInboundFrame(
-  value: unknown,
-): { ok: true; frame: AcpInboundFrame } | { ok: false; code: AcpErrorCode; message: string } {
+export function parseAcpInboundFrame(value: unknown): AcpParseResult {
   if (!isRecord(value)) return { ok: false, code: "malformed-frame", message: "frame is not an object" }
   if (value.jsonrpc !== "2.0") return { ok: false, code: "malformed-frame", message: "frame is not JSON-RPC 2.0" }
 
-  if (value.id === undefined) {
+  const hasId = value.id !== undefined
+  const hasMethod = value.method !== undefined
+  const hasResult = Object.hasOwn(value, "result")
+  const hasError = Object.hasOwn(value, "error")
+
+  if (hasId && hasMethod) {
+    // Agent-to-client request. Legal, and the host owns servicing it.
+    if (!validId(value.id)) return { ok: false, code: "malformed-frame", message: "client request has no usable id" }
+    if (!validMethod(value.method))
+      return { ok: false, code: "malformed-frame", message: "client request has no usable method" }
+    if (hasResult || hasError)
+      return {
+        ok: false,
+        code: "malformed-frame",
+        message: "a client request must not carry result or error; those belong on the host's reply",
+      }
+    try {
+      if (value.params !== undefined) assertNoHostAuthority(value.params, "params")
+    } catch (error) {
+      return {
+        ok: false,
+        code: error instanceof AcpHostError ? error.code : "malformed-frame",
+        message: redactAcpText(error instanceof Error ? error.message : String(error)),
+      }
+    }
+    // Only measure a payload that is actually present. `acpFrameBytes(undefined)`
+    // is Infinity by design (an absent value cannot be encoded), so measuring
+    // unconditionally would refuse every parameterless client request — and
+    // omitting `params` is perfectly legal.
+    if (value.params !== undefined && acpFrameBytes(value.params) > ACP_MAX_CLIENT_REQUEST_BYTES)
+      return { ok: false, code: "frame-too-large", message: "client request payload exceeds its cap" }
+    return {
+      ok: true,
+      kind: "client-request",
+      frame: {
+        jsonrpc: "2.0",
+        id: value.id,
+        method: value.method,
+        ...(value.params === undefined ? {} : { params: value.params }),
+      },
+    }
+  }
+
+  if (hasMethod) {
     if (!validMethod(value.method)) return { ok: false, code: "malformed-frame", message: "notification has no usable method" }
+    if (hasResult || hasError)
+      return { ok: false, code: "malformed-frame", message: "a notification must not carry result or error" }
     try {
       if (value.params !== undefined) assertNoHostAuthority(value.params, "params")
     } catch (error) {
@@ -203,15 +289,16 @@ export function parseAcpInboundFrame(
     }
     return {
       ok: true,
+      kind: "notification",
       frame: { jsonrpc: "2.0", method: value.method, ...(value.params === undefined ? {} : { params: value.params }) },
     }
   }
 
+  if (!hasId) return { ok: false, code: "malformed-frame", message: "frame has neither a method nor an id" }
   if (!validId(value.id)) return { ok: false, code: "malformed-frame", message: "response has no usable id" }
-  const hasResult = Object.hasOwn(value, "result")
-  const hasError = Object.hasOwn(value, "error")
   if (hasResult === hasError)
     return { ok: false, code: "malformed-frame", message: "response must carry exactly one of result or error" }
+
   if (hasError) {
     const error = value.error
     if (!isRecord(error)) return { ok: false, code: "malformed-frame", message: "response error is not an object" }
@@ -219,6 +306,7 @@ export function parseAcpInboundFrame(
       return { ok: false, code: "malformed-frame", message: "response error message is not a string" }
     return {
       ok: true,
+      kind: "response",
       frame: {
         jsonrpc: "2.0",
         id: value.id,
@@ -240,7 +328,7 @@ export function parseAcpInboundFrame(
       message: redactAcpText(error instanceof Error ? error.message : String(error)),
     }
   }
-  return { ok: true, frame: { jsonrpc: "2.0", id: value.id, result: value.result } }
+  return { ok: true, kind: "response", frame: { jsonrpc: "2.0", id: value.id, result: value.result } }
 }
 
 /** Serialized size of a value, or Infinity when it cannot be encoded at all. */
@@ -275,7 +363,7 @@ export type AcpDecodeResult =
   | { ok: false; code: AcpErrorCode; message: string }
 
 /**
- * Incremental ndjson decoder.
+ * Incremental ndjson decoder for the PROTOCOL stream only.
  *
  * Holds a bounded partial-line buffer across chunks. A single line over the cap
  * fails the whole decode rather than being truncated: truncation would hand a
@@ -331,3 +419,34 @@ export function createAcpDecoder(maxFrameBytes = ACP_MAX_FRAME_BYTES) {
 }
 
 export type AcpDecoder = ReturnType<typeof createAcpDecoder>
+
+/**
+ * Bounded sink for child DIAGNOSTIC output.
+ *
+ * Stderr is never parsed as protocol. It is retained only so a host can show a
+ * useful failure reason, and it is trimmed oldest-first so a chatty child
+ * cannot grow this without bound. Everything stored is redacted, because the
+ * content is agent-authored and may embed an endpoint or credential.
+ */
+export function createAcpDiagnostics(maxBytes = ACP_MAX_DIAGNOSTIC_BYTES) {
+  const limit = Math.max(1024, maxBytes)
+  let text = ""
+  return {
+    push(chunk: string): void {
+      text += redactAcpText(chunk)
+      if (new TextEncoder().encode(text).byteLength <= limit) return
+      // Trim oldest-first by characters until under budget; cheap and bounded.
+      while (new TextEncoder().encode(text).byteLength > limit && text.length > 0) {
+        text = text.slice(Math.max(1, Math.floor(text.length / 4)))
+      }
+    },
+    snapshot(): string {
+      return text
+    },
+    clear(): void {
+      text = ""
+    },
+  }
+}
+
+export type AcpDiagnostics = ReturnType<typeof createAcpDiagnostics>

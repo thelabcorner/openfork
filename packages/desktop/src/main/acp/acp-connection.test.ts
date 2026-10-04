@@ -4,6 +4,16 @@ import { createAcpConnection, DEFAULT_MAX_IN_FLIGHT_ACP, type AcpTransport } fro
 
 type Line = { text: string }
 
+/**
+ * Most cases here are about framing and fencing, not about the negotiation gate,
+ * so they open the gate up front. The gate itself has dedicated tests.
+ */
+function connect(options: Parameters<typeof createAcpConnection>[0]) {
+  const connection = createAcpConnection(options)
+  connection.negotiate({ version: 1, capabilities: {} })
+  return connection
+}
+
 /** Deterministic in-memory transport: proves ordering and fencing, no real IO. */
 function recorder() {
   const lines: Line[] = []
@@ -18,14 +28,14 @@ describe("acp connection request/response", () => {
   test("round-trips a request and resolves the validated result", async () => {
     let generation = 1
     const { transport, lines } = recorder()
-    const connection = createAcpConnection({ generation: () => generation, transport: () => transport })
+    const connection = connect({ generation: () => generation, transport: () => transport })
 
     const pending = connection.request(1, "initialize", { protocolVersion: 1 }, { timeoutMs: 5_000 })
     expect(lines).toHaveLength(1)
     expect(JSON.parse(lines[0].text)).toEqual({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } })
     expect(connection.inFlight()).toBe(1)
 
-    connection.receive('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     expect(await pending).toEqual({ protocolVersion: 1 })
     expect(connection.inFlight()).toBe(0)
   })
@@ -33,37 +43,41 @@ describe("acp connection request/response", () => {
   test("delivers notifications without resolving anything", async () => {
     const { transport } = recorder()
     const seen: string[] = []
-    const connection = createAcpConnection({
+    const connection = connect({
       generation: () => 1,
       transport: () => transport,
       onNotification: (notification) => seen.push(notification.method),
     })
-    connection.receive('{"jsonrpc":"2.0","method":"agent/sessionUpdate","params":{"n":1}}\n')
-    connection.receive('{"jsonrpc":"2.0","method":"agent/sessionUpdate","params":{"n":2}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","method":"agent/sessionUpdate","params":{"n":1}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","method":"agent/sessionUpdate","params":{"n":2}}\n')
     expect(seen).toEqual(["agent/sessionUpdate", "agent/sessionUpdate"])
     expect(connection.inFlight()).toBe(0)
   })
 
   test("surfaces an agent error as a typed refusal, not a resolved value", async () => {
     const { transport } = recorder()
-    const connection = createAcpConnection({ generation: () => 1, transport: () => transport })
+    const connection = connect({ generation: () => 1, transport: () => transport })
     const pending = connection.request(1, "initialize", {}, { timeoutMs: 5_000 })
-    connection.receive('{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}\n')
     await expect(pending).rejects.toBeInstanceOf(AcpHostError)
     await pending.catch((error: AcpHostError) => expect(error.code).toBe("remote-error"))
   })
 
-  test("ignores a response for an unknown id instead of counting a fault", async () => {
+  test("reports a response for an unknown id rather than ignoring it", async () => {
     const { transport } = recorder()
     const refusals: string[] = []
-    const connection = createAcpConnection({
+    const connection = connect({
       generation: () => 1,
       transport: () => transport,
       onRefusal: (info) => refusals.push(info.code),
     })
-    // Teardown after a timeout legitimately produces this; it is not a protocol fault.
-    connection.receive('{"jsonrpc":"2.0","id":999,"result":{}}\n')
-    expect(refusals).toEqual([])
+    // Silently ignoring it would hide a confused or hostile agent. It is not
+    // fatal, so the connection keeps serving.
+    connection.receiveStdout('{"jsonrpc":"2.0","id":999,"result":{}}\n')
+    expect(refusals).toEqual(["unknown-response-id"])
+    const ok = connection.request(1, "initialize", {}, { timeoutMs: 5_000 })
+    connection.receiveStdout('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
+    expect(await ok).toEqual({ protocolVersion: 1 })
   })
 })
 
@@ -71,7 +85,7 @@ describe("acp connection fencing (fence 1: process lifetime)", () => {
   test("refuses everything in flight when the generation moves", async () => {
     let generation = 1
     const { transport } = recorder()
-    const connection = createAcpConnection({ generation: () => generation, transport: () => transport })
+    const connection = connect({ generation: () => generation, transport: () => transport })
 
     const pending = connection.request(1, "session/prompt", {}, { timeoutMs: "turn" })
     // Attach the rejection handler BEFORE the generation moves. `invalidate()`
@@ -86,7 +100,7 @@ describe("acp connection fencing (fence 1: process lifetime)", () => {
     // A dead child cannot answer. Its work must be dropped, never delivered late.
     generation = 2
     const adopted = connection.request(2, "initialize", {}, { timeoutMs: 5_000 })
-    connection.receive('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}\n')
 
     expect(await refused).toEqual({ ok: true, code: "stale-connection" })
     // The new generation is adopted and usable immediately.
@@ -96,7 +110,7 @@ describe("acp connection fencing (fence 1: process lifetime)", () => {
 
   test("invalidate is idempotent and safe with nothing in flight", async () => {
     const { transport } = recorder()
-    const connection = createAcpConnection({ generation: () => 1, transport: () => transport })
+    const connection = connect({ generation: () => 1, transport: () => transport })
     connection.invalidate()
     connection.invalidate()
     expect(connection.inFlight()).toBe(0)
@@ -113,10 +127,10 @@ describe("acp connection fencing (fence 1: process lifetime)", () => {
     // current and skip adoption entirely.
     const { transport, lines } = recorder()
     let generation = 1
-    const connection = createAcpConnection({ generation: () => generation, transport: () => transport })
+    const connection = connect({ generation: () => generation, transport: () => transport })
     const first = connection.request(1, "initialize", {}, { timeoutMs: 5_000 })
     expect(connection.generation()).toBe(1)
-    connection.receive('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     await first
 
     connection.invalidate("process exited")
@@ -128,18 +142,18 @@ describe("acp connection fencing (fence 1: process lifetime)", () => {
     const second = connection.request(2, "initialize", {}, { timeoutMs: 5_000 })
     expect(connection.generation()).toBe(2)
     expect(lines.length).toBe(before + 1)
-    connection.receive('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}\n')
     expect(await second).toEqual({ protocolVersion: 1 })
   })
 
   test("refuses every request when no connection is active", async () => {
-    const connection = createAcpConnection({ generation: () => null, transport: () => null })
+    const connection = connect({ generation: () => null, transport: () => null })
     await expect(connection.request(1, "initialize", {}, { timeoutMs: 1000 })).rejects.toBeInstanceOf(AcpHostError)
   })
 
   test("has no cursor, epoch, or resume field anywhere on its surface", async () => {
     const { transport } = recorder()
-    const connection = createAcpConnection({ generation: () => 1, transport: () => transport })
+    const connection = connect({ generation: () => 1, transport: () => transport })
     const surface = Object.keys(connection).sort()
     // Fence 2 is owned elsewhere. If a future lane adds a resume token here, a
     // host generation bump would invalidate a still-valid cursor, and an epoch
@@ -149,7 +163,7 @@ describe("acp connection fencing (fence 1: process lifetime)", () => {
     }
     const pending = connection.request(1, "session/prompt", {}, { timeoutMs: "turn" })
     expect(connection.pendingIds()).toEqual([1])
-    connection.receive('{"jsonrpc":"2.0","id":1,"result":{"echo":"ok"}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","id":1,"result":{"echo":"ok"}}\n')
     expect(await pending).toEqual({ echo: "ok" })
   })
 })
@@ -157,7 +171,7 @@ describe("acp connection fencing (fence 1: process lifetime)", () => {
 describe("acp connection request discipline", () => {
   test("refuses over the in-flight cap rather than queueing", async () => {
     const { transport } = recorder()
-    const connection = createAcpConnection({
+    const connection = connect({
       generation: () => 1,
       transport: () => transport,
       maxInFlight: 2,
@@ -177,7 +191,7 @@ describe("acp connection request discipline", () => {
 
   test("times out a bounded request and refuses a malformed timeout policy", async () => {
     const { transport } = recorder()
-    const connection = createAcpConnection({ generation: () => 1, transport: () => transport })
+    const connection = connect({ generation: () => 1, transport: () => transport })
 
     const pending = connection.request(1, "initialize", {}, { timeoutMs: 20 })
     await expect(pending).rejects.toBeInstanceOf(AcpHostError)
@@ -196,7 +210,7 @@ describe("acp connection request discipline", () => {
 
   test('"turn" means no host deadline, and the host can still abort it', async () => {
     const { transport } = recorder()
-    const connection = createAcpConnection({ generation: () => 1, transport: () => transport })
+    const connection = connect({ generation: () => 1, transport: () => transport })
     const controller = new AbortController()
     const pending = connection.request(1, "session/prompt", {}, { timeoutMs: "turn", signal: controller.signal })
     controller.abort()
@@ -206,11 +220,11 @@ describe("acp connection request discipline", () => {
 
   test("refuses an oversized result rather than handing back a huge value", async () => {
     const { transport } = recorder()
-    const connection = createAcpConnection({ generation: () => 1, transport: () => transport })
+    const connection = connect({ generation: () => 1, transport: () => transport })
     const pending = connection.request(1, "session/prompt", {}, { timeoutMs: "turn" })
     // Sized above the result cap but below the frame cap, so this exercises the
     // per-result check rather than the decoder's line check.
-    connection.receive(`{"jsonrpc":"2.0","id":1,"result":{"blob":"${"x".repeat(ACP_MAX_RESULT_BYTES + 1024)}"}}\n`)
+    connection.receiveStdout(`{"jsonrpc":"2.0","id":1,"result":{"blob":"${"x".repeat(ACP_MAX_RESULT_BYTES + 1024)}"}}\n`)
     await expect(pending).rejects.toBeInstanceOf(AcpHostError)
     await pending.catch((error: AcpHostError) => expect(error.code).toBe("frame-too-large"))
   })
@@ -218,13 +232,13 @@ describe("acp connection request discipline", () => {
   test("fails closed on a malformed inbound stream instead of hanging", async () => {
     const { transport } = recorder()
     const refusals: string[] = []
-    const connection = createAcpConnection({
+    const connection = connect({
       generation: () => 1,
       transport: () => transport,
       onRefusal: (info) => refusals.push(info.code),
     })
     const pending = connection.request(1, "session/prompt", {}, { timeoutMs: "turn" })
-    connection.receive("{ this is not json }\n")
+    connection.receiveStdout("{ this is not json }\n")
     await expect(pending).rejects.toBeInstanceOf(AcpHostError)
     expect(refusals).toContain("malformed-frame")
     expect(connection.inFlight()).toBe(0)
@@ -234,17 +248,17 @@ describe("acp connection request discipline", () => {
     const { transport } = recorder()
     const refusals: string[] = []
     const seen: string[] = []
-    const connection = createAcpConnection({
+    const connection = connect({
       generation: () => 1,
       transport: () => transport,
       onRefusal: (info) => refusals.push(info.code),
       onNotification: (notification) => seen.push(notification.method),
     })
-    connection.receive('{"jsonrpc":"2.0","method":"agent/sessionUpdate","params":{"token":"leak"}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","method":"agent/sessionUpdate","params":{"token":"leak"}}\n')
     expect(refusals).toEqual(["malformed-frame"])
     expect(seen).toEqual([])
     // Still usable afterwards: one bad frame must not poison the connection.
-    connection.receive('{"jsonrpc":"2.0","method":"agent/sessionUpdate","params":{}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","method":"agent/sessionUpdate","params":{}}\n')
     expect(seen).toEqual(["agent/sessionUpdate"])
   })
 })
@@ -254,7 +268,7 @@ describe("acp connection terminal states", () => {
     let generation = 1
     let transportClosed = false
     const lines: Line[] = []
-    const connection = createAcpConnection({
+    const connection = connect({
       generation: () => generation,
       transport: () => ({
         send: (line) => lines.push({ text: line }),
@@ -274,7 +288,7 @@ describe("acp connection terminal states", () => {
     generation = 2
     const second = connection.request(2, "initialize", {}, { timeoutMs: 5_000 })
     expect(connection.generation()).toBe(2)
-    connection.receive('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}\n')
+    connection.receiveStdout('{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}\n')
     expect(await second).toEqual({ protocolVersion: 1 })
 
     // close: terminal, and it closes the transport it was handed.
@@ -294,7 +308,7 @@ describe("acp connection terminal states", () => {
   })
 
   test("close survives a transport that throws while closing", async () => {
-    const connection = createAcpConnection({
+    const connection = connect({
       generation: () => 1,
       transport: () => ({
         send: () => {},

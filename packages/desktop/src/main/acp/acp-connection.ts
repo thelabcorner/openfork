@@ -1,74 +1,66 @@
 /**
  * ACP v1 stdio connection seam for an Electron main host.
  *
- * Owns exactly three things, and refuses to own a fourth:
+ * Owns transport correctness, and refuses to own anything else:
  *
- * 1. CONNECTION LIFETIME FENCING (fence 1). A host-owned numeric generation,
- *    bumped when the ACP process is replaced. Any request or response belonging
- *    to a superseded generation is refused, so a dead child can never answer
- *    late and deliver into a new session. A dead process cannot reply, so
- *    holding its work is never correct.
- * 2. REQUEST DISCIPLINE. Explicit per-request timeout policy, a published
- *    in-flight cap that refuses rather than queues, and a byte budget on
- *    results.
- * 3. AUTHORITY HYGIENE. Host authority is refused outbound and redacted
- *    inbound; nothing agent-authored reaches a caller unscrubbed.
+ * 1. STREAM SEPARATION. Protocol frames come from stdout only. Child
+ *    diagnostics come from stderr and are never parsed, because agent-authored
+ *    stderr must not be able to inject a frame or grow an unbounded buffer.
+ * 2. CONNECTION LIFETIME FENCING (fence 1). A host-owned numeric generation,
+ *    bumped when the child is replaced. Any request or response belonging to a
+ *    superseded generation is refused, so a dead child can never answer late.
+ * 3. REQUEST DISCIPLINE. A deadline HIERARCHY (per-request deadline refused if
+ *    it exceeds the connection ceiling, rather than trusted or silently
+ *    clamped), a published in-flight cap that refuses rather than queues, and a
+ *    byte budget on results.
+ * 4. CHILD-EXIT PROPAGATION. An exit fails everything in flight with a distinct
+ *    diagnosable reason, distinct from an ordinary close.
+ * 5. NEGOTIATION GATE. Non-negotiation traffic is refused until the host has
+ *    recorded a negotiated outcome. The seam decides WHEN you may talk; ACP's own
+ *    `initialize` decides WHAT was agreed. It never reads a protocol version.
+ * 6. AUTHORITY HYGIENE. Host authority refused outbound and redacted inbound.
  *
  * WHAT IT DELIBERATELY DOES NOT OWN:
  *
- * - ACP semantics. No method names, session lifecycle, or capabilities. Those
- *   belong to `@agentclientprotocol/sdk` and `packages/opencode/src/acp/`.
- * - Process spawning. The transport is injected, so DR02/DR09 keep lifetime
- *   authority and this module stays testable against a plain byte stream.
- *   NOTE the control here is the IMPORT SURFACE, not any compiler `types`
- *   setting: `"types": []` only suppresses automatic `@types/*` inclusion and
- *   does not stop module resolution of an explicit import. This file and its
- *   sibling must keep importing nothing but each other, because that is what
- *   makes the seam typecheckable in isolation from a possibly truncated
- *   dependency tree. Adding `import ... from "@agentclientprotocol/sdk"` here
- *   will fail that isolated gate loudly, which is the intended behaviour.
- * - EVENT CURSOR / EPOCH IDENTITY (fence 2). This module has no cursor, no
- *   resume token, and no epoch field, by design. A cursor is valid only within
- *   one runtime epoch; a host generation is not an epoch. Conflating them is
- *   what produces a resync storm on every restart. Do not add one here.
- * - LIVENESS ON THE EVENT STREAM. Heartbeat-silence policy belongs to the
- *   event-transport owner, not to this request/response seam.
+ * - ACP semantics. No method names, session lifecycle, or capabilities.
+ * - Process spawning. The transport is injected; DR02/DR09 keep lifetime
+ *   authority, so `close()` closes the stream and never escalates to the process.
+ * - EVENT CURSOR / EPOCH IDENTITY (fence 2). No cursor, no resume token, no epoch
+ *   field, by design. A host generation is not an epoch.
+ * - LIVENESS ON THE EVENT STREAM. Heartbeat-silence belongs to the event
+ *   transport owner (DR04), not to a request/response seam.
+ *
+ * RENDERER PROTOCOL NEUTRALITY: nothing here is shaped for a renderer, and no
+ * version is baked into any host-facing type. The negotiated protocol version is
+ * carried as opaque DATA, so a future v2 can be negotiated and recorded without
+ * changing this surface. Renderer-facing projection belongs to DR03.
  *
  * There is no accessor that returns a raw frame or a raw line. Callers get
- * validated results and validated notifications. That is the mechanism by which
- * "no raw ACP frames to renderer" is enforced rather than merely intended.
- *
- * LIFECYCLE HAS TWO TERMINALS, AND THE DISTINCTION IS LOAD-BEARING:
- * `invalidate()` means THIS GENERATION is finished — in-flight work is refused
- * and the binding is cleared, but a later request may re-adopt a fresh
- * generation. `close()` means THIS CONNECTION IS FINISHED — terminal and
- * permanent, every later request refused, and the transport closed. Without the
- * second state there is no way to say "this host is done", and a stray request
- * after shutdown would quietly re-establish a connection nobody intended.
- *
- * PROTOCOL NEGOTIATION IS NOT INTERPRETED HERE, deliberately. ACP negotiates in
- * its own `initialize` exchange, which belongs to the SDK and to the caller.
- * This seam deliberately does not read a protocol version, compare one, or
- * refuse on mismatch: doing so would duplicate the SDK's negotiation and create
- * a second place where protocol compatibility is decided. The seam's only
- * version-related refusal is the frozen `ACP_PROTOCOL_VERSION` constant, which
- * identifies the framing and not the conversation.
+ * validated results, validated notifications, and validated client requests.
  */
 
 import {
+  ACP_MAX_CLIENT_REQUEST_BYTES,
   ACP_MAX_RESULT_BYTES,
   AcpHostError,
   acpFrameBytes,
   createAcpDecoder,
+  createAcpDiagnostics,
   encodeAcpFrame,
   parseAcpInboundFrame,
   redactAcpText,
+  type AcpClientRequestFrame,
   type AcpDecoder,
+  type AcpDiagnostics,
   type AcpErrorCode,
   type AcpInboundFrame,
+  type AcpNotificationFrame,
 } from "./acp-stdio-codec"
 
 export const DEFAULT_MAX_IN_FLIGHT_ACP = 32
+
+/** Connection-wide deadline ceiling. A request may not claim more than this. */
+export const DEFAULT_MAX_DEADLINE_MS = 15 * 60_000
 
 /**
  * Timeout policy is explicit per request. `number` is a host deadline in
@@ -83,22 +75,55 @@ export type AcpTimeoutPolicy = number | "turn"
 export type AcpTransport = {
   /** Write one already-encoded ndjson line, including its trailing newline. */
   send(line: string): void
-  /** Close the underlying transport. */
+  /** Close the underlying stream. Does NOT imply killing the process. */
   close(): void
 }
 
 export type AcpNotification = { method: string; params?: unknown }
+
+/**
+ * What the host concluded from ACP's own `initialize`. Carried as OPAQUE DATA on
+ * purpose: this seam records the outcome, it does not interpret it. `version` is
+ * whatever the agent reported, so a future v2 needs no change here.
+ */
+export type AcpNegotiated = {
+  /** Agent-reported protocol version, unvalidated by this seam. */
+  version: unknown
+  /** Agent-reported capabilities, unvalidated by this seam. */
+  capabilities: unknown
+}
+
+export type AcpClientRequestOutcome =
+  | { ok: true; result: unknown }
+  | { ok: false; code: string; message: string }
+
+export type AcpClientRequestContext = {
+  generation: number
+  signal: AbortSignal
+}
+
+export type AcpClientRequestHandler = (
+  request: AcpClientRequestFrame,
+  context: AcpClientRequestContext,
+) => Promise<AcpClientRequestOutcome> | AcpClientRequestOutcome
 
 export type AcpConnectionOptions = {
   /** Current host-owned connection generation; null when no connection exists. */
   generation: () => number | null
   /** The live transport, or null when the connection is down. */
   transport: () => AcpTransport | null
-  /** Cap on concurrently serviced requests. Over-cap is refused, never queued. */
   maxInFlight?: number
+  /** Connection-wide deadline ceiling. A larger per-request claim is refused. */
+  maxDeadlineMs?: number
   onNotification?: (notification: AcpNotification) => void
+  /** Services agent-to-client requests, e.g. permission prompts. */
+  onClientRequest?: AcpClientRequestHandler
+  /** Methods the host will service. Anything else is refused, never ignored. */
+  clientRequestMethods?: ReadonlySet<string>
   /** Observability for refused frames. Never receives raw frame bytes. */
   onRefusal?: (info: { code: AcpErrorCode; message: string }) => void
+  /** Observability for child exit. */
+  onExit?: (info: { code: number | null; signal: string | null; reason: string }) => void
 }
 
 export type AcpRequestOptions = {
@@ -108,11 +133,9 @@ export type AcpRequestOptions = {
 }
 
 export type AcpConnection = {
-  /** Send one request and resolve its validated result. */
   request(id: string | number, method: string, params: unknown, options: AcpRequestOptions): Promise<unknown>
   /**
-   * Refuse everything currently in flight because the connection was replaced
-   * or closed. Called by the host on process replacement; safe to call twice.
+   * Refuse everything currently in flight because the connection was replaced.
    * Re-adoptable: a later request may bind a fresh generation.
    */
   invalidate(reason?: string): void
@@ -121,12 +144,23 @@ export type AcpConnection = {
    * every later request permanently. Idempotent.
    */
   close(reason?: string): void
-  /** Feed a chunk of agent stdout. Called by the host's transport. */
-  receive(chunk: string): void
-  /** Current generation this connection is bound to, or null when down. */
+  /**
+   * Propagate an abrupt child exit. Distinct from close(): in-flight work fails
+   * with `child-exit` so a crash is never mistaken for an orderly shutdown.
+   */
+  exit(info: { code?: number | null; signal?: string | null; reason?: string }): void
+  /** Feed a chunk of child STDOUT. This is the only protocol input. */
+  receiveStdout(chunk: string): void
+  /** Feed a chunk of child STDERR. Never parsed as protocol. */
+  receiveStderr(chunk: string): void
+  /** Record the host's negotiation outcome, opening the gate. */
+  negotiate(outcome: AcpNegotiated): void
+  negotiated(): AcpNegotiated | null
+  /** Bounded, redacted tail of child diagnostics. */
+  diagnostics(): string
   generation(): number | null
   inFlight(): number
-  /** Requests currently in flight, for diagnostics and backpressure assertions. */
+  inFlightClientRequests(): number
   pendingIds(): ReadonlyArray<string | number>
 }
 
@@ -141,10 +175,52 @@ type InFlight = {
 
 export function createAcpConnection(options: AcpConnectionOptions): AcpConnection {
   const maxInFlight = Math.max(1, options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT_ACP)
+  const maxDeadlineMs = Math.max(1, options.maxDeadlineMs ?? DEFAULT_MAX_DEADLINE_MS)
+  const maxClientRequests = Math.max(1, Math.floor(maxInFlight / 2))
   const inFlight = new Map<string | number, InFlight>()
+  const inFlightClient = new Map<string | number, InFlight>()
   let decoder: AcpDecoder = createAcpDecoder()
+  let diagnostics: AcpDiagnostics = createAcpDiagnostics()
   let bound: number | null = options.generation()
   let closed = false
+  let exited = false
+  let negotiation: AcpNegotiated | null = null
+
+  /**
+   * Recently used request ids, bounded and FIFO-evicted.
+   *
+   * Two separate sets, because three different situations must not be
+   * conflated. Without them, a second response for an id we already answered is
+   * indistinguishable from a response we never sent, and BOTH are silently
+   * ignored — which is exactly the confusion a duplicate id signals.
+   *
+   * - `asked`: ids we put on the wire.
+   * - `answered`: ids whose agent response we actually delivered to a caller.
+   *
+   * So a late answer to a request we already timed out or cancelled is a
+   * `late-response` (expected, benign), while a second answer to one we already
+   * delivered is a `duplicate-response` (a real protocol violation), and an
+   * answer to an id we never sent is `unknown-response-id`.
+   */
+  const MAX_TRACKED = 256
+  const makeTracker = () => {
+   const answered: Array<string | number> = []
+    const seen = new Set<string | number>()
+    return {
+      has: (id: string | number) => seen.has(id),
+      add(id: string | number) {
+        if (seen.has(id)) return
+        answered.push(id)
+        seen.add(id)
+        while (answered.length > MAX_TRACKED) {
+          const evicted = answered.shift()
+          if (evicted !== undefined) seen.delete(evicted)
+        }
+      },
+    }
+  }
+  const asked = makeTracker()
+  const answered = makeTracker()
 
   const refuse = (code: AcpErrorCode, message: string) => {
     options.onRefusal?.({ code, message: redactAcpText(message) })
@@ -159,13 +235,50 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
     else entry.resolve(value)
   }
 
-  const invalidate = (reason: string) => {
-    // Snapshot on purpose: settling an entry removes it from `inFlight`, so the
+  const settleClient = (entry: InFlight, reply: { ok: true; result: unknown } | { ok: false; code: string; message: string }) => {
+    if (!inFlightClient.has(entry.id)) return
+    inFlightClient.delete(entry.id)
+    // Clear the deadline here rather than at each call site. Leaving it to the
+    // callers leaks a live timer on the normal completion path, and a leaked
+    // timer at the connection-wide ceiling keeps the host process alive for
+    // minutes after the work is already done.
+    if (entry.timer !== undefined) clearTimeout(entry.timer)
+    entry.detach()
+    const transport = options.transport()
+    if (!transport) return
+    try {
+      transport.send(
+        encodeAcpFrame(
+          reply.ok
+            ? { jsonrpc: "2.0", id: entry.id, result: reply.result }
+            : { jsonrpc: "2.0", id: entry.id, error: { code: reply.code, message: redactAcpText(reply.message) } },
+        ),
+      )
+    } catch {
+      // The transport died mid-reply. Nothing left to tell the agent.
+    }
+  }
+
+  /**
+   * Drop everything owed by the current generation.
+   *
+   * `code` is the refusal reason, and it is a parameter rather than a constant
+   * because an abrupt child exit and an orderly supersession are DIFFERENT
+   * events that must not be reported identically. Routing exit through a shared
+   * sweep that hard-codes one reason makes the second loop a no-op, so the
+   * caller would never learn the child crashed.
+   */
+  const reset = (reason: string, code: AcpErrorCode) => {
+    // Snapshot on purpose: settling an entry removes it from the map, so the
     // sweep must not depend on iteration order of a map it is mutating.
     // oxlint-disable-next-line unicorn/no-useless-spread
     for (const entry of [...inFlight.values()]) {
       if (entry.timer !== undefined) clearTimeout(entry.timer)
-      settle(entry, refuse("stale-connection", `connection superseded: ${reason}`))
+      settle(entry, refuse(code, reason))
+    }
+    // oxlint-disable-next-line unicorn/no-useless-spread
+    for (const entry of [...inFlightClient.values()]) {
+      settleClient(entry, { ok: false, code, message: redactAcpText(reason) })
     }
     decoder.reset()
     // Clear the binding. Leaving `bound` set would let `generation()` report a
@@ -176,7 +289,10 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
     // skip adoption. A name that overstates its authority is the defect; a
     // missing number is merely inconvenient.
     bound = null
+    negotiation = null
   }
+
+  const invalidate = (reason: string) => reset(reason, "stale-connection")
 
   const close = (reason = "connection closed") => {
     if (closed) return
@@ -192,41 +308,127 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
     }
   }
 
-  const dispatch = (frame: AcpInboundFrame) => {
-    if ("id" in frame && frame.id !== undefined) {
-      const entry = inFlight.get(frame.id)
-      // An unknown response id is not an error: the request may already have
-      // been refused on timeout, or belong to a superseded generation. Counting
-      // it as a fault would make normal teardown look like a protocol failure.
-      if (!entry) return
-      if (bound !== null && entry.generation !== bound) {
-        if (entry.timer !== undefined) clearTimeout(entry.timer)
-        settle(entry, refuse("stale-connection", "response belongs to a superseded connection"))
-        return
-      }
-      if (frame.error !== undefined) {
-        if (entry.timer !== undefined) clearTimeout(entry.timer)
-        settle(
-          entry,
-          refuse("remote-error", `agent returned an error: ${frame.error.message ?? "unspecified"}`),
-        )
-        return
-      }
-      const bytes = acpFrameBytes(frame.result)
-      if (bytes > ACP_MAX_RESULT_BYTES) {
-        if (entry.timer !== undefined) clearTimeout(entry.timer)
-        settle(entry, refuse("frame-too-large", `result of ${bytes} bytes exceeds the ${ACP_MAX_RESULT_BYTES} byte cap`))
-        return
-      }
-      if (entry.timer !== undefined) clearTimeout(entry.timer)
-      settle(entry, undefined, frame.result)
-      return
-    }
-    const notification = frame as { method: string; params?: unknown }
-    options.onNotification?.(notification)
+  const exit = (info: { code?: number | null; signal?: string | null; reason?: string }) => {
+    if (exited) return
+    exited = true
+    const code = info.code ?? null
+    const signal = info.signal ?? null
+    const detail =
+      info.reason ??
+      `child exited${code === null ? "" : ` with code ${code}`}${signal ? ` on ${signal}` : ""}`
+    options.onExit?.({ code, signal, reason: redactAcpText(detail) })
+    reset(detail, "child-exit")
   }
 
-  const receive = (chunk: string) => {
+  const serviceClientRequest = (frame: AcpClientRequestFrame, generation: number) => {
+    const handler = options.onClientRequest
+    const allowed = options.clientRequestMethods
+    if (!handler || !allowed?.has(frame.method)) {
+      // Refuse explicitly. Silence would leave the agent blocked on a reply
+      // that never comes, which reads as a hang rather than a refusal.
+      try {
+        options.transport()?.send(
+          encodeAcpFrame({
+            jsonrpc: "2.0",
+            id: frame.id,
+            error: { code: -32601, message: `host does not service ${frame.method}` },
+          }),
+        )
+      } catch {
+        // Transport gone; nothing left to tell the agent.
+      }
+      options.onRefusal?.({ code: "unsupported-method", message: redactAcpText(`no handler for ${frame.method}`) })
+      return
+    }
+    if (inFlightClient.size >= maxClientRequests) {
+      try {
+        options.transport()?.send(
+          encodeAcpFrame({ jsonrpc: "2.0", id: frame.id, error: { code: -32000, message: "host is at capacity" } }),
+        )
+      } catch {
+        // Transport gone.
+      }
+      return
+    }
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), maxDeadlineMs)
+    const entry: InFlight = {
+      id: frame.id,
+      generation,
+      resolve: () => {},
+      reject: () => {},
+      timer,
+      detach: () => {},
+    }
+    inFlightClient.set(frame.id, entry)
+    void (async () => {
+      try {
+        const outcome = await handler(frame, { generation, signal: controller.signal })
+        if (acpFrameBytes(outcome.ok ? outcome.result : outcome.message) > ACP_MAX_CLIENT_REQUEST_BYTES) {
+          settleClient(entry, { ok: false, code: "payload_too_large", message: "client request reply exceeds its cap" })
+          return
+        }
+        settleClient(entry, outcome)
+      } catch (error) {
+        settleClient(entry, {
+          ok: false,
+          code: controller.signal.aborted ? "timeout" : "internal",
+          message: redactAcpText(error instanceof Error ? error.message : "host handler failed"),
+        })
+      }
+    })()
+  }
+
+  const dispatch = (frame: AcpInboundFrame, kind: "response" | "notification" | "client-request", generation: number) => {
+    if (kind === "notification") {
+      options.onNotification?.(frame as AcpNotificationFrame)
+      return
+    }
+    if (kind === "client-request") {
+      serviceClientRequest(frame as AcpClientRequestFrame, generation)
+      return
+    }
+    const response = frame as { id: string | number; result?: unknown; error?: { message?: string } }
+    const entry = inFlight.get(response.id)
+    if (!entry) {
+      // Two different situations, both non-fatal but neither worth hiding: an id
+      // we already answered is a protocol violation, while an id we never sent is
+      // usually a late reply to something already refused on timeout.
+      const already = answered.has(response.id)
+      const wasAsked = asked.has(response.id)
+      options.onRefusal?.({
+        code: already ? "duplicate-response" : wasAsked ? "late-response" : "unknown-response-id",
+        message: redactAcpText(
+          `response for id ${String(response.id)} which was ${already ? "already answered" : wasAsked ? "no longer awaited" : "never requested"}`,
+        ),
+      })
+      return
+    }
+    if (bound !== null && entry.generation !== bound) {
+      if (entry.timer !== undefined) clearTimeout(entry.timer)
+      settle(entry, refuse("stale-connection", "response belongs to a superseded connection"))
+      return
+    }
+    if (response.error !== undefined) {
+      if (entry.timer !== undefined) clearTimeout(entry.timer)
+      answered.add(response.id)
+      settle(entry, refuse("remote-error", `agent returned an error: ${response.error.message ?? "unspecified"}`))
+      return
+    }
+    const bytes = acpFrameBytes(response.result)
+    if (bytes > ACP_MAX_RESULT_BYTES) {
+      if (entry.timer !== undefined) clearTimeout(entry.timer)
+      settle(entry, refuse("frame-too-large", `result of ${bytes} bytes exceeds the ${ACP_MAX_RESULT_BYTES} byte cap`))
+      return
+    }
+    if (entry.timer !== undefined) clearTimeout(entry.timer)
+    answered.add(response.id)
+    settle(entry, undefined, response.result)
+  }
+
+  const receiveStdout = (chunk: string) => {
+    const generation = bound
     const decoded = decoder.push(chunk)
     if (!decoded.ok) {
       options.onRefusal?.({ code: decoded.code, message: redactAcpText(decoded.message) })
@@ -240,7 +442,7 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
         options.onRefusal?.({ code: parsed.code, message: redactAcpText(parsed.message) })
         continue
       }
-      dispatch(parsed.frame)
+      dispatch(parsed.frame, parsed.kind, generation ?? 0)
     }
   }
 
@@ -249,6 +451,7 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
       // Checked before anything else so a closed connection refuses uniformly,
       // including when the host still reports a live generation.
       if (closed) throw refuse("transport-closed", "this ACP connection is closed")
+      if (exited) throw refuse("child-exit", "the ACP child has exited")
       const generation = options.generation()
       if (generation === null) throw refuse("transport-closed", "no ACP connection is active")
       if (bound === null || bound !== generation) {
@@ -256,6 +459,10 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
         invalidate(`generation moved to ${generation}`)
         bound = generation
       }
+      // The gate: ACP's own `initialize` decides what was agreed; this decides
+      // whether anything else may be sent yet.
+      if (!negotiation && !isNegotiationMethod(method))
+        throw refuse("not-negotiated", `refusing ${method} before the host has recorded a negotiated ACP outcome`)
       if (!Number.isSafeInteger(id) && (typeof id !== "string" || id.length === 0 || id.length > 128))
         throw refuse("malformed-frame", "request id must be a non-empty string of at most 128 characters or an integer")
       if (typeof method !== "string" || method.length === 0 || method.length > 256)
@@ -266,6 +473,14 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
       const policy = requestOptions.timeoutMs
       if (policy !== "turn" && (!Number.isSafeInteger(policy) || policy < 1))
         throw refuse("malformed-frame", "timeoutMs must be a positive integer or the explicit string 'turn'")
+      // Deadline hierarchy: a caller may not claim more than the connection
+      // ceiling. Refused rather than silently clamped, because a caller that
+      // believes it has 30 minutes and is silently cut at 15 has no way to know.
+      if (policy !== "turn" && policy > maxDeadlineMs)
+        throw refuse(
+          "deadline-too-large",
+          `requested deadline ${policy}ms exceeds the connection ceiling of ${maxDeadlineMs}ms`,
+        )
 
       const transport = options.transport()
       if (!transport) throw refuse("transport-closed", "no ACP transport is available for the active generation")
@@ -293,6 +508,7 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
         }
 
         inFlight.set(id, entry)
+        asked.add(id)
         try {
           transport.send(encodeAcpFrame({ jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params }) }))
         } catch (error) {
@@ -303,9 +519,28 @@ export function createAcpConnection(options: AcpConnectionOptions): AcpConnectio
     },
     invalidate,
     close,
-    receive,
+    exit,
+    receiveStdout,
+    receiveStderr: (chunk: string) => {
+      diagnostics.push(chunk)
+    },
+    negotiate: (outcome: AcpNegotiated) => {
+      negotiation = { version: outcome.version, capabilities: outcome.capabilities }
+    },
+    negotiated: () => negotiation,
+    diagnostics: () => diagnostics.snapshot(),
     generation: () => bound,
     inFlight: () => inFlight.size,
+    inFlightClientRequests: () => inFlightClient.size,
     pendingIds: () => [...inFlight.keys()],
   }
+}
+
+/**
+ * The negotiation exchange itself is exempt from the gate, otherwise the gate
+ * could never open. Kept as a name check rather than an allowlist of every ACP
+ * method, so this list cannot become a second copy of the ACP surface.
+ */
+function isNegotiationMethod(method: string): boolean {
+  return method === "initialize"
 }
