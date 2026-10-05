@@ -16,6 +16,7 @@
   },
   "exports": {
     ".": "./src/index.ts",
+    "./acp": "./src/acp/index.ts",
     "./electron": "./src/electron.ts",
     "./bootstrap": "./src/bootstrap.ts"
   },

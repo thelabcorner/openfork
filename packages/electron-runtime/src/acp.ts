@@ -22,12 +22,11 @@ export type AcpLaunchDescriptor = {
   /**
    * ACP working directory, passed as `--cwd`.
    *
-   * SECURITY-RELEVANT, not a convenience. Per DR13's and DR15's executed
-   * findings, OpenFork's MCP state is scoped by DIRECTORY, and ACP's `cwd` is
-   * that directory. Two ACP sessions launched with the same cwd therefore share
-   * one MCP registry, which is why ACP-MCP-ISO is red today. A host must treat
-   * this value as an isolation boundary to be established later, never as a
-   * default it can freely reuse across sessions.
+   * SECURITY-RELEVANT, not a convenience. The certified OpenFork lineage
+   * containing 200f50198c isolates ACP-provided MCP authority per session even
+   * when sessions share one cwd. `cwd` remains host-owned workspace authority
+   * and must never be renderer-selected, but it is no longer a substitute for
+   * session isolation or a reason to spawn one child per session.
    */
   cwd: string
   /** Dedicated state root. Required: two embedders must never share one. */

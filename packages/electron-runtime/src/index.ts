@@ -12,16 +12,15 @@
  * Electron binding (`@openfork/electron-runtime/electron`):
  *   spawnElectronRuntime / createElectronLauncher / isElectronMain
  *
- * Ownership boundaries (spec §11 / §16):
- *   - this package owns lifecycle + framing, never the artifact schema: the
- *     embedded runtime manifest and its checksum verification are DR10's
- *     (`packages/desktop/scripts/embedded-runtime/manifest.ts`). `EmbeddedRuntimeArtifact`
- *     is the structural subset spawn reads, so DR10's manifest is assignable to
- *     it without a cast and without a second definition to drift.
- *   - this package owns no host-channel payload schema (DR11) and no event
- *     payload schema or SSE parsing (DR12). `handle.subscribe()` carries frames
- *     only; hosts compose DR12's `@opencode-ai/core/event-stream-client` with
- *     `handle.endpoint` when they need the HTTP event stream.
+ * Ownership boundaries:
+ *   - this root entry owns runtime lifecycle. The embedded-runtime manifest and
+ *     checksum verification remain owned by the artifact package; this package
+ *     does not duplicate that schema.
+ *   - ACP protocol framing/connection/normalization is exported separately from
+ *     `@openfork/electron-runtime/acp`. That subpath has no lifecycle/spawn
+ *     ownership, so a foreign host can compose it with its own supervisor.
+ *   - this package owns no renderer-facing payload vocabulary. Hosts translate
+ *     normalized ACP updates into their own bounded application model.
  *   - this package implements no OpenFork session API. One handle owns many
  *     sessions (spec §5); session creation stays OpenFork's existing client API.
  */
