@@ -12,6 +12,14 @@ import { SessionID } from "@/session/schema"
 import { WorkspaceRouteContext } from "../middleware/workspace-routing"
 import { SessionControlApi } from "../groups/session-control"
 
+function decodeDirectoryHint(value: string) {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 export const sessionControlHandlers = HttpApiBuilder.group(SessionControlApi, "sessionControl", (handlers) =>
   Effect.gen(function* () {
     const session = yield* Session.Service
@@ -31,13 +39,26 @@ export const sessionControlHandlers = HttpApiBuilder.group(SessionControlApi, "s
         const route = yield* WorkspaceRouteContext
         const request = yield* HttpServerRequest.HttpServerRequest
         const url = new URL(request.url, "http://localhost")
-        const requestedDirectory = url.searchParams.get("directory") ?? request.headers["x-opencode-directory"]
+        const queryDirectory = url.searchParams.get("directory")
+        const headerDirectory = request.headers["x-opencode-directory"]
+        const directoryHints = queryDirectory
+          ? [queryDirectory]
+          : headerDirectory
+            ? [headerDirectory, decodeDirectoryHint(headerDirectory)]
+            : []
         const requestedWorkspace = url.searchParams.get("workspace")
         const sameDirectory = (left: string, right: string) =>
           Effect.try({
             try: () => FSUtil.resolve(left) === FSUtil.resolve(right),
             catch: () => new HttpApiError.BadRequest({}),
           })
+        const hintMatches = (hint: string, directory: string) => {
+          try {
+            return FSUtil.resolve(hint) === FSUtil.resolve(directory)
+          } catch {
+            return false
+          }
+        }
 
         // Session.Info is the durable location authority. Reject mismatching
         // caller hints explicitly; the workspace middleware otherwise prefers
@@ -45,7 +66,7 @@ export const sessionControlHandlers = HttpApiBuilder.group(SessionControlApi, "s
         if (!(yield* sameDirectory(route.directory, current.value.directory))) {
           return yield* new HttpApiError.BadRequest({})
         }
-        if (requestedDirectory && !(yield* sameDirectory(requestedDirectory, current.value.directory))) {
+        if (directoryHints.length > 0 && !directoryHints.some((hint) => hintMatches(hint, current.value.directory))) {
           return yield* new HttpApiError.BadRequest({})
         }
         if (requestedWorkspace && requestedWorkspace !== current.value.workspaceID) {
