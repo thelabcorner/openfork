@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@opencode-ai/embedded-runtime-artifact",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Fork-owned embedded OpenFork runtime artifact: manifest schema, builder, and fail-closed verifier for consumption outside OpenFork Desktop.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsgo --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:",
+    "@typescript/native-preview": "catalog:",
+    "typescript": "~5.6.2"
+  }
+}
