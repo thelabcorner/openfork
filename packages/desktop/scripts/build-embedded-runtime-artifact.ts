@@ -48,15 +48,16 @@ export const ACP_EXECUTABLE_ARTIFACT_PATH = "bin/openfork.exe"
 /**
  * Locate the compiled OpenFork executable for the host target.
  *
- * `packages/opencode/script/build.ts` names each target directory
- * `openfork-<platform>-<arch>` and writes `bin/openfork[.exe]` inside it. The
+ * `packages/opencode/script/build.ts` names Windows output `openfork-windows-*`
+ * (not Node's `win32`), and writes `bin/openfork[.exe]` inside it. The
  * override exists so a dev host can point at a locally built binary without
  * repackaging; it is a build-time input only and is never read at runtime.
  */
 export function resolveAcpExecutableSource(target: { platform: string; arch: string }): string {
   const override = process.env.OPENFORK_ACP_EXECUTABLE
   if (override) return override
-  const slug = `openfork-${target.platform}-${target.arch}`
+  const compilePlatform = target.platform === "win32" ? "windows" : target.platform
+  const slug = `openfork-${compilePlatform}-${target.arch}`
   return path.join(repoRoot, "packages", "opencode", "dist", slug, "bin", windowsify("openfork"))
 }
 
