@@ -89,10 +89,25 @@ let calls: Array<{
 }> = []
 let beforeCommit: (() => Promise<void>) | undefined
 let callFailure: Error | undefined
+let managedServers: Array<OxpMcpControl.Server> = []
+let managementCalls: Array<{ action: string; server: string }> = []
+let activationStatus: OxpMcpControl.Server["status"] = "connected"
 
 const controlLayer = Layer.succeed(
   OxpMcpControl.Service,
   OxpMcpControl.Service.of({
+    status: () => Effect.succeed(managedServers.map((item) => ({ ...item }))),
+    activate: (_target, server) => {
+      managementCalls.push({ action: "activate", server })
+      return Effect.succeed({
+        status: activationStatus,
+        tools: activationStatus === "connected" ? catalog.filter((item) => item.server === server).map((item) => ({ ...item })) : [],
+      })
+    },
+    release: (_target, server) => {
+      managementCalls.push({ action: "release", server })
+      return Effect.void
+    },
     list: () => Effect.succeed(catalog.map((item) => ({ ...item }))),
     call: (target, input) =>
       Effect.tryPromise({
@@ -166,6 +181,9 @@ beforeEach(async () => {
   calls = []
   beforeCommit = undefined
   callFailure = undefined
+  managedServers = []
+  managementCalls = []
+  activationStatus = "connected"
   await fs.rm(suite, { recursive: true, force: true })
   await fs.mkdir(configDir, { recursive: true })
   await fs.mkdir(stateDir, { recursive: true })
@@ -185,6 +203,53 @@ const prepare = Effect.fnUntraced(function* () {
 })
 
 describe("OXP external MCP capability broker", () => {
+  it.live(
+    "discovers mcp.manage and explicitly activates/releases configured-disabled servers under integrations authority",
+    Effect.gen(function* () {
+      const { config, root } = yield* prepare()
+      const capability = yield* OxpCapability.Service
+      managedServers = [{ name: "sidetap", type: "remote", enabled: false, status: "disabled", nativeStatus: "disabled" }]
+      catalog = [{ ...readTool, server: "sidetap" }]
+
+      const described = yield* capability.execute({ action: "describe", capability: "mcp.manage" })
+      expect(described.output).toContain("use sidetap MCP")
+      const contract = (JSON.parse(described.output) as { contract: string }).contract
+      const invoke = (action: "status" | "list" | "activate" | "release" | "deactivate") =>
+        capability.execute({
+          action: "call",
+          capability: "mcp.manage",
+          contract,
+          rootID: root.id,
+          args: { action, ...(action === "activate" || action === "release" || action === "deactivate" ? { server: "sidetap" } : {}) },
+        })
+
+      const status = yield* invoke("status")
+      expect((status.structured as { servers: Array<{ name: string; type: string; enabled: boolean; status: string; nativeStatus: string }> }).servers).toEqual([
+        { name: "sidetap", type: "remote", enabled: false, status: "disabled", nativeStatus: "disabled" },
+      ])
+      const activated = yield* invoke("activate")
+      expect(activated.structured).toMatchObject({ server: "sidetap", status: "connected", tools: [{ name: "lookup/item" }] })
+      expect(managementCalls).toEqual([{ action: "activate", server: "sidetap" }])
+
+      activationStatus = "needs_auth"
+      const auth = yield* invoke("activate")
+      expect(auth.structured).toMatchObject({ server: "sidetap", status: "needs_auth", tools: [] })
+      expect(auth.mutation).toEqual({ attempted: true, committed: false })
+
+      yield* config.setGrant({ integrations: false })
+      const denied = yield* invoke("release").pipe(Effect.flip)
+      expect(denied._tag).toBe("OXP_AUTH_DENIED")
+      expect(managementCalls).toHaveLength(2)
+      yield* config.setGrant({ integrations: true })
+      yield* invoke("deactivate")
+      expect(managementCalls).toEqual([
+        { action: "activate", server: "sidetap" },
+        { action: "activate", server: "sidetap" },
+        { action: "release", server: "sidetap" },
+      ])
+    }),
+  )
+
   it.live(
     "projects MCP capabilities into stateless OXP Code without widening integrations authority",
     Effect.gen(function* () {

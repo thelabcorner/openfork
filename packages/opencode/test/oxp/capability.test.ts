@@ -50,6 +50,9 @@ function localSchemaRefs(value: unknown, refs = new Set<string>()) {
 const noMcpControl = Layer.succeed(
   OxpMcpControl.Service,
   OxpMcpControl.Service.of({
+    status: () => Effect.die("capability test must not enter native MCP runtime"),
+    activate: () => Effect.die("capability test must not enter native MCP runtime"),
+    release: () => Effect.die("capability test must not enter native MCP runtime"),
     list: () => Effect.die("capability test must not enter native MCP runtime"),
     call: () => Effect.die("capability test must not enter native MCP runtime"),
   }),
@@ -432,6 +435,7 @@ describe("OxpCapability", () => {
         "git",
         "json",
         "lsp",
+        "mcp.manage",
         "memory",
         "models",
         "ofxp",
@@ -620,6 +624,7 @@ describe("OxpCapability", () => {
         "file.transfer",
         "git",
         "json",
+        "mcp.manage",
         "memory",
         "ofxp",
         "openfork_session.checkpoint",

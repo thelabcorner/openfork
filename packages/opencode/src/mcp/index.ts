@@ -27,7 +27,7 @@ import { McpOAuthCallback } from "./oauth-callback"
 import { McpAuth } from "./auth"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { TuiEvent } from "@/server/tui-event"
-import { Cause, Effect, Exit, Layer, Context, Schema, Stream } from "effect"
+import { Cause, Effect, Exit, Layer, Context, Schema, Stream, Semaphore } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
@@ -145,6 +145,8 @@ interface State {
   clients: Record<string, MCPClient>
   defs: Record<string, MCPToolDef[]>
   instructions: Record<string, string>
+  // OXP ephemeral servers never enter the native Session/Code client maps.
+  oxp: Record<string, { client?: MCPClient; defs: MCPToolDef[]; status: Status }>
 }
 
 export interface ServerInstructions {
@@ -172,6 +174,11 @@ export interface ExactMcpTool {
   readonly timeout?: number
 }
 
+export interface OxpActivation {
+  readonly status: "connected" | "failed" | "needs_auth" | "needs_client_registration"
+  readonly tools: readonly ExactMcpTool[]
+}
+
 export class ToolNotFoundError extends Schema.TaggedErrorClass<ToolNotFoundError>()(
   "MCP.ToolNotFoundError",
   {
@@ -197,6 +204,11 @@ export interface Interface {
     Awaited<ReturnType<typeof McpCatalog.invokeTool>>,
     ToolNotFoundError | Error
   >
+  readonly oxpStatus: () => Effect.Effect<readonly { name: string; type: "local" | "remote"; enabled: boolean; status: "connected" | "disabled" | "failed" | "needs_auth" | "needs_client_registration"; nativeStatus: "connected" | "disabled" | "failed" | "needs_auth" | "needs_client_registration" }[]>
+  readonly oxpActivate: (name: string) => Effect.Effect<OxpActivation, NotFoundError | Error>
+  readonly oxpCatalog: () => Effect.Effect<readonly ExactMcpTool[]>
+  readonly oxpRelease: (name: string) => Effect.Effect<void, NotFoundError>
+  readonly oxpCall: (input: { readonly server: string; readonly tool: string; readonly args: unknown; readonly signal?: AbortSignal }) => Effect.Effect<Awaited<ReturnType<typeof McpCatalog.invokeTool>>, ToolNotFoundError | Error>
   readonly prompts: () => Effect.Effect<Record<string, PromptInfo & { client: string }>>
   readonly resources: (clientName?: string) => Effect.Effect<Record<string, ResourceInfo & { client: string }>>
   readonly resourceTemplates: (
@@ -239,6 +251,7 @@ const layer = Layer.effect(
     const auth = yield* McpAuth.Service
     const events = yield* EventV2Bridge.Service
     const browser = yield* McpBrowser.Service
+    const oxpPoolGate = yield* Semaphore.make(1)
     // Pending OAuth transports belong to this instance's MCP service lifetime.
     // A module-global map crosses workspace/runtime ownership boundaries and
     // can retain live sockets after an instance is disposed.
@@ -546,6 +559,7 @@ const layer = Layer.effect(
           clients: {},
           defs: {},
           instructions: {},
+          oxp: {},
         }
 
         yield* Effect.forEach(
@@ -576,8 +590,9 @@ const layer = Layer.effect(
 
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
-            const clients = Object.values(s.clients)
+            const clients = [...Object.values(s.clients), ...Object.values(s.oxp).flatMap((entry) => entry.client ? [entry.client] : [])]
             s.clients = {}
+            s.oxp = {}
             s.defs = {}
             s.instructions = {}
             yield* Effect.forEach(
@@ -1103,6 +1118,76 @@ const layer = Layer.effect(
       return "authenticated"
     })
 
+    const oxpStatus = Effect.fn("MCP.oxpStatus")(function* () {
+      const s = yield* InstanceState.get(state)
+      const cfg = yield* cfgSvc.get()
+      return Object.entries({ ...(cfg.mcp ?? {}), ...s.config }).flatMap(([name, entry]) => {
+        if (!isMcpConfigured(entry)) return []
+        const status = s.oxp[name]?.status ?? { status: "disabled" as const }
+        const nativeStatus = s.status[name] ?? { status: "disabled" as const }
+        return [{ name, type: entry.type, enabled: entry.enabled !== false, status: status.status, nativeStatus: nativeStatus.status }]
+      }).sort((a, b) => a.name.localeCompare(b.name))
+    })
+
+    const oxpCatalog = Effect.fn("MCP.oxpCatalog")(function* () {
+      const s = yield* InstanceState.get(state)
+      const cfg = yield* cfgSvc.get()
+      return Object.entries(s.oxp).sort(([a], [b]) => a.localeCompare(b)).flatMap(([server, entry]) => {
+        if (!entry.client || entry.status.status !== "connected") return []
+        const timeout = requestTimeout(s, server, cfg.mcp?.[server], cfg.experimental?.mcp_timeout)
+        return entry.defs.slice().sort((a, b) => a.name.localeCompare(b.name)).map((def) => ({ server, def, ...(timeout !== undefined ? { timeout } : {}) }))
+      })
+    })
+
+    const oxpActivate = Effect.fn("MCP.oxpActivate")(function* (name: string) {
+      return yield* oxpPoolGate.withPermits(1)(Effect.gen(function* () {
+        const s = yield* InstanceState.get(state)
+        if (s.oxp[name]?.status.status === "connected") {
+          const tools = yield* oxpCatalog()
+          return { status: "connected", tools: tools.filter((entry) => entry.server === name) } satisfies OxpActivation
+        }
+        const configured = yield* requireMcpConfig(name)
+        const result = yield* create(name, { ...configured, enabled: true })
+        s.oxp[name] = { client: result.mcpClient, defs: result.defs ?? [], status: result.status }
+        if (!result.mcpClient) {
+          const status = result.status.status === "needs_auth" || result.status.status === "needs_client_registration"
+            ? result.status.status
+            : "failed"
+          return { status, tools: [] } satisfies OxpActivation
+        }
+        const client = result.mcpClient
+        client.onclose = () => {
+          if (s.oxp[name]?.client === client) delete s.oxp[name]
+        }
+        const tools = yield* oxpCatalog()
+        return { status: "connected", tools: tools.filter((entry) => entry.server === name) } satisfies OxpActivation
+      }))
+    })
+
+    const oxpRelease = Effect.fn("MCP.oxpRelease")(function* (name: string) {
+      return yield* oxpPoolGate.withPermits(1)(Effect.gen(function* () {
+        const s = yield* InstanceState.get(state)
+        if (!(yield* getMcpConfig(name))) return yield* new NotFoundError({ name })
+        const entry = s.oxp[name]
+        delete s.oxp[name]
+        if (entry?.client) yield* Effect.tryPromise(() => entry.client!.close()).pipe(Effect.ignore)
+      }))
+    })
+
+    const oxpCall = Effect.fn("MCP.oxpCall")(function* (input: { server: string; tool: string; args: unknown; signal?: AbortSignal }) {
+      return yield* oxpPoolGate.withPermits(1)(Effect.gen(function* () {
+        const s = yield* InstanceState.get(state)
+        const entry = s.oxp[input.server]
+        const def = entry?.defs.find((candidate) => candidate.name === input.tool)
+        if (!entry?.client || entry.status.status !== "connected" || !def) return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
+        const cfg = yield* cfgSvc.get()
+        return yield* Effect.tryPromise({
+          try: () => McpCatalog.invokeTool(entry.client!, def.name, input.args, { timeout: requestTimeout(s, input.server, cfg.mcp?.[input.server], cfg.experimental?.mcp_timeout), signal: input.signal }),
+          catch: (cause) => cause instanceof Error ? cause : new Error("OXP MCP call failed"),
+        })
+      }))
+    })
+
     return Service.of({
       status,
       clients,
@@ -1110,6 +1195,11 @@ const layer = Layer.effect(
       tools,
       exactTools,
       invokeTool,
+      oxpStatus,
+      oxpActivate,
+      oxpCatalog,
+      oxpRelease,
+      oxpCall,
       prompts,
       resources,
       resourceTemplates,

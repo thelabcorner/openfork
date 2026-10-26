@@ -114,6 +114,9 @@ const noWorkerControl = Layer.succeed(
 const noMcpControl = Layer.succeed(
   OxpMcpControl.Service,
   OxpMcpControl.Service.of({
+    status: () => Effect.die("server test must not enter native MCP runtime"),
+    activate: () => Effect.die("server test must not enter native MCP runtime"),
+    release: () => Effect.die("server test must not enter native MCP runtime"),
     list: () => Effect.die("server test must not enter native MCP runtime"),
     call: () => Effect.die("server test must not enter native MCP runtime"),
   }),

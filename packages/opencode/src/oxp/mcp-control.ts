@@ -19,6 +19,19 @@ export interface CallResult {
   readonly structuredContent?: unknown
 }
 
+export interface Server {
+  readonly name: string
+  readonly type: "local" | "remote"
+  readonly enabled: boolean
+  readonly status: "connected" | "disabled" | "failed" | "needs_auth" | "needs_client_registration"
+  readonly nativeStatus: "connected" | "disabled" | "failed" | "needs_auth" | "needs_client_registration"
+}
+
+export interface Activation {
+  readonly status: Server["status"]
+  readonly tools: readonly Tool[]
+}
+
 export class ToolNotFound extends Error {
   override readonly name = "OxpMcpToolNotFound"
   constructor(
@@ -30,6 +43,9 @@ export class ToolNotFound extends Error {
 }
 
 export interface Interface {
+  readonly status: (target: Target) => Effect.Effect<readonly Server[], Error>
+  readonly activate: (target: Target, server: string) => Effect.Effect<Activation, Error>
+  readonly release: (target: Target, server: string) => Effect.Effect<void, Error>
   readonly list: (target: Target) => Effect.Effect<readonly Tool[], Error>
   readonly call: (
     target: Target,

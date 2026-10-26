@@ -1,4 +1,4 @@
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Schema } from "effect"
 import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { BrokerContract } from "@/tool/broker-contract"
@@ -32,6 +32,7 @@ export type Descriptor = ReturnType<typeof BrokerContract.describe> & {
 }
 
 export interface Interface {
+  readonly manage: (input: ManageInput) => Effect.Effect<OxpResult.CapabilityResult, OxpError.Error>
   readonly list: (
     rootID: OxpSchema.RootID,
     query?: string,
@@ -48,6 +49,13 @@ export interface Interface {
     signal?: AbortSignal,
   ) => Effect.Effect<OxpResult.CapabilityResult, OxpError.Error>
 }
+
+export const ManageParameters = Schema.Struct({
+  action: Schema.Literals(["status", "list", "activate", "release", "deactivate"]),
+  rootID: Schema.optional(Schema.String).annotate({ description: "Explicit approved root that owns this transient MCP connection." }),
+  server: Schema.optional(Schema.String),
+})
+export type ManageInput = Schema.Schema.Type<typeof ManageParameters>
 
 export class Service extends Context.Service<Service, Interface>()(
   "@opencode/OxpMcp",
@@ -182,12 +190,12 @@ const layer = Layer.effect(
 
     const admitted = Effect.fn("OxpMcp.admitted")(function* (
       rootID: OxpSchema.RootID,
-      operation: "list" | "describe" | "call",
+      operation: "list" | "describe" | "call" | "status" | "activate" | "release",
     ) {
       const admission = yield* authority.authorize({
         plane: "augmentation",
         operation: `integration.mcp.${operation}`,
-        phase: operation === "call" ? "network" : "discover",
+        phase: operation === "call" || operation === "activate" || operation === "release" ? "network" : "discover",
         rootID,
       })
       if (!admission.root) {
@@ -226,6 +234,75 @@ const layer = Layer.effect(
           ),
         )
       return { ...current, values }
+    })
+
+    const manage = Effect.fn("OxpMcp.manage")(function* (input: ManageInput) {
+      const action = input.action === "deactivate" ? "release" : input.action
+      if (!input.rootID) return yield* new OxpError.RootRequired({ detail: "MCP management requires an explicit approved root" })
+      const rootID = yield* Schema.decodeUnknownEffect(OxpSchema.RootID)(input.rootID).pipe(
+        Effect.mapError(() => new OxpError.InvalidArgument({ detail: "MCP management rootID is invalid" })),
+      )
+      const current = yield* admitted(rootID, action)
+      const server = input.server?.trim()
+      if ((action === "activate" || action === "release") && (!server || server.length > 256)) {
+        return yield* new OxpError.InvalidArgument({ detail: `${action} requires a configured server name` })
+      }
+      if (input.server !== undefined && !server) {
+        return yield* new OxpError.InvalidArgument({ detail: "MCP server name must not be empty" })
+      }
+      yield* authority.revalidate(current.admission, action === "activate" || action === "release" ? "network" : "read")
+
+      if (action === "status" || action === "list") {
+        const servers = yield* control.status(current.target).pipe(
+          Effect.mapError(() => new OxpError.IntegrationOffline({ detail: "Unable to inspect configured MCP server status" })),
+        )
+        const selected = server ? servers.filter((entry) => entry.name === server) : servers
+        const active = yield* control.list(current.target).pipe(
+          Effect.mapError(() => new OxpError.IntegrationOffline({ detail: "Unable to inspect active OXP MCP tools" })),
+        )
+        const activeTools = active.filter((tool) => !server || tool.server === server).map((tool) => ({
+          server: tool.server,
+          name: tool.name,
+          ...(tool.description ? { description: boundedDescription(tool.description.replace(/\s+/g, " ").trim(), CATALOG_DESCRIPTION_CHARS) } : {}),
+        }))
+        const structured = { servers: selected, activeTools }
+        return {
+          title: "OXP MCP servers",
+          output: JSON.stringify(structured),
+          structured,
+          metadata: { namespace: "mcp.manage", action, rootID },
+        } satisfies OxpResult.CapabilityResult
+      }
+
+      if (action === "activate") {
+        const activated = yield* control.activate(current.target, server!).pipe(
+          Effect.mapError(() => new OxpError.IntegrationOffline({ detail: "Unable to activate the configured MCP server; check its connection or authentication status" })),
+        )
+        const tools = activated.tools.map((tool) => ({
+          name: tool.name,
+          ...(tool.description ? { description: boundedDescription(tool.description.replace(/\s+/g, " ").trim(), CATALOG_DESCRIPTION_CHARS) } : {}),
+        }))
+        const structured = { server, status: activated.status, tools }
+        return {
+          title: activated.status === "connected" ? `MCP server ${server} activated` : `MCP server ${server} activation ${activated.status}`,
+          output: JSON.stringify(structured),
+          structured,
+          metadata: { namespace: "mcp.manage", action, server, rootID },
+          mutation: { attempted: true, committed: activated.status === "connected" },
+        } satisfies OxpResult.CapabilityResult
+      }
+
+      yield* control.release(current.target, server!).pipe(
+        Effect.mapError(() => new OxpError.IntegrationOffline({ detail: "Unable to release the transient MCP connection" })),
+      )
+      const structured = { server, status: "released" }
+      return {
+        title: `MCP server ${server} released`,
+        output: JSON.stringify(structured),
+        structured,
+        metadata: { namespace: "mcp.manage", action, server, rootID },
+        mutation: { attempted: true, committed: true },
+      } satisfies OxpResult.CapabilityResult
     })
 
     const resolve = Effect.fn("OxpMcp.resolve")(function* (
@@ -365,7 +442,7 @@ const layer = Layer.effect(
       } satisfies OxpResult.CapabilityResult
     })
 
-    return Service.of({ list, describe, call })
+    return Service.of({ manage, list, describe, call })
   }),
 )
 

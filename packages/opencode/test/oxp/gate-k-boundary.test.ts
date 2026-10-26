@@ -31,8 +31,10 @@ describe("OXP Gate K architecture boundary", () => {
     const native = await fs.readFile(path.join(source, "mcp/index.ts"), "utf8")
     const domain = await fs.readFile(path.join(source, "oxp/mcp.ts"), "utf8")
 
-    expect(native).toContain("exactTools")
-    expect(native).toContain("invokeTool")
+    expect(native).toContain("oxpCatalog")
+    expect(native).toContain("oxpCall")
+    expect(native).toContain("oxpActivate")
+    expect(native).toContain("oxpRelease")
     expect(native).toContain("server: clientName")
     expect(domain).not.toMatch(/McpCatalog\.sanitize|toolName\(/)
   })

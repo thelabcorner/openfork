@@ -22,6 +22,8 @@ export const CAPABILITY_DESCRIPTIONS = Object.freeze({
   lsp: "Run bounded language-server inspection for a file inside one approved root. Native paths are virtualized and results outside the root are suppressed.",
   memory:
     "Search durable lessons and bounded recent Session evidence in an approved root. Session hits are historical, not saved memory. Remember/forget require write authority.",
+  "mcp.manage":
+    "Approved-root MCP: explicitly activate configured-disabled servers on request (‘use sidetap MCP’); list tools via namespace=mcp, then release. Prompt mentions do not activate.",
   sqlite:
     "Inspect, query, mutate, explain, or export SQLite data inside one approved root. Primary, attached, and output files are independently authority-checked.",
   sympy:

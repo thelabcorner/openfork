@@ -227,6 +227,34 @@ than its external adapter if the extra actions require host-private account
 credentials, unapproved workspace access, or a real caller Session. Such a
 difference is documented as a boundary, not presented as full action parity.
 
+## On-demand outbound MCP management
+
+OXP MCP management is exposed through the brokered `mcp.manage` capability,
+not a top-level tool. Its `status`/`list` actions return configured server
+metadata plus separate sanitized OXP/native connection states only; they never return command args,
+environment variables, HTTP headers, OAuth material, or credentials. `activate`
+explicitly opens a transient OXP-owned connection and returns tool names and
+bounded descriptions only. The existing `namespace=mcp` list/describe/call flow
+then exposes the active schema lazily. `release` and `deactivate` close only
+that OXP-owned connection. Every operation requires an approved root and the
+independent integrations grant, with revalidation before activation, release,
+and external tool invocation. Prompt text mentioning MCP is never an activation
+signal; a user-directed request such as “use sidetap MCP” should lead the agent
+to search for `mcp.manage` and activate that named server explicitly.
+
+The authoritative MCP service owns a separate per-instance OXP client pool.
+Transient OXP clients are excluded from native `clients()`, `tools()`,
+`exactTools()`, `instructions()`, resources, prompts, and native Code discovery.
+OXP pool transitions and calls are serialized so a release waits for a call
+already admitted to that pool. `mcp.manage` uses explicit release and
+instance-disposal cleanup; there is no idle lease timeout. Configured
+`enabled` state is never rewritten.
+
+| Surface | MCP management/invocation | Status |
+| --- | --- | --- |
+| OXP `mcp.manage` | Root-scoped configured-server status/list, explicit transient activation/release, then lazy `namespace=mcp` tool describe/call through `MCP.oxp*` | Implemented in source; native pool/lifecycle tests and OXP broker tests are required release evidence; not certified until they pass. |
+| Native OpenFork Session / Code | Continues to see only manual/config-enabled MCP clients. On-demand activation from a native agent’s Code capability is not included in this change. | Explicitly deferred; native sessions cannot see OXP transient servers. |
+
 ## Semantics and security
 
 - Session-owned tools (question, task, todo, checkpoint, Goal, Swarm, session

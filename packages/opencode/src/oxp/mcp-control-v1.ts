@@ -19,24 +19,44 @@ const enter = <A>(
     "Native MCP runtime operation failed",
   )
 
-const list: OxpMcpControl.Interface["list"] = (target) =>
+const status: OxpMcpControl.Interface["status"] = (target) =>
   enter(target, (runtime) =>
     runtime.MCP.Service.use((mcp) =>
-      mcp.exactTools().pipe(
-        Effect.map((tools) =>
-          tools.map((entry) => ({
-            server: entry.server,
-            name: entry.def.name,
-            ...(entry.def.description
-              ? { description: entry.def.description }
-              : {}),
-            inputSchema: entry.def.inputSchema,
-            readOnlyHint: entry.def.annotations?.readOnlyHint === true,
-          })),
-        ),
-      ),
+      mcp.oxpStatus(),
     ),
   )
+
+const toTools = (tools: readonly {
+  server: string
+  def: { name: string; description?: string; inputSchema: unknown; annotations?: { readOnlyHint?: boolean } }
+}[]): OxpMcpControl.Tool[] => tools.map((entry) => ({
+  server: entry.server,
+  name: entry.def.name,
+  ...(entry.def.description ? { description: entry.def.description } : {}),
+  inputSchema: entry.def.inputSchema,
+  readOnlyHint: entry.def.annotations?.readOnlyHint === true,
+}))
+
+const activate: OxpMcpControl.Interface["activate"] = (target, server) =>
+  enter(target, (runtime) =>
+    Effect.gen(function* () {
+      yield* OxpRuntimeV1.commitGuard(target, "OXP MCP activation authority revalidation failed")
+      const mcp = yield* runtime.MCP.Service
+      return yield* mcp.oxpActivate(server).pipe(Effect.map((result) => ({ ...result, tools: toTools(result.tools) })))
+    }),
+  )
+
+const release: OxpMcpControl.Interface["release"] = (target, server) =>
+  enter(target, (runtime) =>
+    Effect.gen(function* () {
+      yield* OxpRuntimeV1.commitGuard(target, "OXP MCP release authority revalidation failed")
+      const mcp = yield* runtime.MCP.Service
+      return yield* mcp.oxpRelease(server)
+    }),
+  )
+
+const list: OxpMcpControl.Interface["list"] = (target) =>
+  enter(target, (runtime) => runtime.MCP.Service.use((mcp) => mcp.oxpCatalog().pipe(Effect.map(toTools))))
 
 const call: OxpMcpControl.Interface["call"] = (target, input) =>
   enter(target, (runtime) =>
@@ -47,7 +67,7 @@ const call: OxpMcpControl.Interface["call"] = (target, input) =>
         "OXP MCP integrations authority revalidation failed",
       )
       return yield* mcp
-        .invokeTool({
+        .oxpCall({
           server: input.server,
           tool: input.tool,
           args: input.args,
@@ -74,7 +94,7 @@ const call: OxpMcpControl.Interface["call"] = (target, input) =>
 
 export const layer = Layer.succeed(
   OxpMcpControl.Service,
-  OxpMcpControl.Service.of({ list, call }),
+  OxpMcpControl.Service.of({ status, activate, release, list, call }),
 )
 
 export * as OxpMcpControlV1 from "./mcp-control-v1"

@@ -26,6 +26,9 @@ const globalLayer = Global.layerWith({ config: configDir, state: stateDir })
 const noMcpControl = Layer.succeed(
   OxpMcpControl.Service,
   OxpMcpControl.Service.of({
+    status: () => Effect.die("Gate B perf must not enter native MCP runtime"),
+    activate: () => Effect.die("Gate B perf must not enter native MCP runtime"),
+    release: () => Effect.die("Gate B perf must not enter native MCP runtime"),
     list: () => Effect.die("Gate B perf must not enter native MCP runtime"),
     call: () => Effect.die("Gate B perf must not enter native MCP runtime"),
   }),

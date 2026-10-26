@@ -15,7 +15,7 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Effect, Exit, Fiber } from "effect"
 import type { MCP as MCPNS } from "../../src/mcp/index"
 import { MCP } from "../../src/mcp/index"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
@@ -79,6 +79,9 @@ function lifecycleServer(input?: { capabilities?: ServerCapabilities; instructio
               name: params.name,
               args: params.arguments,
             })
+            if (state.requestDelay) return Bun.sleep(state.requestDelay).then(() => ({
+              content: [{ type: "text" as const, text: `called:${params.name}` }],
+            }))
             return Promise.resolve({
               content: [
                 {
@@ -614,4 +617,41 @@ it.live("McpOAuthCallback.cancelPending rejects the pending callback", () =>
       }),
     () => Effect.promise(() => McpOAuthCallback.stop()).pipe(Effect.ignore),
   ),
+)
+
+it.instance("OXP ephemeral activation is isolated from native inventories", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("oxp-disabled", { ...remote(server.url), enabled: false })
+    expect((yield* mcp.oxpStatus()).map((item) => [item.name, item.enabled])).toEqual([["oxp-disabled", false]])
+    expect((yield* mcp.oxpActivate("oxp-disabled")).tools.map((item) => item.def.name)).toEqual(["test_tool"])
+    expect(Object.keys(yield* mcp.clients())).toEqual([])
+    expect(yield* mcp.exactTools()).toEqual([])
+    expect(Object.keys(yield* mcp.tools())).toEqual([])
+    expect(yield* mcp.instructions()).toEqual([])
+    expect(yield* mcp.resources()).toEqual({})
+    expect((yield* mcp.oxpCall({ server: "oxp-disabled", tool: "test_tool", args: {} })).content).toEqual([
+      { type: "text", text: "called:test_tool" },
+    ])
+    yield* mcp.oxpRelease("oxp-disabled")
+    expect(yield* mcp.oxpCatalog()).toEqual([])
+  }),
+)
+
+it.instance("OXP release waits for an admitted call", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    server.state.requestDelay = 60
+    const mcp = yield* MCP.Service
+    yield* mcp.add("oxp-release-race", { ...remote(server.url), enabled: false })
+    yield* mcp.oxpActivate("oxp-release-race")
+
+    const running = yield* mcp.oxpCall({ server: "oxp-release-race", tool: "test_tool", args: {} }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => server.state.toolCalls.length > 0 ? true : undefined), "OXP MCP call was not admitted")
+    yield* mcp.oxpRelease("oxp-release-race")
+    expect((yield* Fiber.join(running)).content).toEqual([{ type: "text", text: "called:test_tool" }])
+    expect(yield* mcp.exactTools()).toEqual([])
+    expect(yield* mcp.oxpCatalog()).toEqual([])
+  }),
 )

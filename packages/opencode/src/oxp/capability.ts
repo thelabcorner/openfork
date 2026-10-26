@@ -371,6 +371,24 @@ const layer = Layer.effect(
         },
       ],
       [
+        "mcp.manage",
+        {
+          id: "mcp.manage",
+          namespace: "openfork",
+          description: OxpProse.capabilityDescription("mcp.manage"),
+          authority: "integrations",
+          exposure: "brokered",
+          workspaceTier: 3,
+          mutation: "write",
+          schema: OxpMcp.ManageParameters,
+          execute: (input) =>
+            Schema.decodeUnknownEffect(OxpMcp.ManageParameters)(input, { onExcessProperty: "error" }).pipe(
+              Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OXP MCP management arguments" })),
+              Effect.flatMap((params) => mcp.manage(params)),
+            ),
+        },
+      ],
+      [
         "file.transfer",
         {
           id: "file.transfer",
