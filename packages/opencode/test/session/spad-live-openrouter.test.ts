@@ -107,6 +107,7 @@ const mcp = Layer.succeed(
     invokeTool: () => Effect.die("unexpected MCP tool invocation in live SPAD tests"),
     oxpStatus: () => Effect.succeed([]),
     oxpSweepIdle: () => Effect.succeed([]),
+    codeSweepIdle: () => Effect.succeed([]),
     oxpActivate: () => Effect.succeed({ status: "connected" as const, tools: [] }),
     oxpCatalog: () => Effect.succeed([]),
     oxpRelease: () => Effect.void,

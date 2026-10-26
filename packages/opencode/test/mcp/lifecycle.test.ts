@@ -17,7 +17,7 @@ import {
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Effect, Exit, Fiber } from "effect"
 import type { MCP as MCPNS } from "../../src/mcp/index"
-import { MCP, OXP_IDLE_TTL_MS } from "../../src/mcp/index"
+import { MCP, NATIVE_CODE_IDLE_TTL_MS, OXP_IDLE_TTL_MS } from "../../src/mcp/index"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
 import { TestInstance } from "../fixture/fixture"
 import { pollWithTimeout, testEffect } from "../lib/effect"
@@ -660,6 +660,42 @@ it.instance("OXP release waits for an admitted call", () =>
   }),
 )
 
+it.instance("OXP dynamic tool notifications refresh only its isolated catalog", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer({ capabilities: { tools: { listChanged: true } } })
+    const mcp = yield* MCP.Service
+    yield* mcp.add("oxp-dynamic", { ...remote(server.url), enabled: false })
+    yield* mcp.oxpActivate("oxp-dynamic")
+    expect((yield* mcp.oxpCatalog()).map((entry) => entry.def.name)).toEqual(["test_tool"])
+    server.state.tools = [{ name: "new_tool", inputSchema: { type: "object", properties: {} } }]
+    yield* Effect.promise(server.sendToolListChanged)
+    yield* pollWithTimeout(
+      Effect.gen(function* () {
+        const tools = (yield* mcp.oxpCatalog()).map((entry) => entry.def.name)
+        return tools.includes("new_tool") ? tools : undefined
+      }),
+      "OXP catalog failed to refresh on tools/list_changed",
+    )
+    expect((yield* mcp.oxpCatalog()).map((entry) => entry.def.name)).toEqual(["new_tool"])
+    expect(yield* mcp.exactTools()).toEqual([])
+    yield* mcp.oxpRelease("oxp-dynamic")
+  }),
+)
+
+it.instance("OXP catalog polling does not renew an inactive server's lease", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("oxp-poll", { ...remote(server.url), enabled: false })
+    yield* mcp.oxpActivate("oxp-poll")
+    const afterActivation = Date.now()
+    yield* Effect.promise(() => Bun.sleep(45))
+    expect(yield* mcp.oxpCatalog()).toHaveLength(1)
+    expect(yield* mcp.oxpSweepIdle(afterActivation + OXP_IDLE_TTL_MS + 1)).toEqual(["oxp-poll"])
+    expect(yield* mcp.oxpCatalog()).toEqual([])
+  }),
+)
+
 it.instance("OXP idle cleanup evicts expired transient clients", () =>
   Effect.gen(function* () {
     const server = yield* lifecycleServer()
@@ -737,5 +773,77 @@ it.instance("native Code deactivation preserves a manually/config-enabled MCP co
 
     yield* mcp.disconnect("manual-enabled")
     expect((yield* mcp.status())["manual-enabled"]?.status).toBe("disabled")
+  }),
+)
+
+it.instance("manual native disconnect overrides every agent connection pin", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("native-override", { ...remote(server.url), enabled: false })
+    yield* mcp.connect("native-override", "code:agent-one")
+    yield* mcp.connect("native-override", "code:agent-two")
+    expect((yield* mcp.status())["native-override"]?.status).toBe("connected")
+    yield* mcp.disconnect("native-override")
+    expect((yield* mcp.status())["native-override"]?.status).toBe("disabled")
+    expect(yield* mcp.exactTools()).toEqual([])
+    yield* mcp.disconnect("native-override", "code:agent-one")
+    yield* mcp.disconnect("native-override", "code:agent-two")
+    expect((yield* mcp.status())["native-override"]?.status).toBe("disabled")
+  }),
+)
+
+it.instance("disabling an MCP configuration clears previous agent pins", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("native-config-stop", { ...remote(server.url), enabled: false })
+    yield* mcp.connect("native-config-stop", "code:old-session")
+    yield* mcp.add("native-config-stop", { ...remote(server.url), enabled: false })
+    expect((yield* mcp.status())["native-config-stop"]?.status).toBe("disabled")
+    yield* mcp.connect("native-config-stop", "code:new-session")
+    yield* mcp.disconnect("native-config-stop", "code:new-session")
+    expect((yield* mcp.status())["native-config-stop"]?.status).toBe("disabled")
+  }),
+)
+
+it.instance("native agent-owned connections expire after inactivity", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("native-idle", { ...remote(server.url), enabled: false })
+    yield* mcp.connect("native-idle", "code:idle-agent")
+    const afterConnect = Date.now()
+    expect(yield* mcp.codeSweepIdle(afterConnect)).toEqual([])
+    expect(yield* mcp.codeSweepIdle(afterConnect + NATIVE_CODE_IDLE_TTL_MS + 2)).toEqual(["native-idle"])
+    expect((yield* mcp.status())["native-idle"]?.status).toBe("disabled")
+    expect(yield* mcp.exactTools()).toEqual([])
+  }),
+)
+
+it.instance("native agent tool use refreshes its idle lease", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("native-renewal", { ...remote(server.url), enabled: false })
+    yield* mcp.connect("native-renewal", "code:active-agent")
+    const afterConnect = Date.now()
+    yield* Effect.promise(() => Bun.sleep(45))
+    yield* mcp.invokeTool({ server: "native-renewal", tool: "test_tool", args: {} })
+    expect(yield* mcp.codeSweepIdle(afterConnect + NATIVE_CODE_IDLE_TTL_MS + 1)).toEqual([])
+    expect((yield* mcp.status())["native-renewal"]?.status).toBe("connected")
+    expect(yield* mcp.codeSweepIdle(Date.now() + NATIVE_CODE_IDLE_TTL_MS + 2)).toEqual(["native-renewal"])
+  }),
+)
+
+it.instance("native agent idle expiry never terminates a manual connection", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("manual-idle-safe", { ...remote(server.url), enabled: true })
+    yield* mcp.connect("manual-idle-safe", "code:temporary-agent")
+    expect(yield* mcp.codeSweepIdle(Date.now() + NATIVE_CODE_IDLE_TTL_MS + 2)).toEqual([])
+    expect((yield* mcp.status())["manual-idle-safe"]?.status).toBe("connected")
+    expect((yield* mcp.exactTools()).map((tool) => tool.server)).toEqual(["manual-idle-safe"])
   }),
 )

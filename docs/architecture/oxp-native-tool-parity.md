@@ -249,8 +249,11 @@ OXP pool transitions and calls use per-server gates: calls to distinct
 servers can proceed concurrently while release waits for an in-flight call
 to the same server. One instance-scoped sweep checks transient OXP clients
 every 30 seconds and releases connections idle for at least five minutes;
-instance disposal closes any remaining clients. An explicit release closes
-the OXP-owned client only. Configured `enabled` state is never rewritten.
+read-only catalog polling never extends this deadline. Tools-list-changed
+notifications refresh OXP-owned tool definitions without leaking them into
+native inventories or renewing the idle lease. Instance disposal closes any
+remaining clients. An explicit release closes the OXP-owned client only.
+Configured `enabled` state is never rewritten.
 
 Native OpenFork agents additionally discover `native:mcp.manage` lazily
 through Code search/describe/call. `list` and `status` return sanitized
@@ -261,9 +264,13 @@ connections are retained when a Code owner releases its pin. Unlike OXP
 transient connections, a native Code activation deliberately makes the
 server's tools visible to native Sessions through the ordinary native MCP
 inventory. No MCP tool schema is added eagerly to the provider manifest.
-Native per-session pins require explicit deactivation, normal manual control,
-or instance disposal; this change does not introduce a universal session-end
-pin reap.
+Native agent-only pins expire after five minutes of inactivity and successful
+or failed native tool calls refresh the lease. The same instance-scoped sweeper
+reclaims those clients without closing manual/config-enabled connections. A
+user-initiated Disconnect or disabling an MCP configuration immediately
+invalidates all agent pins and wins over concurrent agent ownership. Explicit
+agent release and instance disposal remain supported; expiry is based on
+activity rather than requiring a durable Session-end event.
 
 | Surface | MCP management/invocation | Status |
 | --- | --- | --- |
