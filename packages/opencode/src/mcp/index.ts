@@ -206,6 +206,7 @@ export interface Interface {
     readonly tool: string
     readonly args: unknown
     readonly signal?: AbortSignal
+    readonly codeOwner?: string
   }) => Effect.Effect<
     Awaited<ReturnType<typeof McpCatalog.invokeTool>>,
     ToolNotFoundError | Error
@@ -910,6 +911,7 @@ const layer = Layer.effect(
       readonly tool: string
       readonly args: unknown
       readonly signal?: AbortSignal
+      readonly codeOwner?: string
     }) {
       return yield* gateFor(nativePoolGates, input.server).withPermits(1)(Effect.gen(function* () {
         const s = yield* InstanceState.get(state)
@@ -924,8 +926,9 @@ const layer = Layer.effect(
           try: () => McpCatalog.invokeTool(client, def.name, input.args, { timeout, signal: input.signal }),
           catch: (cause) => cause instanceof Error ? cause : new Error("Native MCP tool call failed"),
         }).pipe(Effect.ensuring(Effect.sync(() => {
+          if (!input.codeOwner) return
           const pins = s.codePins.get(input.server)
-          if (pins) for (const owner of pins.keys()) pins.set(owner, Date.now())
+          if (pins?.has(input.codeOwner)) pins.set(input.codeOwner, Date.now())
         })))
       }))
     })

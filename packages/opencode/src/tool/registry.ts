@@ -825,6 +825,7 @@ const layer = Layer.effect(
                 server: entry.server,
                 tool: entry.def.name,
                 args,
+                codeOwner: `code:${ctx.sessionID}`,
                 signal: ctx.abort,
               })
               const projected = McpCatalog.projectToolResult(result)

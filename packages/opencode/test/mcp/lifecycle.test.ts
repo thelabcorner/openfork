@@ -829,10 +829,26 @@ it.instance("native agent tool use refreshes its idle lease", () =>
     yield* mcp.connect("native-renewal", "code:active-agent")
     const afterConnect = Date.now()
     yield* Effect.promise(() => Bun.sleep(45))
-    yield* mcp.invokeTool({ server: "native-renewal", tool: "test_tool", args: {} })
+    yield* mcp.invokeTool({ server: "native-renewal", tool: "test_tool", args: {}, codeOwner: "code:active-agent" })
     expect(yield* mcp.codeSweepIdle(afterConnect + NATIVE_CODE_IDLE_TTL_MS + 1)).toEqual([])
     expect((yield* mcp.status())["native-renewal"]?.status).toBe("connected")
     expect(yield* mcp.codeSweepIdle(Date.now() + NATIVE_CODE_IDLE_TTL_MS + 2)).toEqual(["native-renewal"])
+  }),
+)
+
+it.instance("native Code tool use renews only the calling session lease", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("native-owner-leases", { ...remote(server.url), enabled: false })
+    yield* mcp.connect("native-owner-leases", "code:active")
+    const connectedAt = Date.now()
+    yield* Effect.promise(() => Bun.sleep(45))
+    yield* mcp.connect("native-owner-leases", "code:inactive")
+    yield* mcp.invokeTool({ server: "native-owner-leases", tool: "test_tool", args: {}, codeOwner: "code:active" })
+    expect(yield* mcp.codeSweepIdle(connectedAt + NATIVE_CODE_IDLE_TTL_MS + 2)).toEqual([])
+    expect(yield* mcp.codeSweepIdle(Date.now() + NATIVE_CODE_IDLE_TTL_MS + 2)).toEqual(["native-owner-leases"])
+    expect((yield* mcp.status())["native-owner-leases"]?.status).toBe("disabled")
   }),
 )
 
