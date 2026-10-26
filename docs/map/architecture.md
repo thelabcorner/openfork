@@ -285,8 +285,16 @@ OpenFork also hosts the provider-visible Code orchestration surface in this V1
 production path. The static `code` tool owns broad discovery/exact describe,
 confined run/replay, saved-tool promotion, and saved-tool invocation. Eligible
 native/lazy/MCP/MCP-resource/saved capabilities execute through one host invocation
-gateway rather than expanding the provider manifest. See
-[`docs/architecture/code-mode.md`](../architecture/code-mode.md).
+gateway rather than expanding the provider manifest. In particular,
+`native:mcp.manage` lazily discovers configured-disabled MCP servers, and
+per-Session agent-owned activation has time-bounded leases. The user-owned
+MCP Disconnect and configuration disable take precedence over agent pins;
+manual/config-enabled connections are not reclaimed by agent idle cleanup.
+OXP separately uses a root/integrations-authorized, instance-owned transient
+MCP pool, so its on-demand activation cannot silently expose tools to native
+Sessions. Importing tools is never consent to re-export them.
+See [`docs/architecture/code-mode.md`](../architecture/code-mode.md) and
+[`docs/architecture/oxp-native-tool-parity.md`](../architecture/oxp-native-tool-parity.md).
 
 ### Current/V2 path
 

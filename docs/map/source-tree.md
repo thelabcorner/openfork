@@ -52,7 +52,7 @@ docs/                 documentation
 | Swarm AX-focused OXP broker schemas / contract compression | `packages/opencode/src/oxp/schema-projection.ts` (reviewed flat action focus plus discriminated unions), `packages/opencode/src/oxp/capability.ts` (per-action Swarm field inventory and action-bound contract), `docs/architecture/swarm-agent-experience-audit-2026-10-09.md` (AX test ledger) |
 | OFXP peer capability dispatcher | `packages/opencode/src/ofxp`, `packages/core/src/ofxp-*` |
 | ACP agent/editor tool bridge | `packages/opencode/src/acp` |
-| MCP tool importing/invocation and explicit export boundaries | `packages/opencode/src/mcp` |
+| MCP imports, OXP-isolated on-demand connections, native agent leases, manual override, dynamic tool catalogs and explicit export boundaries | `packages/opencode/src/mcp/index.ts`, `packages/opencode/src/oxp/{mcp,mcp-control-v1,capability}.ts`, `packages/opencode/src/tool/{registry,code-mode}.ts`, `packages/opencode/test/{mcp/lifecycle,oxp/mcp}.test.ts` |
 | OXP OpenAI and Cloudflare transports, loopback relay, secure credentials, tray/autostart, standalone migration | `packages/desktop/src/main/oxp`, `packages/desktop/scripts/fetch-cloudflared.ts`, `packages/desktop/src/main/sidecar.ts` |
 | Upstream-current API contract (donor/transitional, not OpenFork target) | `packages/protocol/src` |
 | Shared server middleware/handlers | `packages/server/src` |
