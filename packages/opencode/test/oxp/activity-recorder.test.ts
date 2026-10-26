@@ -450,6 +450,7 @@ describe("OxpActivityRecorder", () => {
 
       const detail = yield* inspection.invocationDetail(handle!.invocationID)
       expect(detail?.request).toEqual({
+        projection: "safe-request/v1",
         args: {
           action: "start",
           rootID: "11111111-1111-4111-8111-111111111111",
@@ -457,7 +458,10 @@ describe("OxpActivityRecorder", () => {
           command: "API_TOKEN=[redacted] bun test packages/core --filter activity",
         },
       })
-      expect(detail?.outcome).toBeNull()
+      expect(detail?.outcome).toMatchObject({
+        projection: "safe-receipt/v1",
+        metadata: { path: "/webstormprojects/opencode", },
+      })
 
       const page = yield* inspection.invocations({ activityID: handle!.activityID })
       expect(JSON.stringify(page)).not.toContain("12 pass")
@@ -465,6 +469,33 @@ describe("OxpActivityRecorder", () => {
       expect(JSON.stringify(detail)).not.toContain("top-secret")
       expect(JSON.stringify(detail)).not.toContain("also-secret")
       expect(JSON.stringify(detail)).not.toContain("hidden-secret")
+    }),
+  )
+
+  it.live(
+    "redacts split argv secrets and quoted command tokens while preserving normal argv boundaries",
+    Effect.gen(function* () {
+      const recorder = yield* OxpActivityRecorder.Service
+      const inspection = yield* OxpActivityInspection.Service
+      const input = {
+        parentCorrelation: chatCorrelation("parent-split-argv-redaction"),
+        tool: "process",
+        args: {
+          action: "start",
+          argv: ["node", "tool.js", "--password", "split-secret", "--api-key=inline-secret", "plain argument"],
+          command: `env API_TOKEN="quoted secret" node tool.js --secret 'other secret'`,
+        },
+      } as const
+      const handle = yield* recorder.begin(input)
+      const captured = yield* inspection.invocationDetail(handle!.invocationID)
+      expect(captured?.request?.args).toMatchObject({
+        argv: ["node", "tool.js", "--password", "[redacted]", "--api-key=[redacted]", "plain argument"],
+        command: "env API_TOKEN=[redacted] node tool.js --secret [redacted]",
+      })
+      expect(JSON.stringify(captured)).not.toContain("split-secret")
+      expect(JSON.stringify(captured)).not.toContain("inline-secret")
+      expect(JSON.stringify(captured)).not.toContain("quoted secret")
+      expect(JSON.stringify(captured)).not.toContain("other secret")
     }),
   )
 
@@ -495,6 +526,7 @@ describe("OxpActivityRecorder", () => {
 
       const detail = yield* inspection.invocationDetail(handle!.invocationID)
       expect(detail?.request).toEqual({
+        projection: "safe-request/v1",
         args: {
           rootID: "11111111-1111-4111-8111-111111111111",
           path: "/webstormprojects/opencode/huge.ts",
@@ -502,9 +534,55 @@ describe("OxpActivityRecorder", () => {
           limit: 5000,
         },
       })
-      expect(detail?.outcome).toBeNull()
+      expect(detail?.outcome).toMatchObject({
+        projection: "safe-receipt/v1",
+        metadata: { path: "/webstormprojects/opencode/huge.ts", lines: 5000 },
+      })
       expect(Buffer.byteLength(JSON.stringify(detail), "utf8")).toBeLessThan(4 * 1024)
       expect(JSON.stringify(detail)).not.toContain("privateBody")
+      expect(JSON.stringify(detail)).not.toContain("x".repeat(100))
+    }),
+  )
+
+  it.live(
+    "retains only a bounded worker roster receipt without prompts, messages, or arbitrary fields",
+    Effect.gen(function* () {
+      const recorder = yield* OxpActivityRecorder.Service
+      const inspection = yield* OxpActivityInspection.Service
+      const input = {
+        parentCorrelation: chatCorrelation("parent-safe-worker-roster"),
+        tool: "openfork_worker",
+        args: { action: "list", rootID: "11111111-1111-4111-8111-111111111111", prompt: "PRIVATE INPUT PROMPT" },
+      } as const
+      const handle = yield* recorder.begin(input)
+      yield* recorder.success(handle, input, {
+        output: "PRIVATE TOOL RESULT",
+        structured: {
+          workers: Array.from({ length: 100 }, (_, index) => ({
+            workerID: `ses_roster_${index}`,
+            title: `Worker ${index}`,
+            agent: "build",
+            execution: { running: index === 0, owned: true, secret: "PRIVATE EXECUTION SECRET" },
+            messages: ["PRIVATE MESSAGE HISTORY"],
+            prompt: "PRIVATE WORKER PROMPT",
+          })),
+          batches: [{ batchID: "batch_1", name: "Audit", memberIDs: Array.from({ length: 50 }, (_, i) => `ses_${i}`) }],
+          secret: "PRIVATE ROOT SECRET",
+        },
+      })
+      const detail = yield* inspection.invocationDetail(handle!.invocationID)
+      expect(detail?.outcome?.projection).toBe("safe-receipt/v1")
+      const roster = detail?.outcome?.structured as {
+        workers: Array<{ workerID: string; title: string; execution: { running: boolean; owned: boolean } }>
+        batches: Array<{ batchID: string; memberCount: number }>
+      }
+      expect(roster.workers).toHaveLength(12)
+      expect(roster.workers[0]).toMatchObject({ workerID: "ses_roster_0", title: "Worker 0", execution: { running: true, owned: true } })
+      expect(roster.batches[0]).toMatchObject({ batchID: "batch_1", memberCount: 50 })
+      expect(Buffer.byteLength(JSON.stringify(detail), "utf8")).toBeLessThan(4 * 1024)
+      expect(JSON.stringify(detail)).not.toContain("PRIVATE")
+      expect(JSON.stringify(detail)).not.toContain("messages")
+      expect(JSON.stringify(detail)).not.toContain("prompt")
     }),
   )
 

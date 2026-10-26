@@ -312,6 +312,24 @@ describe("git", () => {
 })
 
 describe("workers", () => {
+  test("a bounded saved worker roster preserves session links and explicit execution state", () => {
+    const model = buildDetail(
+      invocation({ tool: "openfork_worker" }),
+      detail(
+        { args: { action: "batch_start", workerTitles: ["Audit", "Build"] } },
+        { projection: "safe-receipt/v1", structured: {
+          workers: [{ workerID: "ses_1", title: "Audit", execution: { running: true, owned: true } }],
+          batches: [{ batchID: "batch_1", memberCount: 4 }],
+        } },
+      ),
+    )
+    const workers = model.sections.find((section) => section.kind === "rows" && section.id === "res-workers")
+    const batches = model.sections.find((section) => section.kind === "rows" && section.id === "res-batches")
+    expect(workers).toMatchObject({ rows: [{ sessionID: "ses_1", trailing: "running" }] })
+    expect(batches).toMatchObject({ rows: [{ trailing: "4" }] })
+    expect(model.sections.some((section) => section.id === "req-worker-titles")).toBe(true)
+    expect(model.sections.find((section) => section.id === "recorded-output")).toMatchObject({ summaryOnly: true })
+  })
   test("a roster renders as rows that can open the native session", () => {
     const model = buildDetail(
       invocation({ tool: "openfork_worker", plane: "delegation" }),
@@ -372,6 +390,17 @@ describe("errors", () => {
 })
 
 describe("generic families", () => {
+  test("recorded receipts are identified as summaries rather than full output", () => {
+    const model = buildDetail(
+      invocation({ tool: "process" }),
+      detail({ args: { action: "start" } }, { projection: "safe-receipt/v1", metadata: { handle: "proc_1", exitCode: 0 } }),
+    )
+    expect(model.sections.find((section) => section.id === "recorded-output")).toMatchObject({
+      kind: "payload",
+      summaryOnly: true,
+      label: { kind: "t", key: "oxpActivity.detail.section.outcomeReceipt" },
+    })
+  })
   test("nested input and structured output remain inspectable even when bespoke sections omit them", () => {
     const args = {
       action: "batch_start",

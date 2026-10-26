@@ -348,6 +348,7 @@ function Section(props: {
             label={say(language, section().label)}
             value={section().value}
             summaryOnly={section().summaryOnly}
+            hint={section().note ? say(language, section().note) : undefined}
           />
         )}
       </Match>

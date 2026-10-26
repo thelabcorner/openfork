@@ -71,7 +71,7 @@ export type DetailSection =
   | { kind: "rows"; id: string; label: Phrase; rows: DetailRow[]; limit?: number }
   | { kind: "prose"; id: string; label: Phrase; body: string }
   | { kind: "params"; id: string; label: Phrase; input: Record<string, unknown> }
-  | { kind: "payload"; id: string; label: Phrase; value: unknown; summaryOnly?: boolean }
+  | { kind: "payload"; id: string; label: Phrase; value: unknown; summaryOnly?: boolean; note?: Phrase }
   | { kind: "error"; id: string; body: string }
   | { kind: "notice"; id: string; message: Phrase; tone?: "warning" | "danger"; hints?: string[] }
 
@@ -350,6 +350,14 @@ function requestSections(build: Build) {
               },
             ]
           }),
+        })
+      const titles = stringList(args.workerTitles, 16)
+      if (!workers?.length && titles.length)
+        sections.push({
+          id: "req-worker-titles",
+          kind: "rows",
+          label: t("oxpActivity.detail.section.workers"),
+          rows: titles.map((title, index) => ({ id: `worker-title-${index}`, primary: title, mono: false })),
         })
       return
     }
@@ -801,7 +809,7 @@ function workerOutcome(build: Build) {
         const row = asRecord(entry)
         const id = str(row, "batchID") ?? str(row, "id")
         if (!id) return []
-        const members = Array.isArray(row?.memberIDs) ? row!.memberIDs.length : undefined
+        const members = Array.isArray(row?.memberIDs) ? row!.memberIDs.length : num(row, "memberCount")
         return [
           {
             id,
@@ -925,15 +933,20 @@ export function buildDetail(item: OxpInvocationInfo, detail: OxpInvocationDetail
     build.sections.push({
       id: "recorded-input",
       kind: "payload",
-      label: t("oxpActivity.detail.section.recordedInput"),
+      label: t("oxpActivity.detail.section.requestFields"),
       value: request.args,
+      summaryOnly: true,
+      note: t("oxpActivity.detail.requestFieldsHint"),
     })
   if (outcome)
     build.sections.push({
       id: "recorded-output",
       kind: "payload",
-      label: t("oxpActivity.detail.section.recordedOutput"),
+      label: t(outcome.projection === "safe-receipt/v1"
+        ? "oxpActivity.detail.section.outcomeReceipt"
+        : "oxpActivity.detail.section.recordedOutput"),
       value: outcome,
+      summaryOnly: outcome.projection === "safe-receipt/v1",
     })
   else if (item.status !== "running" && summary && Object.keys(summary).length > 0)
     build.sections.push({

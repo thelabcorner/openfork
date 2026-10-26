@@ -14,6 +14,7 @@ export function OxpPayloadInspector(props: {
   label: string
   value: unknown
   summaryOnly?: boolean
+  hint?: string
 }) {
   const language = useLanguage()
   const [open, setOpen] = createSignal(false)
@@ -51,7 +52,7 @@ export function OxpPayloadInspector(props: {
           <Icon name={open() ? "chevron-down" : "chevron-right"} size="small" />
           <span>{props.label}</span>
           <Show when={props.summaryOnly}>
-            <span data-slot="oxp-payload-hint">{language.t("oxpActivity.detail.summaryOnly")}</span>
+            <span data-slot="oxp-payload-hint">{props.hint ?? language.t("oxpActivity.detail.summaryOnly")}</span>
           </Show>
         </button>
         <button
@@ -66,7 +67,13 @@ export function OxpPayloadInspector(props: {
       </div>
       <Show when={open()}>
         <div data-slot="oxp-payload-tree">
-          <PayloadNode name="" value={props.value} depth={0} />
+          <PayloadNode
+            name=""
+            value={props.value}
+            depth={0}
+            expandLabel={language.t("oxpActivity.detail.expandPayload")}
+            collapseLabel={language.t("oxpActivity.detail.collapsePayload")}
+          />
         </div>
       </Show>
     </div>
@@ -90,8 +97,7 @@ function preview(value: unknown): string {
   return String(value)
 }
 
-function PayloadNode(props: { name: string; value: unknown; depth: number }) {
-  const language = useLanguage()
+function PayloadNode(props: { name: string; value: unknown; depth: number; expandLabel: string; collapseLabel: string }) {
   const [open, setOpen] = createSignal(props.depth === 0)
   const children = createMemo(() => entries(props.value))
   const expandable = () => children() !== undefined && children()!.length > 0
@@ -102,7 +108,7 @@ function PayloadNode(props: { name: string; value: unknown; depth: number }) {
           <button
             type="button"
             data-slot="oxp-payload-chevron"
-            aria-label={language.t(open() ? "oxpActivity.detail.collapsePayload" : "oxpActivity.detail.expandPayload")}
+            aria-label={open() ? props.collapseLabel : props.expandLabel}
             aria-expanded={open()}
             onClick={() => setOpen(!open())}
           >
@@ -119,7 +125,17 @@ function PayloadNode(props: { name: string; value: unknown; depth: number }) {
       </div>
       <Show when={expandable() && open()}>
         <div data-slot="oxp-payload-children">
-          <For each={children()}>{([name, value]) => <PayloadNode name={name} value={value} depth={props.depth + 1} />}</For>
+          <For each={children()}>
+            {([name, value]) => (
+              <PayloadNode
+                name={name}
+                value={value}
+                depth={props.depth + 1}
+                expandLabel={props.expandLabel}
+                collapseLabel={props.collapseLabel}
+              />
+            )}
+          </For>
         </div>
       </Show>
     </div>

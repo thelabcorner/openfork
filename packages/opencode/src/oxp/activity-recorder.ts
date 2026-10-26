@@ -175,12 +175,30 @@ function truncateUtf8(value: string, maxBytes: number) {
 
 function redactInlineSecrets(value: string) {
   return value
-    .replace(/(authorization\s*:\s*bearer\s+)[^\s"';]+/gi, "$1[redacted]")
-    .replace(/(^|\s)((?:--?)(?:token|api[-_]?key|password|secret)(?:=|\s+))[^\s"';]+/gi, "$1$2[redacted]")
+    .replace(/(authorization\s*:\s*bearer\s+)(?:"[^"]*"|'[^']*'|[^\s"';]+)/gi, "$1[redacted]")
+    .replace(/(^|\s)((?:--?)(?:token|api[-_]?key|password|secret|credential)(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s"';]+)/gi, "$1$2[redacted]")
     .replace(
-      /\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*=)[^\s"';]+/g,
+      /\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*=)(?:"[^"]*"|'[^']*'|[^\s"';]+)/g,
       "$1[redacted]",
     )
+}
+
+function sanitizedArgv(value: unknown): unknown {
+  if (!Array.isArray(value)) return value
+  let maskNext = false
+  return value.map((entry) => {
+    if (typeof entry !== "string") return entry
+    if (maskNext) {
+      maskNext = false
+      return "[redacted]"
+    }
+    const assignment = /^--?([^=\s]+)(?:=(.*))?$/.exec(entry)
+    if (assignment && SECRET_KEY.test(assignment[1]!)) {
+      if (assignment[2] === undefined) maskNext = true
+      return assignment[2] === undefined ? entry : `${entry.slice(0, entry.indexOf("=") + 1)}[redacted]`
+    }
+    return redactInlineSecrets(entry)
+  })
 }
 
 function invocationDetail(value: unknown): OxpActivitySchema.InvocationDetail | undefined {
@@ -336,7 +354,7 @@ function requestDetail(input: BeginInput): OxpActivitySchema.InvocationDetail | 
   const projected: Record<string, unknown> = {}
   for (const key of keys) {
     const value = args[key]
-    if (value !== undefined) projected[key] = value
+    if (value !== undefined) projected[key] = input.tool === "process" && key === "argv" ? sanitizedArgv(value) : value
   }
   // Batch worker names are useful for an explicit activity-title refresh, but
   // worker prompts are private conversation content and never enter this
@@ -350,14 +368,165 @@ function requestDetail(input: BeginInput): OxpActivitySchema.InvocationDetail | 
     if (titles.length > 0) projected.workerTitles = titles
   }
   if (Object.keys(projected).length === 0) return
-  return invocationDetail({ args: projected })
+  return invocationDetail({ projection: "safe-request/v1", args: projected })
 }
 
 /**
- * Successful results are already represented by safe_summary + typed resource
- * links (and often by the native resource itself). Persisting raw output or
- * structured result bodies here duplicates high-volume data into SQLite.
+ * Successful OXP calls retain a small, typed receipt alongside the compact
+ * timeline summary. This is intentionally NOT a transcript of tool output:
+ * output text, source bodies, prompts, diff contents, arbitrary MCP payloads
+ * and unknown structured values can contain private data. Keep this projection
+ * independent of the full response size and of the UI's current parser.
  */
+function outcomeDetail(input: BeginInput, result: OxpResult.CapabilityResult): OxpActivitySchema.InvocationDetail | undefined {
+  const source = record(result.structured)
+  const meta = record(result.metadata)
+  const metadata: Record<string, unknown> = {}
+  const structured: Record<string, unknown> = {}
+
+  const strings = (target: Record<string, unknown>, from: Record<string, unknown> | undefined, keys: readonly string[]) => {
+    for (const key of keys) {
+      const value = text(from, key, 512)
+      if (value !== undefined) target[key] = value
+    }
+  }
+  const numbers = (target: Record<string, unknown>, from: Record<string, unknown> | undefined, keys: readonly string[]) => {
+    for (const key of keys) {
+      const value = finite(from, key)
+      if (value !== undefined) target[key] = value
+    }
+  }
+  const flags = (target: Record<string, unknown>, from: Record<string, unknown> | undefined, keys: readonly string[]) => {
+    for (const key of keys) {
+      const value = flag(from, key)
+      if (value !== undefined) target[key] = value
+    }
+  }
+
+  switch (input.tool) {
+    case "process": {
+      const state = meta ?? source
+      strings(metadata, state, ["handle", "workdir", "mode", "path"])
+      numbers(metadata, state, ["exitCode", "outputBytes", "retainedBytes", "startedAt", "endedAt"])
+      flags(metadata, state, ["running", "truncated", "pageTruncated"])
+      if (Array.isArray(source?.processes)) {
+        structured.processes = source.processes.slice(0, 16).flatMap((entry) => {
+          const row = record(entry)
+          const handle = text(row, "handle", 256)
+          if (!handle) return []
+          return [{
+            handle,
+            ...(text(row, "workdir", 512) ? { workdir: text(row, "workdir", 512) } : {}),
+            ...(finite(row, "exitCode") === undefined ? {} : { exitCode: finite(row, "exitCode") }),
+            ...(flag(row, "running") === undefined ? {} : { running: flag(row, "running") }),
+          }]
+        })
+      }
+      break
+    }
+    case "find":
+      strings(metadata, meta, ["action", "root"])
+      numbers(metadata, meta, ["count"])
+      flags(metadata, meta, ["truncated"])
+      break
+    case "read":
+      strings(metadata, meta, ["action", "path"])
+      numbers(metadata, meta, ["lines", "offset", "entries", "targets"])
+      flags(metadata, meta, ["directory", "attachment", "truncated"])
+      break
+    case "edit":
+    case "write":
+      strings(metadata, meta, ["path", "strategy"])
+      numbers(metadata, meta, ["applied"])
+      flags(metadata, meta, ["exists", "changed", "diffTruncated"])
+      break
+    case "patch": {
+      strings(metadata, meta, ["format"])
+      numbers(metadata, meta, ["fileCount"])
+      flags(metadata, meta, ["applied"])
+      const files = safePatchFiles(meta?.files)
+      if (files) metadata.files = files
+      break
+    }
+    case "git":
+      strings(metadata, meta, ["mode", "root", "workdir", "branch", "ref"])
+      numbers(metadata, meta, ["exitCode", "files", "additions", "deletions"])
+      break
+    case "openfork_worker":
+    case "openfork_session":
+    case "openfork_request": {
+      strings(structured, source, ["workerID", "batchID", "sessionID", "requestID", "agent", "title", "status"])
+      const model = record(source?.model)
+      if (model) {
+        const providerID = text(model, "providerID", 256)
+        const modelID = text(model, "modelID", 256)
+        if (providerID && modelID)
+          structured.model = { providerID, modelID, ...(text(model, "variant", 128) ? { variant: text(model, "variant", 128) } : {}) }
+      }
+      if (input.tool === "openfork_worker" && Array.isArray(source?.workers)) {
+        structured.workers = source.workers.slice(0, 12).flatMap((entry) => {
+          const row = record(entry)
+          const workerID = text(row, "workerID", 256) ?? text(row, "id", 256)
+          if (!workerID) return []
+          const execution = record(row?.execution)
+          return [{
+            workerID,
+            ...(text(row, "title", 256) ? { title: text(row, "title", 256) } : {}),
+            ...(text(row, "agent", 128) ? { agent: text(row, "agent", 128) } : {}),
+            ...(flag(row, "archived") === undefined ? {} : { archived: flag(row, "archived") }),
+            ...(execution ? {
+              execution: {
+                ...(flag(execution, "running") === undefined ? {} : { running: flag(execution, "running") }),
+                ...(flag(execution, "owned") === undefined ? {} : { owned: flag(execution, "owned") }),
+              },
+            } : {}),
+          }]
+        })
+      }
+      if (input.tool === "openfork_worker" && Array.isArray(source?.batches)) {
+        structured.batches = source.batches.slice(0, 12).flatMap((entry) => {
+          const row = record(entry)
+          const batchID = text(row, "batchID", 256) ?? text(row, "id", 256)
+          if (!batchID) return []
+          const memberCount = Array.isArray(row?.memberIDs) ? row.memberIDs.length : finite(row, "memberCount")
+          return [{
+            batchID,
+            ...(text(row, "name", 256) ? { name: text(row, "name", 256) } : {}),
+            ...(memberCount === undefined ? {} : { memberCount }),
+          }]
+        })
+      }
+      // Never snapshot native Session message history or worker prompts.
+      break
+    }
+    case "capability": {
+      const namespace = text(meta, "namespace", 64)
+      const capability = text(meta, "capability", 512)
+      if (namespace === "mcp" && capability && /^[^/\s]{1,255}\/[^/\s]{1,255}$/.test(capability)) {
+        metadata.namespace = namespace
+        metadata.capability = capability
+      } else if (namespace === "openfork" && capability && /^[A-Za-z0-9_.-]{1,128}$/.test(capability)) {
+        metadata.namespace = namespace
+        metadata.capability = capability
+      }
+      break
+    }
+    case "openai_files":
+      strings(structured, source, ["action"])
+      numbers(structured, source, ["bytes"])
+      break
+    default:
+      // Unknown tools have no vetted persisted output contract.
+      break
+  }
+  if (Object.keys(metadata).length === 0 && Object.keys(structured).length === 0) return
+  return invocationDetail({
+    projection: "safe-receipt/v1",
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+    ...(Object.keys(structured).length > 0 ? { structured } : {}),
+  })
+}
+
 function failureDetail(error: OxpError.Error): OxpActivitySchema.InvocationDetail | undefined {
   return invocationDetail({
     error: {
@@ -948,6 +1117,7 @@ const layer = Layer.effect(
           mutationAttempted: result.mutation?.attempted ?? false,
           mutationCommitted: result.mutation?.committed ?? false,
           summary: safeSummary(input, result),
+          detail: outcomeDetail(input, result),
           ...(resultContextChars === undefined
             ? {}
             : {

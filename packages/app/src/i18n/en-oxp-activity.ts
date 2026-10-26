@@ -211,6 +211,7 @@ export const oxpActivityDict = {
   "oxpActivity.detail.copy": "Copy",
   "oxpActivity.detail.copied": "Copied",
   "oxpActivity.detail.summaryOnly": "Summary only · full result not retained",
+  "oxpActivity.detail.requestFieldsHint": "Selected fields · sensitive content excluded",
   "oxpActivity.detail.expandPayload": "Expand",
   "oxpActivity.detail.collapsePayload": "Collapse",
 
@@ -236,7 +237,9 @@ export const oxpActivityDict = {
   "oxpActivity.detail.section.links": "Related",
   "oxpActivity.detail.section.diagnostics": "Diagnostics",
   "oxpActivity.detail.section.recordedInput": "Recorded input",
+  "oxpActivity.detail.section.requestFields": "Request fields",
   "oxpActivity.detail.section.recordedOutput": "Recorded output",
+  "oxpActivity.detail.section.outcomeReceipt": "Outcome receipt",
   "oxpActivity.detail.section.resultSummary": "Result summary",
 
   "oxpActivity.field.action": "Action",
