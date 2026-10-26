@@ -35,6 +35,7 @@ import { useLanguage } from "@/context/language"
 import { buildDetail, type DetailSection, type Field } from "./oxp-detail-model"
 import { isOpenableLink, linkIcon, linkKindKey, t, type Phrase } from "./oxp-presentation"
 import { say } from "./oxp-phrase"
+import { OxpPayloadInspector } from "./oxp-payload-inspector"
 
 export type DetailState = {
   data?: OxpInvocationDetailInfo
@@ -338,6 +339,16 @@ function Section(props: {
           <ToolBlock label={say(language, section().label)}>
             <ToolParams input={section().input} />
           </ToolBlock>
+        )}
+      </Match>
+
+      <Match when={props.section.kind === "payload" && props.section}>
+        {(section) => (
+          <OxpPayloadInspector
+            label={say(language, section().label)}
+            value={section().value}
+            summaryOnly={section().summaryOnly}
+          />
         )}
       </Match>
 

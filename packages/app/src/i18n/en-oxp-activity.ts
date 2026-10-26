@@ -199,7 +199,7 @@ export const oxpActivityDict = {
   "oxpActivity.detail.loading": "Loading call detail\u2026",
   "oxpActivity.detail.error": "This call\u2019s detail could not be loaded.",
   "oxpActivity.detail.unavailable": "Detailed payload unavailable",
-  "oxpActivity.detail.unavailableDescription": "This call was recorded before request and result capture was enabled.",
+  "oxpActivity.detail.unavailableDescription": "No detailed request or result payload was retained for this call.",
   "oxpActivity.detail.captureTruncated":
     "Capture reached its size budget. The content below is a bounded prefix with credentials redacted.",
   "oxpActivity.detail.outputTruncated": "Output was trimmed to the retained window.",
@@ -210,6 +210,9 @@ export const oxpActivityDict = {
   "oxpActivity.detail.attachment": "The file was returned as an attachment, not as text.",
   "oxpActivity.detail.copy": "Copy",
   "oxpActivity.detail.copied": "Copied",
+  "oxpActivity.detail.summaryOnly": "Summary only · full result not retained",
+  "oxpActivity.detail.expandPayload": "Expand",
+  "oxpActivity.detail.collapsePayload": "Collapse",
 
   "oxpActivity.detail.section.request": "Request",
   "oxpActivity.detail.section.command": "Command",
@@ -232,6 +235,9 @@ export const oxpActivityDict = {
   "oxpActivity.detail.section.batches": "Worker groups",
   "oxpActivity.detail.section.links": "Related",
   "oxpActivity.detail.section.diagnostics": "Diagnostics",
+  "oxpActivity.detail.section.recordedInput": "Recorded input",
+  "oxpActivity.detail.section.recordedOutput": "Recorded output",
+  "oxpActivity.detail.section.resultSummary": "Result summary",
 
   "oxpActivity.field.action": "Action",
   "oxpActivity.field.agent": "Agent",

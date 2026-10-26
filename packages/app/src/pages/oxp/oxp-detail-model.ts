@@ -71,6 +71,7 @@ export type DetailSection =
   | { kind: "rows"; id: string; label: Phrase; rows: DetailRow[]; limit?: number }
   | { kind: "prose"; id: string; label: Phrase; body: string }
   | { kind: "params"; id: string; label: Phrase; input: Record<string, unknown> }
+  | { kind: "payload"; id: string; label: Phrase; value: unknown; summaryOnly?: boolean }
   | { kind: "error"; id: string; body: string }
   | { kind: "notice"; id: string; message: Phrase; tone?: "warning" | "danger"; hints?: string[] }
 
@@ -198,6 +199,16 @@ function requestSections(build: Build) {
         build.command = command
         sections.push({ id: "req-command", kind: "command", label: t("oxpActivity.detail.section.command"), command })
       }
+      // argv is an exact executable/argument vector, not a shell command.
+      // Keep its token boundaries instead of synthesizing a misleading string.
+      if (!command && Array.isArray(args.argv))
+        sections.push({
+          id: "req-argv",
+          kind: "code",
+          label: t("oxpActivity.detail.section.arguments"),
+          filename: "argv.json",
+          body: JSON.stringify(args.argv, null, 2),
+        })
       const chars = str(args, "chars")
       if (chars)
         sections.push({ id: "req-stdin", kind: "code", label: t("oxpActivity.detail.section.stdin"), filename: "stdin.txt", body: chars })
@@ -906,6 +917,33 @@ export function buildDetail(item: OxpInvocationInfo, detail: OxpInvocationDetail
     outcomeSections(build)
   }
 
+  // The specialized sections intentionally prioritize useful representations
+  // (diffs, process logs, file windows), but must not become a lossy projection
+  // of what was actually retained. Provide a lazy, inspectable field tree for
+  // the complete sanitized payload, including nested objects and arrays.
+  if (request?.args !== undefined)
+    build.sections.push({
+      id: "recorded-input",
+      kind: "payload",
+      label: t("oxpActivity.detail.section.recordedInput"),
+      value: request.args,
+    })
+  if (outcome)
+    build.sections.push({
+      id: "recorded-output",
+      kind: "payload",
+      label: t("oxpActivity.detail.section.recordedOutput"),
+      value: outcome,
+    })
+  else if (item.status !== "running" && summary && Object.keys(summary).length > 0)
+    build.sections.push({
+      id: "result-summary",
+      kind: "payload",
+      label: t("oxpActivity.detail.section.resultSummary"),
+      value: summary,
+      summaryOnly: true,
+    })
+
   const diagnostics: Field[] = [
     { label: t("oxpActivity.field.status"), value: t(statusKey(item.status)) },
     { label: t("oxpActivity.field.plane"), value: t(`oxpActivity.plane.${item.plane}` as OxpTextKey) },
@@ -917,7 +955,7 @@ export function buildDetail(item: OxpInvocationInfo, detail: OxpInvocationDetail
     ...field("oxpActivity.field.hostRun", item.hostRunID, true),
   ]
   return {
-    empty: !detail || (!request && !outcome),
+    empty: !request && !outcome && (!summary || Object.keys(summary).length === 0),
     sections: build.sections,
     diagnostics,
     truncated: request?.detailTruncated === true || outcome?.detailTruncated === true,

@@ -432,6 +432,131 @@
   margin: -1px -4px 0 0;
 }
 
+/* Secondary, exact retained-data inspector. No new card treatment: the
+   existing BasicTool border/surface owns the hierarchy. The row is deliberately
+   shorter than a conventional property panel and large trees scroll locally. */
+[data-component="oxp-payload"] {
+  min-width: 0;
+  color: var(--v2-text-text-muted);
+}
+
+[data-slot="oxp-payload-header"] {
+  display: flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 0 7px;
+  gap: 2px;
+}
+
+[data-slot="oxp-payload-toggle"] {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 25px;
+  padding: 0 3px;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  color: var(--v2-text-text-muted);
+  font-size: 11px;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+
+[data-slot="oxp-payload-toggle"]:hover,
+[data-slot="oxp-payload-copy"]:hover,
+[data-slot="oxp-payload-chevron"]:hover {
+  color: var(--v2-text-text-base);
+  background: var(--v2-background-bg-layer-02);
+}
+
+[data-slot="oxp-payload-hint"] {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--v2-text-text-faint);
+}
+
+[data-slot="oxp-payload-copy"],
+[data-slot="oxp-payload-chevron"] {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: var(--v2-text-text-faint);
+  background: transparent;
+  cursor: pointer;
+}
+
+[data-slot="oxp-payload-toggle"]:focus-visible,
+[data-slot="oxp-payload-copy"]:focus-visible,
+[data-slot="oxp-payload-chevron"]:focus-visible {
+  outline: 2px solid var(--v2-border-border-focus);
+  outline-offset: -2px;
+}
+
+[data-slot="oxp-payload-tree"] {
+  max-height: 320px;
+  overflow: auto;
+  padding: 3px 10px 8px 10px;
+  border-top: 1px solid var(--tool-border);
+  font-family: var(--v2-font-family-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+  scrollbar-gutter: stable;
+}
+
+[data-slot="oxp-payload-line"] {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  min-height: 19px;
+  min-width: 0;
+}
+
+[data-slot="oxp-payload-spacer"] {
+  width: 20px;
+  flex-shrink: 0;
+}
+
+[data-slot="oxp-payload-key"] {
+  color: var(--v2-text-text-muted);
+  flex-shrink: 0;
+}
+
+[data-slot="oxp-payload-punctuation"] {
+  color: var(--v2-text-text-faint);
+}
+
+[data-slot="oxp-payload-value"] {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--v2-text-text-base);
+}
+
+[data-slot="oxp-payload-value"][data-type="object"] {
+  color: var(--v2-text-text-faint);
+}
+
+[data-slot="oxp-payload-children"] {
+  margin-left: 10px;
+  padding-left: 10px;
+  border-left: 1px solid var(--tool-border);
+}
+
 [data-component="oxp-prose"] {
   padding: 8px 10px;
   max-height: 260px;

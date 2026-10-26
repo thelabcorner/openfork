@@ -115,6 +115,13 @@ describe("process", () => {
     expect(rows?.rows[0]).toMatchObject({ primary: "proc_1", trailing: "running" })
   })
 
+  test("an argv-only process preserves exact argument boundaries, not a synthetic command", () => {
+    const argv = ["bun", "test", "--filter", "a b"]
+    const model = buildDetail(invocation({ tool: "process" }), detail({ args: { action: "start", argv } }, {}))
+    expect(find(model.sections, "command")).toBeUndefined()
+    expect(find(model.sections, "code")).toMatchObject({ filename: "argv.json", body: JSON.stringify(argv, null, 2) })
+  })
+
   test("the command is recoverable for the collapsed row", () => {
     expect(detailHints(invocation({ tool: "process" }), detail(request, outcome))).toEqual({
       command: "bun test packages/core",
@@ -365,6 +372,65 @@ describe("errors", () => {
 })
 
 describe("generic families", () => {
+  test("nested input and structured output remain inspectable even when bespoke sections omit them", () => {
+    const args = {
+      action: "batch_start",
+      workers: [{ title: "Search", model: { providerID: "openai", modelID: "gpt-6" }, nestedDelegation: false }],
+      model: { providerID: "openai", modelID: "gpt-6", routeIntent: { accountID: "account-1" } },
+    }
+    const outcome = {
+      structured: { workers: [{ workerID: "ses_1", execution: { running: false, generation: 4 } }] },
+      metadata: { provenance: { source: "host", epoch: 2 }, complete: true },
+    }
+    const model = buildDetail(
+      invocation({ tool: "openfork_worker" }),
+      detail({ args }, outcome),
+    )
+    const payloads = model.sections.filter((section) => section.kind === "payload")
+    expect(payloads).toHaveLength(2)
+    expect(payloads[0]).toMatchObject({ id: "recorded-input", value: args })
+    expect(payloads[1]).toMatchObject({ id: "recorded-output", value: outcome })
+    expect(JSON.stringify(payloads[0]?.value)).toEqual(JSON.stringify(args))
+    expect(JSON.stringify(payloads[1]?.value)).toEqual(JSON.stringify(outcome))
+  })
+
+  test("historical calls disclose safe summaries without inventing raw tool output", () => {
+    const item = invocation({
+      tool: "process",
+      safeSummary: {
+        action: "start",
+        outputBytes: 32768,
+        status: { running: false, exitCode: 0 },
+      },
+    })
+    const model = buildDetail(item, undefined)
+    expect(model.empty).toBe(false)
+    expect(model.sections).toMatchObject([
+      {
+        id: "result-summary",
+        kind: "payload",
+        label: { kind: "t", key: "oxpActivity.detail.section.resultSummary" },
+        summaryOnly: true,
+        value: item.safeSummary,
+      },
+    ])
+  })
+
+  test("a captured request with no captured result is never labelled as recorded output", () => {
+    const model = buildDetail(
+      invocation({ tool: "process", safeSummary: { exitCode: 0 } }),
+      detail({ args: { action: "start", argv: ["bun", "test"] } }),
+    )
+    expect(model.sections.some((section) => section.id === "recorded-input")).toBe(true)
+    expect(model.sections.some((section) => section.id === "recorded-output")).toBe(false)
+    expect(model.sections.some((section) => section.id === "result-summary")).toBe(true)
+  })
+
+  test("in-flight calls do not present their request-side summary as a finished result", () => {
+    const model = buildDetail(invocation({ status: "running", safeSummary: { action: "start" } }), undefined)
+    expect(model.sections.some((section) => section.id === "result-summary")).toBe(false)
+  })
+
   test("an unmodelled array still becomes rows rather than JSON", () => {
     const model = buildDetail(
       invocation({ tool: "openfork_session" }),
