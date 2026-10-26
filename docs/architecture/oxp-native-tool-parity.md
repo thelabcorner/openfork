@@ -245,15 +245,30 @@ to search for `mcp.manage` and activate that named server explicitly.
 The authoritative MCP service owns a separate per-instance OXP client pool.
 Transient OXP clients are excluded from native `clients()`, `tools()`,
 `exactTools()`, `instructions()`, resources, prompts, and native Code discovery.
-OXP pool transitions and calls are serialized so a release waits for a call
-already admitted to that pool. `mcp.manage` uses explicit release and
-instance-disposal cleanup; there is no idle lease timeout. Configured
-`enabled` state is never rewritten.
+OXP pool transitions and calls use per-server gates: calls to distinct
+servers can proceed concurrently while release waits for an in-flight call
+to the same server. One instance-scoped sweep checks transient OXP clients
+every 30 seconds and releases connections idle for at least five minutes;
+instance disposal closes any remaining clients. An explicit release closes
+the OXP-owned client only. Configured `enabled` state is never rewritten.
+
+Native OpenFork agents additionally discover `native:mcp.manage` lazily
+through Code search/describe/call. `list` and `status` return sanitized
+server names and states, while `activate` and `deactivate` use normal
+native MCP connection management with a session-specific ownership pin and
+native `mcp.manage` permission approval. Existing manual/config-enabled
+connections are retained when a Code owner releases its pin. Unlike OXP
+transient connections, a native Code activation deliberately makes the
+server's tools visible to native Sessions through the ordinary native MCP
+inventory. No MCP tool schema is added eagerly to the provider manifest.
+Native per-session pins require explicit deactivation, normal manual control,
+or instance disposal; this change does not introduce a universal session-end
+pin reap.
 
 | Surface | MCP management/invocation | Status |
 | --- | --- | --- |
-| OXP `mcp.manage` | Root-scoped configured-server status/list, explicit transient activation/release, then lazy `namespace=mcp` tool describe/call through `MCP.oxp*` | Implemented in source; native pool/lifecycle tests and OXP broker tests are required release evidence; not certified until they pass. |
-| Native OpenFork Session / Code | Continues to see only manual/config-enabled MCP clients. On-demand activation from a native agent’s Code capability is not included in this change. | Explicitly deferred; native sessions cannot see OXP transient servers. |
+| OXP `mcp.manage` | Root-scoped server catalog; separately owned transient activate/release, idle cleanup, and lazy `namespace=mcp` tool describe/call | Implemented and unit/integration-tested in the feature branch; live host deployment still requires a new build |
+| Native OpenFork Session / Code | Lazy `native:mcp.manage` search/describe/call, permission-gated activation with session ownership, native catalog visibility and manual pin preservation | Implemented and tested in the feature branch; runtime rollout pending |
 
 ## Semantics and security
 

@@ -151,6 +151,16 @@ async function buildTool() {
     Layer.mock(MCP.Service, {
       tools: () => Effect.succeed(mcpTools),
       clients: () => Effect.succeed({ [SERVER]: {} as any }),
+      invokeTool: ({ server, tool, args, signal }) => {
+        const prefix = `${McpCatalog.sanitize(server)}_`
+        const entry = Object.entries(mcpTools).find(([key, candidate]) => key.startsWith(prefix) && candidate.def.name === tool)?.[1]
+        return entry
+          ? Effect.tryPromise({
+              try: () => McpCatalog.invokeTool(entry.client, tool, args, { timeout: entry.timeout, signal }),
+              catch: (cause) => cause instanceof Error ? cause : new Error(String(cause)),
+            })
+          : Effect.fail(new MCP.ToolNotFoundError({ server, tool }))
+      },
     }),
   )
   return {

@@ -104,6 +104,7 @@ const mcp = Layer.succeed(
     exactTools: () => Effect.succeed([]),
     invokeTool: () => Effect.die("unexpected MCP tool invocation in scheduled e2e test"),
     oxpStatus: () => Effect.succeed([]),
+    oxpSweepIdle: () => Effect.succeed([]),
     oxpActivate: () => Effect.succeed({ status: "connected" as const, tools: [] }),
     oxpCatalog: () => Effect.succeed([]),
     oxpRelease: () => Effect.void,

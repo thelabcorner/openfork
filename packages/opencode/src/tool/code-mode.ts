@@ -1,5 +1,5 @@
 import * as Tool from "./tool"
-import { CallToolResultSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js"
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import { Cause, Effect, Schema } from "effect"
 import { CodeMode, Tool as SandboxTool, toolError } from "@opencode-ai/codemode"
 import { MCP } from "@/mcp"
@@ -133,6 +133,7 @@ function toolTree(catalog: readonly CatalogEntry[], run: (entry: CatalogEntry) =
 }
 
 const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: {
+  mcp: MCP.Interface
   plugin: Plugin.Interface
   entry: CatalogEntry
   args: Record<string, unknown>
@@ -146,36 +147,18 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
   )
   const result: CallToolResult = yield* Effect.gen(function* () {
     yield* input.ctx.ask({ permission: input.entry.key, metadata: {}, patterns: ["*"], always: ["*"] })
-    // Deliberately mirrors McpCatalog.convertTool's transport call so the MCP service stays free of tool-loop concerns.
-    return yield* Effect.tryPromise({
-      try: async (signal) => {
-        const raw = await input.entry.tool.client.callTool(
-          { name: input.entry.tool.def.name, arguments: input.args },
-          CallToolResultSchema,
-          {
-            resetTimeoutOnProgress: true,
-            // A script deadline must cancel the physical MCP RPC, not merely
-            // abandon its interpreter result. The Effect-owned signal aborts on
-            // interpreter timeout/interruption; the Session signal still aborts
-            // on user cancellation. Using ctx.abort alone leaked requests after
-            // Code Mode's execution deadline.
-            signal: AbortSignal.any([input.ctx.abort, signal]),
-            timeout: input.entry.tool.timeout,
-            // The MCP SDK only sends a progress token when this hook is present, enabling timeout resets.
-            onprogress: () => {},
-          },
-        )
-        if (raw.isError)
-          throw new Error(
-            raw.content
-              .flatMap((item) => (item.type === "text" ? [item.text] : []))
-              .filter((text) => text.trim())
-              .join("\n\n") || "MCP tool returned an error",
-          )
-        return raw
-      },
-      catch: (cause) => cause instanceof Error ? cause : new Error(String(cause)),
-    })
+    // Route through MCP.Service so native deactivation waits for the admitted
+    // call and cannot close the shared client under the Code Mode RPC.
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => new AbortController()),
+      (controller) => input.mcp.invokeTool({
+        server: input.entry.server,
+        tool: input.entry.tool.def.name,
+        args: input.args,
+        signal: AbortSignal.any([input.ctx.abort, controller.signal]),
+      }),
+      (controller) => Effect.sync(() => controller.abort()),
+    )
   }).pipe(
     Effect.withSpan("Tool.execute", {
       attributes: {
@@ -230,6 +213,7 @@ export const CodeModeTool = Tool.define(
           Effect.gen(function* () {
             childCalls += 1
             const result = yield* invokeChildTool({
+              mcp,
               plugin,
               entry,
               args: (input ?? {}) as Record<string, unknown>,

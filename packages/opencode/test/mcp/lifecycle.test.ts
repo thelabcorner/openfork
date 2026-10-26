@@ -17,7 +17,7 @@ import {
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Effect, Exit, Fiber } from "effect"
 import type { MCP as MCPNS } from "../../src/mcp/index"
-import { MCP } from "../../src/mcp/index"
+import { MCP, OXP_IDLE_TTL_MS } from "../../src/mcp/index"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
 import { TestInstance } from "../fixture/fixture"
 import { pollWithTimeout, testEffect } from "../lib/effect"
@@ -38,6 +38,7 @@ interface LifecycleServerState {
   resourceTemplatePages?: Record<string, Page<{ name: string; uriTemplate: string; description?: string }>>
   listToolsError?: string
   requestDelay?: number
+  beforeToolResponse?: () => Promise<void>
   roots?: Array<{ uri: string; name?: string }>
   requests: string[]
   toolCalls: Array<{ name: string; args: unknown }>
@@ -79,6 +80,9 @@ function lifecycleServer(input?: { capabilities?: ServerCapabilities; instructio
               name: params.name,
               args: params.arguments,
             })
+            if (state.beforeToolResponse) return state.beforeToolResponse().then(() => ({
+              content: [{ type: "text" as const, text: `called:${params.name}` }],
+            }))
             if (state.requestDelay) return Bun.sleep(state.requestDelay).then(() => ({
               content: [{ type: "text" as const, text: `called:${params.name}` }],
             }))
@@ -653,5 +657,85 @@ it.instance("OXP release waits for an admitted call", () =>
     expect((yield* Fiber.join(running)).content).toEqual([{ type: "text", text: "called:test_tool" }])
     expect(yield* mcp.exactTools()).toEqual([])
     expect(yield* mcp.oxpCatalog()).toEqual([])
+  }),
+)
+
+it.instance("OXP idle cleanup evicts expired transient clients", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("oxp-idle", { ...remote(server.url), enabled: false })
+    yield* mcp.oxpActivate("oxp-idle")
+    expect(yield* mcp.oxpCatalog()).toHaveLength(1)
+    expect(yield* mcp.oxpSweepIdle(Date.now() + OXP_IDLE_TTL_MS + 1)).toEqual(["oxp-idle"])
+    expect(yield* mcp.oxpCatalog()).toEqual([])
+    expect(yield* mcp.exactTools()).toEqual([])
+  }),
+)
+
+it.instance("OXP per-server gates allow unrelated servers to call concurrently", () =>
+  Effect.gen(function* () {
+    const first = yield* lifecycleServer()
+    const second = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    let entered = 0
+    let openBarrier!: () => void
+    const barrier = new Promise<void>((resolve) => { openBarrier = resolve })
+    const beforeResponse = () => {
+      entered++
+      if (entered === 2) openBarrier()
+      return barrier
+    }
+    first.state.beforeToolResponse = beforeResponse
+    second.state.beforeToolResponse = beforeResponse
+    yield* mcp.add("oxp-parallel-a", { ...remote(first.url), enabled: false })
+    yield* mcp.add("oxp-parallel-b", { ...remote(second.url), enabled: false })
+    yield* mcp.oxpActivate("oxp-parallel-a")
+    yield* mcp.oxpActivate("oxp-parallel-b")
+
+    const a = yield* mcp.oxpCall({ server: "oxp-parallel-a", tool: "test_tool", args: {} }).pipe(Effect.forkChild)
+    const b = yield* mcp.oxpCall({ server: "oxp-parallel-b", tool: "test_tool", args: {} }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => entered === 2 ? true : undefined), "different MCP servers were serialized behind a global gate")
+    expect((yield* Fiber.join(a)).content[0]).toMatchObject({ text: "called:test_tool" })
+    expect((yield* Fiber.join(b)).content[0]).toMatchObject({ text: "called:test_tool" })
+    yield* mcp.oxpRelease("oxp-parallel-a")
+    yield* mcp.oxpRelease("oxp-parallel-b")
+  }),
+)
+
+it.instance("native Code activation exposes tools only through the native inventory and retains independent session pins", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("native-disabled", { ...remote(server.url), enabled: false })
+
+    yield* mcp.connect("native-disabled", "code:session-one")
+    expect((yield* mcp.exactTools()).map((item) => item.server)).toEqual(["native-disabled"])
+    let status = (yield* mcp.oxpStatus()).find((item) => item.name === "native-disabled")!
+    expect(status).toMatchObject({ enabled: false, status: "disabled", nativeStatus: "connected" })
+
+    yield* mcp.connect("native-disabled", "code:session-two")
+    yield* mcp.disconnect("native-disabled", "code:session-one")
+    expect((yield* mcp.exactTools()).map((item) => item.server)).toEqual(["native-disabled"])
+
+    yield* mcp.disconnect("native-disabled", "code:session-two")
+    expect(yield* mcp.exactTools()).toEqual([])
+    status = (yield* mcp.oxpStatus()).find((item) => item.name === "native-disabled")!
+    expect(status).toMatchObject({ enabled: false, status: "disabled", nativeStatus: "disabled" })
+  }),
+)
+
+it.instance("native Code deactivation preserves a manually/config-enabled MCP connection", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("manual-enabled", { ...remote(server.url), enabled: true })
+    yield* mcp.connect("manual-enabled", "code:session-owner")
+    yield* mcp.disconnect("manual-enabled", "code:session-owner")
+    expect((yield* mcp.status())["manual-enabled"]?.status).toBe("connected")
+    expect((yield* mcp.exactTools()).map((item) => item.server)).toEqual(["manual-enabled"])
+
+    yield* mcp.disconnect("manual-enabled")
+    expect((yield* mcp.status())["manual-enabled"]?.status).toBe("disabled")
   }),
 )

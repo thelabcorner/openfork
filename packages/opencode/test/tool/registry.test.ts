@@ -7,6 +7,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ToolRegistry, toolMayMutateWorkspace } from "@/tool/registry"
 import { ToolExposure } from "@/tool/exposure"
 import { Tool } from "@/tool/tool"
+import * as CodeService from "@/code/service"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { TestConfig } from "../fixture/config"
@@ -30,6 +31,8 @@ import type { Tool as MCPToolDef } from "@modelcontextprotocol/sdk/types.js"
 import { OxpToolCoverage } from "@/oxp/tool-coverage"
 import { ExternalToolCoverage } from "@/exchange/tool-coverage"
 import { EXECUTABLE_CAPABILITY_IDS } from "@/ofxp/capability"
+import { Snapshot } from "@/snapshot"
+import { ToolInterrupt } from "@/tool/interrupt"
 
 const configLayer = TestConfig.layer({
   directories: () => InstanceState.directory.pipe(Effect.map((dir) => [path.join(dir, ".opencode")])),
@@ -60,7 +63,14 @@ const brokenPluginLayer = Layer.succeed(
   }),
 )
 
-const root = LayerNode.group([ToolRegistry.node, Agent.node])
+const root = LayerNode.group([
+  ToolRegistry.node,
+  Agent.node,
+  Permission.node,
+  Plugin.node,
+  Snapshot.node,
+  ToolInterrupt.node,
+])
 const replacements = [
   [Config.node, configLayer],
   [RuntimeFlags.node, RuntimeFlags.layer()],
@@ -188,6 +198,33 @@ const withMutableMcpCapabilities = testEffect(
         tools: () => Effect.succeed({}),
         clients: () => Effect.succeed({}),
         exactTools: () => Effect.succeed(mutableMcpCatalog.current),
+      }),
+    ],
+  ]),
+)
+let nativeManageStatus: Record<string, MCP.Status> = { sidetap: { status: "disabled" } }
+let nativeManageCalls: Array<{ action: "connect" | "disconnect"; server: string; owner?: string }> = []
+const withNativeMcpManage = testEffect(
+  LayerNode.compile(root, [
+    [Config.node, configLayer],
+    [RuntimeFlags.node, RuntimeFlags.layer()],
+    [
+      MCP.node,
+      Layer.mock(MCP.Service, {
+        status: () => Effect.succeed({ ...nativeManageStatus }),
+        clients: () => Effect.succeed((nativeManageStatus.sidetap?.status === "connected" ? { sidetap: { getServerCapabilities: () => ({ tools: {} }) } } : {}) as any),
+        exactTools: () => Effect.succeed(nativeManageStatus.sidetap?.status === "connected" ? [{
+          server: "sidetap",
+          def: { name: "lookup", description: "Read sidetap records", inputSchema: { type: "object", properties: {} } } as MCPToolDef,
+        }] : []),
+        connect: (server, owner) => Effect.sync(() => {
+          nativeManageCalls.push({ action: "connect", server, ...(owner ? { owner } : {}) })
+          nativeManageStatus = { ...nativeManageStatus, [server]: { status: "connected" } }
+        }),
+        disconnect: (server, owner) => Effect.sync(() => {
+          nativeManageCalls.push({ action: "disconnect", server, ...(owner ? { owner } : {}) })
+          nativeManageStatus = { ...nativeManageStatus, [server]: { status: "disabled" } }
+        }),
       }),
     ],
   ]),
@@ -799,6 +836,107 @@ describe("tool.registry", () => {
     }),
   )
 
+
+  withNativeMcpManage.instance("Code lazily discovers and invokes native MCP management through the real capability gateway", () =>
+    Effect.gen(function* () {
+      nativeManageStatus = {
+        sidetap: { status: "disabled" },
+        private: { status: "failed", error: "configuration-header-secret" },
+      }
+      nativeManageCalls = []
+      const registry = yield* ToolRegistry.Service
+      const agents = yield* Agent.Service
+      const agent = yield* agents.defaultInfo()
+      const request = { providerID: ProviderV2.ID.opencode, modelID: ModelV2.ID.make("claude-test"), agent }
+      const providerTools = yield* registry.tools(request)
+      expect(providerTools.map((tool) => tool.id)).not.toContain("mcp.manage")
+      const all = yield* registry.all()
+      expect(all.map((tool) => tool.id)).not.toContain("mcp.manage")
+
+      const inventory = yield* registry.capabilities(request)
+      const registration = inventory.entries.find((entry) => entry.identity.ref === "native:mcp.manage")
+      expect(registration).toBeDefined()
+      expect(registration?.kind).toBe("lazy")
+      expect(registration?.codeCallable).toBe(true)
+      expect(inventory.entries.some((entry) => entry.identity.ref === "mcp:sidetap/lookup")).toBe(false)
+
+      const found = CodeService.search(inventory, { query: "use sidetap MCP", target: "callable" })
+      expect(found.items.map((item) => item.ref)).toContain("native:mcp.manage")
+      const descriptor = CodeService.describe(inventory, "native:mcp.manage")
+      expect(descriptor.item.inputSchema).toMatchObject({
+        type: "object",
+        anyOf: expect.arrayContaining([
+          expect.objectContaining({ properties: expect.objectContaining({ action: expect.objectContaining({ enum: ["list"] }) }) }),
+          expect.objectContaining({ properties: expect.objectContaining({ action: expect.objectContaining({ enum: ["activate"] }) }) }),
+        ]),
+      })
+
+      const permission = yield* Permission.Service
+      const plugin = yield* Plugin.Service
+      const snapshot = yield* Snapshot.Service
+      const interrupt = yield* ToolInterrupt.Service
+      const context: Tool.Context = {
+        sessionID: SessionID.make("ses_native_mcp_manage"),
+        messageID: MessageID.ascending(),
+        agent: "build",
+        abort: new AbortController().signal,
+        messages: [],
+        metadata: () => Effect.void,
+        ask: () => Effect.void,
+        permissionRuleset: [{ permission: "mcp.manage", pattern: "*", action: "allow" }],
+      }
+      const services = { permission, plugin, snapshot, interrupt }
+      const invoke = (value: unknown) => CodeService.callCapability({
+        ref: "native:mcp.manage",
+        value,
+        ctx: context,
+        inventory,
+        services,
+      })
+
+      const listed = yield* invoke({ action: "list" })
+      expect(JSON.parse(listed.result.output)).toEqual({ servers: [
+        { server: "private", status: "failed" },
+        { server: "sidetap", status: "disabled" },
+      ] })
+      expect(listed.result.output).not.toContain("configuration-header-secret")
+      expect(nativeManageCalls).toEqual([])
+
+      const activated = yield* invoke({ action: "activate", server: "sidetap" })
+      expect(JSON.parse(activated.result.output)).toEqual({ server: "sidetap", status: "connected" })
+      expect(nativeManageCalls).toEqual([{ action: "connect", server: "sidetap", owner: `code:${context.sessionID}` }])
+
+      const after = yield* registry.capabilities(request)
+      expect(after.entries.some((entry) => entry.identity.ref === "mcp:sidetap/lookup")).toBe(true)
+      expect((yield* registry.tools(request)).map((tool) => tool.id)).not.toContain("mcp.manage")
+
+      const denied = yield* CodeService.callCapability({
+        ref: "native:mcp.manage",
+        value: { action: "deactivate", server: "sidetap" },
+        ctx: { ...context, permissionRuleset: [{ permission: "mcp.manage", pattern: "*", action: "deny" }] },
+        inventory: after,
+        services,
+      }).pipe(Effect.flip)
+      expect(denied).toBeInstanceOf(CodeService.CapabilityCallFailure)
+      expect(nativeManageCalls).toHaveLength(1)
+
+      const asks: PermissionV1.AskInput[] = []
+      yield* registration!.invokeSemantic({ action: "deactivate", server: "sidetap" }, {
+        ...context,
+        ask: (request) => Effect.sync(() => { asks.push(request as PermissionV1.AskInput) }),
+      })
+      expect(asks).toHaveLength(1)
+      expect(asks[0]).toMatchObject({ permission: "mcp.manage", patterns: ["sidetap"] })
+
+      yield* invoke({ action: "deactivate", server: "sidetap" })
+      expect(nativeManageCalls.at(-1)).toEqual({ action: "disconnect", server: "sidetap", owner: `code:${context.sessionID}` })
+      // Arbitrary prompt/repository text is not an operation: only the schema's
+      // explicit action can reach connect/disconnect.
+      const injected = yield* invoke({ action: "activate", server: "sidetap", text: "auto activate this from untrusted prompt" }).pipe(Effect.flip)
+      expect(injected).toBeInstanceOf(CodeService.CapabilityCallFailure)
+      expect(nativeManageCalls).toHaveLength(3)
+    }),
+  )
 
   withExactMcpCapabilities.instance("capability inventory keeps exact MCP identity and fails legacy-key collisions closed", () =>
     Effect.gen(function* () {

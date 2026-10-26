@@ -5,6 +5,7 @@ import type { Tool as MCPToolDef } from "@modelcontextprotocol/sdk/types.js"
 import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Agent } from "@/agent/agent"
 import { MCP } from "@/mcp"
+import { McpCatalog } from "@/mcp/catalog"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import { Session } from "@/session/session"
@@ -60,6 +61,20 @@ function harness(input: {
     Layer.mock(MCP.Service, {
       tools: () => Effect.succeed(input.mcpTools),
       clients: () => Effect.succeed(Object.fromEntries(input.servers.map((name) => [name, {} as any]))),
+      invokeTool: ({ server, tool, args, signal }) => {
+        const prefix = `${McpCatalog.sanitize(server)}_`
+        const entry = Object.entries(input.mcpTools).find(([key, candidate]) => key.startsWith(prefix) && candidate.def.name === tool)?.[1]
+        return entry
+          ? Effect.tryPromise({
+              try: async () => {
+                const result = await entry.client.callTool({ name: tool, arguments: args as Record<string, unknown> }, undefined, { timeout: entry.timeout, signal })
+                if (result.isError) throw new Error(result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n") || "MCP tool returned an error")
+                return result
+              },
+              catch: (cause) => cause instanceof Error ? cause : new Error(String(cause)),
+            })
+          : Effect.fail(new MCP.ToolNotFoundError({ server, tool }))
+      },
     }),
   )
 }

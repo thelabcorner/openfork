@@ -149,6 +149,7 @@ function makeMcp(instructions: MCP.ServerInstructions[] = []) {
       exactTools: () => Effect.succeed([]),
       invokeTool: () => Effect.die("unexpected MCP tool invocation in prompt-effect tests"),
       oxpStatus: () => Effect.succeed([]),
+      oxpSweepIdle: () => Effect.succeed([]),
       oxpActivate: () => Effect.succeed({ status: "connected" as const, tools: [] }),
       oxpCatalog: () => Effect.succeed([]),
       oxpRelease: () => Effect.void,

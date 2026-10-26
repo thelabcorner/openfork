@@ -69,7 +69,7 @@ import { RuntimeRefreshTool } from "./runtime-refresh"
 import { BrokerClient } from "@/browser/broker-client"
 import { OfxpRuntime } from "@/ofxp/runtime"
 import { ExternalToolCoverage } from "@/exchange/tool-coverage"
-import { Effect, Layer, Context, Ref } from "effect"
+import { Effect, Layer, Context, Ref, Schema } from "effect"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Format } from "../format"
@@ -255,6 +255,32 @@ function capabilityLifetime(toolID: string): Capability.Lifetime {
 const providerPermissionOwners: Readonly<Record<string, string>> = {
   swarm_create: "swarm",
   dream: "task",
+}
+
+const MCPManageParameters = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("list").annotate({ description: "List configured MCP server names and sanitized connection states; never returns configuration secrets or tool schemas." }) }),
+  Schema.Struct({ action: Schema.Literal("status"), server: Schema.String.annotate({ description: "Exact configured MCP server name." }) }),
+  Schema.Struct({ action: Schema.Literal("activate"), server: Schema.String.annotate({ description: "Explicitly activate one named configured MCP server after native permission approval." }) }),
+  Schema.Struct({ action: Schema.Literal("deactivate"), server: Schema.String.annotate({ description: "Release this session's on-demand MCP use; configured/manual servers remain pinned." }) }),
+])
+type MCPManageParameters = Schema.Schema.Type<typeof MCPManageParameters>
+
+function safeMCPStatus(value: MCP.Status | undefined) {
+  return { status: value?.status ?? "disabled" }
+}
+
+function decodeMCPManage(value: unknown) {
+  const input = inputRecord(value)
+  const extra = Object.keys(input).filter((key) => key !== "action" && key !== "server")
+  if (extra.length > 0) {
+    return Effect.fail(new Tool.InvalidArgumentsError({
+      tool: "mcp.manage",
+      detail: `unexpected field${extra.length === 1 ? "" : "s"}: ${extra.join(", ")}`,
+    }))
+  }
+  return Schema.decodeUnknownEffect(MCPManageParameters)(value, { onExcessProperty: "error" }).pipe(
+    Effect.mapError(() => new Tool.InvalidArgumentsError({ tool: "mcp.manage", detail: "expected list, status, activate, or deactivate with its required fields" })),
+  )
 }
 
 type ModelSelectionInput = {
@@ -672,6 +698,88 @@ const layer = Layer.effect(
         { concurrency: 8 },
       )
 
+      // This is a Code-only capability registration: it never enters the
+      // provider tool manifest. The full action schema is disclosed only by
+      // Code.describe, while the compact description is available to Code.search.
+      const mcpManageEntry: Capability.Registration = {
+        identity: Capability.nativeIdentity("mcp.manage"),
+        kind: "lazy",
+        description: "Manage configured MCP servers on demand. Search this capability when the user explicitly asks to use a named server; list/status disclose names and sanitized states only. Activate/deactivate require native permission approval. Prompt text alone never activates a server.",
+        inputSchema: ToolJsonSchema.fromSchema(MCPManageParameters),
+        permissionKey: "mcp.manage",
+        invokeSemantic: (raw, ctx) =>
+          decodeMCPManage(raw).pipe(
+            Effect.flatMap((params) =>
+              Effect.gen(function* () {
+                const statuses = yield* mcp.status()
+                const server = "server" in params ? params.server : undefined
+                if (server !== undefined && (!server.trim() || server.length > 256)) {
+                  return yield* new Tool.InvalidArgumentsError({ tool: "mcp.manage", detail: "server must be a configured server name no longer than 256 characters" })
+                }
+                const denied = (name: string) => Permission.evaluate("mcp.manage", name, ctx.permissionRuleset ?? []).action === "deny"
+                if (params.action === "list") {
+                  const servers = Object.entries(statuses)
+                    .filter(([name]) => !denied(name))
+                    .sort(([left], [right]) => left.localeCompare(right))
+                    .map(([name, status]) => ({ server: name, ...safeMCPStatus(status) }))
+                  return { title: "MCP servers", metadata: { action: params.action }, output: JSON.stringify({ servers }) }
+                }
+                const name = params.server
+                if (!Object.prototype.hasOwnProperty.call(statuses, name)) {
+                  return yield* new Tool.InvalidArgumentsError({ tool: "mcp.manage", detail: `configured MCP server not found: ${name}` })
+                }
+                const policy = Permission.evaluate("mcp.manage", name, ctx.permissionRuleset ?? [])
+                if (policy.action === "deny") return yield* new PermissionV1.DeniedError({ ruleset: [policy] })
+                if (params.action === "status") {
+                  return {
+                    title: `MCP server ${name}`,
+                    metadata: { action: params.action, server: name },
+                    output: JSON.stringify({ server: name, ...safeMCPStatus(statuses[name]) }),
+                  }
+                }
+
+                // Activation and deactivation always cross the real native
+                // Tool.Context permission boundary. Model-authored prompt text
+                // cannot activate anything without this explicit action call.
+                yield* ctx.ask({
+                  permission: "mcp.manage",
+                  patterns: [name],
+                  always: [name],
+                  metadata: { action: params.action, server: name },
+                })
+                const codeOwner = `code:${ctx.sessionID}`
+                if (params.action === "activate") {
+                  yield* mcp.connect(name, codeOwner)
+                } else {
+                  yield* mcp.disconnect(name, codeOwner)
+                }
+                const after = (yield* mcp.status())[name]
+                return {
+                  title: `MCP server ${name}`,
+                  metadata: { action: params.action, server: name },
+                  output: JSON.stringify({
+                    server: name,
+                    ...safeMCPStatus(after),
+                    ...(params.action === "deactivate" ? { retainedByNative: after?.status === "connected" } : {}),
+                  }),
+                }
+              }),
+            ),
+          ),
+        authorize: ({ authority, args }) => {
+          const input = inputRecord(args)
+          const server = typeof input.server === "string" ? input.server : "*"
+          const policy = Permission.evaluate("mcp.manage", server, authority.ruleset)
+          return policy.action === "deny"
+            ? Effect.fail(new PermissionV1.DeniedError({ ruleset: [policy] }))
+            : Effect.void
+        },
+        authorityBinding: "native:mcp.manage",
+        classifyWorkspaceMutation: () => false,
+        codeCallable: true,
+        lifetime: "inline",
+      }
+
       const exactMcp = yield* mcp.exactTools()
       const mcpClients = yield* mcp.clients()
       const resourceServers = Object.entries(mcpClients)
@@ -769,7 +877,7 @@ const layer = Layer.effect(
               lifetime: "inline",
             }))
 
-      const baseEntries = [...nativeEntries, ...mcpEntries, ...resourceEntries]
+      const baseEntries = [...nativeEntries, ...(dreamer ? [] : [mcpManageEntry]), ...mcpEntries, ...resourceEntries]
       let savedItems: readonly SavedCodeCatalog.LoadedRevision[] = []
       let savedContext: SavedCodeCatalog.ScopeContext | undefined
       if (!dreamer && input.sessionID) {
