@@ -14,6 +14,7 @@ let ok = false
 let client: Client | undefined
 let server: import("../../src/server/server").Server.Listener | undefined
 try {
+  await fs.mkdir(testRoot, { recursive: true })
   // Reproduce the deployed topology: the API listener may have initialized
   // the process-global native graph before the first OXP model catalog call.
   if (process.env.OXP_CATALOG_PREBOOT_SERVER === "1") {
@@ -21,10 +22,16 @@ try {
     server = await Server.listen({ hostname: "127.0.0.1", port: 0 })
     const health = await fetch(new URL("/global/health", server.url))
     if (health.status !== 200) throw new Error("Isolated API server preboot health failed")
-    console.log("OXP_HTTP_PREBOOT", JSON.stringify({ healthy: true }))
+    // Enter native V1 provider discovery through HTTP *before* entering the
+    // same project through OXP. This is the production-specific asymmetry:
+    // HTTP works on live main whereas a later catalog via OXP fails.
+    const route = new URL("/config/providers", server.url)
+    route.searchParams.set("directory", testRoot)
+    const providers = await fetch(route, { headers: { "x-opencode-directory": testRoot } })
+    if (providers.status !== 200) throw new Error("Isolated HTTP provider preboot failed")
+    console.log("OXP_HTTP_PREBOOT", JSON.stringify({ healthy: true, providers: true }))
   }
   const { OxpHost } = await import("../../src/oxp/host")
-  await fs.mkdir(testRoot, { recursive: true })
   const approved = await OxpHost.approveRoot(testRoot, "catalogfixture")
   const rootID = approved.roots.find((root) => root.alias === "catalogfixture")?.id
   if (!rootID) throw new Error("Fixture root was not approved")
@@ -39,24 +46,27 @@ try {
     { versionNegotiation: { mode: { pin: "2026-07-28" } } },
   )
   await client.connect(new StreamableHTTPClientTransport(new URL(enabled.endpoint.url)))
-  const result = await client.callTool({
-    name: "openfork_worker",
-    arguments: { action: "model_catalog", rootID, limit: 10 },
-  })
-  if (result.isError) {
-    const code = (result.structuredContent as { error?: { code?: string; metadata?: unknown } } | undefined)?.error
-    console.error("OXP_MODEL_FAILURE", JSON.stringify({ code: code?.code ?? "unknown", metadata: code?.metadata ?? null }))
-    throw new Error("Real OXP model catalog request returned an error")
+  for (const index of Array.from({ length: process.env.OXP_CATALOG_PREBOOT_SERVER === "1" ? 2 : 1 }, (_, i) => i)) {
+    const result = await client.callTool({
+      name: "openfork_worker",
+      arguments: { action: "model_catalog", rootID, limit: 10 },
+    })
+    if (result.isError) {
+      const code = (result.structuredContent as { error?: { code?: string; metadata?: unknown } } | undefined)?.error
+      console.error("OXP_MODEL_FAILURE", JSON.stringify({ index, code: code?.code ?? "unknown", metadata: code?.metadata ?? null }))
+      throw new Error("Real OXP model catalog request returned an error")
+    }
+    const body = (result.structuredContent as { data?: { models?: unknown[]; total?: number; discovery?: unknown } } | undefined)?.data
+    if (!body || !Array.isArray(body.models)) throw new Error("Real OXP model catalog returned no structured model list")
+    console.log("OXP_MODEL_CATALOG", JSON.stringify({
+      listed: true,
+      index,
+      total: body.total,
+      returned: body.models.length,
+      degraded: body.discovery !== undefined,
+      // No account, credentials, or session content is emitted by the fixture.
+    }))
   }
-  const body = (result.structuredContent as { data?: { models?: unknown[]; total?: number; discovery?: unknown } } | undefined)?.data
-  if (!body || !Array.isArray(body.models)) throw new Error("Real OXP model catalog returned no structured model list")
-  console.log("OXP_MODEL_CATALOG", JSON.stringify({
-    listed: true,
-    total: body.total,
-    returned: body.models.length,
-    degraded: body.discovery !== undefined,
-    // No account, credentials, or session content is emitted by the fixture.
-  }))
   ok = true
 } catch (error) {
   if (!ok) console.error("OXP_MODEL_HOST_ERROR", error instanceof Error ? error.name : "UnknownError")

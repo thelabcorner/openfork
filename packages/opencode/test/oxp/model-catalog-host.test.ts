@@ -71,7 +71,20 @@ describe("production OXP model discovery over isolated MCP transport", () => {
       expect(result.listed).toBe(true)
       expect(result.total).toBeGreaterThan(0)
       expect(result.returned).toBeGreaterThan(0)
-      if (prebootServer) expect(stdout).toContain('OXP_HTTP_PREBOOT {"healthy":true}')
+      if (prebootServer) {
+        expect(stdout).toContain('OXP_HTTP_PREBOOT {"healthy":true,"providers":true}')
+        const entries = stdout.split(/\r?\n/).filter((entry) => entry.startsWith("OXP_MODEL_CATALOG "))
+        expect(entries).toHaveLength(2)
+        const [first, next] = entries.map((entry) =>
+          JSON.parse(entry.slice("OXP_MODEL_CATALOG ".length)) as {
+            total: number; returned: number; degraded: boolean; index: number
+          },
+        )
+        expect(first).toMatchObject({ index: 0, degraded: false })
+        expect(next).toMatchObject({ index: 1, degraded: false })
+        expect(next?.total).toBe(first?.total)
+        expect(next?.returned).toBe(first?.returned)
+      }
     } finally {
       clearTimeout(deadline)
       // Only the uniquely named test-owned temp tree is eligible for cleanup.
