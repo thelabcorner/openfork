@@ -736,6 +736,16 @@ const layer = Layer.effect(
           returned: models.length,
           truncated: matched.length > models.length,
           models,
+          ...(snapshot.degraded
+            ? {
+                discovery: {
+                  state: "degraded" as const,
+                  ...snapshot.degraded,
+                  warning:
+                    "Cached model metadata is informational; the native provider must independently authorize execution",
+                },
+              }
+            : {}),
         }
         return {
           title: "OpenFork delegated-worker model catalog",

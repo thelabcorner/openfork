@@ -1,16 +1,78 @@
-import { Effect, Layer } from "effect"
+import { Cause, Effect, Layer } from "effect"
+import type { ModelsDev } from "@opencode-ai/core/models-dev"
 import { OxpModelCatalog } from "./model-catalog"
 import { OxpRuntimeV1 } from "./runtime-v1"
 
 async function providerModule() {
-  return import("@/provider/provider")
+  const [{ Provider }, { ModelsDev }] = await Promise.all([
+    import("@/provider/provider"),
+    import("@opencode-ai/core/models-dev"),
+  ])
+  return { Provider, ModelsDev }
+}
+
+const compareModels = (a: OxpModelCatalog.Model, b: OxpModelCatalog.Model) =>
+  a.providerName.localeCompare(b.providerName) ||
+  a.name.localeCompare(b.name) ||
+  a.modelID.localeCompare(b.modelID)
+
+/**
+ * Degraded discovery never materializes a credential or claims execution eligibility.
+ * The native provider owner still validates every worker model/route at admission.
+ */
+export function cachedModelCatalog(providers: Record<string, ModelsDev.Provider>): OxpModelCatalog.Model[] {
+  const models: OxpModelCatalog.Model[] = []
+  for (const [providerID, provider] of Object.entries(providers)) {
+    for (const [modelID, model] of Object.entries(provider.models ?? {})) {
+      if (model.primitive === "system-one") continue
+      if (model.modalities?.output && !model.modalities.output.includes("text")) continue
+      models.push({
+        providerID,
+        providerName: provider.name ?? providerID,
+        modelID,
+        name: model.name ?? modelID,
+        ...(model.family ? { family: model.family } : {}),
+        status: model.status ?? "active",
+        // Automatic reasoning variants require the native provider transformer.
+        // Do not invent them from incomplete cached models.dev metadata.
+        variants: [],
+      })
+    }
+  }
+  return models.sort(compareModels)
+}
+
+/** Explicit fallback contract: provider discovery can degrade, but cancellation never does. */
+export function recoverCachedCatalog<E, R>(
+  cause: Cause.Cause<unknown>,
+  readCache: Effect.Effect<Record<string, ModelsDev.Provider>, E, R>,
+  signal?: AbortSignal,
+): Effect.Effect<OxpModelCatalog.Snapshot, unknown, R> {
+  return Effect.gen(function* () {
+    if (signal?.aborted || Cause.hasInterrupts(cause)) return yield* Effect.failCause(cause)
+    const cached = yield* readCache.pipe(
+      Effect.catchCause(() => Effect.succeed({} as Record<string, ModelsDev.Provider>)),
+    )
+    const models = cachedModelCatalog(cached)
+    if (models.length === 0) return yield* Effect.failCause(cause)
+    yield* Effect.logWarning(
+      "OXP native provider model catalog unavailable; reporting cache metadata without execution eligibility",
+    )
+    return {
+      models,
+      degraded: {
+        source: "models.dev-cache",
+        reason: "provider-runtime-unavailable",
+      },
+    } satisfies OxpModelCatalog.Snapshot
+  })
 }
 
 const list: OxpModelCatalog.Interface["list"] = (target) =>
   OxpRuntimeV1.enter(
     target,
     async () => {
-      const { Provider } = await providerModule()
+      const { Provider, ModelsDev } = await providerModule()
       return Effect.gen(function* () {
         const provider = yield* Provider.Service
         const providers = yield* provider.list()
@@ -31,14 +93,13 @@ const list: OxpModelCatalog.Interface["list"] = (target) =>
           }
         }
 
-        models.sort(
-          (a, b) =>
-            a.providerName.localeCompare(b.providerName) ||
-            a.name.localeCompare(b.name) ||
-            a.modelID.localeCompare(b.modelID),
-        )
+        models.sort(compareModels)
         return { models }
-      })
+      }).pipe(
+        Effect.catchCause((cause) =>
+          recoverCachedCatalog(cause, ModelsDev.Service.use((service) => service.getCached()), target.signal),
+        ),
+      )
     },
     "Native workspace model catalog failed",
   )

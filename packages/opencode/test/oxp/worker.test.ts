@@ -213,6 +213,8 @@ const agentCatalogLayer = Layer.succeed(
   }),
 )
 
+let degradeModelCatalog = false
+
 const modelCatalogLayer = Layer.succeed(
   OxpModelCatalog.Service,
   OxpModelCatalog.Service.of({
@@ -237,6 +239,9 @@ const modelCatalogLayer = Layer.succeed(
             variants: ["thinking"],
           },
         ],
+        ...(degradeModelCatalog
+          ? { degraded: { source: "models.dev-cache" as const, reason: "provider-runtime-unavailable" as const } }
+          : {}),
       }),
   }),
 )
@@ -258,6 +263,7 @@ const layer = AppNodeBuilder.build(
 const it = testEffect(layer)
 
 beforeEach(async () => {
+  degradeModelCatalog = false
   calls.length = 0
   resolutionInputs.length = 0
   beforeGuard = undefined
@@ -443,6 +449,30 @@ describe("OxpWorker", () => {
           },
         ],
       })
+    }),
+  )
+
+  it.live(
+    "labels degraded cached discovery explicitly without granting execution eligibility",
+    Effect.gen(function* () {
+      degradeModelCatalog = true
+      const { root } = yield* prepare()
+      const workers = yield* OxpWorker.Service
+      const result = yield* workers.execute({
+        action: "model_catalog",
+        rootID: root.id,
+        providerID: "opencode-go",
+      })
+      expect(result.structured).toMatchObject({
+        returned: 1,
+        discovery: {
+          state: "degraded",
+          source: "models.dev-cache",
+          reason: "provider-runtime-unavailable",
+        },
+      })
+      expect(result.output).toContain("native provider must independently authorize execution")
+      expect(calls).toHaveLength(0)
     }),
   )
 

@@ -39,6 +39,35 @@ CI gates:
 5. Leaf authorization is independently tested; discoverability never authorizes
    execution. A revocation between admission and data egress must fail closed.
 
+## Model discovery degradation (November 6, 2026)
+
+The OXP `openfork_worker model_catalog` action normally uses the native
+V1 `Provider.Service.list` catalog in the authorized workspace.
+Provider initialization, account refresh, plugins, and storage can make this
+catalog unavailable independently of OXP's own connection or
+`agent_catalog`. The native list remains authoritative whenever it succeeds.
+
+If native catalog **enumeration** fails for a non-cancellation reason and an
+existing models.dev catalog snapshot can be read from the same V1 runtime,
+OXP may return a `discovery.state = "degraded"` result sourced from
+`models.dev-cache`. This is **metadata only**, not evidence that a model or
+subscription is usable. It carries no secrets or account identifiers,
+cannot advertise native-only reasoning variants, and excludes known
+System One and non-text-output primitives. It must not invent account
+eligibility or claim live availability.
+
+A missing/empty snapshot and cancellation still fail closed. Most
+importantly, worker `start`, `continue`, and `set_selection` continue to
+resolve through the existing native worker/provider owner and authoritative
+credential/route checks; the fallback cannot execute or admit a request.
+The current fallback operates *inside* the V1 runtime; it does not recover
+failure to bootstrap that runtime itself.
+
+Source evidence: `test/oxp/model-catalog-v1.test.ts` and
+`test/oxp/worker.test.ts`. Neither test certifies a deployed OXP host or
+live provider account. The original live `OXP_DEPENDENCY_UNAVAILABLE`
+requires separate root-cause diagnosis and deployment verification.
+
 ## Shared-core implementation rule
 
 ### Durable Memory reads, October 2026

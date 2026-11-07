@@ -17,6 +17,11 @@ export type Model = {
 
 export type Snapshot = {
   readonly models: readonly Model[]
+  /** Informational fallback only; cached catalog metadata never proves execution eligibility. */
+  readonly degraded?: {
+    readonly source: "models.dev-cache"
+    readonly reason: "provider-runtime-unavailable"
+  }
 }
 
 export interface Interface {

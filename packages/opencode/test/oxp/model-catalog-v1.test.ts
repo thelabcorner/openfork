@@ -1,0 +1,113 @@
+import { describe, expect, test } from "bun:test"
+import { Cause, Effect, Exit } from "effect"
+import type { ModelsDev } from "@opencode-ai/core/models-dev"
+import { cachedModelCatalog, recoverCachedCatalog } from "@/oxp/model-catalog-v1"
+
+const provider = (id: string, name: string, models: Record<string, unknown>) =>
+  ({ id, name, env: [], models }) as unknown as ModelsDev.Provider
+
+describe("OXP cached model catalog (degraded discovery)", () => {
+  test("orders models deterministically and retains only informational metadata", () => {
+    const result = cachedModelCatalog({
+      zed: provider("zed", "Zed", {
+        "z-b": {
+          id: "z-b",
+          name: "Beta",
+          primitive: "language",
+          family: "custom",
+          status: "active",
+          variants: { high: {}, low: {} },
+        },
+      }),
+      acme: provider("acme", "Acme", {
+        "a-c": { id: "a-c", name: "Charlie", primitive: "language" },
+        "a-a": { id: "a-a", name: "Alpha", primitive: "language", variants: { medium: {} } },
+      }),
+    })
+    expect(result.map(({ providerID, modelID }) => [providerID, modelID])).toEqual([
+      ["acme", "a-a"],
+      ["acme", "a-c"],
+      ["zed", "z-b"],
+    ])
+    expect(result[2]).toEqual({
+      providerID: "zed",
+      providerName: "Zed",
+      modelID: "z-b",
+      name: "Beta",
+      family: "custom",
+      status: "active",
+      // Cache-only discovery cannot certify native reasoning variants.
+      variants: [],
+    })
+    expect(Object.keys(result[0] ?? {})).not.toContain("apiKey")
+  })
+
+  test("does not advertise system-one or non-text-output models", () => {
+    const result = cachedModelCatalog({
+      acme: provider("acme", "Acme", {
+        embedding: { primitive: "language", modalities: { output: ["embedding"] } },
+        semantic: { primitive: "system-one" },
+        chat: { primitive: "language", modalities: { output: ["text"] } },
+      }),
+    })
+    expect(result.map((item) => item.modelID)).toEqual(["chat"])
+  })
+
+  test("returns no pretend models when no catalog cache exists", () => {
+    expect(cachedModelCatalog({})).toEqual([])
+  })
+
+  test("allows explicitly degraded metadata when the native provider fails", async () => {
+    const result = await Effect.runPromise(
+      recoverCachedCatalog(
+        Cause.fail(new Error("provider-list failed")),
+        Effect.succeed({
+          acme: provider("acme", "Acme", { chat: { name: "Chat", primitive: "language" } }),
+        }),
+      ),
+    )
+    expect(result).toMatchObject({
+      models: [{ providerID: "acme", modelID: "chat" }],
+      degraded: { source: "models.dev-cache", reason: "provider-runtime-unavailable" },
+    })
+  })
+
+  test("does not mask an empty or failed cache", async () => {
+    const original = new Error("native provider failed")
+    for (const cache of [Effect.succeed({}), Effect.fail(new Error("cache failed"))]) {
+      const result = await Effect.runPromiseExit(recoverCachedCatalog(Cause.fail(original), cache))
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain(original.message)
+    }
+  })
+
+  test("never reads the cache after an external cancellation", async () => {
+    const controller = new AbortController()
+    controller.abort()
+    let reads = 0
+    const cache = Effect.sync(() => {
+      reads++
+      return { acme: provider("acme", "Acme", { chat: { name: "Chat" } }) }
+    })
+    const result = await Effect.runPromiseExit(
+      recoverCachedCatalog(Cause.fail(new Error("native failed")), cache, controller.signal),
+    )
+    expect(Exit.isFailure(result)).toBe(true)
+    expect(reads).toBe(0)
+  })
+
+  test("does not replace a native interruption with stale cached metadata", async () => {
+    let reads = 0
+    const result = await Effect.runPromiseExit(
+      recoverCachedCatalog(
+        Cause.interrupt(1),
+        Effect.sync(() => {
+          reads++
+          return { acme: provider("acme", "Acme", { chat: { name: "Chat" } }) }
+        }),
+      ),
+    )
+    expect(Exit.isFailure(result)).toBe(true)
+    expect(reads).toBe(0)
+  })
+})
