@@ -35,6 +35,25 @@ export const ProviderApi = HttpApi.make("provider")
   .add(
     HttpApiGroup.make("provider")
       .add(
+        HttpApiEndpoint.post("refreshCatalog", `${root}/:providerID/catalog/refresh`, {
+          params: { providerID: ProviderV2.ID },
+          query: WorkspaceRoutingQuery,
+          success: described(
+            Schema.Struct({
+              providerID: Schema.String,
+              status: Schema.Literals(["fresh", "cached", "failed", "retry-after", "unavailable"]),
+              modelCount: Schema.Number,
+              lastSuccessAt: Schema.optional(Schema.Number),
+            }),
+            "Provider-scoped model catalog revalidation",
+          ),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "provider.catalog.refresh",
+            summary: "Refresh one provider's model catalog on demand",
+            description: "Tier-2 explicitly located, model-picker-driven discovery; no unrelated providers are refreshed.",
+          }),
+        ),
         HttpApiEndpoint.get("auth", `${root}/auth`, {
           query: WorkspaceRoutingQuery,
           success: described(ProviderAuth.Methods, "Provider auth methods"),

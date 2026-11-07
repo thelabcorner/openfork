@@ -87,6 +87,8 @@ export namespace ProviderTest {
             Effect.succeed({ providerID: row.id, modelID: mdl.id }),
           ),
           ...override,
+          refreshCatalog: override.refreshCatalog ?? ((providerID) =>
+            Effect.succeed({ providerID, status: "unavailable" as const, modelCount: 0 })),
         }),
       ),
     }

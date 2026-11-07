@@ -256,6 +256,11 @@ export type ProviderHook = {
    */
   discoveryMode?: "merge" | "replace"
   /**
+   * Secret-free local eligibility/account revision for an explicitly requested
+   * catalog refresh. A changed revision invalidates prior TTL and backoff.
+   */
+  catalogRevision?: () => string
+  /**
    * Live multi-account identity roster. Consumers resolve labels/aliases to the
    * stable id before persisting or routing a model selection.
    */

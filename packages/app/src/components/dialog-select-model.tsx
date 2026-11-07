@@ -89,6 +89,7 @@ import { WorkBuddyFreeBadge, workBuddyFreeLabel } from "./workbuddy-free-badge"
 import { useLayout } from "@/context/layout"
 import { useServerSDK } from "@/context/server-sdk"
 import { useServerSync } from "@/context/server-sync"
+import { pickerHasWorkBuddy, refreshWorkBuddyCatalog, shouldSyncWorkBuddyProviderCatalog } from "@/utils/workbuddy-catalog-refresh"
 import { usePersonalUsage } from "@/context/personal-usage"
 import { useLimits } from "@/hooks/use-limits"
 import { useNow } from "@/hooks/use-now"
@@ -1173,7 +1174,25 @@ export function ModelSelectorPopover(props: {
   })
   const dialog = useDialog()
   const local = useLocal()
+  const serverSDK = useServerSDK()
+  const serverSync = useServerSync()
   const directory = () => decode64(local.slug())
+  // Demand-only: this boolean tracks picker visibility/provider presence.
+  // Re-fetching provider rows does not recursively trigger another refresh.
+  const hasWorkBuddy = createMemo(() =>
+    store.open && pickerHasWorkBuddy(props.provider, () => (props.model ?? local.model).list()),
+  )
+  createEffect(() => {
+    if (!store.open || !hasWorkBuddy()) return
+    const dir = directory()
+    if (!dir) return
+    let active = true
+    void refreshWorkBuddyCatalog(serverSDK().server.http, dir).then((result) => {
+      if (!active || !shouldSyncWorkBuddyProviderCatalog(result.status)) return
+      void serverSync().refreshProviders().catch(() => undefined)
+    })
+    onCleanup(() => { active = false })
+  })
 
   const close = (dismiss: Dismiss) => {
     setStore("dismiss", dismiss)
@@ -1301,6 +1320,23 @@ export function ModelSelectorPopoverV2(props: {
   // are gated while the popover is closed — otherwise every `message.updated`
   // token during streaming re-sorts the full catalog idle.
   const [isOpen, setIsOpen] = createSignal(props.defaultOpen ?? false)
+  const serverSDK = useServerSDK()
+  let serverSync: ReturnType<typeof useServerSync> | undefined
+  try { serverSync = useServerSync() } catch { /* model-only embedding */ }
+  const hasWorkBuddy = createMemo(() =>
+    isOpen() && pickerHasWorkBuddy(props.provider, () => (props.model ?? local?.model)?.list()),
+  )
+  createEffect(() => {
+    if (!isOpen() || !hasWorkBuddy()) return
+    const dir = directory()
+    if (!dir) return
+    let active = true
+    void refreshWorkBuddyCatalog(serverSDK().server.http, dir).then((result) => {
+      if (!active || !shouldSyncWorkBuddyProviderCatalog(result.status)) return
+      void serverSync?.().refreshProviders().catch(() => undefined)
+    })
+    onCleanup(() => { active = false })
+  })
   const controller = createModelSelectorController({
     model: props.model,
     provider: () => props.provider,

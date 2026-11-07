@@ -1,4 +1,5 @@
 import { ProviderAuth } from "@/provider/auth"
+import { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
@@ -29,6 +30,15 @@ function mapProviderAuthError<A, R>(self: Effect.Effect<A, ProviderAuth.Error, R
 export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider", (handlers) =>
   Effect.gen(function* () {
     const svc = yield* ProviderAuth.Service
+    const provider = yield* Provider.Service
+
+    const refreshCatalog = Effect.fn("ProviderHttpApi.refreshCatalog")(function* (ctx: {
+      params: { providerID: ProviderV2.ID }
+    }) {
+      // The provider owner handles revision coalescing, TTL, backoff and
+      // credential-free failures; this boundary must not fetch independently.
+      return yield* provider.refreshCatalog(ctx.params.providerID)
+    })
 
     const auth = Effect.fn("ProviderHttpApi.auth")(function* () {
       return yield* svc.methods()
@@ -77,6 +87,7 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
     })
 
     return handlers
+      .handle("refreshCatalog", refreshCatalog)
       .handle("auth", auth)
       .handleRaw("authorize", authorizeRaw)
       .handle("callback", callback)

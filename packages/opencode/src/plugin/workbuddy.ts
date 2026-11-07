@@ -2120,6 +2120,14 @@ export async function WorkBuddyPlugin(_input: PluginInput): Promise<Hooks> {
         return materializeWorkBuddyModels(provider as { models: Record<string, Model> }, "live")
       },
       discoveryMode: "replace",
+      catalogRevision() {
+        // No secrets or display labels. A login/credential change cannot
+        // silently keep the previous account's catalog until TTL expiry.
+        return accountRegistry.all()
+          .map((account) => `${account.id}:${account.credential.expiresAt}`)
+          .sort()
+          .join("\u0000")
+      },
     },
 
     "chat.headers": async (input, output) => {

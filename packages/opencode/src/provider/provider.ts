@@ -24,6 +24,7 @@ import { HttpClient } from "effect/unstable/http"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import * as ProviderCatalogContributions from "./catalog-contributions"
+import { WORKBUDDY_CATALOG_RETRY_MS, workBuddyRefreshDecision } from "./workbuddy-catalog-refresh-policy"
 import { EffectPromise } from "@/effect/promise"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { isRecord } from "@/util/record"
@@ -349,6 +350,7 @@ type CustomDiscoverModels = () => Promise<Record<string, Model>>
 type DiscoveryLoader = {
   readonly load: CustomDiscoverModels
   readonly mode: "merge" | "replace"
+  readonly revision?: () => string
 }
 type CustomLoader = (provider: Info) => Effect.Effect<{
   autoload: boolean
@@ -1897,8 +1899,16 @@ const zenCompatSourceName = (source: string): ProviderAccount.Source =>
  */
 export type RoutedExecutionPurpose = "special-agent" | "system-one"
 
+export type CatalogRefreshResult = {
+  readonly providerID: string
+  readonly status: "fresh" | "cached" | "failed" | "retry-after" | "unavailable"
+  readonly modelCount: number
+  readonly lastSuccessAt?: number
+}
+
 export interface Interface {
   readonly list: () => Effect.Effect<Record<ProviderV2.ID, Info>>
+  readonly refreshCatalog: (providerID: ProviderV2.ID) => Effect.Effect<CatalogRefreshResult>
   readonly listAccountModelProjections: () => Effect.Effect<readonly AccountModelProjection[]>
   readonly getProvider: (providerID: ProviderV2.ID, model?: Model) => Effect.Effect<Info>
   /**
@@ -2038,6 +2048,10 @@ interface State {
   varsLoaders: Record<string, CustomVarsLoader>
   discoveryLoaders: Record<string, DiscoveryLoader>
   discoveryPromises: Map<string, Promise<void>>
+  discoveryLastSuccess: Map<string, number>
+  discoveryRevisions: Map<string, string>
+  discoveryAttemptRevisions: Map<string, string>
+  discoveryRetryAfter: Map<string, number>
   initializeProvider: (providerID: ProviderV2.ID) => Effect.Effect<void>
   ensureSelectedCatalogProvider: (providerID: ProviderV2.ID) => Effect.Effect<void>
   initializerIDs: readonly ProviderV2.ID[]
@@ -3041,6 +3055,7 @@ const layer = Layer.effect(
           if (discoverModels) {
             discoveryLoaders[providerID] = {
               mode: p.discoveryMode ?? "merge",
+              revision: p.catalogRevision,
               load: async () => {
                 const current = providers[providerID] ?? database[providerID] ?? provider
                 return normalizePluginModels(
@@ -3357,6 +3372,10 @@ const layer = Layer.effect(
           varsLoaders,
           discoveryLoaders,
           discoveryPromises: new Map(),
+          discoveryLastSuccess: new Map(),
+          discoveryRevisions: new Map(),
+          discoveryAttemptRevisions: new Map(),
+          discoveryRetryAfter: new Map(),
           initializeProvider: (providerID) => initializers.get(providerID) ?? Effect.void,
           ensureSelectedCatalogProvider,
           initializerIDs: [...initializers.keys()],
@@ -3417,13 +3436,44 @@ const layer = Layer.effect(
     ) {
       const loader = current.discoveryLoaders[providerID]
       const provider = current.providers[providerID]
-      if (!loader || !provider) return
+      const result = (status: CatalogRefreshResult["status"]): CatalogRefreshResult => ({
+        providerID,
+        status,
+        modelCount: provider ? Object.keys(provider.models).length : 0,
+        ...(current.discoveryLastSuccess.get(providerID) !== undefined
+          ? { lastSuccessAt: current.discoveryLastSuccess.get(providerID) }
+          : {}),
+      })
+      if (!loader || !provider) return result("unavailable")
 
+      const recurring = providerID === ProviderV2.ID.make("workbuddy")
+      const revision = recurring ? loader.revision?.() : undefined
       let pending = current.discoveryPromises.get(providerID)
+      if (!pending && recurring) {
+        const decision = workBuddyRefreshDecision({
+          now: Date.now(),
+          lastSuccessAt: current.discoveryLastSuccess.get(providerID),
+          lastSuccessfulRevision: current.discoveryRevisions.get(providerID),
+          lastAttemptRevision: current.discoveryAttemptRevisions.get(providerID),
+          currentRevision: revision,
+          retryAfter: current.discoveryRetryAfter.get(providerID),
+        })
+        if (decision === "cached") return result("cached")
+        if (decision === "retry-after") return result("retry-after")
+      }
       if (!pending) {
+        if (revision !== undefined) current.discoveryAttemptRevisions.set(providerID, revision)
         pending = Promise.resolve()
           .then(() => loader.load())
           .then((discovered) => {
+            // A login/credential change during the request makes the
+            // completed result obsolete, even if the roster IDs stayed equal.
+            if (revision !== undefined && loader.revision?.() !== revision) {
+              throw new Error("Provider catalog revision changed during discovery")
+            }
+            // An empty/error-shaped discovery must not erase the last good
+            // catalog, even under discoveryMode="replace".
+            if (Object.keys(discovered).length === 0) throw new Error("Empty provider discovery result")
             const configured = current.config.provider?.[providerID]
             const next: Record<string, Model> = {}
             for (const [modelID, model] of Object.entries(discovered)) {
@@ -3453,8 +3503,17 @@ const layer = Layer.effect(
               (!configured?.whitelist || configured.whitelist.includes(base)),
             )
             if (projected !== provider) provider.models = projected.models
+            current.discoveryLastSuccess.set(providerID, Date.now())
+            if (revision !== undefined) current.discoveryRevisions.set(providerID, revision)
+            current.discoveryRetryAfter.delete(providerID)
           })
-          .catch(() => {})
+          .catch(() => {
+            // No secrets or remote payloads leak through this freshness result.
+            current.discoveryRetryAfter.set(providerID, Date.now() + WORKBUDDY_CATALOG_RETRY_MS)
+          })
+          .finally(() => {
+            if (recurring) current.discoveryPromises.delete(providerID)
+          })
         current.discoveryPromises.set(providerID, pending)
       }
 
@@ -3463,10 +3522,22 @@ const layer = Layer.effect(
         directory: yield* InstanceState.directory,
         providers: current.providers,
       })
+      return result(Date.now() < (current.discoveryRetryAfter.get(providerID) ?? 0) ? "failed" : "fresh")
     })
 
     const list = Effect.fn("Provider.list")(function* () {
       return (yield* currentState()).providers
+    })
+
+    const refreshCatalog = Effect.fn("Provider.refreshCatalog")(function* (providerID: ProviderV2.ID) {
+      // This explicitly located endpoint currently authorizes only the
+      // WorkBuddy on-demand loader. Never initialize or refresh unrelated
+      // providers because an external caller supplied their identifier.
+      if (providerID !== ProviderV2.ID.make("workbuddy")) {
+        return { providerID, status: "unavailable" as const, modelCount: 0 }
+      }
+      const current = yield* currentState(providerID)
+      return yield* ensureProviderDiscovery(current, providerID)
     })
 
     const listAccountModelProjections = Effect.fn("Provider.listAccountModelProjections")(function* () {
@@ -4782,6 +4853,7 @@ const layer = Layer.effect(
 
     return Service.of({
       list,
+      refreshCatalog,
       listAccountModelProjections,
       getProvider,
       resolveAccountID,

@@ -64,6 +64,7 @@ function harness(kind: "public" | "account" | "direct") {
 
   const provider: Provider.Interface = {
     list: () => Effect.succeed({}),
+    refreshCatalog: (providerID) => Effect.succeed({ providerID, status: "unavailable", modelCount: 0 }),
     listAccountModelProjections: () => Effect.succeed([]),
     getProvider: () => Effect.die("unused"),
     resolveAccountID: () => Effect.die("unused"),
