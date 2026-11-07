@@ -128,6 +128,72 @@ test("concurrent live WorkBuddy discovery shares one account catalog request", a
   expect(Object.keys(second).sort()).toEqual(Object.keys(first).sort())
 })
 
+test("enterprise live discovery composes the CLI allowlist without exposing hidden product models", async () => {
+  const root = mkdtempSync(join(tmpdir(), "workbuddy-enterprise-composition-"))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  new AccountVault(root).save({
+    path: join(root, "seed.json"),
+    accessToken: "ENTERPRISE_TEST_TOKEN",
+    refreshToken: "ENTERPRISE_TEST_REFRESH",
+    domain: "www.workbuddy.ai",
+    uid: "enterprise-composition-user",
+    enterpriseId: "fixture-enterprise",
+    expiresAt: Date.now() + 60_000,
+    nickname: "enterprise-fixture@example.com",
+    enrollmentEpoch: "enterprise-composition-epoch",
+  })
+  setTestAccountStore(root)
+
+  const seen: string[] = []
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://localhost")
+    seen.push(url.pathname)
+    const globalConfig = {
+      data: {
+        models: [
+          { id: "shared", name: "Global", maxInputTokens: 65_536, credits: "x1.00" },
+          { id: "global-hidden", name: "Not CLI eligible", maxInputTokens: 65_536 },
+        ],
+        agents: [{ name: "cli", models: ["shared"] }],
+      },
+    }
+    const enterpriseConfig = {
+      data: [
+        { id: "shared", name: "Enterprise override", credits: "x0.35" },
+        { id: "enterprise-chat", name: "Enterprise chat", tags: ["chat"], maxInputTokens: 81_920 },
+        { id: "enterprise-admin", name: "Administrative only", tags: ["admin"] },
+      ],
+    }
+    response.writeHead(200, { "content-type": "application/json" })
+    response.end(JSON.stringify(url.pathname === "/v3/config" ? globalConfig : enterpriseConfig))
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => resolve())
+  })
+  cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+  const address = server.address()
+  if (!address || typeof address === "string") throw new Error("enterprise mock did not bind")
+  setTestBackend(`http://127.0.0.1:${address.port}`)
+
+  const hooks = await WorkBuddyPlugin({} as never)
+  cleanups.push(() => hooks.dispose?.())
+  const models = await hooks.provider!.discoverModels!(
+    { id: "workbuddy", name: "WorkBuddy", env: [], options: {}, models: {} } as never,
+    {},
+  )
+  expect(seen.sort()).toEqual([
+    "/console/enterprises/fixture-enterprise/config/models",
+    "/v3/config",
+  ])
+  expect(Object.keys(models)).toContain("shared")
+  expect(Object.keys(models)).toContain("enterprise-chat")
+  expect(Object.keys(models)).not.toContain("enterprise-admin")
+  expect(Object.keys(models)).not.toContain("global-hidden")
+  expect(models["shared"]?.name).toContain("Enterprise override")
+  expect(Object.keys(models).some((id) => id.startsWith("enterprise-chat@wb-"))).toBe(true)
+})
+
 test("live discovery lets either enrolled account pin models advertised only by the other", async () => {
   const root = mkdtempSync(join(tmpdir(), "workbuddy-cross-account-pin-"))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))

@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createHash, randomBytes } from "crypto"
 import { AdmissionError, type RefreshResult } from "./workbuddy-governor"
 import { workBuddyClientHeaders, workBuddyUserAgent } from "./workbuddy-identity"
+import { mergeWorkBuddyProductPayload } from "./workbuddy-product-config"
 import {
   isAccountForbidden,
   isBalanceExhausted,
@@ -19,6 +20,7 @@ import {
   AccountRouter,
   AccountVault,
   accountLabels,
+  stableAccountIdentity,
   workBuddyProviderAccounts,
   pollWorkBuddyOAuth,
   startWorkBuddyOAuth,
@@ -963,8 +965,23 @@ async function discoverCatalogDetailed(cred: Credential): Promise<{
   // Parallelize the two catalog sources - worst-case 15s not 30s
   const [fromConfig, fromEnterprise] = await Promise.all([discoverFromConfig(cred), discoverFromEnterprise(cred)])
   const attempted = cred.enterpriseId ? [fromConfig, fromEnterprise] : [fromConfig]
+  // WorkBuddy's ModelsProductProvider merges chat-eligible enterprise
+  // additions with the global CLI allowlist, rather than picking one source.
+  const composed = cred.enterpriseId
+    ? mergeWorkBuddyProductPayload(
+        fromConfig.entries ? fromConfig.payload : undefined,
+        fromEnterprise.entries ? fromEnterprise.payload : undefined,
+      )
+    : undefined
+  const key = stableAccountIdentity(cred)
+  // A healthy enterprise-only answer cannot certify withdrawal of global IDs.
+  // Keep the complete last-good catalog when the global source is unavailable.
+  const globalUnavailableWithCachedCatalog =
+    !fromConfig.entries && !!discoveryCache.get(key)?.catalog.length
   return {
-    entries: fromConfig.entries ?? fromEnterprise.entries,
+    entries: globalUnavailableWithCachedCatalog
+      ? null
+      : cred.enterpriseId ? parseConfigPayload(composed) : fromConfig.entries,
     unauthorized: attempted.length > 0 && attempted.every((source) => source.unauthorized),
   }
 }
@@ -1010,10 +1027,15 @@ function parseConfigPayload(json: any): CatalogEntry[] | null {
   if (!allModels.length) return null
 
   const agents: any[] = Array.isArray(data?.agents) ? data.agents : []
-  const cli = agents.find((a) => a?.name === "cli") ?? {}
+  const cli = agents.find((a) => a?.name === "cli")
+  // A product universe is not an execution allowlist. Only the WorkBuddy CLI's
+  // explicit model roster can establish callable global model identity.
+  // Direct enterprise arrays are only parsed before safe composition.
+  if (!Array.isArray(data) && (!Array.isArray(data?.agents) || !cli || !Array.isArray(cli.models))) return null
   const cliIds = new Set<string>(
     (cli?.models ?? []).map((m: any) => (typeof m === "string" ? m : m?.id)).filter(Boolean),
   )
+  if (cli && cliIds.size === 0) return null
   const promotions = promotionLabels(data?.modelPromotions)
 
   const out: CatalogEntry[] = []
@@ -1023,7 +1045,7 @@ function parseConfigPayload(json: any): CatalogEntry[] | null {
     if (typeof id !== "string" || !id) continue
     // Skipped only when the payload carries an agent section; a present but
     // empty CLI list would otherwise hide every model.
-    if (cliIds.size && !cliIds.has(id)) continue
+    if (cli && !cliIds.has(id)) continue
     const credits = parseCreditRate(m?.credits)
     const context = Number(m?.maxInputTokens ?? m?.contextWindow?.defaultLength ?? m?.maxAllowedSize ?? 0) || 0
     const contextWindows = parseWorkBuddyContextWindows(m?.contextWindow, context)
@@ -1152,7 +1174,7 @@ function familyFor(id: string, vendor?: unknown): string {
 }
 
 /** One catalog source fetch: entries on success, plus whether auth rejected it. */
-type ConfigSourceResult = { entries: CatalogEntry[] | null; unauthorized: boolean }
+type ConfigSourceResult = { entries: CatalogEntry[] | null; unauthorized: boolean; payload?: unknown }
 
 /** Primary source: the product configuration the WorkBuddy app itself uses. */
 async function discoverFromConfig(cred: Credential): Promise<ConfigSourceResult> {
@@ -1163,7 +1185,8 @@ async function discoverFromConfig(cred: Credential): Promise<ConfigSourceResult>
       signal: AbortSignal.timeout(15_000),
     })
     if (!res.ok) return { entries: null, unauthorized: res.status === 401 || res.status === 403 }
-    return { entries: parseConfigPayload((await res.json()) as any), unauthorized: false }
+    const payload: unknown = await res.json()
+    return { entries: parseConfigPayload(payload), payload, unauthorized: false }
   } catch {
     return { entries: null, unauthorized: false }
   }
@@ -1187,7 +1210,8 @@ async function discoverFromEnterprise(cred: Credential): Promise<ConfigSourceRes
       },
     )
     if (!res.ok) return { entries: null, unauthorized: res.status === 401 || res.status === 403 }
-    return { entries: parseConfigPayload((await res.json()) as any), unauthorized: false }
+    const payload: unknown = await res.json()
+    return { entries: parseConfigPayload(payload), payload, unauthorized: false }
   } catch {
     return { entries: null, unauthorized: false }
   }
