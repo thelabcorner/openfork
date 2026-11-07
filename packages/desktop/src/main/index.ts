@@ -75,6 +75,13 @@ const APP_IDS: Record<string, string> = {
 }
 const SOURCE_APP_ID = "ai.openfork.desktop.source-dev"
 const SOURCE_TOAST_CLSID = "{4B2A1B50-D717-43AB-AE65-DA57D792B84D}"
+// Stable per-channel CLSIDs: Electron otherwise generates a new activator
+// each run, which cannot match a persistent Windows Start Menu shortcut.
+const PACKAGED_TOAST_CLSIDS: Record<string, string> = {
+  dev: "{AD18781A-7E56-5A28-B5D5-2DFAB15E4E37}",
+  beta: "{10F19CEE-F5FA-5C0D-A842-0AB6CD746B84}",
+  prod: "{78D78E90-FB22-5EB7-82CD-686A69561D4C}",
+}
 const TEST_ONBOARDING = process.env.OPENCODE_TEST_ONBOARDING === "1"
 const SIDECAR_VERSION = process.env.OPENCODE_SIDECAR_V2 === "1" ? "v2" : "v1"
 const jsCallStackFeature = "DocumentPolicyIncludeJSCallStacksInCrashReports"
@@ -147,7 +154,8 @@ const main = Effect.gen(function* () {
   })()
   app.setName(app.isPackaged ? APP_NAMES[CHANNEL] : "OpenFork Dev")
   app.setAppUserModelId(appId)
-  if (process.platform === "win32" && !app.isPackaged) app.setToastActivatorCLSID(SOURCE_TOAST_CLSID)
+  const toastClsid = app.isPackaged ? PACKAGED_TOAST_CLSIDS[CHANNEL]! : SOURCE_TOAST_CLSID
+  if (process.platform === "win32") app.setToastActivatorCLSID(toastClsid)
   const canonicalUserData = onboardingTestRoot
     ? join(onboardingTestRoot, "desktop")
     : yield* Effect.promise(() => migrateLegacyUserData(app.getPath("appData"), userDataChannel))
@@ -299,7 +307,8 @@ const main = Effect.gen(function* () {
       packaged: app.isPackaged,
       appId,
       sourceAppId: SOURCE_APP_ID,
-      sourceToastClsid: SOURCE_TOAST_CLSID,
+      toastClsid,
+      shortcutName: app.getName(),
       executable: process.execPath,
       appPath: process.argv[1] ? resolve(process.argv[1]) : app.getAppPath(),
       appData: app.getPath("appData"),

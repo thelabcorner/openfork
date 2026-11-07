@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs"
 import { join, normalize } from "node:path"
 import { shell } from "electron"
-import { isOpenForkSourceElectron, shouldRetireCollidingElectronShortcut } from "./notification-identity-policy"
+import { isOpenForkSourceElectron, shouldRepairPackagedNotificationShortcut, shouldRetireCollidingElectronShortcut } from "./notification-identity-policy"
 
 type Options = {
   packaged: boolean
   appId: string
   sourceAppId: string
-  sourceToastClsid: string
+  toastClsid: string
+  shortcutName: string
   executable: string
   appPath: string
   appData: string
@@ -25,6 +26,26 @@ export function reconcileWindowsNotificationIdentity(options: Options) {
   const startMenu = join(options.appData, "Microsoft", "Windows", "Start Menu", "Programs")
   try {
     if (options.packaged) {
+      const own = join(startMenu, `${options.shortcutName}.lnk`)
+      if (existsSync(own)) {
+        const details = shell.readShortcutLink(own)
+        if (shouldRepairPackagedNotificationShortcut({
+          executable: options.executable,
+          shortcutTarget: details.target,
+          appId: options.appId,
+          shortcutAppID: details.appUserModelId,
+        }) && (details.appUserModelId !== options.appId ||
+          details.toastActivatorClsid?.toLowerCase() !== options.toastClsid.toLowerCase())) {
+          // Update identity metadata without replacing installer-managed target,
+          // icon, arguments, or the user's shortcut with a new launcher.
+          const updated = shell.writeShortcutLink(own, "update", {
+            target: details.target,
+            appUserModelId: options.appId,
+            toastActivatorClsid: options.toastClsid,
+          })
+          if (!updated) return "packaged-shortcut-update-failed"
+        }
+      }
       const legacy = join(startMenu, "Electron.lnk")
       if (!existsSync(legacy)) return "none"
       const details = shell.readShortcutLink(legacy)
@@ -58,7 +79,7 @@ export function reconcileWindowsNotificationIdentity(options: Options) {
       args: `"${options.appPath.replace(/"/g, '\\"')}"`,
       description: "OpenFork source development runtime",
       appUserModelId: options.sourceAppId,
-      toastActivatorClsid: options.sourceToastClsid,
+      toastActivatorClsid: options.toastClsid,
     })
     return changed ? "source-shortcut-ready" : "source-shortcut-create-failed"
   } catch {

@@ -481,7 +481,10 @@ export function registerIpcHandlers(deps: Deps) {
     win?.show()
   })
   ipcMain.handle("show-notification", (event: IpcMainInvokeEvent, input: { title: string; body?: string; deepLink?: string; identity?: string }) => {
-    if (!BrowserWindow.fromWebContents(event.sender)) return false
+    // A guest webview or child frame is not a trusted app renderer. Keep
+    // background ACP/T3/guest surfaces outside the desktop-toast admission
+    // boundary even if Electron associates their webContents with a window.
+    if (!deps.rendererTrust.isTrusted(event)) return false
     return deps.showNotification(input)
   })
   ipcMain.on("relaunch", () => {
