@@ -58,6 +58,66 @@ describe("ProviderTransform.schema - Muse Spark wire compatibility", () => {
 
 })
 
+describe("ProviderTransform.message - hosted private reasoning replay", () => {
+  const model = (providerID: string, apiID: string) => ({
+    id: apiID,
+    providerID,
+    api: { id: apiID, npm: "@ai-sdk/openai-compatible", url: "https://fixture.invalid/v1" },
+    capabilities: {
+      interleaved: false,
+      input: { text: true, image: false, video: false, audio: false, pdf: false },
+      output: { text: true, image: false, video: false, audio: false, pdf: false },
+    },
+  }) as any
+  const history = () => [
+    {
+      role: "assistant" as const,
+      content: [
+        { type: "reasoning" as const, text: "opaque-private-reasoning" },
+        { type: "text" as const, text: "Before the call." },
+        { type: "tool-call" as const, toolCallId: "call_a", toolName: "read", input: {} },
+        { type: "text" as const, text: "After the call." },
+      ],
+    },
+    {
+      role: "tool" as const,
+      content: [
+        { type: "tool-result" as const, toolCallId: "call_a", toolName: "read", output: { type: "text" as const, value: "read result" } },
+      ],
+    },
+  ]
+
+  test.each(["opencode", "opencode-go"])(
+    "removes Crouton private reasoning only from stateless hosted %s wire requests",
+    (providerID) => {
+      const source = history()
+      const original = structuredClone(source)
+      const result = ProviderTransform.message(source as ModelMessage[], model(providerID, "crouton-alpha-free"), { store: false })
+      const assistant = result[0]!
+      expect(assistant.role).toBe("assistant")
+      if (assistant.role !== "assistant" || !Array.isArray(assistant.content)) throw new Error("Assistant content missing")
+      expect(assistant.content.map((part) => part.type)).toEqual(["text", "text", "tool-call"])
+      expect(assistant.content[0]?.providerOptions?.openai?.phase).toBe("commentary")
+      expect(assistant.content[1]?.providerOptions?.openai?.phase).toBe("commentary")
+      expect((assistant.content[2] as any).toolCallId).toBe("call_a")
+      expect(result[1]).toMatchObject({ role: "tool", content: [{ type: "tool-result", toolCallId: "call_a" }] })
+      expect(source).toEqual(original)
+    },
+  )
+
+  test.each([
+    { providerID: "custom", apiID: "crouton-alpha-free", store: false },
+    { providerID: "opencode-go", apiID: "crouton-alpha-free", store: true },
+    { providerID: "opencode-go", apiID: "deepseek-v4.1-flash", store: false },
+  ])("preserves unrelated or stateful reasoning for $providerID/$apiID, store=$store", ({ providerID, apiID, store }) => {
+    const result = ProviderTransform.message(history() as ModelMessage[], model(providerID, apiID), { store })
+    const first = result[0]
+    expect(first?.role).toBe("assistant")
+    if (first?.role !== "assistant" || !Array.isArray(first.content)) throw new Error("Assistant content missing")
+    expect(first.content[0]).toMatchObject({ type: "reasoning", text: "opaque-private-reasoning" })
+  })
+})
+
 describe("ProviderTransform.schema - Anthropic MCP top-level combiners", () => {
   const root = {
     type: "object",

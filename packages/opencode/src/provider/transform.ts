@@ -466,12 +466,13 @@ function mapProviderOptions(
 export function message(msgs: ModelMessage[], model: Provider.Model, options: Record<string, unknown>) {
   msgs = unsupportedParts(msgs, model)
   msgs = normalizeMessages(msgs, model, options)
-  // Hosted Muse encrypted reasoning is bound to an upstream caller. The Zen/Go
-  // gateway can serve consecutive turns through different callers, and replay
-  // then fails with an opaque 400 (or a caller-mismatch validation error).
-  // Only omit prior provider-private reasoning on the outgoing hosted request;
-  // keep canonical history, visible replies, tool calls and results untouched.
-  if (options.store !== true && isMuseModel(model) && (model.providerID === "opencode" || model.providerID === "opencode-go")) {
+  // Hosted Muse encrypted reasoning is bound to an upstream caller. Crouton
+  // Alpha's opaque Go Responses reasoning has the same cross-turn replay
+  // constraint. Remove provider-private reasoning only from stateless hosted
+  // wire requests, never from durable history; retain tool call/result causality.
+  const isHostedResponses = model.providerID === "opencode" || model.providerID === "opencode-go"
+  const isHostedPrivateReasoningModel = isMuseModel(model) || model.api.id === "crouton-alpha-free"
+  if (options.store !== true && isHostedResponses && isHostedPrivateReasoningModel) {
     msgs = msgs.flatMap((msg) => {
       if (msg.role !== "assistant" || !Array.isArray(msg.content)) return [msg]
       const content = msg.content.filter((part) => part.type !== "reasoning")
