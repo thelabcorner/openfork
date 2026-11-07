@@ -47,6 +47,7 @@ describe("OXP cached model catalog (degraded discovery)", () => {
       acme: provider("acme", "Acme", {
         embedding: { primitive: "language", modalities: { output: ["embedding"] } },
         semantic: { primitive: "system-one" },
+        legacyDecision: { type: "decision" },
         chat: { primitive: "language", modalities: { output: ["text"] } },
       }),
     })
@@ -64,11 +65,17 @@ describe("OXP cached model catalog (degraded discovery)", () => {
         Effect.succeed({
           acme: provider("acme", "Acme", { chat: { name: "Chat", primitive: "language" } }),
         }),
+        undefined,
+        "provider-enumeration",
       ),
     )
     expect(result).toMatchObject({
       models: [{ providerID: "acme", modelID: "chat" }],
-      degraded: { source: "models.dev-cache", reason: "provider-runtime-unavailable" },
+      degraded: {
+        source: "models.dev-cache",
+        reason: "provider-runtime-unavailable",
+        failedStage: "provider-enumeration",
+      },
     })
   })
 
@@ -94,6 +101,18 @@ describe("OXP cached model catalog (degraded discovery)", () => {
     )
     expect(Exit.isFailure(result)).toBe(true)
     expect(reads).toBe(0)
+  })
+
+  test("fails closed if the caller cancels while the cache is being read", async () => {
+    const controller = new AbortController()
+    const cache = Effect.sync(() => {
+      controller.abort()
+      return { acme: provider("acme", "Acme", { chat: { name: "Chat" } }) }
+    })
+    const result = await Effect.runPromiseExit(
+      recoverCachedCatalog(Cause.fail(new Error("native failed")), cache, controller.signal),
+    )
+    expect(Exit.isFailure(result)).toBe(true)
   })
 
   test("does not replace a native interruption with stale cached metadata", async () => {

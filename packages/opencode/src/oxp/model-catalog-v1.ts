@@ -4,12 +4,25 @@ import { OxpModelCatalog } from "./model-catalog"
 import { OxpRuntimeV1 } from "./runtime-v1"
 
 async function providerModule() {
-  const [{ Provider }, { ModelsDev }] = await Promise.all([
-    import("@/provider/provider"),
-    import("@opencode-ai/core/models-dev"),
-  ])
-  return { Provider, ModelsDev }
+  return import("@/provider/provider")
 }
+
+/**
+ * The production provider catalog is instance-owned; bootstrap or plugin
+ * failures can prevent even enumeration. The fallback reads the existing
+ * Core models.dev cache through the already-owned AppRuntime *without*
+ * entering InstanceStore or starting a second provider runtime.
+ */
+const readCachedOutsideInstance = Effect.tryPromise({
+  try: async () => {
+    const [{ AppRuntime }, { ModelsDev }] = await Promise.all([
+      import("@/effect/app-runtime"),
+      import("@opencode-ai/core/models-dev"),
+    ])
+    return AppRuntime.runPromise(ModelsDev.Service.use((service) => service.getCached()))
+  },
+  catch: () => new Error("OXP global models.dev cache is unavailable"),
+})
 
 const compareModels = (a: OxpModelCatalog.Model, b: OxpModelCatalog.Model) =>
   a.providerName.localeCompare(b.providerName) ||
@@ -24,7 +37,7 @@ export function cachedModelCatalog(providers: Record<string, ModelsDev.Provider>
   const models: OxpModelCatalog.Model[] = []
   for (const [providerID, provider] of Object.entries(providers)) {
     for (const [modelID, model] of Object.entries(provider.models ?? {})) {
-      if (model.primitive === "system-one") continue
+      if (model.primitive === "system-one" || model.type === "decision") continue
       if (model.modalities?.output && !model.modalities.output.includes("text")) continue
       models.push({
         providerID,
@@ -44,15 +57,19 @@ export function cachedModelCatalog(providers: Record<string, ModelsDev.Provider>
 
 /** Explicit fallback contract: provider discovery can degrade, but cancellation never does. */
 export function recoverCachedCatalog<E, R>(
-  cause: Cause.Cause<unknown>,
+  cause: Cause.Cause<Error>,
   readCache: Effect.Effect<Record<string, ModelsDev.Provider>, E, R>,
   signal?: AbortSignal,
-): Effect.Effect<OxpModelCatalog.Snapshot, unknown, R> {
+  failedStage: "runtime-entry" | "provider-enumeration" = "runtime-entry",
+): Effect.Effect<OxpModelCatalog.Snapshot, Error, R> {
   return Effect.gen(function* () {
     if (signal?.aborted || Cause.hasInterrupts(cause)) return yield* Effect.failCause(cause)
     const cached = yield* readCache.pipe(
       Effect.catchCause(() => Effect.succeed({} as Record<string, ModelsDev.Provider>)),
     )
+    // A caller may abort during disk/cache access; an old snapshot must not
+    // turn a cancelled discovery into success.
+    if (signal?.aborted) return yield* Effect.failCause(cause)
     const models = cachedModelCatalog(cached)
     if (models.length === 0) return yield* Effect.failCause(cause)
     yield* Effect.logWarning(
@@ -63,18 +80,21 @@ export function recoverCachedCatalog<E, R>(
       degraded: {
         source: "models.dev-cache",
         reason: "provider-runtime-unavailable",
+        failedStage,
       },
     } satisfies OxpModelCatalog.Snapshot
   })
 }
 
-const list: OxpModelCatalog.Interface["list"] = (target) =>
-  OxpRuntimeV1.enter(
+const list: OxpModelCatalog.Interface["list"] = (target) => {
+  let failedStage: "runtime-entry" | "provider-enumeration" = "runtime-entry"
+  return OxpRuntimeV1.enter(
     target,
     async () => {
-      const { Provider, ModelsDev } = await providerModule()
+      const { Provider } = await providerModule()
       return Effect.gen(function* () {
         const provider = yield* Provider.Service
+        failedStage = "provider-enumeration"
         const providers = yield* provider.list()
         const models: OxpModelCatalog.Model[] = []
 
@@ -95,14 +115,15 @@ const list: OxpModelCatalog.Interface["list"] = (target) =>
 
         models.sort(compareModels)
         return { models }
-      }).pipe(
-        Effect.catchCause((cause) =>
-          recoverCachedCatalog(cause, ModelsDev.Service.use((service) => service.getCached()), target.signal),
-        ),
-      )
+      })
     },
     "Native workspace model catalog failed",
+  ).pipe(
+    Effect.catchCause((cause) =>
+      recoverCachedCatalog(cause, readCachedOutsideInstance, target.signal, failedStage),
+    ),
   )
+}
 
 export const layer = Layer.succeed(
   OxpModelCatalog.Service,

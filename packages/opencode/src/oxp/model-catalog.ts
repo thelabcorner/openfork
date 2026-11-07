@@ -21,6 +21,7 @@ export type Snapshot = {
   readonly degraded?: {
     readonly source: "models.dev-cache"
     readonly reason: "provider-runtime-unavailable"
+    readonly failedStage?: "runtime-entry" | "provider-enumeration"
   }
 }
 
