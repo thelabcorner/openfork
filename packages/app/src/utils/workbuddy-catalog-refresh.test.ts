@@ -41,6 +41,9 @@ test("coalesces concurrent refreshes and short picker reopens without exposing a
   const first = refreshWorkBuddyCatalog(server, "C:\\fixture workspace")
   const simultaneous = refreshWorkBuddyCatalog(server, "C:\\fixture workspace")
   expect(first).toBe(simultaneous)
+  // Dispatch intentionally yields once so pending ownership is registered
+  // before a synchronous fetch failure can settle the operation.
+  await Promise.resolve()
   expect(requests).toBe(1)
   complete(Response.json({ providerID: "workbuddy", status: "fresh", modelCount: 7, lastSuccessAt: 100 }))
   expect(await first).toEqual({ providerID: "workbuddy", status: "fresh", modelCount: 7, lastSuccessAt: 100 })
@@ -65,6 +68,19 @@ test("unavailable/failed provider response backs off; a different workspace rema
   const independent = await refreshWorkBuddyCatalog(server, "C:\\fixture-b")
   expect(independent.status).toBe("fresh")
   expect(requests).toBe(2)
+})
+
+test("synchronous fetch rejection clears in-flight ownership before backoff", async () => {
+  let attempts = 0
+  globalThis.fetch = (() => {
+    attempts++
+    throw new Error("Synchronous fixture transport error")
+  }) as unknown as typeof fetch
+  const first = await refreshWorkBuddyCatalog(server, "C:\\sync-failure")
+  expect(first.status).toBe("failed")
+  const second = await refreshWorkBuddyCatalog(server, "C:\\sync-failure")
+  expect(second.status).toBe("retry-after")
+  expect(attempts).toBe(1)
 })
 
 test("invalid envelopes do not claim fresh models and missing workspace never sends a request", async () => {

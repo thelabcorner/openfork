@@ -4,6 +4,20 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
+// A disposable OXP host must never inherit real provider tokens, API keys,
+// account material, NODE_OPTIONS, or user app-data paths from its test runner.
+const systemEnvKeys = new Set([
+  "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATH", "PATHEXT",
+  "TEMP", "TMP", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+])
+function isolatedSystemEnv(): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([key, value]) =>
+      value !== undefined && systemEnvKeys.has(key.toUpperCase()),
+    ),
+  ) as Record<string, string>
+}
+
 describe("production OXP model discovery over isolated MCP transport", () => {
   // Compiled bundle verification is an explicit release gate after the
   // sidecar build. Ordinary source-only tests must stay runnable on CI.
@@ -84,9 +98,13 @@ describe("production OXP model discovery over isolated MCP transport", () => {
     }
     const child = Bun.spawn([process.execPath, path.resolve(import.meta.dir, "fixture-model-catalog-host.ts")], {
       cwd: path.resolve(import.meta.dir, "../.."),
-      env: {
-        ...process.env,
-        XDG_CONFIG_HOME: path.join(dir, "config"),
+       env: {
+         ...isolatedSystemEnv(),
+         USERPROFILE: path.join(dir, "home"),
+         HOME: path.join(dir, "home"),
+         APPDATA: path.join(dir, "appdata"),
+         LOCALAPPDATA: path.join(dir, "localappdata"),
+         XDG_CONFIG_HOME: path.join(dir, "config"),
         XDG_DATA_HOME: path.join(dir, "data"),
         XDG_STATE_HOME: path.join(dir, "state"),
         XDG_CACHE_HOME: path.join(dir, "cache"),

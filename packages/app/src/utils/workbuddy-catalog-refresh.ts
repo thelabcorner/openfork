@@ -57,6 +57,11 @@ export function refreshWorkBuddyCatalog(
     ? { Authorization: `Basic ${authTokenFromCredentials({ username: server.username, password: server.password })}` }
     : {}
   const operation = (async (): Promise<WorkBuddyCatalogRefreshResult> => {
+    // Defer execution until pending.set() has registered this promise. A
+    // synchronous fetch throw (e.g. malformed URL / revoked host shim) must
+    // never run finally before registration and permanently pin a failed
+    // promise as the in-flight request.
+    await Promise.resolve()
     try {
       const response = await fetch(
         `${server.url}/provider/workbuddy/catalog/refresh?directory=${encodeURIComponent(directory)}`,
