@@ -167,6 +167,7 @@ export type AgentsListOutput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     }
     readonly request: {
       readonly headers: { readonly [x: string]: string }
@@ -303,6 +304,7 @@ export type SessionsListOutput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     }
     readonly cost: number
     readonly tokens: {
@@ -387,6 +389,7 @@ export type SessionsSearchOutput = {
           | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
           | { readonly kind: "public" }
           | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+          | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
       }
       readonly cost: number
       readonly tokens: {
@@ -449,6 +452,7 @@ export type SessionsCreateInput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     } | null
     readonly location?: { readonly directory: string; readonly workspaceID?: string } | null
   }["id"]
@@ -464,6 +468,7 @@ export type SessionsCreateInput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     } | null
     readonly location?: { readonly directory: string; readonly workspaceID?: string } | null
   }["agent"]
@@ -479,6 +484,7 @@ export type SessionsCreateInput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     } | null
     readonly location?: { readonly directory: string; readonly workspaceID?: string } | null
   }["model"]
@@ -494,6 +500,7 @@ export type SessionsCreateInput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     } | null
     readonly location?: { readonly directory: string; readonly workspaceID?: string } | null
   }["location"]
@@ -514,6 +521,7 @@ export type SessionsCreateOutput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     }
     readonly cost: number
     readonly tokens: {
@@ -544,7 +552,7 @@ export type SessionsCreateOutput = {
 }["data"]
 
 export type SessionsActiveOutput = {
-  readonly data: { readonly [x: string]: { readonly type: "running" | "paused" } }
+  readonly data: { readonly [x: string]: { readonly type: "running" | "paused" | "interrupted" } }
 }["data"]
 
 export type SessionsTelemetryInput = {
@@ -636,6 +644,7 @@ export type SessionsGetOutput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     }
     readonly cost: number
     readonly tokens: {
@@ -684,6 +693,7 @@ export type SessionsSwitchModelInput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     }
   }["model"]
 }
@@ -881,6 +891,7 @@ export type SessionsContextOutput = {
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
       }
     | {
@@ -971,6 +982,7 @@ export type SessionsContextOutput = {
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
         readonly content: ReadonlyArray<
           | { readonly type: "text"; readonly id: string; readonly text: string }
@@ -1128,6 +1140,7 @@ export type SessionsHistoryOutput = {
               | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
               | { readonly kind: "public" }
               | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+              | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
           }
         }
       }
@@ -1257,11 +1270,13 @@ export type SessionsHistoryOutput = {
                 | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
                 | { readonly kind: "public" }
                 | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+                | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
             }
             readonly routeIntent?:
               | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
               | { readonly kind: "public" }
               | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+              | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
           }
           readonly delivery: "steer" | "queue"
           readonly admissionClass: "host" | "automatic"
@@ -1308,11 +1323,13 @@ export type SessionsHistoryOutput = {
                 | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
                 | { readonly kind: "public" }
                 | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+                | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
             }
             readonly routeIntent?:
               | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
               | { readonly kind: "public" }
               | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+              | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
           }
           readonly delivery: "steer" | "queue"
           readonly admissionClass: "host" | "automatic"
@@ -1423,6 +1440,7 @@ export type SessionsHistoryOutput = {
               | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
               | { readonly kind: "public" }
               | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+              | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
           }
           readonly snapshot?: string
           readonly requestSentAt?: number
@@ -1841,6 +1859,7 @@ export type SessionsEventsOutput =
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
       }
     }
@@ -1970,11 +1989,13 @@ export type SessionsEventsOutput =
               | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
               | { readonly kind: "public" }
               | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+              | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
           }
           readonly routeIntent?:
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
         readonly delivery: "steer" | "queue"
         readonly admissionClass: "host" | "automatic"
@@ -2021,11 +2042,13 @@ export type SessionsEventsOutput =
               | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
               | { readonly kind: "public" }
               | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+              | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
           }
           readonly routeIntent?:
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
         readonly delivery: "steer" | "queue"
         readonly admissionClass: "host" | "automatic"
@@ -2136,6 +2159,7 @@ export type SessionsEventsOutput =
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
         readonly snapshot?: string
         readonly requestSentAt?: number
@@ -2519,6 +2543,7 @@ export type SessionsRegenerateTitleInput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     } | null
     readonly prompt?: string | null
   }["model"]
@@ -2532,6 +2557,7 @@ export type SessionsRegenerateTitleInput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     } | null
     readonly prompt?: string | null
   }["prompt"]
@@ -2585,6 +2611,7 @@ export type SessionsMessageOutput = {
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
       }
     | {
@@ -2675,6 +2702,7 @@ export type SessionsMessageOutput = {
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
         readonly content: ReadonlyArray<
           | { readonly type: "text"; readonly id: string; readonly text: string }
@@ -2978,6 +3006,7 @@ export type MessagesListOutput = {
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
       }
     | {
@@ -3068,6 +3097,7 @@ export type MessagesListOutput = {
             | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
             | { readonly kind: "public" }
             | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+            | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
         }
         readonly content: ReadonlyArray<
           | { readonly type: "text"; readonly id: string; readonly text: string }
@@ -3860,6 +3890,7 @@ export type CommandsListOutput = {
         | { readonly kind: "strategy"; readonly strategy?: "adaptive" | "round-robin" }
         | { readonly kind: "public" }
         | { readonly kind: "account"; readonly accountID: string; readonly pin?: "hard" | "soft" }
+        | { readonly kind: "auto"; readonly strategy?: "adaptive" | "round-robin" }
     }
     readonly subtask?: boolean
   }>

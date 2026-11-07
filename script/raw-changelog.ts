@@ -24,13 +24,10 @@ type Diff = {
 
 const repo = process.env.GH_REPO ?? "thelabcorner/openfork"
 const bot = ["actions-user", "github-actions[bot]", "opencode", "opencode-agent[bot]"]
-const team = [
-  ...(await Bun.file(new URL("../.github/TEAM_MEMBERS", import.meta.url))
-    .text()
-    .then((x) => x.split(/\r?\n/).map((x) => x.trim()))
-    .then((x) => x.filter((x) => x && !x.startsWith("#")))),
-  ...bot,
-]
+const teamFile = Bun.file(new URL("../.github/TEAM_MEMBERS", import.meta.url))
+// TEAM_MEMBERS belongs to upstream infrastructure and is deliberately absent in OpenFork.
+const teamMembers = (await teamFile.exists()) ? await teamFile.text() : ""
+const team = [...teamMembers.split(/\r?\n/).map((x) => x.trim()).filter((x) => x && !x.startsWith("#")), ...bot]
 const order = ["Core", "TUI", "Desktop", "SDK", "Extensions"] as const
 const sections = {
   core: "Core",
@@ -50,11 +47,16 @@ function ref(input: string) {
   return input
 }
 
+// OpenCode 2 releases share this repository, so only OpenCode 1 tags are candidates.
+export function latestV1(releases: Release[]) {
+  return releases.find((item) => !item.draft && /^v1\.\d+\.\d+$/.test(item.tag_name))?.tag_name.replace(/^v/, "")
+}
+
 async function latest() {
   const data = await $`gh api "/repos/${repo}/releases?per_page=100"`.json()
-  const release = (data as Release[]).find((item) => !item.draft)
-  if (!release) throw new Error("No releases found")
-  return release.tag_name.replace(/^v/, "")
+  const release = latestV1(data as Release[])
+  if (!release) throw new Error("No OpenCode 1 releases found")
+  return release
 }
 
 async function diff(base: string, head: string) {

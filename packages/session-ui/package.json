@@ -1,6 +1,6 @@
 {
   "name": "@opencode-ai/session-ui",
-  "version": "1.18.34",
+  "version": "1.19.5",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -55,7 +55,6 @@
     "fuzzysort": "catalog:",
     "luxon": "catalog:",
     "marked": "catalog:",
-    "parse5": "7.3.0",
     "morphdom": "2.7.8",
     "motion": "12.34.5",
     "remeda": "catalog:",
@@ -64,6 +63,7 @@
     "solid-js": "catalog:",
     "solid-list": "catalog:",
     "strip-ansi": "7.1.2",
+    "parse5": "7.3.0",
     "@opencode-ai/schema": "workspace:*",
     "mermaid": "catalog:"
   }

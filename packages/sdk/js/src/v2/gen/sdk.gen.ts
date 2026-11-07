@@ -321,6 +321,9 @@ import type {
   ProviderOauthCallbackErrors,
   ProviderOauthCallbackResponses,
   ProviderRouteIntent,
+  ProviderRouteIntentAccountId,
+  ProviderRouteIntentPin,
+  ProviderRouteIntentStrategy,
   ProviderSettingsAuthErrors,
   ProviderSettingsAuthResponses,
   ProviderSettingsConnectKeyErrors,
@@ -663,6 +666,8 @@ import type {
   UsageSessionContextResponses,
   UsageSummaryErrors,
   UsageSummaryResponses,
+  UsageWorkloadErrors,
+  UsageWorkloadResponses,
   V2AgentListErrors,
   V2AgentListResponses,
   V2BrowserAssignErrors,
@@ -2856,13 +2861,14 @@ export class Global extends HeyApiClient {
   /**
    * Estimate OXP tool and surrounding model token usage without workspace bootstrap
    *
-   * Read a compact Core-owned OXP usage projection. OXP request/result payloads are measured at the tool boundary and converted to estimated tokens with a calibrated tokenizer ratio; missing historical payloads may use calibrated donors. A separate empirical model, trained and session-disjoint validated against OpenFork usage records, estimates surrounding model usage from OXP-visible activity. Neither estimate is provider-reported ChatGPT usage.
+   * Read a compact Core-owned OXP usage projection. OXP request/result payloads are measured at the tool boundary and converted to estimated tokens with a calibrated tokenizer ratio; missing historical payloads may use calibrated donors. A separate empirical model estimates surrounding model usage from OXP-visible activity. Neither estimate is provider-reported ChatGPT usage. Opt in to includeWorkload=true with since and until (inclusive milliseconds, at most 90 days) for a bounded scalar-only tool/failure/duration/time-bucket profile.
    */
   public oxpAttribution<ThrowOnError extends boolean = false>(
     parameters?: {
       activityID?: string
       since?: string
       until?: string
+      includeWorkload?: "true"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -2874,6 +2880,7 @@ export class Global extends HeyApiClient {
             { in: "query", key: "activityID" },
             { in: "query", key: "since" },
             { in: "query", key: "until" },
+            { in: "query", key: "includeWorkload" },
           ],
         },
       ],
@@ -3236,7 +3243,23 @@ export class Session2 extends HeyApiClient {
         providerID: string
         accountID?: string
         variant?: string
-        routeIntent?: ProviderRouteIntent
+        routeIntent?:
+          | {
+              kind: "strategy"
+              strategy?: ProviderRouteIntentStrategy
+            }
+          | {
+              kind: "public"
+            }
+          | {
+              kind: "account"
+              accountID: ProviderRouteIntentAccountId
+              pin?: ProviderRouteIntentPin
+            }
+          | {
+              kind: "auto"
+              strategy?: ProviderRouteIntentStrategy
+            }
       }
       metadata?: {
         [key: string]: unknown
@@ -4688,6 +4711,44 @@ export class Usage2 extends HeyApiClient {
     )
     return (options?.client ?? this.client).get<UsageSummaryResponses, UsageSummaryErrors, ThrowOnError>({
       url: "/usage/summary",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Get native tool and latency workload
+   *
+   * Tier-0 scalar-only, time-windowed tool outcomes/durations and distinct host-observed first-token/generation clocks. Historical tool coverage is explicitly partial.
+   */
+  public workload<ThrowOnError extends boolean = false>(
+    parameters: {
+      since: number
+      until: number
+      providerID?: string
+      modelID?: string
+      projectID?: string
+      limit?: number
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "since" },
+            { in: "query", key: "until" },
+            { in: "query", key: "providerID" },
+            { in: "query", key: "modelID" },
+            { in: "query", key: "projectID" },
+            { in: "query", key: "limit" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<UsageWorkloadResponses, UsageWorkloadErrors, ThrowOnError>({
+      url: "/usage/workload",
       ...options,
       ...params,
     })
@@ -11934,7 +11995,7 @@ export class Session3 extends HeyApiClient {
   /**
    * List active sessions
    *
-   * Retrieve active sessions: foreground drains currently owned by this OpenFork process (type: running) and durable-paused sessions (type: paused). Sessions absent from the result are inactive.
+   * Retrieve execution-backed session states: proved-live drains (running), explicitly paused sessions (paused), and fenced generations without live proof (interrupted). Sessions absent from the result are inactive.
    */
   public active<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
     return (options?.client ?? this.client).get<V2SessionActiveResponses, V2SessionActiveErrors, ThrowOnError>({

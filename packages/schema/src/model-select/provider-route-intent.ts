@@ -57,6 +57,18 @@ export const Info = StoredInfo.pipe(
 export type Info = typeof Info.Type
 
 /**
+ * Generated wire clients do not execute Effect's Schema.decodeTo transform.
+ * Canonicalize legacy persisted session/model records at UI admission points,
+ * without allowing old "auto" intents to propagate to new requests.
+ */
+export function canonicalize(
+  input: Info | { readonly kind: "auto"; readonly strategy?: Strategy } | undefined,
+): Info | undefined {
+  if (input?.kind !== "auto") return input
+  return { kind: "strategy", ...(input.strategy === undefined ? {} : { strategy: input.strategy }) }
+}
+
+/**
  * Resolve a user-facing account-routing strategy. A strategy route is not an
  * account pin or the upstream Public transport.
  * Explicit account pins and Public transport selection are not strategies.

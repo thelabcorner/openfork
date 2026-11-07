@@ -25,6 +25,7 @@ import { createPromptSubmissionState } from "./submission-state"
 import { correctPromptParts, shouldCorrectPromptSubmission } from "./correction"
 import { normalizeSessionInfo } from "@/utils/session"
 import { Event } from "@opencode-ai/schema/event"
+import { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
 import { blobDataUrl } from "@/utils/draft-store"
 
 type PendingPrompt = {
@@ -427,7 +428,9 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       ? { name: local.agent.explicitSession() ?? worker.agent ?? local.agent.current()?.name ?? "" }
       : local.agent.current()
     const variant = selectedModel ? modelSelection.variant.current() : worker?.model?.variant ?? modelSelection.variant.current()
-    const routeIntent = selectedModel ? modelSelection.routeIntent.current() : worker?.model?.routeIntent
+    const routeIntent = ProviderRouteIntent.canonicalize(
+      selectedModel ? modelSelection.routeIntent.current() : worker?.model?.routeIntent,
+    )
     const subProvider =
       currentModel?.provider.id === "openrouter"
         ? modelSelection.subProvider.current()
@@ -711,7 +714,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
             arguments: args.join(" "),
             agent,
             model: { id: model.modelID, providerID: model.providerID, variant },
-            routeIntent: model.routeIntent,
+            routeIntent: ProviderRouteIntent.canonicalize(model.routeIntent),
             files: await Promise.all(
               images.map(async (attachment) => ({
                 uri: await blobDataUrl(attachment.blob, attachment.mime),

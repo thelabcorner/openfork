@@ -226,20 +226,6 @@ export type SnapshotFileDiff = {
   status?: "added" | "deleted" | "modified"
 }
 
-export type ProviderRouteIntent =
-  | {
-      kind: "strategy"
-      strategy?: ProviderRouteIntentStrategy
-    }
-  | {
-      kind: "public"
-    }
-  | {
-      kind: "account"
-      accountID: ProviderRouteIntentAccountId
-      pin?: ProviderRouteIntentPin
-    }
-
 export type PermissionAction = "allow" | "deny" | "ask"
 
 export type PermissionRule = {
@@ -285,7 +271,23 @@ export type Session = {
     providerID: string
     accountID?: string
     variant?: string
-    routeIntent?: ProviderRouteIntent
+    routeIntent?:
+      | {
+          kind: "strategy"
+          strategy?: ProviderRouteIntentStrategy
+        }
+      | {
+          kind: "public"
+        }
+      | {
+          kind: "account"
+          accountID: ProviderRouteIntentAccountId
+          pin?: ProviderRouteIntentPin
+        }
+      | {
+          kind: "auto"
+          strategy?: ProviderRouteIntentStrategy
+        }
   }
   version: string
   metadata?: {
@@ -336,6 +338,20 @@ export type OutputFormatJsonSchema = {
 }
 
 export type OutputFormat = OutputFormatText | OutputFormatJsonSchema
+
+export type ProviderRouteIntent =
+  | {
+      kind: "strategy"
+      strategy?: ProviderRouteIntentStrategy
+    }
+  | {
+      kind: "public"
+    }
+  | {
+      kind: "account"
+      accountID: ProviderRouteIntentAccountId
+      pin?: ProviderRouteIntentPin
+    }
 
 export type UserMessage = {
   id: string
@@ -2592,6 +2608,96 @@ export type OxpAttributionCoverage = {
   complete: boolean
 }
 
+export type OxpWorkloadProfile = {
+  scope: {
+    since: number
+    until: number
+    activityID?: string
+  }
+  bucketWidthMs: number
+  totals: {
+    calls: number
+    successes: number
+    failures: number
+    denied: number
+    cancelled: number
+    interrupted: number
+    running: number
+    unknown: number
+    failureRate: number
+    measuredDurations: number
+    missingDurations: number
+    toolWallMs: number
+    p50Ms: number
+    p95Ms: number
+  }
+  tools: Array<{
+    calls: number
+    successes: number
+    failures: number
+    denied: number
+    cancelled: number
+    interrupted: number
+    running: number
+    unknown: number
+    failureRate: number
+    measuredDurations: number
+    missingDurations: number
+    toolWallMs: number
+    p50Ms: number
+    p95Ms: number
+    tool: string
+  }>
+  topFailures: Array<{
+    calls: number
+    successes: number
+    failures: number
+    denied: number
+    cancelled: number
+    interrupted: number
+    running: number
+    unknown: number
+    failureRate: number
+    measuredDurations: number
+    missingDurations: number
+    toolWallMs: number
+    p50Ms: number
+    p95Ms: number
+    tool: string
+  }>
+  topTime: Array<{
+    calls: number
+    successes: number
+    failures: number
+    denied: number
+    cancelled: number
+    interrupted: number
+    running: number
+    unknown: number
+    failureRate: number
+    measuredDurations: number
+    missingDurations: number
+    toolWallMs: number
+    p50Ms: number
+    p95Ms: number
+    tool: string
+  }>
+  otherTools: number
+  otherCalls: number
+  buckets: Array<{
+    start: number
+    calls: number
+    successes: number
+    failures: number
+  }>
+  coverage: {
+    historicalCompleteness: "unknown"
+    quantileSampleLimit: number
+    p50MinimumSamples: 5
+    p95MinimumSamples: 20
+  }
+}
+
 export type OxpAttributionCalibration = {
   productionDigest: string
   payloadDigest: string
@@ -2629,6 +2735,7 @@ export type OxpAttributionSnapshot = {
   }
   totals: OxpAttributionTotals
   coverage: OxpAttributionCoverage
+  workload?: OxpWorkloadProfile
   model: {
     kind: "empirical-tool-usage"
     requestCharsPerToken: number
@@ -2808,6 +2915,23 @@ export type ProviderConfig = {
       release_date?: string
       attachment?: boolean
       reasoning?: boolean
+      /**
+       * Reasoning controls the model accepts, used to build its variants
+       */
+      reasoning_options?: Array<
+        | {
+            type: "effort"
+            values: Array<string>
+          }
+        | {
+            type: "toggle"
+          }
+        | {
+            type: "budget_tokens"
+            min?: number
+            max?: number
+          }
+      >
       temperature?: boolean
       tool_call?: boolean
       interleaved?:
@@ -3602,7 +3726,23 @@ export type GlobalSession = {
     providerID: string
     accountID?: string
     variant?: string
-    routeIntent?: ProviderRouteIntent
+    routeIntent?:
+      | {
+          kind: "strategy"
+          strategy?: ProviderRouteIntentStrategy
+        }
+      | {
+          kind: "public"
+        }
+      | {
+          kind: "account"
+          accountID: ProviderRouteIntentAccountId
+          pin?: ProviderRouteIntentPin
+        }
+      | {
+          kind: "auto"
+          strategy?: ProviderRouteIntentStrategy
+        }
   }
   version: string
   metadata?: {
@@ -4269,7 +4409,7 @@ export type SessionSearchResponse = {
 }
 
 export type SessionActive = {
-  type: "running" | "paused"
+  type: "running" | "paused" | "interrupted"
 }
 
 export type PromptInput = {
@@ -4433,6 +4573,51 @@ export type OutputFormat1 =
       schema: JsonSchema
       retryCount?: number
     }
+
+export type UserMessage1 = {
+  id: string
+  sessionID: string
+  role: "user"
+  provenance?: UserTurnProvenance
+  time: {
+    created: number
+  }
+  format?: OutputFormat1
+  summary?: {
+    title?: string
+    body?: string
+    diffs: Array<SnapshotFileDiff>
+  }
+  agent: string
+  model: {
+    providerID: string
+    modelID: string
+    accountID?: string
+    variant?: string
+    subProvider?: string
+    routeIntent?:
+      | {
+          kind: "strategy"
+          strategy?: ProviderRouteIntentStrategy
+        }
+      | {
+          kind: "public"
+        }
+      | {
+          kind: "account"
+          accountID: ProviderRouteIntentAccountId
+          pin?: ProviderRouteIntentPin
+        }
+      | {
+          kind: "auto"
+          strategy?: ProviderRouteIntentStrategy
+        }
+  }
+  system?: string
+  tools?: {
+    [key: string]: boolean
+  }
+}
 
 export type CodeRunTrace1 = {
   version: 1
@@ -4762,7 +4947,23 @@ export type ModelRef = {
   providerID: string
   accountID?: string
   variant?: string
-  routeIntent?: ProviderRouteIntent
+  routeIntent?:
+    | {
+        kind: "strategy"
+        strategy?: ProviderRouteIntentStrategy
+      }
+    | {
+        kind: "public"
+      }
+    | {
+        kind: "account"
+        accountID: ProviderRouteIntentAccountId
+        pin?: ProviderRouteIntentPin
+      }
+    | {
+        kind: "auto"
+        strategy?: ProviderRouteIntentStrategy
+      }
 }
 
 export type LocationRef = {
@@ -4823,7 +5024,23 @@ export type SessionSyntheticDelegatedTurnAuthority = {
 export type SessionInputSyntheticExecution = {
   agent: string
   model: ModelRef
-  routeIntent?: ProviderRouteIntent
+  routeIntent?:
+    | {
+        kind: "strategy"
+        strategy?: ProviderRouteIntentStrategy
+      }
+    | {
+        kind: "public"
+      }
+    | {
+        kind: "account"
+        accountID: ProviderRouteIntentAccountId
+        pin?: ProviderRouteIntentPin
+      }
+    | {
+        kind: "auto"
+        strategy?: ProviderRouteIntentStrategy
+      }
 }
 
 export type SessionInputSyntheticAdmissionClass = "host" | "automatic"
@@ -4944,6 +5161,7 @@ export type GoalAutomationRuntime =
       phase: "audit_error"
       since: number
       error: string
+      retryAt?: number
     }
 
 export type ScheduledTaskTarget =
@@ -5007,7 +5225,23 @@ export type ScheduledTaskAction = {
   prompt: string
   agent?: string
   model?: ModelRef
-  routeIntent?: ProviderRouteIntent
+  routeIntent?:
+    | {
+        kind: "strategy"
+        strategy?: ProviderRouteIntentStrategy
+      }
+    | {
+        kind: "public"
+      }
+    | {
+        kind: "account"
+        accountID: ProviderRouteIntentAccountId
+        pin?: ProviderRouteIntentPin
+      }
+    | {
+        kind: "auto"
+        strategy?: ProviderRouteIntentStrategy
+      }
   goal?: ScheduledTaskGoalAction
 }
 
@@ -7221,7 +7455,23 @@ export type SystemOneQuestions = {
 export type SystemOneInferInput = {
   providerID: string
   modelID: string
-  routeIntent?: ProviderRouteIntent
+  routeIntent?:
+    | {
+        kind: "strategy"
+        strategy?: ProviderRouteIntentStrategy
+      }
+    | {
+        kind: "public"
+      }
+    | {
+        kind: "account"
+        accountID: ProviderRouteIntentAccountId
+        pin?: ProviderRouteIntentPin
+      }
+    | {
+        kind: "auto"
+        strategy?: ProviderRouteIntentStrategy
+      }
   accountID?: string
   affinityID?: string
   state: SystemOneContent
@@ -13846,15 +14096,16 @@ export type GlobalOxpAttributionData = {
     activityID?: string
     since?: string
     until?: string
+    includeWorkload?: "true"
   }
   url: "/global/oxp/attribution"
 }
 
 export type GlobalOxpAttributionErrors = {
   /**
-   * Bad request
+   * BadRequest | InvalidRequestError
    */
-  400: BadRequestError
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
 }
 
 export type GlobalOxpAttributionError = GlobalOxpAttributionErrors[keyof GlobalOxpAttributionErrors]
@@ -14864,6 +15115,317 @@ export type UsageSummaryResponses = {
 }
 
 export type UsageSummaryResponse = UsageSummaryResponses[keyof UsageSummaryResponses]
+
+export type UsageWorkloadData = {
+  body?: never
+  path?: never
+  query: {
+    since: number
+    until: number
+    providerID?: string
+    modelID?: string
+    projectID?: string
+    limit?: number
+  }
+  url: "/usage/workload"
+}
+
+export type UsageWorkloadErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+}
+
+export type UsageWorkloadError = UsageWorkloadErrors[keyof UsageWorkloadErrors]
+
+export type UsageWorkloadResponses = {
+  /**
+   * Settled native tool and generation workload
+   */
+  200: {
+    since: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    until: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    providerID: string
+    modelID: string
+    projectID: string
+    watermark: {
+      generationCompletedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      toolCompletedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }
+    generation: {
+      settlements: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      quantiles: "exact" | "suppressed-large-cohort"
+      requestToFirstToken: {
+        samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+      clientToFirstToken: {
+        samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+      streamedGeneration: {
+        samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+      providerInternalTTFT: {
+        samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+    }
+    tools: {
+      provenance: "producer-settlement" | "unavailable"
+      coverage: "recorded-only; historical calls may be missing" | "unavailable"
+      firstRecordedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      quantiles: "exact" | "suppressed-large-cohort" | "unavailable"
+      totals: {
+        calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        duration: {
+          samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+      }
+      rows: Array<{
+        tool: string
+        calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        duration: {
+          samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+      }>
+      topFailingRows: Array<{
+        tool: string
+        calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        duration: {
+          samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+      }>
+      topSlowRows: Array<{
+        tool: string
+        calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        duration: {
+          samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+      }>
+      totalTools: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      omittedTools: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }
+    projects: {
+      provenance: "producer-settlement" | "unavailable"
+      coverage: "recorded-only; historical calls may be missing" | "unavailable"
+      quantiles: "exact" | "suppressed-large-cohort" | "unavailable"
+      totals: {
+        calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        duration: {
+          samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+      }
+      rows: Array<{
+        project: string
+        projectName: string
+        calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        duration: {
+          samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+        topTools: Array<{
+          tool: string
+          calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          duration: {
+            samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          }
+        }>
+      }>
+      topFailingRows: Array<{
+        project: string
+        projectName: string
+        calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        duration: {
+          samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+        topTools: Array<{
+          tool: string
+          calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          duration: {
+            samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          }
+        }>
+      }>
+      topSlowRows: Array<{
+        project: string
+        projectName: string
+        calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        duration: {
+          samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+        topTools: Array<{
+          tool: string
+          calls: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          success: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          error: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          abort: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          denied: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          timeout: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          unknown: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          duration: {
+            samples: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            sumMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            p50Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+            p95Ms: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          }
+        }>
+      }>
+      totalProjects: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      omittedProjects: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }
+    generationProjects: {
+      provenance: "producer-settlement" | "unavailable"
+      coverage: "recorded-only; historical calls may be missing" | "unavailable"
+      totals: {
+        settlements: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        generationMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        generationRecords: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        tokens: {
+          input: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          cacheRead: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          cacheWrite: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          output: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          reasoning: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+        tokenRecords: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+      unattributed: {
+        settlements: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        generationMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        generationRecords: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        tokens: {
+          input: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          cacheRead: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          cacheWrite: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          output: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          reasoning: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+        tokenRecords: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+      rows: Array<{
+        project: string
+        projectName: string
+        providerID: string
+        modelID: string
+        settlements: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        generationMs: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        generationRecords: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        tokens: {
+          input: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          cacheRead: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          cacheWrite: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          output: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          reasoning: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+        tokenRecords: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }>
+      totalProjects: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      omittedProjects: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }
+  }
+}
+
+export type UsageWorkloadResponse = UsageWorkloadResponses[keyof UsageWorkloadResponses]
 
 export type UsageModelProfileData = {
   body?: never
@@ -18060,7 +18622,23 @@ export type SessionCreateData = {
       providerID: string
       accountID?: string
       variant?: string
-      routeIntent?: ProviderRouteIntent
+      routeIntent?:
+        | {
+            kind: "strategy"
+            strategy?: ProviderRouteIntentStrategy
+          }
+        | {
+            kind: "public"
+          }
+        | {
+            kind: "account"
+            accountID: ProviderRouteIntentAccountId
+            pin?: ProviderRouteIntentPin
+          }
+        | {
+            kind: "auto"
+            strategy?: ProviderRouteIntentStrategy
+          }
     }
     metadata?: {
       [key: string]: unknown

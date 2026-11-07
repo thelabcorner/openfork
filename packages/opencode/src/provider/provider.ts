@@ -2214,7 +2214,7 @@ export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
  */
 export function fromConfigProvider(
   providerID: string,
-  provider: NonNullable<ConfigV1.Info["provider"]>[string],
+  provider: NonNullable<(typeof ConfigV1.Info.Type)["provider"]>[string],
   existing: Info | undefined,
   modelsDev: Record<string, ModelsDev.Provider>,
 ): Info {

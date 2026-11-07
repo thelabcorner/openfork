@@ -12,6 +12,7 @@ import { SDKProvider } from "@/context/sdk"
 import { DirectoryDataProvider } from "@/pages/directory-layout"
 import type { ServerScope } from "@/utils/server-scope"
 import { splitModelIDForProvider } from "@/utils/model-account-identity"
+import { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
 
 export type SessionModelPickerRequest = {
   session: Session
@@ -33,7 +34,7 @@ const promptFromSession = (session: Session | undefined) => {
     modelID: model.id,
     accountID: model.accountID,
     variant: model.variant,
-    routeIntent: model.routeIntent,
+    routeIntent: ProviderRouteIntent.canonicalize(model.routeIntent),
   }
 }
 

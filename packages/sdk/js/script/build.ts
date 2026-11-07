@@ -174,7 +174,40 @@ const normalizeLedgerRevision = (source: string, type: string) => {
 }
 const normalizedLedgerPage = normalizeLedgerRevision(historyTypesPatched, "SessionContextLedgerPageResponses")
 const normalizedLedgerTypes = normalizeLedgerRevision(normalizedLedgerPage, "SessionContextLedgerTotalsResponses")
-await writeGenerated("./src/v2/gen/types.gen.ts", normalizedLedgerTypes)
+
+// The server accepts legacy "auto" only while decoding persisted route preferences;
+// runtime session/model responses are normalized to the canonical three-way union.
+// OpenAPI merges the input/output schemas, so narrow the generated client type to
+// the canonical wire response instead of teaching UI state to propagate "auto".
+function normalizeLegacyRouteIntent(source: string) {
+  const begin = source.indexOf("export type ProviderRouteIntent =")
+  const end = source.indexOf("\nexport type ", begin + 1)
+  if (begin < 0 || end < 0) throw new Error("Generated ProviderRouteIntent type missing")
+  const block = source.slice(begin, end)
+  const legacy = /\s*\|\s*\{\s*kind:\s*[\'"]auto[\'"];?\s*strategy\?:\s*ProviderRouteIntentStrategy;?\s*\}/
+  if (!legacy.test(block)) throw new Error("ProviderRouteIntent legacy arm shape changed")
+  return source.slice(0, begin) + block.replace(legacy, "") + source.slice(end)
+}
+
+// Effect Schema.Finite guarantees that these projection counters are finite;
+// OpenAPI's generic finite encoding represents nonfinite JSON strings too.
+// The OXP workload projection never serializes those sentinel values.
+function normalizeWorkloadFiniteNumbers(source: string) {
+  const begin = source.indexOf("export type OxpWorkloadProfile =")
+  const end = source.indexOf("\nexport type ", begin + 1)
+  if (begin < 0 || end < 0) throw new Error("Generated OxpWorkloadProfile type missing")
+  const block = source.slice(begin, end)
+  const finiteUnion = /number(?:\s*\|\s*[\'"](?:NaN|Infinity|-Infinity)[\'"])+/g
+  if (!finiteUnion.test(block)) {
+    if (block.includes("calls: number")) return source
+    throw new Error("OXP workload finite-number schema changed")
+  }
+  return source.slice(0, begin) + block.replace(finiteUnion, "number") + source.slice(end)
+}
+
+const canonicalRouteIntent = normalizeLegacyRouteIntent(normalizedLedgerTypes)
+const normalizedWorkload = normalizeWorkloadFiniteNumbers(canonicalRouteIntent)
+await writeGenerated("./src/v2/gen/types.gen.ts", normalizedWorkload)
 
 const generatedSdk = await Bun.file("./src/v2/gen/sdk.gen.ts").text()
 const historySdkPatched = generatedSdk.replace(

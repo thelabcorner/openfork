@@ -7,6 +7,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { Global } from "@opencode-ai/core/global"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
+import { InstallationUserAgent } from "@opencode-ai/core/installation/version"
 import { it } from "./lib/effect"
 import { readFile, rm, writeFile, utimes, mkdir } from "fs/promises"
 import path from "path"
@@ -235,7 +236,7 @@ describe("ModelsDev Service", () => {
       const final = yield* Ref.get(state)
       expect(final.calls.length).toBe(1)
       expect(final.calls[0]?.url).toContain("/api.json?type=all")
-      expect(final.calls[0]?.userAgent).toContain("/cli")
+      expect(final.calls[0]?.userAgent).toBe(InstallationUserAgent(Flag.OPENCODE_CLIENT))
     }),
   )
 

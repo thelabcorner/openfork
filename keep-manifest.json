@@ -5,8 +5,8 @@
   "defaultBranch": "main",
   "sync": "tags",
   "openCodeHostedCompatibility": {
-    "tag": "v1.18.34",
-    "version": "1.18.34"
+    "tag": "v1.19.5",
+    "version": "1.19.5"
   },
   "stage": "prune-main",
   "workspace": [
