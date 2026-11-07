@@ -79,6 +79,23 @@ describe("OXP cached model catalog (degraded discovery)", () => {
     })
   })
 
+  test("marks a pre-enumeration runtime-entry failure without claiming an execution route", async () => {
+    const result = await Effect.runPromise(
+      recoverCachedCatalog(
+        Cause.fail(new Error("native instance not ready")),
+        Effect.succeed({
+          acme: provider("acme", "Acme", { chat: { name: "Chat" } }),
+        }),
+      ),
+    )
+    expect(result.degraded).toEqual({
+      source: "models.dev-cache",
+      reason: "provider-runtime-unavailable",
+      failedStage: "runtime-entry",
+    })
+    expect(result.models[0]).not.toHaveProperty("accountID")
+  })
+
   test("does not mask an empty or failed cache", async () => {
     const original = new Error("native provider failed")
     for (const cache of [Effect.succeed({}), Effect.fail(new Error("cache failed"))]) {
