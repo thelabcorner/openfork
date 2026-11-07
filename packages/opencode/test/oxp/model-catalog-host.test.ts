@@ -4,7 +4,11 @@ import os from "node:os"
 import path from "node:path"
 
 describe("production OXP model discovery over isolated MCP transport", () => {
-  test("opens the real worker model catalog without accessing production state", async () => {
+  for (const prebootServer of [false, true]) test(
+    prebootServer
+      ? "enumerates native models after the real API server has booted in the same process"
+      : "opens the real worker model catalog without accessing production state",
+    async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openfork-oxp-catalog-fixture-"))
     const cache = path.join(dir, "cache", "openfork")
     await fs.mkdir(cache, { recursive: true })
@@ -41,13 +45,14 @@ describe("production OXP model discovery over isolated MCP transport", () => {
         OPENCODE_TEST_HOME: path.join(dir, "home"),
         OPENCODE_DISABLE_MODELS_FETCH: "true",
         OXP_CATALOG_FIXTURE_ROOT: path.join(dir, "workspace"),
+        ...(prebootServer ? { OXP_CATALOG_PREBOOT_SERVER: "1" } : {}),
       },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
     })
     // Kill only the test's own child on timeout, never production OpenFork.
-    const deadline = setTimeout(() => child.kill(), 30_000)
+    const deadline = setTimeout(() => child.kill(), prebootServer ? 55_000 : 30_000)
     try {
       const [stdout, stderr, exit] = await Promise.all([
         new Response(child.stdout).text(),
@@ -66,10 +71,11 @@ describe("production OXP model discovery over isolated MCP transport", () => {
       expect(result.listed).toBe(true)
       expect(result.total).toBeGreaterThan(0)
       expect(result.returned).toBeGreaterThan(0)
+      if (prebootServer) expect(stdout).toContain('OXP_HTTP_PREBOOT {"healthy":true}')
     } finally {
       clearTimeout(deadline)
       // Only the uniquely named test-owned temp tree is eligible for cleanup.
       await fs.rm(dir, { recursive: true, force: true })
     }
-  }, 45_000)
+  }, prebootServer ? 65_000 : 45_000)
 })

@@ -12,7 +12,17 @@ if (!testRoot) throw new Error("Missing isolated model-catalog root")
 
 let ok = false
 let client: Client | undefined
+let server: import("../../src/server/server").Server.Listener | undefined
 try {
+  // Reproduce the deployed topology: the API listener may have initialized
+  // the process-global native graph before the first OXP model catalog call.
+  if (process.env.OXP_CATALOG_PREBOOT_SERVER === "1") {
+    const { Server } = await import("../../src/server/server")
+    server = await Server.listen({ hostname: "127.0.0.1", port: 0 })
+    const health = await fetch(new URL("/global/health", server.url))
+    if (health.status !== 200) throw new Error("Isolated API server preboot health failed")
+    console.log("OXP_HTTP_PREBOOT", JSON.stringify({ healthy: true }))
+  }
   const { OxpHost } = await import("../../src/oxp/host")
   await fs.mkdir(testRoot, { recursive: true })
   const approved = await OxpHost.approveRoot(testRoot, "catalogfixture")
@@ -55,6 +65,7 @@ try {
   const { OxpHost } = await import("../../src/oxp/host")
   await OxpHost.stop().catch(() => undefined)
   await OxpHost.dispose().catch(() => undefined)
+  await server?.stop(true).catch(() => undefined)
   const { disposeAllInstances } = await import("../../src/project/instance-runtime")
   await disposeAllInstances().catch(() => undefined)
   // This is an isolated child with disposable XDG roots. The native app owns
