@@ -1,18 +1,16 @@
 {
   "base": "7193978e53",
   "mainHEAD": "7193978e5328a3a2ca78af28ba8343aedcb63f2c",
-  "integrationHEAD": "74001e2965abcc4fe58c8717de2bc139fa14a1ee",
+  "integrationHEAD": "79182761a625963f26f8cb44f06dbf581d8c0b48",
   "mainRoot": "C:\\Users\\slooshied\\WebstormProjects\\opencode",
   "integrationRoot": "C:\\Users\\slooshied\\WebstormProjects\\opencode-upstream-v1.19.5-20261106",
-  "dirtyEntriesAtStart": 340,
+  "dirtyEntriesAtStart": 343,
   "dirtyStatusStable": true,
-  "integrationChangedPaths": 146,
-  "directOverlapPaths": 34,
-  "autoMergeable": 17,
+  "integrationChangedPaths": 149,
+  "directOverlapPaths": 36,
+  "autoMergeable": 19,
   "manualConflictPaths": 17,
-  "mainOnlyDependencyPaths": [
-    "packages/opencode/src/plugin/workbuddy-product-config.ts"
-  ],
+  "mainOnlyDependencyPaths": [],
   "files": [
     {
       "path": "bun.lock",
@@ -90,25 +88,25 @@
       "path": "packages/app/src/utils/workbuddy-catalog-refresh.test.ts",
       "identical": false,
       "baseMissing": true,
-      "mainSha256": "a6ca189a80dc8db9c369932dd2f0497514bc9fcb1809e41d9481a98ec6a8941b",
-      "integrationSha256": "322309aa38a21e6b86ca5f710816ad4f2ed24ec2152653f3989295523c9130ac",
+      "mainSha256": "abb641a1278bdd2c315e70983c827a365d2f34aa230b8785455172f4bc657953",
+      "integrationSha256": "3b0ca9015bcb593b3fd593cffd4568ab2b85187b914925bd0ae5b81d5072cdbe",
       "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "autoMergeable": false,
       "conflictRegions": 1,
       "mainOnlyRelativeImports": [],
-      "resultSizeBytes": 12299
+      "resultSizeBytes": 15179
     },
     {
       "path": "packages/app/src/utils/workbuddy-catalog-refresh.ts",
       "identical": false,
       "baseMissing": true,
-      "mainSha256": "d277f6403d4b43a625cdd6132491eae005b152887487e2d67681125a14ee2cab",
-      "integrationSha256": "11b8105493cb2628d9d74346bf51627d5363a61c3dbbe23ede3e03c3b5125676",
+      "mainSha256": "eb1dced51d01ae66191addbb7f7599ca966f1d4317e25a4603e2bd2aad5686b1",
+      "integrationSha256": "4c470329af0f228899ef860bda072d214f4dbd115573ebdd7145fe95fbaaed7c",
       "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "autoMergeable": false,
       "conflictRegions": 1,
       "mainOnlyRelativeImports": [],
-      "resultSizeBytes": 16781
+      "resultSizeBytes": 19149
     },
     {
       "path": "packages/core/src/github-copilot/chat/convert-to-openai-compatible-chat-messages.ts",
@@ -207,18 +205,28 @@
       "resultSizeBytes": 57793
     },
     {
+      "path": "packages/opencode/src/plugin/workbuddy-product-config.ts",
+      "identical": true,
+      "baseMissing": true,
+      "mainSha256": "0a869aa02fddbdc5a12b76368bfe95b95f00906d44aeb325b3f4b3aac9bca1d8",
+      "integrationSha256": "0a869aa02fddbdc5a12b76368bfe95b95f00906d44aeb325b3f4b3aac9bca1d8",
+      "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 3488
+    },
+    {
       "path": "packages/opencode/src/plugin/workbuddy.ts",
       "identical": false,
       "baseMissing": false,
-      "mainSha256": "40dbb3ecd4c2650bf8871f5cb34a198d603a52d6279b98de2f1f36a6eeba4fed",
-      "integrationSha256": "0663a47cccb4b8cbc8ea8cfac7b5ceccb63db1f549a6c47aaeaf68c4272cb223",
+      "mainSha256": "49875f1edaec1e51d9c630759eab29365c84400afd3c7a3089c5c4859e78b395",
+      "integrationSha256": "082481965aa1629577b0671542f8f4636a494090da1e396db9e80f6e6b52ba44",
       "baseSha256": "5dac15396f286790421be2b9a887849996574cd691c5d9e35bd09ec28ffb9bf2",
       "autoMergeable": false,
-      "conflictRegions": 1,
-      "mainOnlyRelativeImports": [
-        "packages/opencode/src/plugin/workbuddy-product-config.ts"
-      ],
-      "resultSizeBytes": 107344
+      "conflictRegions": 8,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 111899
     },
     {
       "path": "packages/opencode/src/provider/provider.ts",
@@ -315,6 +323,18 @@
       "conflictRegions": 0,
       "mainOnlyRelativeImports": [],
       "resultSizeBytes": 42262
+    },
+    {
+      "path": "packages/opencode/test/plugin/workbuddy-product-config.test.ts",
+      "identical": true,
+      "baseMissing": true,
+      "mainSha256": "386ad193f533e3c02de25df9dde58c133be094319f29a2db48817b9f04bf7e51",
+      "integrationSha256": "386ad193f533e3c02de25df9dde58c133be094319f29a2db48817b9f04bf7e51",
+      "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 3890
     },
     {
       "path": "packages/opencode/test/provider/provider.test.ts",
