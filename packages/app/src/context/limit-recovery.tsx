@@ -12,7 +12,11 @@ export function acceptRecoveryProjection(
   incoming: Recovery,
 ) {
   if (clearedGeneration !== undefined && incoming.generation <= clearedGeneration) return false
-  return !current || incoming.generation >= current.generation
+  if (!current) return true
+  if (incoming.generation !== current.generation) return incoming.generation > current.generation
+  // Within one generation, Resume/Snooze/Auto-resume are independent durable
+  // mutations. A delayed GET/event must not overwrite a newer local update.
+  return incoming.timeUpdated >= current.timeUpdated
 }
 
 export type LimitRecoveryAction =
@@ -45,7 +49,12 @@ export const { use: useLimitRecovery, provider: LimitRecoveryProvider } = create
     const refresh = (sessionID: string) => {
       const existing = inflight.get(sessionID)
       if (existing) return existing
-      const generationAtStart = state.bySession[sessionID]?.generation
+      const baselineAtStart = state.bySession[sessionID]
+      // Solid's store may reuse the proxy identity while mutating a Session.
+      // Capture primitive revisions, never compare proxy object references.
+      const generationAtStart = baselineAtStart?.generation
+      const updatedAtStart = baselineAtStart?.timeUpdated
+      const wasNullAtStart = baselineAtStart === null
       const clearedAtStart = state.clearedGeneration[sessionID]
       const request = api()
         .get({ sessionID }, { throwOnError: true })
@@ -57,12 +66,15 @@ export const { use: useLimitRecovery, provider: LimitRecoveryProvider } = create
           // while it was in flight. A genuinely newer server generation may
           // still advance the local projection.
           const projectionAdvanced =
-            current?.generation !== generationAtStart || clearedGeneration !== clearedAtStart
+            current?.generation !== generationAtStart ||
+            current?.timeUpdated !== updatedAtStart ||
+            (current === null) !== wasNullAtStart ||
+            clearedGeneration !== clearedAtStart
           if (value === null) {
             if (!projectionAdvanced) setState("bySession", sessionID, null)
           } else if (
             acceptRecoveryProjection(current, clearedGeneration, value) &&
-            (!projectionAdvanced || !current || value.generation >= current.generation)
+            (!projectionAdvanced || !current || value.generation > current.generation || value.timeUpdated > current.timeUpdated)
           ) {
             setState("bySession", sessionID, value)
           }

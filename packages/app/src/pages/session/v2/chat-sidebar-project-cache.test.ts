@@ -18,6 +18,33 @@ const session = (id: string, updated: number) =>
   ({ id, title: id, time: { created: updated, updated } }) as Session
 
 describe("sidebar Project section-level work avoidance", () => {
+  test("an opened project with only grouped OXP workers still renders a complete cluster", () => {
+    const a = session("oxp-a", 100)
+    const b = session("oxp-b", 90)
+    const group: ChatSidebarClusterGroup = { id: "oxp-conversation", name: "Silica delegates", kind: "delegation" }
+    const members = [a, b]
+    const cache = createChatSidebarProjectSectionCache()
+    const build = (roots: Session[]) => cache.build({
+      projects: [{ key: "/silica", project: { id: "silica" }, total: 2, sessions: roots }],
+      supplemental: new Map([["/silica", members]]),
+      working: new Map(), sort: "updated", groupRevision: "members-2",
+      groupOf: (row) => members.some((member) => member.id === row.id) ? group : undefined,
+      groupMembersOf: () => members,
+      titleOf: (row) => row.title,
+      pin: (rows) => rows,
+    })
+    const initially = build([])
+    expect(initially).toHaveLength(1)
+    expect(initially[0]!.items).toHaveLength(1)
+    expect(initially[0]!.items[0]!.type).toBe("cluster")
+    if (initially[0]!.items[0]!.type === "cluster") {
+      expect(initially[0]!.items[0]!.members.map((row) => row.id)).toEqual(["oxp-a", "oxp-b"])
+    }
+    // A root-list update must not duplicate an OXP worker also in the group.
+    const reloaded = build([a])
+    expect(reloaded[0]!.items).toHaveLength(1)
+    expect(reloaded[0]!.sessionCount).toBe(2)
+  })
   test("sparse indexed project group signatures match reference invalidation under mutations", () => {
     let seed = 209887
     const random = (max: number) => {

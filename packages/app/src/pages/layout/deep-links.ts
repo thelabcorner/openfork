@@ -36,6 +36,31 @@ export const collectOpenProjectDeepLinks = (urls: string[]) =>
 export const collectNewSessionDeepLinks = (urls: string[]) =>
   urls.map(parseNewSessionDeepLink).filter((link): link is { directory: string; prompt?: string } => !!link)
 
+/** Native notification target: a session, not a shell command or arbitrary browser URL. */
+export function createOpenSessionDeepLink(directory: string, sessionID: string, serverKey?: string) {
+  const url = new URL("opencode://open-session")
+  url.searchParams.set("directory", directory)
+  url.searchParams.set("session", sessionID)
+  if (serverKey) url.searchParams.set("server", serverKey)
+  return url.href
+}
+
+export function parseOpenSessionDeepLink(input: string) {
+  const url = parseUrl(input)
+  if (!url || url.hostname !== "open-session") return
+  const directory = url.searchParams.get("directory")
+  const sessionID = url.searchParams.get("session")
+  if (!directory || !/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(directory)) return
+  if (!sessionID || !/^ses_[A-Za-z0-9_-]{1,124}$/.test(sessionID)) return
+  const serverKey = url.searchParams.get("server")
+  if (url.searchParams.size !== (serverKey ? 3 : 2)) return
+  if (serverKey && (serverKey.length > 256 || /[\x00-\x1f\x7f]/.test(serverKey))) return
+  return serverKey ? { directory, sessionID, serverKey } : { directory, sessionID }
+}
+
+export const collectOpenSessionDeepLinks = (urls: string[]) =>
+  urls.map(parseOpenSessionDeepLink).filter((link): link is { directory: string; sessionID: string; serverKey?: string } => !!link)
+
 type OpenCodeWindow = Window & {
   __OPENCODE__?: {
     deepLinks?: string[]

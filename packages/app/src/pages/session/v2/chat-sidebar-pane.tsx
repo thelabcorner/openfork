@@ -550,17 +550,19 @@ export function ChatSidebarPane(props: {
     undefined,
     { equals: sameChatSidebarIDSet },
   )
-  // Child sessions are intentionally absent from the root slices. Group rows
-  // and the global state badges use their compact SessionGroup projections,
-  // without hydrating history or creating per-member requests.
+  // Grouped OXP workers are intentionally absent from the server root index,
+  // and global Swarm roots may not belong to an opened project. The server's
+  // durable group roster independently owns both navigation sources. Native
+  // child Sessions remain accessible through their root/structural inspector.
   const visibleMemberGroups = createMemo(() => {
     return visibleChatSidebarGroups(visibleRootIDs(), sessionGroups.list())
   })
 
-  // SessionGroup detail is the authoritative compact roster. Root session
-  // slices omit parented workers, so deriving delegation/manual cluster members
-  // from those slices alone silently shrinks a batch to whichever roots happen
-  // to be loaded. Structural plugin/Swarm workers remain in the rich inspector.
+  // SessionGroup detail is the authoritative compact roster. Root slices
+  // exclude grouped OXP workers, and can omit Swarm members from unopened/global
+  // projects. Materialize lightweight summaries from both group kinds without
+  // fetching transcripts or manufacturing native parent Sessions. Structural
+  // subagents and plugin workers retain their own ancestor/inspector navigation.
   const sidebarRootSessionsByID = createMemo(
     () => new Map(baseGroups().recentPool.map((session) => [session.id, session] as const)),
   )
@@ -589,7 +591,8 @@ export function ChatSidebarPane(props: {
         members.push(session)
         if (groupBySession.has(session.id)) continue
         groupBySession.set(session.id, identity)
-        if (group.kind === "delegation" || group.kind === "user") sessionsByID.set(session.id, session)
+        if (group.kind === "delegation" || group.kind === "user" || group.kind === "swarm")
+          sessionsByID.set(session.id, session)
       }
       byGroup.set(group.id, members)
     }
@@ -733,14 +736,31 @@ export function ChatSidebarPane(props: {
 
   type ChatProjectHead = { key: string; label: string; directory: string; project: LocalProject; total: number }
 
+  // Project sections must also exist when every Session in a project is a
+  // grouped OXP worker excluded by the root endpoint. Index group summaries
+  // once rather than scanning the complete roster separately for each project.
+  const groupProjectScopes = createMemo(() => {
+    const byProject = new Map<string, number>()
+    const byDirectory = new Map<string, number>()
+    for (const session of sidebarGroupSessions()) {
+      byProject.set(session.projectID, (byProject.get(session.projectID) ?? 0) + 1)
+      const directory = pathKey(session.directory)
+      byDirectory.set(directory, (byDirectory.get(directory) ?? 0) + 1)
+    }
+    return { byProject, byDirectory }
+  })
+
   const projectHeads = createMemo(() => {
     const { projects, projectByID, projectRows } = baseGroups()
     const heads = new Map<string, ChatProjectHead & { sessions: Session[] }>()
     for (const project of projects) {
       const rows = projectRows.get(project.worktree) ?? []
-      if (rows.length === 0 && project.id !== "chats") continue
-      const [store] = serverSync().child(project.worktree, { bootstrap: false })
       const key = pathKey(project.worktree)
+      const groupedCount = project.id
+        ? (groupProjectScopes().byProject.get(project.id) ?? 0)
+        : (groupProjectScopes().byDirectory.get(key) ?? 0)
+      if (rows.length === 0 && groupedCount === 0 && project.id !== "chats") continue
+      const [store] = serverSync().child(project.worktree, { bootstrap: false })
       heads.set(key, {
         key,
         label: displayName(project),
@@ -748,7 +768,7 @@ export function ChatSidebarPane(props: {
         project: (rows[0] ? projectForSession(rows[0], projects, projectByID) : undefined) ?? project,
         // sessionTotal starts at 0 (not undefined) until the first load, so the
         // loaded-row count is the honest fallback while the estimate is cold.
-        total: store.sessionTotal > 0 ? store.sessionTotal : rows.length,
+        total: Math.max(store.sessionTotal, rows.length, groupedCount),
         sessions: rows,
       })
     }
@@ -840,7 +860,7 @@ export function ChatSidebarPane(props: {
     scope: ChatSidebarClusterScope,
     stateOf: (session: Session) => ChatSidebarRowState = rowState,
   ) => {
-    if (group.kind !== "delegation" && group.kind !== "user") return []
+    if (group.kind !== "delegation" && group.kind !== "user" && group.kind !== "swarm") return []
     const projection = sidebarClusterGroups()
     const roots = sidebarRootSessionsByID()
     const result: Session[] = []

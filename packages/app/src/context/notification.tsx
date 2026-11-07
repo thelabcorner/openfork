@@ -7,7 +7,7 @@ import type { ServerSync } from "./server-sync"
 import { usePlatform } from "@/context/platform"
 import { useLanguage } from "@/context/language"
 import { useSettings } from "@/context/settings"
-import { base64Encode } from "@opencode-ai/core/util/encode"
+import { sessionHref } from "@/utils/session-route"
 import { decode64 } from "@/utils/base64"
 import { EventSessionError } from "@opencode-ai/sdk/v2"
 import { SessionError } from "@opencode-ai/schema/session-error"
@@ -20,6 +20,8 @@ import { type DraftTab, useTabs } from "./tabs"
 import { requireServerKey } from "@/utils/session-route"
 import type { ServerScope } from "@/utils/server-scope"
 import { resolveNotificationSession } from "./notification-session"
+import { createCompletionNotificationGate } from "./notification-completion"
+import { createOpenSessionDeepLink } from "@/pages/layout/deep-links"
 import { isAbsoluteWorkspaceDirectory } from "@/utils/path-key"
 
 const ERROR_SOUND_DEBOUNCE_MS = 5_000
@@ -59,6 +61,8 @@ type NotificationBase = {
   metadata?: unknown
   time: number
   viewed: boolean
+  /** Exact user-owned input that produced this completion; for reload-safe deduplication. */
+  turn?: string
 }
 
 type TurnCompleteNotification = NotificationBase & {
@@ -188,6 +192,7 @@ export const { use: useNotification, provider: NotificationProvider } = createSi
           dispose,
           state: createServerNotificationState({
             sdk,
+            key,
             sync: () => global.ensureServerCtx(conn).sync,
             active: () => server.scope(activeServer()) === sdk.scope,
             directory: activeDirectory,
@@ -266,6 +271,7 @@ type NotificationState = ReturnType<typeof createServerNotificationState>
 
 function createServerNotificationState(input: {
   sdk: ServerSDK
+  key: ServerConnection.Key
   sync: () => ServerSync
   active: Accessor<boolean>
   directory: Accessor<string | undefined>
@@ -303,6 +309,7 @@ function createServerNotificationState(input: {
   const [index, setIndex] = createStore<NotificationIndex>(buildNotificationIndex(store.list))
 
   const meta = { pruned: false, disposed: false }
+  const completion = createCompletionNotificationGate()
 
   const updateUnseen = (scope: "session" | "project", key: string, unseen: Notification[]) => {
     setIndex(scope, "unseen", key, unseen)
@@ -392,14 +399,16 @@ function createServerNotificationState(input: {
 
   const handleSessionIdle = (
     directory: string,
-    event: { properties: { sessionID?: string } },
+    sessionID: string | undefined,
+    turnID: string | undefined,
     time: number,
   ) => {
-    const sessionID = event.properties.sessionID
+    if (!sessionID || !turnID) return
     void lookup(directory, sessionID).then((session) => {
       if (meta.disposed) return
       if (!session) return
       if (session.parentID) return
+      if (store.list.some((item) => item.session === sessionID && item.type === "turn-complete" && item.turn === turnID)) return
       const sessionDirectory = session.directory
       const viewed = viewedInCurrentSession(sessionDirectory, sessionID)
 
@@ -418,11 +427,12 @@ function createServerNotificationState(input: {
         viewed,
         type: "turn-complete",
         session: sessionID,
+        turn: turnID,
       })
 
-      const href = `/${base64Encode(sessionDirectory)}/session/${sessionID}`
+      const href = sessionHref(input.key, sessionID)
       if (settings.notifications.agent()) {
-        void platform.notify(notificationTitle, notificationDescription, () => input.navigate(href))
+        void platform.notify(notificationTitle, notificationDescription, () => input.navigate(href), createOpenSessionDeepLink(sessionDirectory, sessionID, input.key), `turn:${input.key}:${sessionID}:${turnID}`)
       }
     })
   }
@@ -465,9 +475,9 @@ function createServerNotificationState(input: {
       const projectName = notificationProjectName(sessionDirectory)
       const notificationTitle = `${language.t("notification.session.error.title")} · ${sessionTitle}`
       const notificationDescription = `${projectName} · ${description}`
-      const href = `/${base64Encode(sessionDirectory)}/session/${sessionID}`
+      const href = sessionHref(input.key, sessionID)
       if (settings.notifications.errors()) {
-        void platform.notify(notificationTitle, notificationDescription, () => input.navigate(href))
+        void platform.notify(notificationTitle, notificationDescription, () => input.navigate(href), createOpenSessionDeepLink(sessionDirectory, sessionID, input.key))
       }
 
       const now = Date.now()
@@ -484,15 +494,20 @@ function createServerNotificationState(input: {
 
   const unsub = serverSDK().event.listen((e) => {
     const event = e.details
+    completion.observe(event)
     if (event.type !== "session.idle" && event.type !== "session.error") return
 
     const directory = e.name
     const time = Date.now()
     const sessionID = event.properties.sessionID
+    // Preserve the event-time turn boundary even if notifications wait for
+    // deferred persisted-state hydration. A later user prompt must not be
+    // mistaken for this idle event when the deferred handler finally runs.
+    const turnID = event.type === "session.idle" ? completion.consumeIdle(sessionID, event.properties.reason) : undefined
     const apply = () => {
       if (meta.disposed) return
       if (event.type === "session.idle") {
-        handleSessionIdle(directory, event, time)
+        handleSessionIdle(directory, sessionID, turnID, time)
         return
       }
       handleSessionError(directory, event, time)

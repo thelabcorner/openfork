@@ -289,20 +289,12 @@ const createPlatform = (windowState: DesktopWindowState): Platform => {
       window.api.relaunch()
     },
 
-    notify: async (title, description, onClick) => {
+    notify: async (title, description, _onClick, deepLink, identity) => {
       const focused = await window.api.getWindowFocused().catch(() => document.hasFocus())
       if (focused) return
-
-      const notification = new Notification(title, {
-        body: description ?? "",
-        icon: new URL("./favicon-96x96-v3.png", document.baseURI).href,
-      })
-      notification.onclick = () => {
-        void window.api.showWindow()
-        void window.api.setWindowFocus()
-        onClick?.()
-        notification.close()
-      }
+      // Native notifications live in Electron main, not in a renderer whose
+      // onclick callback disappears on reload or Windows toast activation.
+      await window.api.showNotification({ title, body: description, deepLink, identity })
     },
 
     fetch: desktopFetch,

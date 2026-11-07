@@ -73,6 +73,7 @@ type Deps = {
   consumeInitialDeepLinks: () => Promise<string[]> | string[]
   getDefaultServerUrl: () => Promise<string | null> | string | null
   setDefaultServerUrl: (url: string | null) => Promise<void> | void
+  showNotification: (input: { title: string; body?: string; deepLink?: string; identity?: string }) => boolean
   isFirstLaunchOnboardingPending: () => Promise<boolean> | boolean
   finishFirstLaunchOnboarding: (createDefaultProject: boolean) => Promise<string | null> | string | null
   isOldLayoutEligible: () => Promise<boolean> | boolean
@@ -478,6 +479,10 @@ export function registerIpcHandlers(deps: Deps) {
   ipcMain.handle("show-window", (event: IpcMainInvokeEvent) => {
     const win = BrowserWindow.fromWebContents(event.sender)
     win?.show()
+  })
+  ipcMain.handle("show-notification", (event: IpcMainInvokeEvent, input: { title: string; body?: string; deepLink?: string; identity?: string }) => {
+    if (!BrowserWindow.fromWebContents(event.sender)) return false
+    return deps.showNotification(input)
   })
   ipcMain.on("relaunch", () => {
     deps.relaunch()

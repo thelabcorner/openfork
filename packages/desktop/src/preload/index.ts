@@ -301,7 +301,8 @@ const api: ElectronAPI = {
     return () => ipcRenderer.removeListener("window-fullscreen-changed", handler)
   },
   setWindowFocus: () => ipcRenderer.invoke("set-window-focus"),
-  showWindow: () => ipcRenderer.invoke("show-window"),
+   showWindow: () => ipcRenderer.invoke("show-window"),
+   showNotification: (input) => ipcRenderer.invoke("show-notification", input),
   relaunch: () => ipcRenderer.send("relaunch"),
   getZoomFactor: () => ipcRenderer.invoke("get-zoom-factor"),
   setZoomFactor: (factor) => ipcRenderer.invoke("set-zoom-factor", factor),

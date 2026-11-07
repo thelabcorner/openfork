@@ -278,6 +278,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         )),
       )
       yield* session.setPaused({ sessionID: ctx.params.sessionID, pausedAt: undefined })
+      // Unpausing is a durable control change, not permission to replay a
+      // terminal/failed assistant. Only wake the executor for real pending work.
+      if (!(yield* promptSvc.resumeWakeNeeded(ctx.params.sessionID))) return HttpApiSchema.NoContent.make()
       // Drain messages admitted while paused (each loop invocation answers the
       // latest pending user message; never auto-retries an interrupted turn).
       // A busy Session is benign contention: its current generation promotes

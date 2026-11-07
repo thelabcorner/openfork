@@ -6,6 +6,7 @@ import { MessageV2 } from "./message-v2"
 import { iife } from "@/util/iife"
 import { isRecord } from "@/util/record"
 import { retryAfterAt } from "./limit-recovery-reset"
+import { explicitGatewayOverload } from "./limit-recovery-overload"
 import { isStaleReasoning } from "@opencode-ai/llm"
 
 export type Err = ReturnType<NamedError["toObject"]>
@@ -334,6 +335,20 @@ export function classify(
     }
 
     const status = error.data.statusCode
+    // Some OpenCode Go gateways return HTTP 429 for *server capacity*, with
+    // the structured "[overloaded]" code and an incidental Retry-After. That
+    // is not proof that the account quota is exhausted. Treat it as a bounded
+    // same-route transient: an account-rate-limit decision would persist a
+    // durable automatic recovery cursor and could re-wake a failed OXP worker
+    // every 30 seconds indefinitely.
+    if (explicitGatewayOverload(error.data.message, status)) {
+      return {
+        class: "provider-transient",
+        retry: "same-route",
+        routeEffect: "none",
+        message: error.data.message,
+      }
+    }
     if (route?.routeKind === "account" && (status === 401 || status === 403)) {
       return {
         class: "account-auth",

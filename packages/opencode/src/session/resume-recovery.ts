@@ -3,6 +3,24 @@ import { SessionOperatorRecovery } from "./operator-stop"
 import type { SessionID } from "./schema"
 import { Effect } from "effect"
 
+/**
+ * A finished provider step is not necessarily a finished logical turn.
+ * Explicit Resume may need to continue an unknown-finish stream or to deliver
+ * already-executed tool results. Conversely, settled stop/error turns are not
+ * permission to issue another provider request without a new pending input.
+ */
+export function resumeHasUnfinishedTurn(info?: {
+  readonly role: string
+  readonly error?: unknown
+  readonly finish?: string
+  readonly time?: { readonly created?: number; readonly completed?: number }
+}): boolean {
+  if (!info) return false
+  if (info.role === "user") return true
+  if (info.role !== "assistant" || info.error !== undefined) return false
+  return info.time?.completed === undefined || info.finish === "unknown" || info.finish === "tool-calls" || info.finish === "length"
+}
+
 /** Shared admission check; healthy live contention remains coalescible. */
 export const requireResumeReady = Effect.fn("SessionResume.requireReady")(function* (sessionID: SessionID) {
   const ownership = yield* SessionExecutionOwner.Service

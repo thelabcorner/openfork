@@ -73,6 +73,8 @@ import {
 import {
   collectNewSessionDeepLinks,
   collectOpenProjectDeepLinks,
+  collectOpenSessionDeepLinks,
+  createOpenSessionDeepLink,
   deepLinkEvent,
   drainPendingDeepLinks,
 } from "./layout/deep-links"
@@ -464,13 +466,13 @@ export default function LegacyLayout(props: ParentProps) {
             void playSoundById(settings.sounds.permissions())
           }
           if (settings.notifications.permissions()) {
-            void platform.notify(title, description, () => navigate(href))
+            void platform.notify(title, description, () => navigate(href), createOpenSessionDeepLink(directory, props.sessionID))
           }
         }
 
         if (e.details.type === "question.asked") {
           if (settings.notifications.agent()) {
-            void platform.notify(title, description, () => navigate(href))
+            void platform.notify(title, description, () => navigate(href), createOpenSessionDeepLink(directory, props.sessionID))
           }
         }
 
@@ -1307,6 +1309,10 @@ export default function LegacyLayout(props: ParentProps) {
     for (const directory of collectOpenProjectDeepLinks(urls)) {
       void openProject(directory)
     }
+    for (const { directory, sessionID } of collectOpenSessionDeepLinks(urls)) {
+      void openProject(directory, false)
+      navigateWithSidebarReset(`/${base64Encode(directory)}/session/${sessionID}`)
+    }
 
     for (const link of collectNewSessionDeepLinks(urls)) {
       void openProject(link.directory, false)
@@ -1326,7 +1332,8 @@ export default function LegacyLayout(props: ParentProps) {
       const detail = (event as CustomEvent<{ urls: string[] }>).detail
       const urls = detail?.urls ?? []
       if (urls.length === 0) return
-      handleDeepLinks(urls)
+      const pending = drainPendingDeepLinks(window)
+      handleDeepLinks(pending.length ? pending : urls)
     }
 
     handleDeepLinks(drainPendingDeepLinks(window))

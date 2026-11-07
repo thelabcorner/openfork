@@ -64,7 +64,7 @@ type PlatformBase = {
   restart(): Promise<void>
 
   /** Send a system notification */
-  notify(title: string, description?: string, onClick?: () => void): Promise<void>
+  notify(title: string, description?: string, onClick?: () => void, deepLink?: string, identity?: string): Promise<void>
 
   /** Open a native attachment picker and read selected files sequentially (desktop only) */
   openAttachmentPickerDialog?(

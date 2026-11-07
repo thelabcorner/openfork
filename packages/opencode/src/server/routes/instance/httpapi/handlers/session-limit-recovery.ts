@@ -9,7 +9,8 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionLimitRecoveryApi } from "../groups/session-limit-recovery"
 import { ApiNotFoundError, ConflictError } from "../errors"
 import { SessionID } from "@/session/schema"
-import { SessionPrompt } from "@/session/prompt"
+import { retireSpecificRecoveryContinuation } from "@/session/limit-recovery-retirement"
+import { Session } from "@/session/session"
 
 export const sessionLimitRecoveryHandlers = HttpApiBuilder.group(
   SessionLimitRecoveryApi,
@@ -18,11 +19,12 @@ export const sessionLimitRecoveryHandlers = HttpApiBuilder.group(
     Effect.gen(function* () {
       const { db } = yield* Database.Service
       const events = yield* EventV2Bridge.Service
-      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
 
       const requireSession = Effect.fn("SessionLimitRecoveryHttpApi.requireSession")(function* (sessionID: SessionID) {
-        const found = yield* db.select({ id: SessionTable.id }).from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
+        const found = yield* db.select({ id: SessionTable.id, pausedAt: SessionTable.paused_at, archivedAt: SessionTable.time_archived }).from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
         if (!found) return yield* new ApiNotFoundError({ name: "NotFoundError", data: { message: `Session not found: ${sessionID}` } })
+        return found
       })
 
       const current = Effect.fn("SessionLimitRecoveryHttpApi.current")(function* (sessionID: SessionID) {
@@ -39,7 +41,13 @@ export const sessionLimitRecoveryHandlers = HttpApiBuilder.group(
         operation: "autoResume" | "resume" | "snooze" | "wake",
         enabled?: boolean,
       ) {
-        yield* requireSession(sessionID)
+        const session = yield* requireSession(sessionID)
+        // A paused/archived Session cannot consume a manual Resume or arm an
+        // autonomous wake. Disabling/snoozing/cancelling remain available.
+        if (
+          (operation === "resume" || (operation === "autoResume" && enabled === true)) &&
+          (session.pausedAt !== null || session.archivedAt !== null)
+        ) return yield* new HttpApiError.BadRequest({})
         const before = yield* Recovery.get(db, sessionID)
         if (!before) return yield* new ApiNotFoundError({ name: "NotFoundError", data: { message: `Session recovery not found: ${sessionID}` } })
         if (before.generation !== generation) return yield* stale(sessionID)
@@ -70,10 +78,19 @@ export const sessionLimitRecoveryHandlers = HttpApiBuilder.group(
         const before = yield* Recovery.get(db, sessionID)
         if (!before) return yield* new ApiNotFoundError({ name: "NotFoundError", data: { message: `Session recovery not found: ${sessionID}` } })
         if (before.generation !== generation) return yield* stale(sessionID)
-        yield* prompt.retireLimitRecoveryContinuations(sessionID)
+        // CAS first, then retire only the exact continuation belonging to this
+        // generation. A stale Cancel must never alter a newer recovery's
+        // structural transcript (the previous ordering did exactly that).
         const cleared = yield* Recovery.cancel(db, { sessionID, generation })
         if (!cleared) return yield* stale(sessionID)
         yield* events.publish(Contract.Cleared, { sessionID, generation })
+        yield* retireSpecificRecoveryContinuation(sessions, sessionID, before.continuationID).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("cancelled recovery but continuation retirement needs repair", {
+              sessionID, generation, cause,
+            }).pipe(Effect.as(false)),
+          ),
+        )
         return HttpApiSchema.NoContent.make()
       })
 

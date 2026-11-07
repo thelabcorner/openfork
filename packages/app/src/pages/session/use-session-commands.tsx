@@ -15,6 +15,7 @@ import { useSync } from "@/context/sync"
 import { useTerminal } from "@/context/terminal"
 import { showToast } from "@/utils/toast"
 import { stopSession } from "@/utils/session-stop"
+import { resumeSession } from "@/utils/session-resume"
 import { downloadSessionExport, fetchSessionExport, sessionExportFilename } from "@/utils/session-export"
 import { findLast } from "@opencode-ai/core/util/array"
 import { createSessionTabs } from "@/pages/session/helpers"
@@ -504,7 +505,11 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       disabled: !params.id || !sync().data.session_working(params.id),
       onSelect: () => {
         if (!params.id) return
-        void (sdk().api.session as TabSessionApi).pause({ sessionID: params.id })
+        void (sdk().api.session as TabSessionApi).pause({ sessionID: params.id }).catch((error) => showToast({
+          variant: "error",
+          title: language.t("common.requestFailed"),
+          description: error instanceof Error ? error.message : String(error),
+        }))
       },
     }),
     sessionCommand({
@@ -515,7 +520,11 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       disabled: !params.id || !tabSessionPaused(),
       onSelect: () => {
         if (!params.id) return
-        void (sdk().api.session as TabSessionApi).resume({ sessionID: params.id })
+        void resumeSession(sdk().api.session as TabSessionApi, params.id).catch((error) => showToast({
+          variant: "error",
+          title: language.t("common.requestFailed"),
+          description: error instanceof Error ? error.message : String(error),
+        }))
       },
     }),
     sessionCommand({

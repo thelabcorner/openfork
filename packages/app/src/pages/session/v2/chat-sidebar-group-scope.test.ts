@@ -1,17 +1,35 @@
 import { describe, expect, test } from "bun:test"
 import { visibleChatSidebarGroups } from "./chat-sidebar-group-scope"
 
-type G = { id: string; kind: string; anchorSessionID?: string; sessions: { id: string }[] }
+type G = { id: string; kind: string; anchorSessionID?: string; sessions: { id: string; time?: { archived?: number } }[] }
 
 describe("visibleChatSidebarGroups", () => {
-  test("excludes unrelated projects' delegations and user groups", () => {
+  test("preserves visible roots for manual groups while allowing server-level delegation navigation", () => {
     const groups: G[] = [
       { id: "our-workers", kind: "delegation", sessions: [{ id: "our-root" }, { id: "child" }] },
       { id: "foreign-workers", kind: "delegation", sessions: [{ id: "other-root" }, { id: "worker" }] },
       { id: "our-manual", kind: "user", sessions: [{ id: "our-root" }] },
     ]
     expect(visibleChatSidebarGroups(new Set(["our-root"]), groups).map((group) => group.id))
-      .toEqual(["our-workers", "our-manual"])
+      .toEqual(["our-workers", "foreign-workers", "our-manual"])
+  })
+
+  test("shows server-owned delegated and swarm groups without requiring a root-index member", () => {
+    // The Tier-0 root index deliberately excludes grouped OXP workers. Swarm
+    // members can also live in project "global", outside opened project roots.
+    const groups: G[] = [
+      { id: "delegated", kind: "delegation", sessions: [{ id: "oxp-1" }, { id: "oxp-2" }] },
+      { id: "swarm", kind: "swarm", sessions: [{ id: "ses_swarm_1" }] },
+      { id: "empty", kind: "delegation", sessions: [] },
+      { id: "archived-only", kind: "delegation", sessions: [{ id: "old-worker", time: { archived: 20 } }] },
+      { id: "archived-swarm", kind: "swarm", sessions: [{ id: "old-swarm", time: { archived: 20 } }] },
+      { id: "mixed", kind: "delegation", sessions: [
+        { id: "archived-worker", time: { archived: 20 } }, { id: "active-worker" },
+      ] },
+      { id: "unrelated-manual", kind: "user", sessions: [{ id: "other-root" }] },
+    ]
+    expect(visibleChatSidebarGroups(new Set(["root"]), groups).map((group) => group.id))
+      .toEqual(["delegated", "swarm", "mixed"])
   })
 
   test("keeps explicitly anchored structural groups and directly visible plugin memberships", () => {
@@ -41,6 +59,7 @@ describe("visibleChatSidebarGroups", () => {
         sessions: Array.from({ length: random(25) }, () => ({ id: `s${random(200)}` })),
       }))
       const previous = groups.filter((group) =>
+        ((group.kind === "delegation" || group.kind === "swarm") && group.sessions.length > 0) ||
         (group.kind !== "subagent" && group.sessions.some((member) => roots.has(member.id))) ||
         ((group.kind === "subagent" || group.kind === "plugin") &&
           !!group.anchorSessionID && roots.has(group.anchorSessionID)),

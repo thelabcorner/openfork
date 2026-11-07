@@ -4,6 +4,9 @@ import { createStore } from "solid-js/store"
 import { createMediaQuery } from "@solid-primitives/media"
 import { Titlebar, type TitlebarUpdate } from "@/components/titlebar"
 import { useLayout } from "@/context/layout"
+import { useTabs } from "@/context/tabs"
+import { ServerConnection, useServer } from "@/context/server"
+import { collectOpenSessionDeepLinks, deepLinkEvent, drainPendingDeepLinks } from "./layout/deep-links"
 import { SDKProvider } from "@/context/sdk"
 import { usePlatform } from "@/context/platform"
 import { setV2Toast, ToastRegion } from "@/utils/toast"
@@ -56,6 +59,45 @@ const TabsInfoPopup = lazy(() => import("@/components/help-button").then((m) => 
 export default function NewLayout(props: ParentProps) {
   const platform = usePlatform()
   const layout = useLayout()
+  const tabs = useTabs()
+  const server = useServer()
+
+  // Native Action Center activation can arrive before the renderer or router
+  // mounts. Drain those URLs once the modern app shell exists, and open the
+  // exact server-scoped session as a real tab (not the obsolete /:dir route).
+  onMount(() => {
+    if (platform.platform !== "desktop") return
+    let disposed = false
+    const open = (urls: string[]) => {
+      const links = collectOpenSessionDeepLinks(urls)
+      if (!links.length) return
+      const apply = () => {
+        if (disposed) return
+        for (const { sessionID, serverKey } of links) {
+          const key = serverKey ?? "local"
+          if (!server.list.some((item) => ServerConnection.key(item) === key)) continue
+          const next = { type: "session" as const, server: ServerConnection.Key.make(key), sessionId: sessionID }
+          tabs.addSessionTab(next)
+          tabs.select(next)
+        }
+      }
+      if (tabs.ready()) apply()
+      else void tabs.ready.promise?.then(apply)
+    }
+    const onLink = (event: Event) => {
+      const urls = (event as CustomEvent<{ urls?: string[] }>).detail?.urls ?? []
+      // Renderer broadcasts are queued as well for late subscribers. Consume
+      // the queue after delivery so remounts never activate the same toast twice.
+      const pending = drainPendingDeepLinks(window)
+      open(pending.length ? pending : urls)
+    }
+    window.addEventListener(deepLinkEvent, onLink)
+    open(drainPendingDeepLinks(window))
+    onCleanup(() => {
+      disposed = true
+      window.removeEventListener(deepLinkEvent, onLink)
+    })
+  })
   const [state, setState] = createStore({ debugTools: true })
   const [secondaryChromeReady, setSecondaryChromeReady] = createSignal(false)
 

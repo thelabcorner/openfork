@@ -54,6 +54,8 @@ import { migrate } from "./migrate"
 import { cleanupStoreFiles } from "./store-cleanup"
 import { startBackgroundCli } from "./background-cli"
 import { setNativeTranslations } from "./native-translations"
+import { createDesktopNotifications } from "./notification-target"
+import { reconcileWindowsNotificationIdentity } from "./notification-identity"
 import { BrowserEngine, resolveGuestPreloadPath } from "./browser"
 import { registerBrowserIpcHandlers } from "./ipc"
 import { RendererTrust } from "./browser/renderer-trust"
@@ -71,6 +73,8 @@ const APP_IDS: Record<string, string> = {
   beta: "ai.openfork.desktop.beta",
   prod: "ai.openfork.desktop",
 }
+const SOURCE_APP_ID = "ai.openfork.desktop.source-dev"
+const SOURCE_TOAST_CLSID = "{4B2A1B50-D717-43AB-AE65-DA57D792B84D}"
 const TEST_ONBOARDING = process.env.OPENCODE_TEST_ONBOARDING === "1"
 const SIDECAR_VERSION = process.env.OPENCODE_SIDECAR_V2 === "1" ? "v2" : "v1"
 const jsCallStackFeature = "DocumentPolicyIncludeJSCallStacksInCrashReports"
@@ -125,7 +129,7 @@ const main = Effect.gen(function* () {
     process.chdir(homedir())
   } catch {}
   process.env.OPENCODE_DISABLE_EMBEDDED_WEB_UI = "true"
-  const appId = app.isPackaged ? APP_IDS[CHANNEL] : "ai.openfork.desktop.dev"
+  const appId = app.isPackaged ? APP_IDS[CHANNEL] : SOURCE_APP_ID
   const userDataChannel = app.isPackaged ? CHANNEL : "dev"
   const onboardingTestRoot = ((): string | undefined => {
     if (!TEST_ONBOARDING) return
@@ -143,6 +147,7 @@ const main = Effect.gen(function* () {
   })()
   app.setName(app.isPackaged ? APP_NAMES[CHANNEL] : "OpenFork Dev")
   app.setAppUserModelId(appId)
+  if (process.platform === "win32" && !app.isPackaged) app.setToastActivatorCLSID(SOURCE_TOAST_CLSID)
   const canonicalUserData = onboardingTestRoot
     ? join(onboardingTestRoot, "desktop")
     : yield* Effect.promise(() => migrateLegacyUserData(app.getPath("appData"), userDataChannel))
@@ -289,6 +294,26 @@ const main = Effect.gen(function* () {
   autopsyMark("whenReady-wait-start") // STARTUP-AUTOPSY
   yield* Effect.promise(() => app.whenReady())
   autopsyMark("whenReady-done") // STARTUP-AUTOPSY
+  if (process.platform === "win32" && !TEST_ONBOARDING) {
+    const identityResult = reconcileWindowsNotificationIdentity({
+      packaged: app.isPackaged,
+      appId,
+      sourceAppId: SOURCE_APP_ID,
+      sourceToastClsid: SOURCE_TOAST_CLSID,
+      executable: process.execPath,
+      appPath: process.argv[1] ? resolve(process.argv[1]) : app.getAppPath(),
+      appData: app.getPath("appData"),
+    })
+    if (identityResult !== "none") logger.log("Windows notification shortcut identity", { result: identityResult })
+  }
+  let notificationWindowsReady = false
+  const desktopNotifications = createDesktopNotifications((deepLink) => {
+    emitDeepLinks([deepLink])
+    // Activation may be delivered during cold startup. The initial restore
+    // below owns that phase; once initialized, a toast click must also restore
+    // a window when the last window was closed/hidden.
+    if (notificationWindowsReady) showMainWindows()
+  })
   // Read only OXP's tiny non-secret lifecycle config on the startup path.
   // Keyring work, endpoint creation, and tunnel processes remain lazy.
   yield* Effect.promise(() => oxpController.initialize())
@@ -347,6 +372,7 @@ const main = Effect.gen(function* () {
     rendererTrust,
     consumeInitialDeepLinks: () => pendingDeepLinks.splice(0),
     getDefaultServerUrl: () => getDefaultServerUrl(),
+    showNotification: (input) => desktopNotifications.show(input),
     setDefaultServerUrl: (url) => setDefaultServerUrl(url),
     isFirstLaunchOnboardingPending,
     finishFirstLaunchOnboarding,
@@ -430,6 +456,7 @@ const main = Effect.gen(function* () {
   })
   autopsyMark("windows-restore-start") // STARTUP-AUTOPSY
   const windows = restoreMainWindows()
+  notificationWindowsReady = true
   autopsyMark("windows-created", { count: windows.length }) // STARTUP-AUTOPSY
   // Retention cleanup is housekeeping, not a prerequisite for a usable window.
   // Run it after window creation so a large userData directory cannot extend

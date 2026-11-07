@@ -228,6 +228,7 @@ export type ElectronAPI = {
   onWindowFullscreenChanged: (cb: (fullscreen: boolean) => void) => () => void
   setWindowFocus: () => Promise<void>
   showWindow: () => Promise<void>
+  showNotification: (input: { title: string; body?: string; deepLink?: string; identity?: string }) => Promise<boolean>
   relaunch: () => void
   getZoomFactor: () => Promise<number>
   setZoomFactor: (factor: number) => Promise<void>

@@ -26,6 +26,7 @@ import { MessageV2 } from "./message-v2"
 import { SessionRevert } from "./revert"
 import { TurnCheckpoint } from "./checkpoint"
 import { Session } from "./session"
+import { resumeHasUnfinishedTurn } from "./resume-recovery"
 import { SwarmV2 } from "@opencode-ai/core/swarm"
 import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
@@ -107,6 +108,7 @@ import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionInput } from "@opencode-ai/core/session/input"
 import { SessionLimitRecovery } from "@opencode-ai/core/session/limit-recovery"
+import { retireSpecificRecoveryContinuation } from "./limit-recovery-retirement"
 import { SessionAttachment } from "@opencode-ai/core/session/attachment"
 import type { SessionAttachment as SessionAttachmentContract } from "@opencode-ai/schema/session-attachment"
 type SessionAttachmentOrigin = SessionAttachmentContract.Origin
@@ -348,6 +350,12 @@ export interface Interface {
    */
   readonly pause: (sessionID: SessionID) => Effect.Effect<void>
   /**
+   * Explicit Resume only starts a runner if durable work is actually pending.
+   * The pause bit is a distinct durable control decision; unpausing an empty
+   * or already-settled conversation must not manufacture another provider turn.
+   */
+  readonly resumeWakeNeeded: (sessionID: SessionID) => Effect.Effect<boolean>
+  /**
    * Strict preflight for operations such as command expansion and shell input
    * that have authority beyond admitting a conversational turn.
    */
@@ -564,8 +572,19 @@ const layer = Layer.effect(
     ) {
       const recovery = yield* SessionLimitRecovery.get(db, sessionID)
       if (!recovery) return false
-      yield* retireCurrentLimitRecoveryContinuations(sessionID)
-      return yield* clearLimitRecovery(sessionID, recovery.generation)
+      // A concurrent replacement can advance the recovery generation after
+      // our read. Retire only the exact old continuation and only after the
+      // generation-fenced cancel succeeds; otherwise leave the newer chain.
+      const cleared = yield* clearLimitRecovery(sessionID, recovery.generation)
+      if (!cleared) return false
+      yield* retireSpecificRecoveryContinuation(sessions, sessionID, recovery.continuationID).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("cleared recovery but structural continuation retirement needs repair", {
+            sessionID, generation: recovery.generation, cause,
+          }).pipe(Effect.as(false)),
+        ),
+      )
+      return true
     })
 
     const usageRoute = (
@@ -686,9 +705,41 @@ const layer = Layer.effect(
       yield* Effect.logInfo("pause", { "session.id": sessionID })
       yield* state.cancel(sessionID)
       yield* goalAutomation.requeueClaim(sessionID)
-      // OpenFork treats an explicit pause as revocation of unattended recovery
-      // authority. The user can still resume the Session and submit new work.
-      yield* clearCurrentLimitRecovery(sessionID)
+      // Pause disarms autonomous and already-requested manual recovery without
+      // throwing away the stopped turn. The user can later unpause and use
+      // Resume Now; pausing must not silently destroy that option.
+      const recovery = yield* SessionLimitRecovery.get(db, sessionID)
+      if (recovery) {
+        const suspended = yield* SessionLimitRecovery.suspendForPause(db, {
+          sessionID, generation: recovery.generation,
+        })
+        if (suspended) yield* events.publish(SessionLimitRecoveryContract.Updated, { recovery: suspended })
+      }
+    })
+
+    const resumeWakeNeeded = Effect.fn("SessionPrompt.resumeWakeNeeded")(function* (sessionID: SessionID) {
+      // A pending lane was admitted durably while the Session was paused.
+      // Checking its producer-owned index prevents a Resume button from
+      // manufacturing a new turn in an otherwise settled conversation.
+      if (yield* SessionInput.nextPendingLane(db, sessionID)) return true
+
+      const recovery = yield* SessionLimitRecovery.get(db, sessionID)
+      if (recovery) {
+        const resetAt = recovery.resetAt === undefined ? undefined : DateTime.toEpochMillis(recovery.resetAt)
+        const trusted = recovery.resetSource === "retry-after" || recovery.resetSource === "provider"
+        if (recovery.manualResume ||
+          (recovery.autoResume && trusted && resetAt !== undefined && resetAt <= Date.now())) return true
+      }
+
+      const goal = yield* goals.focusedLifecycle(sessionID)
+      if (goal?.status === "active" || goal?.status === "verifying") return true
+
+      // Manual Resume of an empty or fully answered Session changes the pause
+      // state, but must not start another attempt (or trigger a bogus "No user
+      // message found" failure). Limit the detail read to the latest message.
+      const recent = yield* sessions.messages({ sessionID, limit: 1 }).pipe(Effect.orDie)
+      const latest = recent[0]?.info
+      return resumeHasUnfinishedTurn(latest)
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -5650,6 +5701,7 @@ const layer = Layer.effect(
     return Service.of({
       cancel: cancel as unknown as Interface["cancel"],
       pause: pause as unknown as Interface["pause"],
+      resumeWakeNeeded: resumeWakeNeeded as unknown as Interface["resumeWakeNeeded"],
       assertUserPromptable: assertUserPromptable as unknown as Interface["assertUserPromptable"],
       assertInteractiveUserPromptable:
         assertInteractiveUserPromptable as unknown as Interface["assertInteractiveUserPromptable"],

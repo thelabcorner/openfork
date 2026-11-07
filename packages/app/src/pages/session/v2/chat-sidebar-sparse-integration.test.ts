@@ -14,6 +14,7 @@ import {
 import { indexChatSidebarGroupedStatusSource, buildChatSidebarGroupedSparseStatusSections } from "./chat-sidebar-status-grouped"
 import { buildChatSidebarSparseRecentSection } from "./chat-sidebar-recent-sparse"
 import { compareChatSidebarSessionTime } from "./chat-sidebar-session-merge"
+import { visibleChatSidebarGroups } from "./chat-sidebar-group-scope"
 
 const row = (id: string, updated: number, parentID?: string): Session => ({
   id, parentID, title: `Session ${id}`, directory: "/test",
@@ -21,6 +22,41 @@ const row = (id: string, updated: number, parentID?: string): Session => ({
 }) as Session
 
 describe("end-to-end sparse vs full projection with parented workers", () => {
+  test("Recent and Status discover grouped OXP and global Swarm sessions with zero indexed roots", () => {
+    const oxp = [row("oxp-a", 120), row("oxp-b", 115)]
+    const swarm = [row("ses_swarm-a", 130), row("ses_swarm-b", 125)]
+    const groups = [
+      { id: "oxp", name: "Silica delegates", kind: "delegation", sessions: oxp },
+      { id: "swarm", name: "Global workers", kind: "swarm", sessions: swarm },
+    ]
+    const visible = visibleChatSidebarGroups(new Set<string>(), groups)
+    expect(visible.map((group) => group.id)).toEqual(["oxp", "swarm"])
+    const ownership = new Map(visible.flatMap((group) => group.sessions.map((session) => [session.id, group] as const)))
+    const groupMembers = new Map(visible.map((group) => [group.id, group.sessions] as const))
+    const rows = mergeChatSidebarRecent([], visible.flatMap((group) => group.sessions))
+    const state = new Map<string, ChatSidebarRowState>([["ses_swarm-a", "working"]])
+    const source = indexChatSidebarGroupedStatusSource(rows, (session) => ownership.get(session.id))!
+    const members = (group: ChatSidebarClusterGroup, scope: ChatSidebarClusterScope) =>
+      (groupMembers.get(group.id) ?? []).filter((session) =>
+        scope.kind !== "status" || chatSidebarStatusBucket(state.get(session.id) ?? "idle") === scope.status)
+    const recent = buildChatSidebarSparseRecentSection({
+      source, working: new Set(["ses_swarm-a"]),
+      limit: 15, pinWorking: (rows) => rows, titleOf: (session) => session.title,
+      groupMembersOf: (group) => members(group, { kind: "recent" }),
+    })
+    expect(recent?.items.map((item) => item.type === "cluster" ? item.group.id : item.session.id))
+      .toEqual(["swarm", "oxp"])
+    expect(recent?.items.every((item) => item.type === "cluster" && item.members.length === 2)).toBe(true)
+    const status = buildChatSidebarGroupedSparseStatusSections({
+      source, states: state, limit: 15,
+      pin: (rows) => rows, titleOf: (session) => session.title,
+      groupMembersOf: members,
+    })
+    expect(status.flatMap((section) => section.items).some((item) =>
+      item.type === "cluster" && item.group.id === "oxp")).toBe(true)
+    expect(status.flatMap((section) => section.items).some((item) =>
+      item.type === "session" && item.session.id === "ses_swarm-a")).toBe(true)
+  })
   test("250 randomized source merges, child rosters and mixed semantic buckets", () => {
     let seed = 0x845f21
     const random = (max: number) => {

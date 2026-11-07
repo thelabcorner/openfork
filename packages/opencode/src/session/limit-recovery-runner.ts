@@ -7,11 +7,14 @@ import { SessionSchema } from "@opencode-ai/core/session/schema"
 import { SessionLimitRecovery as SessionLimitRecoveryContract } from "@opencode-ai/schema/session-limit-recovery"
 import { retrySqliteBusyCause } from "@opencode-ai/core/database/sqlite-busy"
 import { Effect, Layer } from "effect"
+import { randomUUID } from "node:crypto"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { WorkspaceRef } from "@/effect/instance-ref"
 import { InstanceStore } from "@/project/instance-store"
 import { Session } from "./session"
 import { SessionPrompt } from "./prompt"
+import { obsoleteOverloadRecovery } from "./limit-recovery-overload"
+import { retireSpecificRecoveryContinuation } from "./limit-recovery-retirement"
 
 export * as LimitRecoveryRunner from "./limit-recovery-runner"
 
@@ -201,11 +204,14 @@ const layer = Layer.effectDiscard(
 
     const dispatch = Effect.fn("LimitRecoveryRunner.dispatch")(function* (cursor: Cursor) {
       const sessionID = SessionSchema.ID.make(cursor.sessionID)
+      // A runtime owns many wake attempts. A per-attempt lease identity
+      // prevents an expired older wake from settling a newer same-runtime claim.
+      const claimOwner = `${runtime.id}:recovery:${randomUUID()}`
       const claimed = yield* retrySqliteBusyCause(
         () => SessionLimitRecovery.claim(db, {
           sessionID,
           generation: cursor.generation,
-          owner: runtime.id,
+          owner: claimOwner,
           now: Date.now(),
         }),
         { maxElapsedMs: 2_000, delayMs: 35, maxDelayMs: 250 },
@@ -229,11 +235,58 @@ const layer = Layer.effectDiscard(
         return
       }
 
-      // Pause/archive are explicit human lifecycle decisions, not temporary
-      // provider blockers. They invalidate unattended continuation authority.
-      if (session.pausedAt !== undefined || session.time.archived !== undefined) {
-        yield* prompt.retireLimitRecoveryContinuations(sessionID)
-        yield* clear(cursor)
+      // Older OpenFork Go gateways returned HTTP 429 with the structured
+      // "[overloaded]" capacity code. Previous classification interpreted it
+      // as an account reset and armed a 30-second perpetual cold activation.
+      // Migrate ONLY an exact failed-assistant match. The CAS disables unattended
+      // resume, retaining the Session and its cursor for explicit manual Retry.
+      if (
+        claimed.autoResume && !claimed.manualResume &&
+        (claimed.failureClass === "account-rate-limit" || claimed.failureClass === "rate-limit")
+      ) {
+        const recent = yield* sessions.messages({ sessionID, limit: 32 }).pipe(
+          Effect.catch(() => Effect.succeed([])),
+        )
+        if (obsoleteOverloadRecovery(claimed, recent)) {
+          const corrected = yield* SessionLimitRecovery.setAutoResume(db, {
+            sessionID,
+            generation: cursor.generation,
+            enabled: false,
+          })
+          if (corrected) {
+            yield* events.publish(SessionLimitRecoveryContract.Updated, { recovery: corrected })
+            yield* Effect.logWarning("retired obsolete gateway-overload automatic retry", {
+              sessionID,
+              generation: cursor.generation,
+            })
+          }
+          return
+        }
+      }
+
+      // Pausing a Session is not permission to delete its recoverable failed
+      // turn. Disarm the scheduled wake, but retain its cursor so a subsequent
+      // explicit Resume Session + Resume Now can continue the same operation.
+      if (session.pausedAt !== undefined) {
+        const stopped = yield* SessionLimitRecovery.settleUnresolvedClaim(db, {
+          sessionID,
+          generation: cursor.generation,
+          owner: claimOwner,
+        })
+        if (stopped) yield* events.publish(SessionLimitRecoveryContract.Updated, { recovery: stopped })
+        return
+      }
+      // Archive, unlike pause, retires unattended recovery authority.
+      if (session.time.archived !== undefined) {
+        if (yield* clear(cursor)) {
+          yield* retireSpecificRecoveryContinuation(sessions, sessionID, claimed.continuationID).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("archived recovery continuation retirement needs repair", {
+                sessionID, generation: cursor.generation, cause,
+              }).pipe(Effect.as(false)),
+            ),
+          )
+        }
         return
       }
 
@@ -266,23 +319,30 @@ const layer = Layer.effectDiscard(
           ),
         )
 
-      // Successful recovery materialization deletes the cursor. If the loop
-      // returned normally while this generation is still due (for example a
-      // pending permission/question gate), keep the short claim until expiry.
-      // Releasing it here would make nextDueAt() return an already-elapsed reset
-      // and create a zero-delay cold-activation loop. Explicit session activity
-      // can still resume the cursor immediately; claim expiry is only the
-      // background fallback.
+      // A completed activation is not itself a successful recovery. If the
+      // provider drain returned without consuming the cursor (or a Question,
+      // Permission, provider/bootstrap gate prevented progress), retrying it
+      // every claim expiry produces an infinite 30-second execution loop.
+      // A manual Resume is one shot; automatic Resume-at-reset also gets one
+      // attempt. Keep the cursor visible for an explicit future user retry.
       const remaining = yield* SessionLimitRecovery.get(db, sessionID)
-      if (
-        remaining?.generation === cursor.generation &&
-        remaining.claimOwner === runtime.id
-      ) {
-        yield* Effect.logDebug("limit recovery remains pending after activation; retaining claim backoff", {
+      if (remaining?.generation === cursor.generation && remaining.claimOwner === claimOwner) {
+        // A concurrent live owner may still be finishing the continuation.
+        // Do not revoke its recovery authority just because this wake was
+        // coalesced, or because another runtime won the execution fence.
+        if ((yield* execution.snapshot(sessionID)).ownerID) return
+        const stopped = yield* SessionLimitRecovery.settleUnresolvedClaim(db, {
           sessionID,
           generation: cursor.generation,
-          claimExpiresAt: remaining.claimExpiresAt,
+          owner: claimOwner,
         })
+        if (stopped) {
+          yield* events.publish(SessionLimitRecoveryContract.Updated, { recovery: stopped })
+          yield* Effect.logWarning("limit recovery wake ended without retiring cursor; stopped unattended retries", {
+            sessionID,
+            generation: cursor.generation,
+          })
+        }
       }
     })
 
