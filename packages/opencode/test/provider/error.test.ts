@@ -82,6 +82,25 @@ describe("provider stream errors", () => {
     expect(parsed.type === "api_error" && parsed.isRetryable).toBe(false)
   })
 
+  test("distinguishes transient upstream overload from terminal usage quota", () => {
+    const overloaded = ProviderError.parseStreamError({
+      type: "error",
+      error: { code: "overloaded", message: "Upstream request failed: [overloaded] the server is overloaded; retry shortly" },
+    })
+    expect(overloaded).toMatchObject({
+      type: "api_error",
+      isRetryable: true,
+    })
+    const quota = ProviderError.parseStreamError({
+      type: "error",
+      error: { code: "insufficient_quota", message: "The usage limit has been reached" },
+    })
+    expect(quota).toMatchObject({
+      type: "api_error",
+      isRetryable: false,
+    })
+  })
+
   test("retries provider stream errors without a code", () => {
     const messages = [
       "The model is currently at capacity due to high demand. Please try again in a few minutes, or use a higher service tier for priority processing: https://docs.x.ai/developers/advanced-api-usage/priority-processing",
