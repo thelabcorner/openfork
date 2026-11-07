@@ -22,8 +22,13 @@ test("isolated Electron sidecar control transport and native SQLite worker gate"
     await rename(fixture, main)
 
     const electron = resolve(import.meta.dir, "../node_modules/electron/dist/electron.exe")
+    // Agent/sidecar launches can inherit Electron-as-Node mode. The fixture
+    // needs Chromium/Electron mode, not the Node CLI (which rejects these flags).
+    const electronEnv = { ...process.env }
+    delete electronEnv.ELECTRON_RUN_AS_NODE
     const result = await execFileAsync(electron, ["--no-sandbox", "--disable-gpu", main], {
       cwd: resolve(import.meta.dir, "../../.."),
+      env: electronEnv,
       timeout: 120_000,
       maxBuffer: 2 * 1024 * 1024,
     })

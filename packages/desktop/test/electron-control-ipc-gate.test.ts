@@ -27,7 +27,11 @@ test("actual Electron IPC completes interest, create, and abort while six admiss
     await writeFile(bootstrap, `const {app}=require('electron'); const fs=require('node:fs');
 const fail=error=>{fs.writeFileSync(process.env.OPENCODE_GATE_RESULT_PATH,JSON.stringify({error:String(error),stack:error?.stack}));app.exit(1)};
 process.on('uncaughtException',fail); try{require('./electron-control-ipc-gate.cjs')}catch(error){fail(error)};`)
-    const execution = promisify(execFile)(resolve(import.meta.dir, "../node_modules/electron/dist/electron.exe"), ["--no-sandbox", "--disable-gpu", bootstrap], { cwd: resolve(import.meta.dir, "../../.."), env: { ...process.env, OPENCODE_GATE_RESULT_PATH: evidencePath }, timeout: 15000, maxBuffer: 2 * 1024 * 1024 })
+    // An Electron-hosted dev agent may set this for its own child Node tools;
+    // it must not turn the real Electron IPC fixture into Node mode.
+    const electronEnv = { ...process.env, OPENCODE_GATE_RESULT_PATH: evidencePath }
+    delete electronEnv.ELECTRON_RUN_AS_NODE
+    const execution = promisify(execFile)(resolve(import.meta.dir, "../node_modules/electron/dist/electron.exe"), ["--no-sandbox", "--disable-gpu", bootstrap], { cwd: resolve(import.meta.dir, "../../.."), env: electronEnv, timeout: 15000, maxBuffer: 2 * 1024 * 1024 })
     execution.child.stderr?.on("data", (chunk) => {
       const message = String(chunk)
       if (message.includes("App threw an error")) {
