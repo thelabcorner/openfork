@@ -119,4 +119,37 @@ describe("HttpApi CORS", () => {
       expect(rejected.headers.get("access-control-allow-origin")).not.toBe("https://evil.example")
     }),
   )
+
+  // Intentional opt-in red release gate until shared-route policy isolation is
+  // corrected. The ordinary custom-origin test passes alone, but a previously
+  // built Default route tree causes the next listener to lose its custom origin.
+  // Do not hide this behind a claim that source or installed Desktop is certified.
+  ;(process.env.OPENFORK_VERIFY_CORS_ISOLATION === "1" ? it.live : it.live.skip)(
+    "RELEASE GATE: custom listener CORS must survive an initialized default route",
+    () => Effect.gen(function* () {
+      const defaultResponse = yield* Effect.promise(() =>
+        Promise.resolve(Server.Default().app.request("/global/config", {
+          method: "OPTIONS",
+          headers: { origin: "http://localhost:3000", "access-control-request-method": "GET" },
+        })),
+      )
+      expect(defaultResponse.status).toBe(204)
+      const listener = yield* Effect.acquireRelease(
+        Effect.promise(() => Server.listen({ hostname: "127.0.0.1", port: 0, cors: ["https://custom.example"] })),
+        (live) => Effect.promise(() => live.stop(true)),
+      )
+      const custom = yield* Effect.promise(() =>
+        fetch(new URL(InstancePaths.path, listener.url), {
+          method: "OPTIONS",
+          headers: {
+            origin: "https://custom.example",
+            "access-control-request-method": "GET",
+            "access-control-request-headers": "authorization",
+          },
+        }),
+      )
+      expect(custom.status).toBe(204)
+      expect(custom.headers.get("access-control-allow-origin")).toBe("https://custom.example")
+    }),
+  )
 })
