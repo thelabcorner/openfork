@@ -68,7 +68,11 @@ try {
     const before = hash(mainBytes)
     const currentMain = hash(await fs.readFile(mainFile))
     if (currentMain !== before) throw new Error("Active main changed during source read: " + relative)
-    const commonBytes = git(main, ["show", base + ":" + relative])
+    // Integration may now intentionally contain a previously main-only
+    // untracked file. There is no base blob for an add/add comparison; use
+    // an empty base, but report the missing ancestor explicitly.
+    const baseMissing = git(main, ["ls-tree", "-z", base, "--", relative]).byteLength === 0
+    const commonBytes = baseMissing ? Buffer.alloc(0) : git(main, ["show", base + ":" + relative])
     const basePath = path.join(tmp, i + "-base")
     const mainPath = path.join(tmp, i + "-main")
     const integrationPath = path.join(tmp, i + "-integration")
@@ -124,10 +128,11 @@ try {
     rows.push({
       path: relative,
       identical: hash(integrationBytes) === before,
+      baseMissing,
       mainSha256: before,
       integrationSha256: hash(integrationBytes),
       baseSha256: hash(commonBytes),
-      autoMergeable: merged.status === 0 && markers === 0,
+      autoMergeable: hash(integrationBytes) === before || (merged.status === 0 && markers === 0),
       conflictRegions: markers,
       mainOnlyRelativeImports: [...new Set(mainOnlyRelativeImports)],
       resultSizeBytes: output.length,

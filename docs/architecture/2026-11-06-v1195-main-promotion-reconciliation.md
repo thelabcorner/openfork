@@ -4,9 +4,9 @@
 
 ## Provenance and current evidence
 
-- Protected main checkout: `C:\Users\slooshied\WebstormProjects\opencode`, checked at base `7193978e53`; 308 dirty tracked/untracked entries at the November 6 checkpoint. Other agents are still modifying it; recalculate every count and hash at the promotion boundary.
+- Protected main checkout: `C:\Users\slooshied\WebstormProjects\opencode`, checked at base `7193978e53`; **308 dirty entries at the original checkpoint**, increasing to **329 or more** as independent agents continued work. Counts are snapshots, not live totals; recalculate ownership, hash and status at the promotion boundary.
 - Isolated integration: `C:\Users\slooshied\WebstormProjects\opencode-upstream-v1.19.5-20261106`, branch `integration/upstream-v1.19.5-20261106`, with true upstream merge `8123e33f11` and subsequent verified fixes.
-- Relative to base `7193978e53`, integration currently changes 117 paths. The intersection with paths reported by `git status --porcelain=v1` on protected main is **17 paths**.
+- Original base-to-integration overlap: 117 changes, 17 directly overlapping paths. **Updated probe after selective main feature reconciliation:** 127 integration paths, **19 directly overlapping** paths (including new main/integration add/add paths). See the versioned JSON report for the precise comparison.
 - These 17 represent direct path intersections, **not** all potential semantic conflicts. New untracked files, renamed paths, runtime state, dependency locks, generated files, concurrent agents, and process-loaded versions require separate review.
 - Do not call this promotion ready until the checklist below is closed and the resulting application is tested after reconciliation.
 
@@ -65,6 +65,27 @@ At the November 6 checkpoint: **17 direct overlaps**, **10 mechanically auto-mer
 
 The probe detected at least one further **main-only relative import**: `packages/app/src/components/session-menu/session-model-picker-commit.ts`; its untracked companion `session-model-picker-commit.test.ts` also exists on main. These are not counted in the 17 direct overlaps. Additional package-alias imports and unrelated concurrent features are outside this simple relative-import closure; they require follow-up source review. **Mechanical conflict freedom is not functional parity.**
 
+## Newer snapshot: selective resolutions and newly exposed dependencies
+
+The refreshed SHA-256/three-way probe, run after the isolated branch absorbed the model-picker feature, Core reasoning-array schema and Crouton Alpha stateless reasoning safeguards, reports **127 integration-changed paths, 19 direct overlaps, 11 mechanically auto-mergeable, 8 textual conflict paths, with main status stable during inspection**. The comparison now handles add/add paths absent from `7193978e53` with an explicit empty-base model rather than treating a missing Git blob as source corruption.
+
+Completed on the *isolated integration branch* (not accepted as a wholesale merge of dirty-main work):
+
+- [x] Model-picker: SHA-256-confirmed copy of the main one-shot maintenance-select helper, paired tests and picker flow, plus integration canonicalization of legacy routing intents. Three focused tests pass and App typecheck succeeds. Main's originals remain untouched. Source-level behavior is reconciled; release UI certification still outstanding.
+- [x] V1 configured reasoning options: main-compatible mutable effort/options schema restored; Core and Host typechecks pass.
+- [x] Go/Zen Crouton Alpha stateless reasoning replay: ported alongside Muse, retaining durable history, tool causality and negative cases; five new tests and the full provider transform file pass.
+- [x] Copilot core behavior: both current adapter implementation files differ from dirty main only in commentary. The prior source's 31 Copilot conversion/streaming tests pass (**89 expectations**). A main-side test-file refactor is not itself a missing wire behavior; maintain pairwise test coverage.
+
+Still unresolved for *promotion*:
+
+- [ ] Main-only WorkBuddy policy dependency `packages/opencode/src/provider/workbuddy-catalog-refresh-policy.ts` is imported by the concurrent main provider implementation but not in the isolated integration. Its catalog behavior and tests require independent feature-owner reconciliation; a clean three-way merge of `provider.ts` alone would be unsound.
+- [ ] Main's `@napi-rs/canvas` and `pdfjs-dist` package dependencies must be semantically unioned with V1.19.5 upstream versions through the canonical package merger, then regenerate/check `bun.lock` in isolation. Do **not** hand edit the lock.
+- [ ] V2 SDK generated types differ under contemporaneous main changes. Reconcile schemas and deterministically regenerate generated SDK; never manually merge generated output.
+- [ ] Main-only delegated-worker meaningful-title enforcement and Claude steering/instructions changes have extra Core/Host dependencies. They have **not** been overwritten in main or silently declared part of this release; review ownership and port only with paired tests.
+- [ ] The new 19-path report still shows eight text conflicts, including formatting/comments on semantically resolved code. Textual conflict count is not equivalent to outstanding *semantic* work, but semantic resolution is not production certification either.
+
+A Windows server suite spanning CORS Vary, custom origin, legacy PTY, canonical V2 PTY and actual ConPTY completed **16 passed, 8 Unix-shell-only skips, 0 failures, 59 assertions** after one earlier transient long-run V2 socket timeout. Retain that isolated timeout in release QA history; installed Electron was not tested because the checkout did not contain the expected Electron executable. A disposable HTTP+OXP single-process catalog fixture passed twice, and a disposable process loading the dirty-main source with HTTP preboot independently enumerated 388 models. Neither certifies the long-running deployed OXP host, which must remain untouched until a controlled promotion.
+
 ## Reconciliation procedure (fail closed)
 
 1. **Freeze ownership:** establish which agent owns each dirty-main path, and a short explicit non-destructive promotion window. A dirty-path count alone does not establish disposability or consent to replace content.
@@ -83,4 +104,4 @@ The probe detected at least one further **main-only relative import**: `packages
 
 ## Promotion definition of done
 
-This document may be closed only when all 17 overlapping paths have explicit reviewed resolutions; other dirty paths are accounted for; the resulting integrated checkout passes all release gates; the active runtime's model catalog succeeds or fails with proven external circumstances and actionable diagnostics; and the installed UI/PTY paths have been exercised. Any blocked criterion must retain a specific observation, owner, and next bounded experiment.
+This document may be closed only when all overlapping paths in the **latest** read-only snapshot (19 at this checkpoint) have explicit reviewed resolutions; other dirty paths are accounted for; the resulting integrated checkout passes all release gates; the active runtime's model catalog succeeds or fails with proven external circumstances and actionable diagnostics; and the installed UI/PTY paths have been exercised. Any blocked criterion must retain a specific observation, owner, and next bounded experiment.
