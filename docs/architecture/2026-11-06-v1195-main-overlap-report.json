@@ -1,15 +1,15 @@
 {
   "base": "7193978e53",
   "mainHEAD": "7193978e5328a3a2ca78af28ba8343aedcb63f2c",
-  "integrationHEAD": "2b508910f61a55ab9ac939e30c71c1e612984198",
+  "integrationHEAD": "05014fe4e6f3d932f3633dc116311f9f8c9d25fe",
   "mainRoot": "C:\\Users\\slooshied\\WebstormProjects\\opencode",
   "integrationRoot": "C:\\Users\\slooshied\\WebstormProjects\\opencode-upstream-v1.19.5-20261106",
-  "dirtyEntriesAtStart": 331,
+  "dirtyEntriesAtStart": 338,
   "dirtyStatusStable": true,
-  "integrationChangedPaths": 127,
-  "directOverlapPaths": 19,
+  "integrationChangedPaths": 130,
+  "directOverlapPaths": 20,
   "autoMergeable": 11,
-  "manualConflictPaths": 8,
+  "manualConflictPaths": 9,
   "mainOnlyDependencyPaths": [
     "packages/opencode/src/provider/workbuddy-catalog-refresh-policy.ts"
   ],
@@ -175,14 +175,14 @@
       "identical": false,
       "baseMissing": false,
       "mainSha256": "a0c765208c7e7d9d075420f15a55ef4416559baec9531147c8d6f5d039c66248",
-      "integrationSha256": "b6d515cdde8ede939eb71cb653558199666d550d2109565ee725a919d602ff50",
+      "integrationSha256": "e225f5ebd136907a1094e9969480c6258b59b2a40407a37cfc38b1938285403d",
       "baseSha256": "07a3bc9f32e43dbba9f6d82e5c9b102afa73ef13b8254423c5d55f94361935a9",
-      "autoMergeable": true,
-      "conflictRegions": 0,
+      "autoMergeable": false,
+      "conflictRegions": 3,
       "mainOnlyRelativeImports": [
         "packages/opencode/src/provider/workbuddy-catalog-refresh-policy.ts"
       ],
-      "resultSizeBytes": 203733
+      "resultSizeBytes": 204539
     },
     {
       "path": "packages/opencode/src/provider/transform.ts",
@@ -219,6 +219,18 @@
       "conflictRegions": 0,
       "mainOnlyRelativeImports": [],
       "resultSizeBytes": 42262
+    },
+    {
+      "path": "packages/opencode/test/provider/provider.test.ts",
+      "identical": false,
+      "baseMissing": false,
+      "mainSha256": "f482a411d15a61c7d53b79024640aa1e35cb9b06cd9d462bb9fc658b60e200a5",
+      "integrationSha256": "399845ac12afe57909cea93a47ca03de223128a9b59942365f60a0b1c7271a76",
+      "baseSha256": "4000b01e3fab9484521d8be033b4df95e2743407f3ef6882ba83c7e8ba5c62ca",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 119748
     },
     {
       "path": "packages/sdk/js/src/v2/gen/sdk.gen.ts",
