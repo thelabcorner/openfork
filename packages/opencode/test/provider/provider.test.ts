@@ -1084,6 +1084,31 @@ it.instance("provider loaded from env variable", () =>
   }),
 )
 
+it.instance("keeps native Claude subscription isolated from injected API key credentials", () =>
+  Effect.gen(function* () {
+    stubHostedFreeCatalog()
+    yield* set("ANTHROPIC_API_KEY", "fixture-env-api-key")
+    // Test-only in-memory auth injection. Do not touch the user's auth.json:
+    // this environment override is read by Auth.all() before filesystem IO.
+    yield* setProcessEnv("OPENCODE_AUTH_CONTENT", JSON.stringify({
+      claude: { type: "api", key: "fixture-stale-native-key" },
+      "claude-api": { type: "api", key: "fixture-separate-api-key" },
+    }))
+    const providers = yield* list
+    const native = providers[ProviderV2.ID.make("claude")]
+    const api = providers[ProviderV2.ID.make("claude-api")]
+    expect(native).toBeDefined()
+    expect(native.source).not.toBe("env")
+    expect(native.source).not.toBe("api")
+    expect(native.key).toBeUndefined()
+    expect(native.name).toBe("Claude Subscription")
+    expect(api).toBeDefined()
+    expect(api.source).toBe("api")
+    expect(api.key).toBe("fixture-separate-api-key")
+  }),
+  { config: { provider: { claude: { env: ["ANTHROPIC_API_KEY"] } } } },
+)
+
 it.instance("registers Claude Subscription separately from Claude API Key", () =>
   Effect.gen(function* () {
     stubHostedFreeCatalog()

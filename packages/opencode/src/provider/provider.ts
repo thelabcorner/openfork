@@ -111,6 +111,9 @@ import {
 } from "./account-resolution"
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 300_000
+// Claude Subscription is authenticated by its own first-party CLI. Never
+// hydrate the native provider with API keys; those belong to claude-api.
+const CLAUDE_NATIVE_PROVIDER_ID = ProviderV2.ID.make("claude")
 
 async function readGensparkKeyFromFallbackConfig(): Promise<string | undefined> {
   if (process.env.BUN_TEST || process.env.NODE_ENV === "test" || !!process.env.OPENCODE_TEST_HOME || !!process.env.VITEST) return undefined
@@ -3078,6 +3081,7 @@ const layer = Layer.effect(
         for (const id of Object.keys(database)) {
           const providerID = ProviderV2.ID.make(id)
           if (disabled.has(providerID)) continue
+          if (providerID === CLAUDE_NATIVE_PROVIDER_ID) continue
           const providerEnv = cfg.provider?.[id]?.env ?? modelsDev[id]?.env ?? database[providerID].env
           const apiKey = providerEnv.map((item) => envs[item]).find(Boolean)
           if (!apiKey) continue
@@ -3091,6 +3095,9 @@ const layer = Layer.effect(
         for (const [id, provider] of Object.entries(auths)) {
           const providerID = ProviderV2.ID.make(id)
           if (disabled.has(providerID)) continue
+          // Old or injected auth.json entries cannot turn the CLI subscription
+          // into an API-key provider.
+          if (providerID === CLAUDE_NATIVE_PROVIDER_ID) continue
           if (provider.type === "api") {
             mergeProvider(providerID, {
               source: "api",
@@ -3128,6 +3135,8 @@ const layer = Layer.effect(
           if (!plugin.auth) continue
           const providerID = ProviderV2.ID.make(plugin.auth.provider)
           if (disabled.has(providerID)) continue
+          // Plugins must not relay API-key entries into CLI-owned Claude auth.
+          if (providerID === CLAUDE_NATIVE_PROVIDER_ID) continue
 
           const stored = auths[providerID]
           if (!stored) continue
@@ -3315,7 +3324,7 @@ const layer = Layer.effect(
                     source: "env",
                     key: entry.env.length === 1 ? key : undefined,
                   }
-                } else if (auths[providerID]?.type === "api") {
+                } else if (providerID !== CLAUDE_NATIVE_PROVIDER_ID && auths[providerID]?.type === "api") {
                   providers[providerID] = {
                     ...toPublicInfo(entry),
                     source: "api",
