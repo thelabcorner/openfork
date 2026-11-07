@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { DateTime, Effect } from "effect"
+import { eq } from "drizzle-orm"
 import { join } from "node:path"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -282,6 +283,169 @@ describe("SessionLimitRecovery", () => {
           now: 1_500,
         }),
       ).toMatchObject({ manualResume: true, claimOwner: "manual-runtime" })
+    }),
+  )
+
+  it.effect("settles unproductive automatic and manual resumes once without deleting history or overriding newer authority", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const sessionID = SessionSchema.ID.make("session-limit-one-shot")
+      yield* db.insert(ProjectTable).values({
+        id: Project.ID.global,
+        worktree: AbsolutePath.make("/tmp/limit-one-shot"),
+        sandboxes: [],
+      }).run().pipe(Effect.orDie)
+      yield* db.insert(SessionTable).values({
+        id: sessionID,
+        project_id: Project.ID.global,
+        slug: "limit-one-shot",
+        directory: "/tmp/limit-one-shot",
+        title: "One-shot recovery",
+        version: "test",
+      }).run().pipe(Effect.orDie)
+      const row = yield* SessionLimitRecovery.observeFailure(db, {
+        sessionID,
+        sourceAssistantMessageID: SessionMessage.ID.make("msg_limit_one_shot"),
+        providerID: "provider-a",
+        modelID: "model-a",
+        failureClass: "rate-limit",
+        resetAt: 10_000,
+        resetSource: "retry-after",
+        autoResume: true,
+        now: 1_000,
+      })
+      const generation = row!.generation
+      expect(row?.autoResume).toBe(true)
+      const claim = yield* SessionLimitRecovery.claim(db, { sessionID, generation, owner: "runner-a", now: 10_000 })
+      expect(claim?.claimOwner).toBe("runner-a")
+      // An identical provider failure may reobserve the cursor while the wake
+      // is in flight. It must not invalidate successful settlement.
+      const reobserved = yield* SessionLimitRecovery.observeFailure(db, {
+        sessionID,
+        sourceAssistantMessageID: SessionMessage.ID.make("msg_limit_one_shot"),
+        providerID: "provider-a",
+        modelID: "model-a",
+        failureClass: "rate-limit",
+        resetAt: 10_000,
+        resetSource: "retry-after",
+        autoResume: true,
+        now: 10_001,
+      })
+      expect(reobserved?.claimOwner).toBe("runner-a")
+      expect(yield* SessionLimitRecovery.settleUnresolvedClaim(db, {
+        sessionID,
+        generation: generation + 1,
+        owner: "runner-a",
+        now: 10_001,
+      })).toBeUndefined()
+      expect(yield* SessionLimitRecovery.settleUnresolvedClaim(db, {
+        sessionID,
+        generation,
+        owner: "runner-b",
+        now: 10_001,
+      })).toBeUndefined()
+
+      const stopped = yield* SessionLimitRecovery.settleUnresolvedClaim(db, {
+        sessionID,
+        generation,
+        owner: "runner-a",
+        now: 10_001,
+      })
+      expect(stopped).toMatchObject({ autoResume: false, manualResume: false, generation })
+      expect(stopped?.claimOwner).toBeUndefined()
+      expect(yield* SessionLimitRecovery.due(db, 10_002)).toHaveLength(0)
+      expect(yield* SessionLimitRecovery.nextDueAt(db, 10_002)).toBeUndefined()
+      expect(yield* SessionLimitRecovery.get(db, sessionID)).toBeDefined()
+      expect(yield* SessionLimitRecovery.settleUnresolvedClaim(db, {
+        sessionID, generation, owner: "runner-a", now: 10_003,
+      })).toBeUndefined()
+
+      const manual = yield* SessionLimitRecovery.requestManualResume(db, { sessionID, generation, now: 10_004 })
+      expect(manual).toMatchObject({ manualResume: true, autoResume: false })
+      const manualClaim = yield* SessionLimitRecovery.claim(db, { sessionID, generation, owner: "runner-a", now: 10_005 })
+      expect(manualClaim?.manualResume).toBe(true)
+      // A second explicit Resume wins against the old in-flight wake by
+      // clearing its claim. The first owner cannot consume that newer intent.
+      const laterManual = yield* SessionLimitRecovery.requestManualResume(db, { sessionID, generation, now: 10_006 })
+      expect(laterManual?.claimOwner).toBeUndefined()
+      expect(yield* SessionLimitRecovery.settleUnresolvedClaim(db, {
+        sessionID, generation, owner: "runner-a", now: 10_007,
+      })).toBeUndefined()
+      // Even the same runtime can reclaim after the first attempt. The old
+      // dispatch must not consume the newer claim with a distinct wake owner token.
+      const nextClaim = yield* SessionLimitRecovery.claim(db, { sessionID, generation, owner: "runner-a:new-attempt", now: 10_008 })
+      expect(nextClaim?.manualResume).toBe(true)
+      expect(yield* SessionLimitRecovery.settleUnresolvedClaim(db, {
+        sessionID, generation, owner: "runner-a", now: 10_009,
+      })).toBeUndefined()
+      const manualStopped = yield* SessionLimitRecovery.settleUnresolvedClaim(db, {
+        sessionID, generation, owner: "runner-a:new-attempt", now: 10_009,
+      })
+      expect(manualStopped?.manualResume).toBe(false)
+      expect(yield* SessionLimitRecovery.nextDueAt(db, 10_010)).toBeUndefined()
+      expect(yield* SessionLimitRecovery.due(db, 10_010)).toHaveLength(0)
+
+      const snoozed = yield* SessionLimitRecovery.setSnooze(db, {
+        sessionID, generation, until: 20_000, now: 10_009,
+      })
+      expect(DateTime.toEpochMillis(snoozed!.timeUpdated))
+        .toBeGreaterThan(DateTime.toEpochMillis(manualStopped!.timeUpdated))
+
+      const next = yield* SessionLimitRecovery.observeFailure(db, {
+        sessionID,
+        sourceAssistantMessageID: SessionMessage.ID.make("msg_limit_one_shot_next"),
+        providerID: "provider-a",
+        modelID: "model-a",
+        failureClass: "rate-limit",
+        resetAt: 50_000,
+        resetSource: "provider",
+        autoResume: true,
+        now: 10_011,
+      })
+      const nextGeneration = next!.generation
+      expect(next?.autoResume).toBe(true)
+
+      // Paused sessions retain their recoverable history but must never
+      // accept a new manual/automatic execution grant, even at the SQL CAS.
+      yield* db.update(SessionTable).set({ paused_at: 10_012 }).where(eq(SessionTable.id, sessionID)).run()
+      // The deadline scanner and claim CAS must both enforce the lifecycle
+      // gate, even before the asynchronous pause handler disarms the cursor.
+      expect(yield* SessionLimitRecovery.nextDueAt(db, 50_001)).toBeUndefined()
+      expect(yield* SessionLimitRecovery.due(db, 50_001)).toHaveLength(0)
+      expect(yield* SessionLimitRecovery.claim(db, {
+        sessionID, generation: nextGeneration, owner: "paused-runtime", now: 50_001,
+      })).toBeUndefined()
+      expect(yield* SessionLimitRecovery.suspendForPause(db, {
+        sessionID, generation: nextGeneration - 1, now: 10_012,
+      })).toBeUndefined()
+      const suspended = yield* SessionLimitRecovery.suspendForPause(db, {
+        sessionID, generation: nextGeneration, now: 10_012,
+      })
+      expect(suspended).toMatchObject({ autoResume: false, manualResume: false, generation: nextGeneration })
+      expect(yield* SessionLimitRecovery.nextDueAt(db, 50_001)).toBeUndefined()
+      expect(yield* SessionLimitRecovery.requestManualResume(db, {
+        sessionID, generation: nextGeneration, now: 10_013,
+      })).toBeUndefined()
+      const disabled = yield* SessionLimitRecovery.setAutoResume(db, {
+        sessionID, generation: nextGeneration, enabled: false, now: 10_013,
+      })
+      expect(disabled?.autoResume).toBe(false)
+      expect(yield* SessionLimitRecovery.setAutoResume(db, {
+        sessionID, generation: nextGeneration, enabled: true, now: 10_014,
+      })).toBeUndefined()
+      yield* db.update(SessionTable).set({ paused_at: null }).where(eq(SessionTable.id, sessionID)).run()
+      expect(yield* SessionLimitRecovery.setAutoResume(db, {
+        sessionID, generation: nextGeneration, enabled: true, now: 10_015,
+      })).toMatchObject({ autoResume: true })
+      yield* db.update(SessionTable).set({ time_archived: 10_016 }).where(eq(SessionTable.id, sessionID)).run()
+      expect(yield* SessionLimitRecovery.nextDueAt(db, 50_001)).toBeUndefined()
+      expect(yield* SessionLimitRecovery.due(db, 50_001)).toHaveLength(0)
+      expect(yield* SessionLimitRecovery.claim(db, {
+        sessionID, generation: nextGeneration, owner: "archived-runtime", now: 50_001,
+      })).toBeUndefined()
+      expect(yield* SessionLimitRecovery.requestManualResume(db, {
+        sessionID, generation: nextGeneration, now: 10_017,
+      })).toBeUndefined()
     }),
   )
 

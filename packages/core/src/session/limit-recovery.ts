@@ -38,6 +38,15 @@ const trustedReset = (source: Contract.ResetSource | undefined) =>
 
 const futureReset = (resetAt: number | undefined, now: number) => resetAt !== undefined && resetAt > now
 
+// All same-generation recovery mutations must advance their published revision.
+// Renderer events and HTTP responses may arrive out of order or within 1 ms.
+const nextUpdateTime = (now: number) => sql`max(${SessionLimitRecoveryTable.time_updated} + 1, ${now})`
+
+// Enforce lifecycle admission in the same SQL UPDATE as manual/automatic
+// scheduling. An HTTP check alone races Pause/Archive from another process.
+const schedulableSession = (sessionID: SessionSchema.ID | typeof SessionLimitRecoveryTable.session_id) =>
+  sql`exists (select 1 from session where id = ${sessionID} and paused_at is null and time_archived is null)`
+
 function makeContinuationID(
   sessionID: SessionSchema.ID,
   sourceAssistantMessageID: string,
@@ -174,10 +183,10 @@ export const observeFailure = Effect.fn("SessionLimitRecovery.observeFailure")(f
               continuation_id: continuationID(generation),
               claim_owner: unchanged && current ? current.claim_owner : null,
               claim_expires_at: unchanged && current ? current.claim_expires_at : null,
-              time_updated: now,
-            },
-          })
-          .run()
+               time_updated: nextUpdateTime(now),
+             },
+           })
+           .run()
           .pipe(Effect.orDie)
         const row = yield* tx
           .select()
@@ -292,7 +301,7 @@ export const setAutoResume = Effect.fn("SessionLimitRecovery.setAutoResume")(fun
     .update(SessionLimitRecoveryTable)
     .set({
       auto_resume: input.enabled,
-      time_updated: now,
+      time_updated: nextUpdateTime(now),
     })
     .where(
       and(
@@ -303,14 +312,45 @@ export const setAutoResume = Effect.fn("SessionLimitRecovery.setAutoResume")(fun
               eq(SessionLimitRecoveryTable.manual_resume, false),
               sql`${SessionLimitRecoveryTable.reset_at} IS NOT NULL`,
               sql`${SessionLimitRecoveryTable.reset_at} > ${now}`,
-              inArray(SessionLimitRecoveryTable.reset_source, TRUSTED_RESET_SOURCES),
-            )
-          : sql`1 = 1`,
+               inArray(SessionLimitRecoveryTable.reset_source, TRUSTED_RESET_SOURCES),
+               schedulableSession(input.sessionID),
+             )
+           : sql`1 = 1`,
       ),
     )
     .returning()
     .pipe(Effect.orDie)
   return row[0] ? decode(row[0]) : undefined
+})
+
+/**
+ * Pause revokes automatic and manual execution authority without discarding
+ * the failed turn or its recovery cursor. A later explicit Resume Session
+ * unpauses; a separate Resume Now may then retry this exact stopped turn.
+ * The generation CAS prevents a stale Pause from disarming newer recovery.
+ */
+export const suspendForPause = Effect.fn("SessionLimitRecovery.suspendForPause")(function* (
+  db: DB,
+  input: { readonly sessionID: SessionSchema.ID; readonly generation: number; readonly now?: number },
+) {
+  const now = input.now ?? Date.now()
+  const rows = yield* db
+    .update(SessionLimitRecoveryTable)
+    .set({
+      auto_resume: false,
+      manual_resume: false,
+      claim_owner: null,
+      claim_expires_at: null,
+      time_updated: nextUpdateTime(now),
+    })
+    .where(and(
+      eq(SessionLimitRecoveryTable.session_id, input.sessionID),
+      eq(SessionLimitRecoveryTable.generation, input.generation),
+      sql`exists (select 1 from session where id = ${input.sessionID} and paused_at is not null)`,
+    ))
+    .returning()
+    .pipe(Effect.orDie)
+  return rows[0] ? decode(rows[0]) : undefined
 })
 
 export const setSnooze = Effect.fn("SessionLimitRecovery.setSnooze")(function* (
@@ -319,7 +359,7 @@ export const setSnooze = Effect.fn("SessionLimitRecovery.setSnooze")(function* (
 ) {
   const row = yield* db
     .update(SessionLimitRecoveryTable)
-    .set({ snooze_until: input.until ?? null, time_updated: input.now ?? Date.now() })
+    .set({ snooze_until: input.until ?? null, time_updated: nextUpdateTime(input.now ?? Date.now()) })
     .where(
       and(
         eq(SessionLimitRecoveryTable.session_id, input.sessionID),
@@ -351,12 +391,13 @@ export const requestManualResume = Effect.fn("SessionLimitRecovery.requestManual
       snooze_until: null,
       claim_owner: null,
       claim_expires_at: null,
-      time_updated: now,
+      time_updated: nextUpdateTime(now),
     })
     .where(
       and(
         eq(SessionLimitRecoveryTable.session_id, input.sessionID),
         eq(SessionLimitRecoveryTable.generation, input.generation),
+        schedulableSession(input.sessionID),
       ),
     )
     .returning()
@@ -387,6 +428,7 @@ export const nextDueAt = Effect.fn("SessionLimitRecovery.nextDueAt")(function* (
     .from(SessionLimitRecoveryTable)
     .where(
       and(
+        schedulableSession(SessionLimitRecoveryTable.session_id),
         eq(SessionLimitRecoveryTable.manual_resume, true),
         or(
           isNull(SessionLimitRecoveryTable.claim_owner),
@@ -405,6 +447,7 @@ export const nextDueAt = Effect.fn("SessionLimitRecovery.nextDueAt")(function* (
     .from(SessionLimitRecoveryTable)
     .where(
       and(
+        schedulableSession(SessionLimitRecoveryTable.session_id),
         eq(SessionLimitRecoveryTable.auto_resume, true),
         sql`${SessionLimitRecoveryTable.reset_at} IS NOT NULL`,
         inArray(SessionLimitRecoveryTable.reset_source, TRUSTED_RESET_SOURCES),
@@ -425,6 +468,7 @@ export const nextDueAt = Effect.fn("SessionLimitRecovery.nextDueAt")(function* (
     .from(SessionLimitRecoveryTable)
     .where(
       and(
+        schedulableSession(SessionLimitRecoveryTable.session_id),
         or(
           eq(SessionLimitRecoveryTable.manual_resume, true),
           and(
@@ -457,6 +501,7 @@ export const due = Effect.fn("SessionLimitRecovery.due")(function* (db: DB, now:
     .from(SessionLimitRecoveryTable)
     .where(
       and(
+        schedulableSession(SessionLimitRecoveryTable.session_id),
         or(
           eq(SessionLimitRecoveryTable.manual_resume, true),
           and(
@@ -490,11 +535,12 @@ export const claim = Effect.fn("SessionLimitRecovery.claim")(function* (
 ) {
   const rows = yield* db
     .update(SessionLimitRecoveryTable)
-    .set({ claim_owner: input.owner, claim_expires_at: input.now + (input.leaseMs ?? 30_000), time_updated: input.now })
+    .set({ claim_owner: input.owner, claim_expires_at: input.now + (input.leaseMs ?? 30_000), time_updated: nextUpdateTime(input.now) })
     .where(
       and(
         eq(SessionLimitRecoveryTable.session_id, input.sessionID),
         eq(SessionLimitRecoveryTable.generation, input.generation),
+        schedulableSession(input.sessionID),
         or(
           eq(SessionLimitRecoveryTable.manual_resume, true),
           and(
@@ -511,6 +557,40 @@ export const claim = Effect.fn("SessionLimitRecovery.claim")(function* (
         ),
       ),
     )
+    .returning()
+    .pipe(Effect.orDie)
+  return rows[0] ? decode(rows[0]) : undefined
+})
+
+/**
+ * Consume a completed wake attempt when the recovery cursor survived execution
+ * without producing a terminal continuation. Without this transition, an
+ * already-due cursor wakes again every 30 seconds forever (including manual
+ * Resume requests). Keep the cursor for an explicit new retry, but revoke its
+ * unattended execution authority. Never touch a newer generation or another
+ * runtime's claim. The runner supplies a unique owner token for each wake,
+ * so a delayed attempt cannot settle a newer reclaim in the same process.
+ */
+export const settleUnresolvedClaim = Effect.fn("SessionLimitRecovery.settleUnresolvedClaim")(function* (
+  db: DB,
+  input: { readonly sessionID: SessionSchema.ID; readonly generation: number; readonly owner: string; readonly now?: number },
+) {
+  const now = input.now ?? Date.now()
+  const rows = yield* db
+    .update(SessionLimitRecoveryTable)
+    .set({
+      auto_resume: false,
+      manual_resume: false,
+      claim_owner: null,
+      claim_expires_at: null,
+      time_updated: sql`max(${SessionLimitRecoveryTable.time_updated} + 1, ${now})`,
+    })
+    .where(and(
+      eq(SessionLimitRecoveryTable.session_id, input.sessionID),
+      eq(SessionLimitRecoveryTable.generation, input.generation),
+      eq(SessionLimitRecoveryTable.claim_owner, input.owner),
+      or(eq(SessionLimitRecoveryTable.auto_resume, true), eq(SessionLimitRecoveryTable.manual_resume, true)),
+    ))
     .returning()
     .pipe(Effect.orDie)
   return rows[0] ? decode(rows[0]) : undefined
