@@ -568,6 +568,43 @@ describe("Anthropic Messages route", () => {
     }),
   )
 
+  it.effect("drops unsigned Claude reasoning without demoting it to response text", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare<AnthropicMessages.AnthropicMessagesBody>(
+        LLM.request({
+          model,
+          messages: [
+            Message.assistant([
+              { type: "reasoning", text: "Internal unsigned thought" },
+              { type: "text", text: "Final answer" },
+            ]),
+          ],
+        }),
+      )
+      expect(prepared.body.messages).toEqual([
+        { role: "assistant", content: [{ type: "text", text: "Final answer", cache_control: undefined }] },
+      ])
+      expect(JSON.stringify(prepared.body)).not.toContain("Internal unsigned thought")
+    }),
+  )
+
+  it.effect("preserves unsigned reasoning only for documented compatible Anthropic adapters", () =>
+    Effect.gen(function* () {
+      const kimi = AnthropicMessages.route
+        .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
+        .model({ id: "kimi-k2-test" })
+      const prepared = yield* LLMClient.prepare<AnthropicMessages.AnthropicMessagesBody>(
+        LLM.request({
+          model: kimi,
+          messages: [Message.assistant([{ type: "reasoning", text: "Thinking without native signature" }])],
+        }),
+      )
+      expect(prepared.body.messages).toEqual([
+        { role: "assistant", content: [{ type: "thinking", thinking: "Thinking without native signature", signature: "" }] },
+      ])
+    }),
+  )
+
   it.effect("parses text, reasoning, and usage stream fixtures", () =>
     Effect.gen(function* () {
       const body = sseEvents(

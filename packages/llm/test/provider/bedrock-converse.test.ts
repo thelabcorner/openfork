@@ -357,6 +357,24 @@ describe("Bedrock Converse route", () => {
     }),
   )
 
+  it.effect("does not replay unsigned Bedrock thinking as message text or invalid reasoning", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare<BedrockConverse.BedrockConverseBody>(
+        LLM.request({
+          model,
+          messages: [
+            Message.assistant([
+              { type: "reasoning", text: "Interrupted secret thought" },
+              { type: "text", text: "Visible answer" },
+            ]),
+          ],
+        }),
+      )
+      expect(prepared.body.messages).toEqual([{ role: "assistant", content: [{ text: "Visible answer" }] }])
+      expect(JSON.stringify(prepared.body)).not.toContain("Interrupted secret thought")
+    }),
+  )
+
   it.effect("decodes reasoning deltas", () =>
     Effect.gen(function* () {
       const body = eventStreamBody(

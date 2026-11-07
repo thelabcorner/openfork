@@ -67,6 +67,38 @@ describe("Gemini route", () => {
     }),
   )
 
+  it.effect("assigns a thought-signature sentinel only before the first signed tool call", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare<Gemini.GeminiBody>(
+        LLM.request({
+          model,
+          messages: [
+            Message.assistant([
+              ToolCallPart.make({ id: "unsigned-first", name: "lookup", input: { n: 1 } }),
+              ToolCallPart.make({
+                id: "signed-second",
+                name: "lookup",
+                input: { n: 2 },
+                providerMetadata: { google: { thoughtSignature: "verified-sig" } },
+              }),
+              ToolCallPart.make({ id: "unsigned-third", name: "lookup", input: { n: 3 } }),
+            ]),
+          ],
+        }),
+      )
+      expect(prepared.body.contents).toEqual([
+        {
+          role: "model",
+          parts: [
+            { functionCall: { name: "lookup", args: { n: 1 } }, thoughtSignature: "skip_thought_signature_validator" },
+            { functionCall: { name: "lookup", args: { n: 2 } }, thoughtSignature: "verified-sig" },
+            { functionCall: { name: "lookup", args: { n: 3 } }, thoughtSignature: undefined },
+          ],
+        },
+      ])
+    }),
+  )
+
   it.effect("maps new Gemini error finish reasons to error", () =>
     Effect.gen(function* () {
       for (const finishReason of ["UNEXPECTED_TOOL_CALL", "NO_IMAGE", "MISSING_THOUGHT_SIGNATURE"]) {
@@ -130,7 +162,10 @@ describe("Gemini route", () => {
           },
           {
             role: "model",
-            parts: [{ functionCall: { name: "lookup", args: { query: "weather" } } }],
+            parts: [{
+              functionCall: { name: "lookup", args: { query: "weather" } },
+              thoughtSignature: "skip_thought_signature_validator",
+            }],
           },
           {
             role: "user",
@@ -178,7 +213,13 @@ describe("Gemini route", () => {
       )
 
       expect(prepared.body.contents).toEqual([
-        { role: "model", parts: [{ functionCall: { name: "read", args: { path: "pixel.png" } } }] },
+        {
+          role: "model",
+          parts: [{
+            functionCall: { name: "read", args: { path: "pixel.png" } },
+            thoughtSignature: "skip_thought_signature_validator",
+          }],
+        },
         {
           role: "user",
           parts: [

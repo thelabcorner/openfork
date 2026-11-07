@@ -366,9 +366,13 @@ const lowerMessages = Effect.fn("BedrockConverse.lowerMessages")(function* (
           continue
         }
         if (part.type === "reasoning") {
+          const signature = reasoningSignature(part)
+          // Bedrock cannot replay unsigned/interrupted thinking as ordinary
+          // assistant text or as a reasoningContent without a signature.
+          if (!signature || signature.trim().length === 0) continue
           content.push({
             reasoningContent: {
-              reasoningText: { text: part.text, signature: reasoningSignature(part) },
+              reasoningText: { text: part.text, signature },
             },
           })
           continue
@@ -378,7 +382,7 @@ const lowerMessages = Effect.fn("BedrockConverse.lowerMessages")(function* (
           continue
         }
       }
-      messages.push({ role: "assistant", content })
+      if (content.length > 0) messages.push({ role: "assistant", content })
       continue
     }
 

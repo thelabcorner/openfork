@@ -30,18 +30,9 @@ export const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1bet
 // their original signature was lost (ported from upstream `ai`).
 const SKIP_THOUGHT_SIGNATURE_VALIDATOR = "skip_thought_signature_validator"
 
-// Gemini 3 rejects replayed function calls without a thought signature.
-// Google's SDKs avoid that in normal chats by retaining complete model
-// responses, but OpenFork reconstructs durable history and may encounter an
-// unsigned call from an older or external session. Model IDs are open-ended,
-// so unknown Gemini aliases inherit current behavior.
-const requiresThoughtSignatureFallback = (modelID: string) => {
-  if (!/(^|\/)gemini-/i.test(modelID)) return false
-  if (/(^|\/)gemini-(?:1|2)(?:[.-]|$)/i.test(modelID)) return false
-  if (/(^|\/)gemini-pro(?:-vision)?$/i.test(modelID)) return false
-  return !/(^|\/)gemini-robotics-er-1\.5(?:[.-]|$)/i.test(modelID)
-}
-
+// Tool-call replay signatures are derived from the sequence, not guessed from
+// a model ID. A missing signature needs the documented sentinel until a
+// signed tool call has appeared in this assistant turn.
 // =============================================================================
 // Request Body Schema
 // =============================================================================
@@ -244,15 +235,9 @@ const lowerMessages = Effect.fn("Gemini.lowerMessages")(function* (request: LLMR
 
     if (message.role === "assistant") {
       const parts: Array<Schema.Schema.Type<typeof GeminiContentPart>> = []
-      // Parallel Gemini 3 calls may carry one signature on the first call;
-      // unsigned sibling calls are valid once any signature is present.
-      let hasSignedToolCall = message.content.some(
-        (part) => part.type === "tool-call" && thoughtSignature(part.providerMetadata) !== undefined,
-      )
-      const fallbackSignature =
-        requiresThoughtSignatureFallback(request.model.id) && !hasSignedToolCall
-          ? SKIP_THOUGHT_SIGNATURE_VALIDATOR
-          : undefined
+      // An unsigned call before the first signed call needs a replay sentinel.
+      // Later unsigned calls must not invent an unrelated signature.
+      let hasSignedToolCall = false
       for (const part of message.content) {
         if (!ProviderShared.supportsContent(part, ["text", "reasoning", "tool-call"]))
           return yield* ProviderShared.unsupportedContent("Gemini", "assistant", ["text", "reasoning", "tool-call"])
@@ -265,8 +250,9 @@ const lowerMessages = Effect.fn("Gemini.lowerMessages")(function* (request: LLMR
           continue
         }
         if (part.type === "tool-call") {
-          parts.push(lowerToolCall(part, fallbackSignature))
-          if (thoughtSignature(part.providerMetadata) !== undefined) hasSignedToolCall = true
+          const signature = thoughtSignature(part.providerMetadata)
+          parts.push(lowerToolCall(part, !signature && !hasSignedToolCall ? SKIP_THOUGHT_SIGNATURE_VALIDATOR : undefined))
+          if (signature !== undefined) hasSignedToolCall = true
           continue
         }
       }

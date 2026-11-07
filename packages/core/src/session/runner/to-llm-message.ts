@@ -74,7 +74,12 @@ const assistant = (message: SessionMessage.Assistant, model: Model) => {
   const reuseProviderMetadata = sameModel && message.error === undefined
   const content = message.content.flatMap((item): ContentPart[] => {
     if (item.type === "text") return [{ type: "text", text: item.text }]
-    if (item.type === "reasoning")
+    if (item.type === "reasoning") {
+      // A failed assistant turn may hold only an interrupted thinking prefix.
+      // Never replay it, even as ordinary visible text after switching models.
+      if (message.error !== undefined) return []
+      // Reasoning remains a typed part across model switches. Only the
+      // originating model may reuse provider-native signatures/encryption.
       return sameModel
         ? [
             {
@@ -84,8 +89,9 @@ const assistant = (message: SessionMessage.Assistant, model: Model) => {
             },
           ]
         : item.text.length > 0
-          ? [{ type: "text", text: item.text }]
+          ? [{ type: "reasoning", text: item.text }]
           : []
+    }
     const call = toolCall(item, reuseProviderMetadata ? item.provider?.metadata : undefined)
     if (item.provider?.executed !== true) return [call]
     const result = toolResult(
