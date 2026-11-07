@@ -13,6 +13,7 @@ import { DirectoryDataProvider } from "@/pages/directory-layout"
 import type { ServerScope } from "@/utils/server-scope"
 import { splitModelIDForProvider } from "@/utils/model-account-identity"
 import { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
+import { commitSessionModelChoice } from "./session-model-picker-commit"
 
 export type SessionModelPickerRequest = {
   session: Session
@@ -22,6 +23,8 @@ export type SessionModelPickerRequest = {
   /** Called after the selected session preference is written; group menus use
    * this to apply the same choice to the remaining group members. */
   onModelSelect?: (model: PromptModel | undefined) => void
+  /** One-shot selection for a maintenance operation. Never update the composer. */
+  onActionSelect?: (model: PromptModel) => void
   applyModelTo?: Array<{ id: string; directory: string }>
   onBulkModelApplied?: (result: { total: number; succeeded: number; failed: number }) => void
 }
@@ -29,12 +32,18 @@ export type SessionModelPickerRequest = {
 const promptFromSession = (session: Session | undefined) => {
   const model = session?.model
   if (!model) return undefined
+  // Legacy persisted auto routing is a transport default, not a selectable
+  // composer intent. Project its explicit strategy for display when present.
+  const intent = model.routeIntent
+  const routeIntent = intent?.kind === "auto"
+    ? (intent.strategy ? { kind: "strategy" as const, strategy: intent.strategy } : undefined)
+    : intent
   return {
     providerID: model.providerID,
     modelID: model.id,
     accountID: model.accountID,
     variant: model.variant,
-    routeIntent: ProviderRouteIntent.canonicalize(model.routeIntent),
+    routeIntent: ProviderRouteIntent.canonicalize(routeIntent),
   }
 }
 
@@ -80,16 +89,21 @@ async function applyPromptModelToGroup(
  */
 export function SessionModelPicker(props: SessionModelPickerRequest & { onClose: () => void }) {
   const owner = getOwner()
-  const prompt = createPromptSession(props.serverScope, {
-    dir: base64Encode(props.session.directory),
-    id: props.session.id,
-  })
-  const [ready, setReady] = createSignal(prompt.ready())
+  // A one-shot title retry needs the picker catalog and current Session model,
+  // never a persisted PromptSession. Do not hydrate or initialize composer
+  // draft state merely to let someone choose a maintenance model.
+  const prompt = props.onActionSelect
+    ? undefined
+    : createPromptSession(props.serverScope, {
+        dir: base64Encode(props.session.directory),
+        id: props.session.id,
+      })
+  const [ready, setReady] = createSignal(prompt?.ready() ?? true)
   const [bulkPending, setBulkPending] = createSignal(false)
   let closeRequested = false
   let disposed = false
 
-  if (!ready()) {
+  if (!ready() && prompt) {
     void Promise.resolve(prompt.ready.promise)
       .then(() => {
         if (!disposed) setReady(true)
@@ -130,10 +144,11 @@ export function SessionModelPicker(props: SessionModelPickerRequest & { onClose:
       <SessionModelPopoverHost
         session={props.session}
         server={props.server}
-        promptModel={prompt.model}
+        promptModel={prompt?.model}
         anchor={props.anchor}
         onClose={close}
         onModelSelect={onModelSelect}
+        onActionSelect={props.onActionSelect}
       />
     </Show>
   )
@@ -142,10 +157,11 @@ export function SessionModelPicker(props: SessionModelPickerRequest & { onClose:
 function SessionModelPopoverHost(props: {
   session: Session
   server?: ServerConnection.Key
-  promptModel: PromptSession["model"]
+  promptModel?: PromptSession["model"]
   anchor: { top: number; left: number }
   onClose: () => void
   onModelSelect?: (model: PromptModel | undefined) => void
+  onActionSelect?: (model: PromptModel) => void
 }) {
   let ambientLocal: ReturnType<typeof useLocal> | undefined
   try {
@@ -154,7 +170,9 @@ function SessionModelPopoverHost(props: {
     ambientLocal = undefined
   }
 
-  if (ambientLocal) {
+  // Action-only pickers must always use the captured session/server context:
+  // a toast may be clicked after navigation to a different workspace.
+  if (ambientLocal && !props.onActionSelect) {
     return (
       <ModelWrapperPopover
         session={props.session}
@@ -162,6 +180,7 @@ function SessionModelPopoverHost(props: {
         anchor={props.anchor}
         onClose={props.onClose}
         onModelSelect={props.onModelSelect}
+        onActionSelect={props.onActionSelect}
       />
     )
   }
@@ -174,6 +193,7 @@ function SessionModelPopoverHost(props: {
         anchor={props.anchor}
         onClose={props.onClose}
         onModelSelect={props.onModelSelect}
+        onActionSelect={props.onActionSelect}
       />
     </ScopedLocalProvider>
   )
@@ -204,15 +224,16 @@ function ScopedLocalProvider(props: ParentProps<{ session: Session; server?: Ser
 
 function ModelWrapperPopover(props: {
   session: Session
-  promptModel: PromptSession["model"]
+  promptModel?: PromptSession["model"]
   anchor: { top: number; left: number }
   onClose: () => void
   onModelSelect?: (model: PromptModel | undefined) => void
+  onActionSelect?: (model: PromptModel) => void
 }) {
   const local = useLocal()
   const localModel = local.model
   const selectedPromptModel = (): SessionModelSelection | undefined => {
-    const selected = props.promptModel.current() ?? promptFromSession(props.session)
+    const selected = props.promptModel?.current() ?? promptFromSession(props.session)
     if (selected) return selected
     const current = localModel.current()
     if (!current) return undefined
@@ -286,9 +307,16 @@ function ModelWrapperPopover(props: {
         value && !value.routeIntent && inherited
           ? { ...value, routeIntent: inherited }
           : value
-      props.promptModel.set(selected)
-      localModel.set(selected, opts)
-      props.onModelSelect?.(selected)
+      commitSessionModelChoice({
+        selected,
+        onActionSelect: props.onActionSelect,
+        persist: (value) => {
+          if (!props.promptModel) return
+          props.promptModel.set(value)
+          localModel.set(value, opts)
+        },
+        onPersist: props.onModelSelect,
+      })
     },
   }
 
