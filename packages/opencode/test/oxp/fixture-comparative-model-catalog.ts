@@ -25,7 +25,17 @@ const fromCheckout = (relative: string) =>
 let ok = false
 let client: Client | undefined
 let host: typeof import("../../src/oxp/host").OxpHost | undefined
+let server: { url: URL; stop: (close?: boolean) => Promise<void> } | undefined
 try {
+  // Reproduce a live topology without touching the active API listener:
+  // the target source's API and OXP host must run in this disposable child.
+  if (process.env.OXP_COMPARISON_PREBOOT_SERVER === "1") {
+    const module = await import(fromCheckout("server/server.ts")) as typeof import("../../src/server/server")
+    server = await module.Server.listen({ hostname: "127.0.0.1", port: 0 })
+    const health = await fetch(new URL("/global/health", server.url))
+    if (health.status !== 200) throw new Error("Isolated comparison HTTP preboot failed")
+    console.log("OXP_COMPARISON_PREBOOT", JSON.stringify({ healthy: true }))
+  }
   const module = await import(fromCheckout("oxp/host.ts")) as typeof import("../../src/oxp/host")
   host = module.OxpHost
   await fs.mkdir(testRoot, { recursive: true })
@@ -72,6 +82,7 @@ try {
   await client?.close().catch(() => undefined)
   await host?.stop().catch(() => undefined)
   await host?.dispose().catch(() => undefined)
+  await server?.stop(true).catch(() => undefined)
   try {
     const runtime = await import(fromCheckout("project/instance-runtime.ts")) as typeof import("../../src/project/instance-runtime")
     await runtime.disposeAllInstances()
