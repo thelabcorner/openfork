@@ -63,7 +63,7 @@ Treat the lockfile and generated SDK as derived artifacts: reconcile source depe
 - The main HTTP runtime was able to enumerate native providers for the integration directory, while the older live OXP worker catalog returned only a generic dependency error.
 - Integration commit `50c4b0f33f` adds safe, typed model-catalog failure metadata and exercises the real MCP worker catalog in an isolated OXP host.
 - A read-only copy of the existing ~6 MB user models.dev cache was replayed inside separate disposable XDG state. **Native OXP discovery succeeded: 390 total models, 10 returned, not degraded.** No production credentials or database were copied.
-- This narrows suspicion toward the live host's process-loaded version, runtime initialization/service boundary, configuration or instance state. It does **not** establish a precise live root cause. Do not restart the deployed OXP/server as a diagnostic shortcut; promotion requires full ownership and session continuity checks.
+- A second disposable MCP host imported the **current main checkout source** (not the integration checkout) with a read-only copy of the same models.dev cache: **388 models, 10 returned, native discovery, not degraded**. The integration checkout's independent replay enumerated 390. Thus both fresh code paths work under isolated state, while the already-running host fails. This narrows suspicion toward the live host's process-loaded version, runtime initialization/service boundary, configuration or instance state. It does **not** establish a precise live root cause. Do not restart the deployed OXP/server as a diagnostic shortcut; promotion requires full ownership and session continuity checks.
 
 ## Promotion definition of done
 
