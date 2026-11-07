@@ -1,0 +1,208 @@
+{
+  "base": "7193978e53",
+  "mainHEAD": "7193978e5328a3a2ca78af28ba8343aedcb63f2c",
+  "integrationHEAD": "be323df34223b86b7297f8f356c0e2567fe82163",
+  "mainRoot": "C:\\Users\\slooshied\\WebstormProjects\\opencode",
+  "integrationRoot": "C:\\Users\\slooshied\\WebstormProjects\\opencode-upstream-v1.19.5-20261106",
+  "dirtyEntriesAtStart": 320,
+  "dirtyStatusStable": true,
+  "integrationChangedPaths": 119,
+  "directOverlapPaths": 17,
+  "autoMergeable": 10,
+  "manualConflictPaths": 7,
+  "mainOnlyDependencyPaths": [
+    "packages/app/src/components/session-menu/session-model-picker-commit.ts"
+  ],
+  "files": [
+    {
+      "path": "bun.lock",
+      "identical": false,
+      "mainSha256": "75661a176b954bfee9e363f2db85121498990ae19735a10d43d087f888d821de",
+      "integrationSha256": "16476ee7c4298b39c27e0ea8b25819541058359f9c5f02aa13d9b07eae32e05f",
+      "baseSha256": "1e7b393d63647566850e0dee07a83921a2e6516c1ff119379eb63116a99c8089",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 566050
+    },
+    {
+      "path": "docs/architecture/oxp-native-tool-parity.md",
+      "identical": false,
+      "mainSha256": "d8649591f7ff0b471a0936a592d497fbe24cb44bbcf8abe3ed5ee7bdd4cb8c71",
+      "integrationSha256": "254e87220c040437f79004a69047789eb1bdb23cec827771959daf3266e1b904",
+      "baseSha256": "b19d0821551d4f7afb7c26d84302b20a4337b5f2166be0cc31f590316fa71982",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 49738
+    },
+    {
+      "path": "packages/app/src/components/session-menu/session-model-picker-runtime.tsx",
+      "identical": false,
+      "mainSha256": "53f47dfc206f774840575a321af405179beb137c6332b5b7ec57c84d43d74a16",
+      "integrationSha256": "01b8ab20942f05f2e3d9afadc2fd2c6d61b6a6f7fdfc6f5991cd6c5b01d8f43f",
+      "baseSha256": "08fcf320870cd478416e2a70c9d9342da96b9bf3375e045b95f5bfd850bbda66",
+      "autoMergeable": false,
+      "conflictRegions": 2,
+      "mainOnlyRelativeImports": [
+        "packages/app/src/components/session-menu/session-model-picker-commit.ts"
+      ],
+      "resultSizeBytes": 12615
+    },
+    {
+      "path": "packages/core/src/github-copilot/chat/convert-to-openai-compatible-chat-messages.ts",
+      "identical": false,
+      "mainSha256": "784463e1d52c19af136cf2835710f32454dc741d8895a3c5506a2ed5314534c0",
+      "integrationSha256": "f6a5c4a2a7da1998447b493d9ad0fab98fac64ff47a9bf65cd6a50c0a96823d4",
+      "baseSha256": "6b03726aa982be5bfbede5882e58ea7b65de24259971e3fe9342184ce11d7878",
+      "autoMergeable": false,
+      "conflictRegions": 1,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 5594
+    },
+    {
+      "path": "packages/core/src/github-copilot/chat/openai-compatible-chat-language-model.ts",
+      "identical": false,
+      "mainSha256": "574f0dd9b430b9d61a52f7178d937894ee3034b9e02e97850726112367ac07db",
+      "integrationSha256": "ecce3ca27d17ed6ff4f9ddaba0e96ca1fd934d816b8f44c7b25d4f859b9715af",
+      "baseSha256": "375c0bca4fb26709b007300219bb9ba9701deeede09caa3458e029915ac7d7ea",
+      "autoMergeable": false,
+      "conflictRegions": 1,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 28546
+    },
+    {
+      "path": "packages/core/src/v1/config/provider.ts",
+      "identical": false,
+      "mainSha256": "4a6e470dbe50e6b2adb00e0f9ce0306fae931d3db4ed5d659dffe4711e2ade88",
+      "integrationSha256": "f30edc568a0da5573950e0735389fbe5122bfa0d4e2b76004397a619981f87a3",
+      "baseSha256": "3aad88dfd8c5e973fa9dad19268552fd19ea0cd64522b637cae2376075d52c63",
+      "autoMergeable": false,
+      "conflictRegions": 2,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 6904
+    },
+    {
+      "path": "packages/core/test/github-copilot/convert-to-copilot-messages.test.ts",
+      "identical": false,
+      "mainSha256": "1034ba01b729ed34d75579de3a036cd23e3dd804004f1ea10d0793b6ad0dd273",
+      "integrationSha256": "b191131bf27cf7864abbc2c7bbc5695be9350ad8a76ebe4cc9c93a552f4b468d",
+      "baseSha256": "ee5c373ac453efcbe4ff5eaa3619e89ce1062f921a5148276cb08f79a316f739",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 15036
+    },
+    {
+      "path": "packages/core/test/github-copilot/copilot-chat-model.test.ts",
+      "identical": false,
+      "mainSha256": "281f2c8008a74eeec99a05fa8fd5705d8a13fb8ca9e104c5ee696beabc4008c9",
+      "integrationSha256": "4fc3ac5c274dd5a390573ef68ea80ffa2b356e8e7c7f1e00e785b5218dee0736",
+      "baseSha256": "42e82dc2c0303ae142b16c8d543135f63ae121579fe722ab9b84178ef83e0ef0",
+      "autoMergeable": false,
+      "conflictRegions": 1,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 34499
+    },
+    {
+      "path": "packages/opencode/package.json",
+      "identical": false,
+      "mainSha256": "b3ce09cf2b026b9dbcf96a3c65996bdcf78c8e9ec4f8429eb0f349b2e9e91cfa",
+      "integrationSha256": "aa0d7ef96d4254b690c66dcdcb34f8c74f08027424cfac52ae56e77fc550d001",
+      "baseSha256": "db38b1679041fe819e5972638b5c821b7a8280af8de1124359d7cc40e66f8105",
+      "autoMergeable": false,
+      "conflictRegions": 2,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 6123
+    },
+    {
+      "path": "packages/opencode/script/build.ts",
+      "identical": false,
+      "mainSha256": "de156c88fff05631b73deab67e3b5e638e85370614e4e317d5d142885dfce7bb",
+      "integrationSha256": "a4daddbbae0ab742d417ce7370e5153eb24b4559856a6b4adbffa6e83fa79e30",
+      "baseSha256": "8baeaff007fbdd1ae5f6c3c59db4514eb494b18e29071aacd46b6a9ff7ba6b66",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 15934
+    },
+    {
+      "path": "packages/opencode/src/oxp/worker.ts",
+      "identical": false,
+      "mainSha256": "960cdd344547222ef4dd89f52c387da737af3b9c5dd85503473ed03327372594",
+      "integrationSha256": "b6843fd9a28afe943874d37e0c676f26033b66553e929bcc9cf2bc976fe16707",
+      "baseSha256": "385a21603d45ae818161c86b6cdee67f08b37a64e7d72c235a89e207e71a9117",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 57793
+    },
+    {
+      "path": "packages/opencode/src/provider/provider.ts",
+      "identical": false,
+      "mainSha256": "05cad0f76e77320fa6945c1cb32c61977432ed43bbf9ba4b91d96fa52e2f9043",
+      "integrationSha256": "b6d515cdde8ede939eb71cb653558199666d550d2109565ee725a919d602ff50",
+      "baseSha256": "07a3bc9f32e43dbba9f6d82e5c9b102afa73ef13b8254423c5d55f94361935a9",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 202275
+    },
+    {
+      "path": "packages/opencode/src/provider/transform.ts",
+      "identical": false,
+      "mainSha256": "0f17c2b388f8edf5f1f063d66c830738fd05aeb100d0e1b2b3c3b15033da9169",
+      "integrationSha256": "fad16bdfd49c66bc8ac53b975e549354815b8792638689ebeb9a94b4b3ab71be",
+      "baseSha256": "21b6136143d3636843164c8ab22de6805ad250b1e3e646d6a469bd3a2bddf676",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 80060
+    },
+    {
+      "path": "packages/opencode/src/session/llm.ts",
+      "identical": false,
+      "mainSha256": "d4f8fe7acb58d800ccb17ba8a12bdfc3c097d78e97ee5413e7b771676396c87d",
+      "integrationSha256": "a0b421a0e172a7181d3c5cdccdac773746ddcdb4e935909e418383a45ec1ca67",
+      "baseSha256": "45568f58f92c3fb5f8b0c4b8a298442a7a5144c18d74b1b68725cf393842af3c",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 28159
+    },
+    {
+      "path": "packages/opencode/test/oxp/worker.test.ts",
+      "identical": false,
+      "mainSha256": "c5756a08b9c43ff6fc55d52bf78a476b20cbc0da2653353b14abc23eb53aaec3",
+      "integrationSha256": "0cc74decb9a3453af95ee928a02ee86fe2e9ac2ecffa633eca365f22ba79972a",
+      "baseSha256": "89f6c785a4d86bf87c4726e68b5025066234f3a0e375a57ffbeb1f25e0a33f1e",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 42262
+    },
+    {
+      "path": "packages/sdk/js/src/v2/gen/sdk.gen.ts",
+      "identical": true,
+      "mainSha256": "d645d86bc3b70929146a19b5d54f786316d9492e3aaac07700cd03f60d7641f8",
+      "integrationSha256": "d645d86bc3b70929146a19b5d54f786316d9492e3aaac07700cd03f60d7641f8",
+      "baseSha256": "c71045205665cf6ccaeb218229358c2438c93b9f685f039166a246dde5f676ec",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 380799
+    },
+    {
+      "path": "packages/sdk/js/src/v2/gen/types.gen.ts",
+      "identical": false,
+      "mainSha256": "1547a27e0d2c14df6e53409e4b2b00e8a102717ed5f549c22da48df68928f2fe",
+      "integrationSha256": "a2f33c5e500c6678e6a76161e53569f20e95358ae9fc07be63c8446615960a05",
+      "baseSha256": "817d8b5e6fca700f38579573bbd801a3ee61883352c16ad47b14a7eeab62e842",
+      "autoMergeable": false,
+      "conflictRegions": 2,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 593962
+    }
+  ],
+  "warning": "Analysis only; no main mutations. Textual auto-merge is not semantic proof. Review all conflicts, generated contracts, and runtime tests before promotion."
+}

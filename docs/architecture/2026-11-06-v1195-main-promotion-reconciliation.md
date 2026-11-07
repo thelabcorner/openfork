@@ -49,6 +49,22 @@ Model-picker consistency must follow the canonical prompt-composer dialog; packa
 
 Treat the lockfile and generated SDK as derived artifacts: reconcile source dependencies and schemas first, regenerate deterministically, compare outputs, then re-run typechecks. Documentation must reflect what tests actually prove, not just implementation intent.
 
+## Read-only three-way merge and dependency-closure probe
+
+The repeatable evidence probe is `script/fork-main-reconciliation-probe.ts`; its captured latest run is `docs/architecture/2026-11-06-v1195-main-overlap-report.json`. It compares the committed common base, current active-main working bytes, and isolated integration bytes with `git merge-file --diff3`. It never checks out, stages, resets, stashes, or writes to the protected main checkout. Each directly overlapped main file is SHA-256 rechecked before and after its analysis, and the working-tree status listing is compared at the beginning and end. The probe's only temporary files have unique probe-owned names.
+
+At the November 6 checkpoint: **17 direct overlaps**, **10 mechanically auto-mergeable**, **7 with text conflicts**. The seven conflicts are:
+
+- `packages/app/src/components/session-menu/session-model-picker-runtime.tsx` — 2 regions. Active main has a maintenance-only model selection flow; integration canonicalizes legacy route intent. **Resolve behaviorally**, not by choosing either file wholesale.
+- `packages/core/src/github-copilot/chat/convert-to-openai-compatible-chat-messages.ts` — 1 region. Both branches accumulate interleaved reasoning and use the latest opaque value; compare tests and comments before choosing.
+- `packages/core/src/github-copilot/chat/openai-compatible-chat-language-model.ts` — 1 region. Review the Copilot reasoning continuation semantics and the related tests.
+- `packages/core/src/v1/config/provider.ts` — 2 regions. The two variants disagree on `Schema.mutable` treatment for reasoning controls. Preserve producer/consumer type compatibility.
+- `packages/core/test/github-copilot/copilot-chat-model.test.ts` — 1 region. Tests must accompany their implementation, not silently select the smaller test matrix.
+- `packages/opencode/package.json` — 2 regions. Active main adds PDF/browser dependencies while upstream updates versions/other declarations. Reconcile dependency *semantics*, then regenerate the lockfile deterministically.
+- `packages/sdk/js/src/v2/gen/types.gen.ts` — 2 regions. **Regenerate from resolved API schemas**, never hand-merge conflicting generated type declarations.
+
+The probe detected at least one further **main-only relative import**: `packages/app/src/components/session-menu/session-model-picker-commit.ts`; its untracked companion `session-model-picker-commit.test.ts` also exists on main. These are not counted in the 17 direct overlaps. Additional package-alias imports and unrelated concurrent features are outside this simple relative-import closure; they require follow-up source review. **Mechanical conflict freedom is not functional parity.**
+
 ## Reconciliation procedure (fail closed)
 
 1. **Freeze ownership:** establish which agent owns each dirty-main path, and a short explicit non-destructive promotion window. A dirty-path count alone does not establish disposability or consent to replace content.
