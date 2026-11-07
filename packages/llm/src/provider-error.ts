@@ -18,6 +18,8 @@ const patterns = [
   /exceeds the available context size/i,
   /greater than the context length/i,
   /context window exceeds limit/i,
+  // LiteLLM ContextWindowExceededError from its pre-call guard.
+  /context window exceeded/i,
   /exceeded model token limit/i,
   /context[_ ]length[_ ]exceeded/i,
   /request entity too large/i,
