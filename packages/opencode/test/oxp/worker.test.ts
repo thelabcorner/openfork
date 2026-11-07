@@ -214,12 +214,15 @@ const agentCatalogLayer = Layer.succeed(
 )
 
 let degradeModelCatalog = false
+let modelCatalogError: OxpModelCatalog.Unavailable | undefined
 
 const modelCatalogLayer = Layer.succeed(
   OxpModelCatalog.Service,
   OxpModelCatalog.Service.of({
     list: (_target) =>
-      Effect.succeed({
+      modelCatalogError
+        ? Effect.fail(modelCatalogError)
+        : Effect.succeed({
         models: [
           {
             providerID: "opencode-go",
@@ -264,6 +267,7 @@ const it = testEffect(layer)
 
 beforeEach(async () => {
   degradeModelCatalog = false
+  modelCatalogError = undefined
   calls.length = 0
   resolutionInputs.length = 0
   beforeGuard = undefined
@@ -472,6 +476,28 @@ describe("OxpWorker", () => {
         },
       })
       expect(result.output).toContain("native provider must independently authorize execution")
+      expect(calls).toHaveLength(0)
+    }),
+  )
+
+  it.live(
+    "preserves sanitized native catalog failure stage and cache status for the caller",
+    Effect.gen(function* () {
+      const { root } = yield* prepare()
+      modelCatalogError = new OxpModelCatalog.Unavailable("provider-enumeration", "read-failed")
+      const workers = yield* OxpWorker.Service
+      const error = yield* workers.execute({
+        action: "model_catalog",
+        rootID: root.id,
+      }).pipe(Effect.flip)
+
+      expect(error._tag).toBe("OXP_DEPENDENCY_UNAVAILABLE")
+      expect(error.metadata).toEqual({
+        failedStage: "provider-enumeration",
+        cacheState: "read-failed",
+      })
+      expect(error.message).toContain("Native model catalog unavailable")
+      expect(error.message).not.toContain("secret")
       expect(calls).toHaveLength(0)
     }),
   )

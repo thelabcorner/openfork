@@ -25,6 +25,21 @@ export type Snapshot = {
   }
 }
 
+/**
+ * Safe diagnostic for a failed native catalog with no usable cache fallback.
+ * Raw provider/transport exceptions must not cross the OXP external boundary:
+ * they may include URLs, account identity, headers or credential data.
+ */
+export class Unavailable extends Error {
+  override readonly name = "OxpModelCatalogUnavailable"
+  constructor(
+    readonly failedStage: "runtime-entry" | "provider-enumeration",
+    readonly cacheState: "empty" | "read-failed",
+  ) {
+    super("Native model catalog unavailable; cached model metadata " + (cacheState === "empty" ? "is empty" : "could not be read"))
+  }
+}
+
 export interface Interface {
   readonly list: (target: Target) => Effect.Effect<Snapshot, Error>
 }

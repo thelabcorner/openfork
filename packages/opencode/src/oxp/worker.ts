@@ -1463,15 +1463,28 @@ const layer = Layer.effect(
 
     const execute: Interface["execute"] = (input, signal, parentSession) =>
       executeRaw(input, signal, parentSession).pipe(
-        Effect.catch((error) =>
-          OxpError.isError(error)
-            ? Effect.fail(error)
-            : Effect.fail(
-                new OxpError.DependencyUnavailable({
-                  detail: "OXP delegated-worker operation failed",
-                }),
-              ),
-        ),
+        Effect.catch((error) => {
+          if (OxpError.isError(error)) return Effect.fail(error)
+          // Catalog discovery has a separate read-only failure contract.
+          // Preserve safe, bounded stage metadata instead of hiding it behind
+          // the generic delegated-worker error or exposing raw provider errors.
+          if (error instanceof OxpModelCatalog.Unavailable) {
+            return Effect.fail(
+              new OxpError.DependencyUnavailable({
+                detail: error.message,
+                metadata: {
+                  failedStage: error.failedStage,
+                  cacheState: error.cacheState,
+                },
+              }),
+            )
+          }
+          return Effect.fail(
+            new OxpError.DependencyUnavailable({
+              detail: "OXP delegated-worker operation failed",
+            }),
+          )
+        }),
       )
 
     return Service.of({ execute })

@@ -1,4 +1,4 @@
-import { Cause, Effect, Layer } from "effect"
+import { Cause, Effect, Exit, Layer } from "effect"
 import type { ModelsDev } from "@opencode-ai/core/models-dev"
 import { OxpModelCatalog } from "./model-catalog"
 import { OxpRuntimeV1 } from "./runtime-v1"
@@ -64,14 +64,16 @@ export function recoverCachedCatalog<E, R>(
 ): Effect.Effect<OxpModelCatalog.Snapshot, Error, R> {
   return Effect.gen(function* () {
     if (signal?.aborted || Cause.hasInterrupts(cause)) return yield* Effect.failCause(cause)
-    const cached = yield* readCache.pipe(
-      Effect.catchCause(() => Effect.succeed({} as Record<string, ModelsDev.Provider>)),
-    )
-    // A caller may abort during disk/cache access; an old snapshot must not
-    // turn a cancelled discovery into success.
+    const cacheExit = yield* Effect.exit(readCache)
+    // A caller may abort during disk/cache access; neither cancellation nor
+    // an interrupted cache fiber is a recoverable catalog failure.
     if (signal?.aborted) return yield* Effect.failCause(cause)
-    const models = cachedModelCatalog(cached)
-    if (models.length === 0) return yield* Effect.failCause(cause)
+    if (Exit.isFailure(cacheExit)) {
+      if (Cause.hasInterrupts(cacheExit.cause)) return yield* Effect.interrupt
+      return yield* Effect.fail(new OxpModelCatalog.Unavailable(failedStage, "read-failed"))
+    }
+    const models = cachedModelCatalog(cacheExit.value)
+    if (models.length === 0) return yield* Effect.fail(new OxpModelCatalog.Unavailable(failedStage, "empty"))
     yield* Effect.logWarning(
       "OXP native provider model catalog unavailable; reporting cache metadata without execution eligibility",
     )

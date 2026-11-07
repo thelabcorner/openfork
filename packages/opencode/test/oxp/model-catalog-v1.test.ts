@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Cause, Effect, Exit } from "effect"
 import type { ModelsDev } from "@opencode-ai/core/models-dev"
 import { cachedModelCatalog, recoverCachedCatalog } from "@/oxp/model-catalog-v1"
+import { OxpModelCatalog } from "@/oxp/model-catalog"
 
 const provider = (id: string, name: string, models: Record<string, unknown>) =>
   ({ id, name, env: [], models }) as unknown as ModelsDev.Provider
@@ -96,13 +97,35 @@ describe("OXP cached model catalog (degraded discovery)", () => {
     expect(result.models[0]).not.toHaveProperty("accountID")
   })
 
-  test("does not mask an empty or failed cache", async () => {
-    const original = new Error("native provider failed")
-    for (const cache of [Effect.succeed({}), Effect.fail(new Error("cache failed"))]) {
-      const result = await Effect.runPromiseExit(recoverCachedCatalog(Cause.fail(original), cache))
+  test("returns a sanitized, stage-specific failure for empty or unreadable cache", async () => {
+    const original = new Error("native-provider-secret-marker")
+    const cases = [
+      { cache: Effect.succeed({}), state: "empty" },
+      { cache: Effect.fail(new Error("cache-secret-marker")), state: "read-failed" },
+    ] as const
+    for (const item of cases) {
+      const result = await Effect.runPromiseExit(
+        recoverCachedCatalog(Cause.fail(original), item.cache, undefined, "provider-enumeration"),
+      )
       expect(Exit.isFailure(result)).toBe(true)
-      if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain(original.message)
+      if (Exit.isFailure(result)) {
+        const failure = Cause.squash(result.cause)
+        expect(failure).toBeInstanceOf(OxpModelCatalog.Unavailable)
+        expect(failure).toMatchObject({
+          failedStage: "provider-enumeration",
+          cacheState: item.state,
+        })
+        expect(String(failure)).not.toContain("secret-marker")
+      }
     }
+  })
+
+  test("never masks a cache fiber interruption with catalog-unavailable metadata", async () => {
+    const result = await Effect.runPromiseExit(
+      recoverCachedCatalog(Cause.fail(new Error("native failed")), Effect.interrupt),
+    )
+    expect(Exit.isFailure(result)).toBe(true)
+    if (Exit.isFailure(result)) expect(Cause.hasInterrupts(result.cause)).toBe(true)
   })
 
   test("never reads the cache after an external cancellation", async () => {
