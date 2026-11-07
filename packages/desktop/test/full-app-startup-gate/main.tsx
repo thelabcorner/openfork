@@ -670,7 +670,10 @@ const waitFor = async <T,>(predicate: () => T | false | undefined, message: stri
   const deadline = performance.now() + ms
   while (performance.now() < deadline) {
     const value = predicate()
-    if (value !== false && value !== undefined) return value
+    // querySelector() returns null until an element mounts. Never treat that
+    // transient absence as an accepted DOM result; retain 0/empty-string
+    // support for numeric and text predicates that are legitimately complete.
+    if (value !== false && value !== undefined && value !== null) return value
     await frame()
   }
   throw new Error(typeof message === "function" ? message() : message)
@@ -1387,6 +1390,23 @@ window.__fullAppGate = {
     } finally {
       removeTool()
     }
+    // Expanding the running tool is a deliberate reading interaction that
+    // pauses follow. Moving scrollTop alone does not call autoScroll.resume(),
+    // so this gate must exercise the real Jump to latest action before
+    // measuring automatic tail-follow in the upcoming 1/3/6 streams.
+    const followAfterTool = window.__fullAppGateReadTimelineRenderer?.(first.id) as
+      | { shouldAnchorBottom?: boolean }
+      | undefined
+    if (followAfterTool?.shouldAnchorBottom === false) {
+      const jump = document.querySelector<HTMLButtonElement>('button[aria-label="Jump to latest"]')
+      if (!jump) throw new Error("Paused tool inspection has no Jump to latest control")
+      jump.click()
+      await waitFor(
+        () => (window.__fullAppGateReadTimelineRenderer?.(first.id) as { shouldAnchorBottom?: boolean } | undefined)?.shouldAnchorBottom === true,
+        "Jump to latest did not restore real session scroll-follow after tool inspection",
+      )
+    }
+    await window.__fullAppGateScrollTimeline?.(first.id, "bottom")
     const scenarios: Array<Record<string, unknown>> = []
     for (const count of (reasoningOnly ? [] : [1, 3, 6])) {
       const scenarioName = count === 6 ? "stream-6-user-scroll-up" : `stream-${count}`

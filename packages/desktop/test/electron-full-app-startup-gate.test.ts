@@ -904,16 +904,20 @@ test("production desktop application keeps cold Home and background sessions on 
         })
         build.onLoad({ filter: /sqlite\\.node/ }, async ({ path }) => {
           const source = await Bun.file(path).text()
-          const needle = 'try: () => native.request({\\n            kind: "query", query, params, arrays,\\n            safeIntegers: Context.get(fiber.context, Client.SafeIntegers),\\n          }),'
+          const needle = 'try: () => native.request({\\n            kind: "query", query, params, arrays,\\n            diagnosePlan: sqlitePlanProbeFingerprint(query),\\n            safeIntegers: Context.get(fiber.context, Client.SafeIntegers),\\n          }),'
           if (source.split(needle).length !== 2) throw new Error("SQLite execute seam moved; update the full-app scan-lane gate")
           const replacement = [
             'try: async () => {',
             '            const request = {',
             '              kind: "query", query, params, arrays,',
+            '              diagnosePlan: sqlitePlanProbeFingerprint(query),',
             '              safeIntegers: Context.get(fiber.context, Client.SafeIntegers),',
             '            }',
             '            const normalizedQuery = query.toLowerCase().replaceAll(String.fromCharCode(34), "")',
-            '            const isUsageSummaryScan = normalizedQuery.includes("from usage_record r") || normalizedQuery.includes("from usage_record as r")',
+            // The project-indexed summary plan starts from target_session and JOINs
+            // usage_record; the unscoped plan scans FROM usage_record. Both
+            // hold the same SQLite statement permit, never a mocked request.
+            '            const isUsageSummaryScan = normalizedQuery.includes("from usage_record r") || normalizedQuery.includes("from usage_record as r") || normalizedQuery.includes("join usage_record r")',
             '            if (process.env.OPENFORK_FULL_APP_GATE_SCAN_HOLD === "1" && isUsageSummaryScan) {',
             '              const control = process.env.OPENFORK_FULL_APP_GATE_MODEL_CONTROL',
             '              if (!control) throw new Error("full-app scan hold has no model-control endpoint")',
