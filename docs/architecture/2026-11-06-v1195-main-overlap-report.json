@@ -1,17 +1,17 @@
 {
   "base": "7193978e53",
   "mainHEAD": "7193978e5328a3a2ca78af28ba8343aedcb63f2c",
-  "integrationHEAD": "05014fe4e6f3d932f3633dc116311f9f8c9d25fe",
+  "integrationHEAD": "74001e2965abcc4fe58c8717de2bc139fa14a1ee",
   "mainRoot": "C:\\Users\\slooshied\\WebstormProjects\\opencode",
   "integrationRoot": "C:\\Users\\slooshied\\WebstormProjects\\opencode-upstream-v1.19.5-20261106",
-  "dirtyEntriesAtStart": 338,
+  "dirtyEntriesAtStart": 340,
   "dirtyStatusStable": true,
-  "integrationChangedPaths": 130,
-  "directOverlapPaths": 20,
-  "autoMergeable": 11,
-  "manualConflictPaths": 9,
+  "integrationChangedPaths": 146,
+  "directOverlapPaths": 34,
+  "autoMergeable": 17,
+  "manualConflictPaths": 17,
   "mainOnlyDependencyPaths": [
-    "packages/opencode/src/provider/workbuddy-catalog-refresh-policy.ts"
+    "packages/opencode/src/plugin/workbuddy-product-config.ts"
   ],
   "files": [
     {
@@ -37,6 +37,18 @@
       "conflictRegions": 0,
       "mainOnlyRelativeImports": [],
       "resultSizeBytes": 49738
+    },
+    {
+      "path": "packages/app/src/components/dialog-select-model.tsx",
+      "identical": false,
+      "baseMissing": false,
+      "mainSha256": "1140ccf0fa369ca09248cba93533105c7055b75c015557d4a779560b9d21e408",
+      "integrationSha256": "83db76e480373f981019c125740bd2033eb61ce3e905a88328d518517868f4c5",
+      "baseSha256": "d1cac2dd87bcca724cf42ec6fcdb3bd164868d11b61a0fa40764d85c96671b79",
+      "autoMergeable": false,
+      "conflictRegions": 3,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 176706
     },
     {
       "path": "packages/app/src/components/session-menu/session-model-picker-commit.test.ts",
@@ -73,6 +85,30 @@
       "conflictRegions": 2,
       "mainOnlyRelativeImports": [],
       "resultSizeBytes": 12682
+    },
+    {
+      "path": "packages/app/src/utils/workbuddy-catalog-refresh.test.ts",
+      "identical": false,
+      "baseMissing": true,
+      "mainSha256": "a6ca189a80dc8db9c369932dd2f0497514bc9fcb1809e41d9481a98ec6a8941b",
+      "integrationSha256": "322309aa38a21e6b86ca5f710816ad4f2ed24ec2152653f3989295523c9130ac",
+      "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "autoMergeable": false,
+      "conflictRegions": 1,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 12299
+    },
+    {
+      "path": "packages/app/src/utils/workbuddy-catalog-refresh.ts",
+      "identical": false,
+      "baseMissing": true,
+      "mainSha256": "d277f6403d4b43a625cdd6132491eae005b152887487e2d67681125a14ee2cab",
+      "integrationSha256": "11b8105493cb2628d9d74346bf51627d5363a61c3dbbe23ede3e03c3b5125676",
+      "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "autoMergeable": false,
+      "conflictRegions": 1,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 16781
     },
     {
       "path": "packages/core/src/github-copilot/chat/convert-to-openai-compatible-chat-messages.ts",
@@ -171,18 +207,30 @@
       "resultSizeBytes": 57793
     },
     {
+      "path": "packages/opencode/src/plugin/workbuddy.ts",
+      "identical": false,
+      "baseMissing": false,
+      "mainSha256": "40dbb3ecd4c2650bf8871f5cb34a198d603a52d6279b98de2f1f36a6eeba4fed",
+      "integrationSha256": "0663a47cccb4b8cbc8ea8cfac7b5ceccb63db1f549a6c47aaeaf68c4272cb223",
+      "baseSha256": "5dac15396f286790421be2b9a887849996574cd691c5d9e35bd09ec28ffb9bf2",
+      "autoMergeable": false,
+      "conflictRegions": 1,
+      "mainOnlyRelativeImports": [
+        "packages/opencode/src/plugin/workbuddy-product-config.ts"
+      ],
+      "resultSizeBytes": 107344
+    },
+    {
       "path": "packages/opencode/src/provider/provider.ts",
       "identical": false,
       "baseMissing": false,
       "mainSha256": "a0c765208c7e7d9d075420f15a55ef4416559baec9531147c8d6f5d039c66248",
-      "integrationSha256": "e225f5ebd136907a1094e9969480c6258b59b2a40407a37cfc38b1938285403d",
+      "integrationSha256": "aac5bb3fa6c93c75488f506c5c08f98418386b84c82a06f0b762c610d5e37dae",
       "baseSha256": "07a3bc9f32e43dbba9f6d82e5c9b102afa73ef13b8254423c5d55f94361935a9",
       "autoMergeable": false,
       "conflictRegions": 3,
-      "mainOnlyRelativeImports": [
-        "packages/opencode/src/provider/workbuddy-catalog-refresh-policy.ts"
-      ],
-      "resultSizeBytes": 204539
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 204645
     },
     {
       "path": "packages/opencode/src/provider/transform.ts",
@@ -197,6 +245,42 @@
       "resultSizeBytes": 81247
     },
     {
+      "path": "packages/opencode/src/provider/workbuddy-catalog-refresh-policy.ts",
+      "identical": true,
+      "baseMissing": true,
+      "mainSha256": "302927ee02611cd7b7691f683df18a42ae1c2d3d76a2fced938211a670b0291f",
+      "integrationSha256": "302927ee02611cd7b7691f683df18a42ae1c2d3d76a2fced938211a670b0291f",
+      "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 1220
+    },
+    {
+      "path": "packages/opencode/src/server/routes/instance/httpapi/groups/provider.ts",
+      "identical": false,
+      "baseMissing": false,
+      "mainSha256": "f6860489dc48503d953d6eb283ab77037ba52ab33489dd7cc89e17f7652f18da",
+      "integrationSha256": "0c4830555398fab372c4b709a2160ce2d4697e401ef71a137d1514e5d36a343a",
+      "baseSha256": "5e52b61ae1a21d29556b262633d248776f478d3c62ab6204838cfc2f5db6482b",
+      "autoMergeable": false,
+      "conflictRegions": 1,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 6382
+    },
+    {
+      "path": "packages/opencode/src/server/routes/instance/httpapi/handlers/provider.ts",
+      "identical": false,
+      "baseMissing": false,
+      "mainSha256": "3644504f236ad1fbf6dda073dbfa29636116b1c53da848b6b3983efe54bef458",
+      "integrationSha256": "88226e18bbf5d2ddf698a0638f06f3b944b667f4a8f8554adba39f1e37bd2731",
+      "baseSha256": "c551733a738f37b46b004ce9c31d46a73aa7f415d50fddb7cd7b1336ddd8bfc4",
+      "autoMergeable": false,
+      "conflictRegions": 2,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 5168
+    },
+    {
       "path": "packages/opencode/src/session/llm.ts",
       "identical": false,
       "baseMissing": false,
@@ -207,6 +291,18 @@
       "conflictRegions": 0,
       "mainOnlyRelativeImports": [],
       "resultSizeBytes": 28159
+    },
+    {
+      "path": "packages/opencode/test/fake/provider.ts",
+      "identical": false,
+      "baseMissing": false,
+      "mainSha256": "06738ad3b342a7ae6f9835caea1caf9b950b95552f9ef45c28b666d734cae52e",
+      "integrationSha256": "af9adc86e3c1d3617c8c86e5869a9c0d375d1c83e9b7afa3f8619131f630e62a",
+      "baseSha256": "ec909d072a7bf536cc7505c8e00d2bca1bd3e39544bdd90bea602b1a9b1f0849",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 4348
     },
     {
       "path": "packages/opencode/test/oxp/worker.test.ts",
@@ -231,6 +327,78 @@
       "conflictRegions": 0,
       "mainOnlyRelativeImports": [],
       "resultSizeBytes": 119748
+    },
+    {
+      "path": "packages/opencode/test/provider/workbuddy-catalog-refresh-integration.test.ts",
+      "identical": true,
+      "baseMissing": true,
+      "mainSha256": "0c5155304a71aaea9828ed28eac06341ecc905afb336231703f22ba64ee6962c",
+      "integrationSha256": "0c5155304a71aaea9828ed28eac06341ecc905afb336231703f22ba64ee6962c",
+      "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 5057
+    },
+    {
+      "path": "packages/opencode/test/provider/workbuddy-catalog-refresh-policy.test.ts",
+      "identical": true,
+      "baseMissing": true,
+      "mainSha256": "bd2a81a41d48358a6c4fd42733474714cd682df2318965ed71e8d60ef1ed8bf5",
+      "integrationSha256": "bd2a81a41d48358a6c4fd42733474714cd682df2318965ed71e8d60ef1ed8bf5",
+      "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 1919
+    },
+    {
+      "path": "packages/opencode/test/server/project-copy-route.test.ts",
+      "identical": true,
+      "baseMissing": false,
+      "mainSha256": "8cd1daa09aeef5eb0e2c9a619af869651401def0623e05593fd1c84e7743f64a",
+      "integrationSha256": "8cd1daa09aeef5eb0e2c9a619af869651401def0623e05593fd1c84e7743f64a",
+      "baseSha256": "32ebdc18f9e59f584e0f804f1adeb347c9b0a97fd0c46bb122f7a8c402944c65",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 6413
+    },
+    {
+      "path": "packages/opencode/test/server/workbuddy-catalog-http-contract.test.ts",
+      "identical": true,
+      "baseMissing": true,
+      "mainSha256": "dacff422a40cdeaf54b1f30ff5b34330486d407e0b272dfaa457b2d389fa68bc",
+      "integrationSha256": "dacff422a40cdeaf54b1f30ff5b34330486d407e0b272dfaa457b2d389fa68bc",
+      "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "autoMergeable": true,
+      "conflictRegions": 0,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 1200
+    },
+    {
+      "path": "packages/opencode/test/server/workbuddy-catalog-http-runtime.test.ts",
+      "identical": false,
+      "baseMissing": true,
+      "mainSha256": "ea0a8eb2cd20c8cd694eaca7710b46fb85635bbf78fb9965d897e92d88dd9dff",
+      "integrationSha256": "165c1539b86353b3df7c5822eca819d397e8938f8fe54ff0f7cf94f8b4aa6622",
+      "baseSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "autoMergeable": false,
+      "conflictRegions": 1,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 4312
+    },
+    {
+      "path": "packages/plugin/src/index.ts",
+      "identical": false,
+      "baseMissing": false,
+      "mainSha256": "98c1b882d16c8bc12bb65e646cd6dcdafbb2a1a75cc3031625ff9200ec2ba1ef",
+      "integrationSha256": "9dd782f78a67f56562ec82cbd75b575356a294d7f5cfecc050e8a1352588f4a5",
+      "baseSha256": "c0e3b1b9b38840af029cb5c65d444224b56340914225f2310125fc0c2ec42364",
+      "autoMergeable": false,
+      "conflictRegions": 1,
+      "mainOnlyRelativeImports": [],
+      "resultSizeBytes": 12668
     },
     {
       "path": "packages/sdk/js/src/v2/gen/sdk.gen.ts",
