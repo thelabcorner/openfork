@@ -97,8 +97,10 @@ describe("ProviderTransform.message - hosted private reasoning replay", () => {
       expect(assistant.role).toBe("assistant")
       if (assistant.role !== "assistant" || !Array.isArray(assistant.content)) throw new Error("Assistant content missing")
       expect(assistant.content.map((part) => part.type)).toEqual(["text", "text", "tool-call"])
-      expect(assistant.content[0]?.providerOptions?.openai?.phase).toBe("commentary")
-      expect(assistant.content[1]?.providerOptions?.openai?.phase).toBe("commentary")
+      for (const part of assistant.content.slice(0, 2)) {
+        if (part?.type !== "text") throw new Error("Expected commentary text before tool call")
+        expect(part.providerOptions?.openai?.phase).toBe("commentary")
+      }
       expect((assistant.content[2] as any).toolCallId).toBe("call_a")
       expect(result[1]).toMatchObject({ role: "tool", content: [{ type: "tool-result", toolCallId: "call_a" }] })
       expect(source).toEqual(original)
