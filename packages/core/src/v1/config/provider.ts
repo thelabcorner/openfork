@@ -11,9 +11,10 @@ const InterleavedField = Schema.Union([
   Schema.String,
 ])
 
-// models.dev's `reasoning_options`: OpenCode builds the model's reasoning variants from them.
+// Configured reasoning controls must retain mutable API shapes for model
+// overlay/variant generation: explicit configured values replace catalog defaults.
 const ReasoningOption = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("effort"), values: Schema.Array(Schema.NullOr(Schema.String)) }),
+  Schema.Struct({ type: Schema.Literal("effort"), values: Schema.mutable(Schema.Array(Schema.NullOr(Schema.String))) }),
   Schema.Struct({ type: Schema.Literal("toggle") }),
   Schema.Struct({
     type: Schema.Literal("budget_tokens"),
@@ -31,8 +32,8 @@ export const Model = Schema.Struct({
   attachment: Schema.optional(Schema.Boolean),
   reasoning: Schema.optional(Schema.Boolean),
   reasoning_options: Schema.optional(
-    Schema.Array(ReasoningOption).annotate({
-      description: "Reasoning controls the model accepts, used to build its variants",
+    Schema.mutable(Schema.Array(ReasoningOption)).annotate({
+      description: "Reasoning controls accepted by the model; used to build its variants",
     }),
   ),
   temperature: Schema.optional(Schema.Boolean),
