@@ -119,11 +119,20 @@ const listenEffect: (opts: ListenOptions) => Effect.Effect<EffectListener, unkno
 )
 
 function listenerLayer(opts: ListenOptions, port: number) {
-  return HttpRouter.serve(HttpApiApp.createRoutes(opts), {
-    middleware: disposeMiddleware,
-    disableLogger: true,
-    disableListenLog: true,
-  }).pipe(
+  // A process-wide memoMap preserves global DB/session owners, but the static
+  // HttpRouter.layer inside HttpRouter.serve also caches its mutable router.
+  // Reusing it across Default().app and sequential listeners pins the first
+  // route/middleware graph (including CORS options) to later listeners.
+  // Supply a distinct router layer per listener without freshening native
+  // services or changing the shared memo map.
+  const router = Layer.effect(HttpRouter.HttpRouter)(HttpRouter.make)
+  return Effect.map(HttpRouter.HttpRouter, (service) =>
+    HttpServer.serve(service.asHttpEffect(), disposeMiddleware),
+  ).pipe(
+    Layer.unwrap,
+    Layer.provideMerge(HttpApiApp.createRoutes(opts)),
+    Layer.provide(router),
+  ).pipe(
     Layer.provideMerge(AppNodeBuilder.build(WebSocketTracker.node)),
     Layer.provideMerge(serverLayer({ port, hostname: opts.hostname })),
     // Install a fresh `ConfigProvider` per listener so `Config.string(...)`

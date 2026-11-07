@@ -120,12 +120,8 @@ describe("HttpApi CORS", () => {
     }),
   )
 
-  // Intentional opt-in red release gate until shared-route policy isolation is
-  // corrected. The ordinary custom-origin test passes alone, but a previously
-  // built Default route tree causes the next listener to lose its custom origin.
-  // Do not hide this behind a claim that source or installed Desktop is certified.
-  ;(process.env.OPENFORK_VERIFY_CORS_ISOLATION === "1" ? it.live : it.live.skip)(
-    "RELEASE GATE: custom listener CORS must survive an initialized default route",
+  it.live(
+    "retains listener-specific CORS after an initialized default route",
     () => Effect.gen(function* () {
       const defaultResponse = yield* Effect.promise(() =>
         Promise.resolve(Server.Default().app.request("/global/config", {
@@ -150,6 +146,58 @@ describe("HttpApi CORS", () => {
       )
       expect(custom.status).toBe(204)
       expect(custom.headers.get("access-control-allow-origin")).toBe("https://custom.example")
+
+      const denied = yield* Effect.promise(() =>
+        fetch(new URL(InstancePaths.path, listener.url), {
+          method: "OPTIONS",
+          headers: {
+            origin: "https://unauthorized.example",
+            "access-control-request-method": "GET",
+          },
+        }),
+      )
+      expect(denied.status).toBe(204)
+      expect(denied.headers.get("access-control-allow-origin")).toBeNull()
     }),
+    35_000,
+  )
+
+  it.live(
+    "isolates two concurrent listener origin policies and their shutdown",
+    () => Effect.gen(function* () {
+      const first = yield* Effect.acquireRelease(
+        Effect.promise(() => Server.listen({ hostname: "127.0.0.1", port: 0, cors: ["https://first.example"] })),
+        (listener) => Effect.promise(() => listener.stop(true)),
+      )
+      const second = yield* Effect.acquireRelease(
+        Effect.promise(() => Server.listen({ hostname: "127.0.0.1", port: 0, cors: ["https://second.example"] })),
+        (listener) => Effect.promise(() => listener.stop(true)),
+      )
+      expect(first.url.href).not.toBe(second.url.href)
+
+      for (const [listener, allowed, rejected] of [
+        [first, "https://first.example", "https://second.example"],
+        [second, "https://second.example", "https://first.example"],
+      ] as const) {
+        const options = (origin: string) =>
+          fetch(new URL(InstancePaths.path, listener.url), {
+            method: "OPTIONS",
+            headers: {
+              origin,
+              "access-control-request-method": "GET",
+              "access-control-request-headers": "authorization",
+            },
+          })
+
+        const passed = yield* Effect.promise(() => options(allowed))
+        expect(passed.status).toBe(204)
+        expect(passed.headers.get("access-control-allow-origin")).toBe(allowed)
+
+        const blocked = yield* Effect.promise(() => options(rejected))
+        expect(blocked.status).toBe(204)
+        expect(blocked.headers.get("access-control-allow-origin")).toBeNull()
+      }
+    }),
+    45_000,
   )
 })
