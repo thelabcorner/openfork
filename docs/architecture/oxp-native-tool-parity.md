@@ -60,8 +60,18 @@ A missing/empty snapshot and cancellation still fail closed. Most
 importantly, worker `start`, `continue`, and `set_selection` continue to
 resolve through the existing native worker/provider owner and authoritative
 credential/route checks; the fallback cannot execute or admit a request.
-The current fallback operates *inside* the V1 runtime; it does not recover
-failure to bootstrap that runtime itself.
+The fallback is now **outside** the native V1 Instance entry: it uses the
+already-owned Core `AppRuntime` to read the local models.dev snapshot without
+bootstrapping another provider runtime or entering `InstanceStore`. It can
+therefore degrade after V1 bootstrap failures as well as provider-list failures.
+The cache response carries `discovery.failedStage` as either `runtime-entry` or
+`provider-enumeration`, selected before the native provider call. These
+two phases distinguish a failure to acquire the instance/provider service
+from a provider-list operation that was actually entered; neither proves
+the underlying provider's network or credential status.
+If the global Core cache is unavailable, empty, or the caller is interrupted,
+discovery still fails closed. The fallback never changes worker admission or
+authorizes a model.
 
 Source evidence: `test/oxp/model-catalog-v1.test.ts` and
 `test/oxp/worker.test.ts`. Neither test certifies a deployed OXP host or
