@@ -1,11 +1,12 @@
 export * as OxpActivity from "./activity"
 
-import { and, desc, eq, sql } from "drizzle-orm"
+import { and, desc, eq, inArray, notInArray, sql } from "drizzle-orm"
 import { Context, Effect, Layer } from "effect"
 import { OxpActivity as OxpActivityContract } from "@opencode-ai/schema/oxp-activity"
 import { Database } from "../database/database"
 import { makeGlobalNode } from "../effect/app-node"
 import { EventV2 } from "../event"
+import { EventTable } from "../event/sql"
 import { OxpAttributionRevision } from "../oxp-attribution/revision"
 import { runHistoricalContextBackfillLoop } from "../oxp-attribution/backfill"
 import { OxpActivitySchema } from "./schema"
@@ -910,23 +911,53 @@ const layer = Layer.effect(
     })
 
     const deleteHistory = Effect.fn("OxpActivity.deleteHistory")(function* (id: OxpActivitySchema.ActivityID) {
-      const deleted = yield* db
-        .transaction(
-          (tx) =>
-            Effect.gen(function* () {
-              const row = yield* tx
-                .select({ id: OxpParentActivityTable.id })
-                .from(OxpParentActivityTable)
-                .where(eq(OxpParentActivityTable.id, id))
-                .get()
-                .pipe(Effect.orDie)
-              if (!row) return false
-              yield* tx.delete(OxpParentActivityTable).where(eq(OxpParentActivityTable.id, id)).run().pipe(Effect.orDie)
-              return true
-            }),
-          { behavior: "immediate" },
+      // The parent and durable history share one SQLite file but normally
+      // use different writer connections. Join both mutations through the
+      // EventV2-owned BEGIN IMMEDIATE writer, never two independent commits.
+      const deleted = yield* events.removeWithDomain(id, (tx) =>
+          Effect.gen(function* () {
+            const row = yield* tx
+              .select({ id: OxpParentActivityTable.id })
+              .from(OxpParentActivityTable)
+              .where(eq(OxpParentActivityTable.id, id))
+              .get()
+              .pipe(Effect.orDie)
+            if (!row) return false
+            yield* tx.delete(OxpParentActivityTable).where(eq(OxpParentActivityTable.id, id)).run().pipe(Effect.orDie)
+            return true
+          }),
+          {
+            purgeCanonicalValues: true,
+            verifyOrphan: (tx) =>
+              Effect.gen(function* () {
+                // Historical two-commit deletion could leave EventV2 history
+                // after the parent committed its own deletion. Verify the
+                // orphan identity inside this SAME BEGIN IMMEDIATE writer
+                // transaction, never from a stale separate reader.
+                const definitions = [
+                  OxpActivityContract.HistoryEvent.InvocationAdmitted,
+                  OxpActivityContract.HistoryEvent.InvocationSettled,
+                  OxpActivityContract.HistoryEvent.InvocationProgress,
+                ]
+                const types = definitions.flatMap((definition) => {
+                  if (!definition.durable) throw new Error("OXP orphan check requires durable history definitions")
+                  return [definition.type, EventV2.versionedType(definition.type, definition.durable.version)]
+                })
+                const owned = yield* tx.select({ id: EventTable.id })
+                  .from(EventTable)
+                  .where(and(eq(EventTable.aggregate_id, id), inArray(EventTable.type, types)))
+                  .limit(1).get().pipe(Effect.orDie)
+                if (!owned) return false
+                const foreign = yield* tx.select({ id: EventTable.id })
+                  .from(EventTable)
+                  .where(and(eq(EventTable.aggregate_id, id), notInArray(EventTable.type, types)))
+                  .limit(1).get().pipe(Effect.orDie)
+                // Without a parent, mixed/foreign events are not provably
+                // owned by OXP. Refuse rather than purging another domain.
+                return !foreign
+              }),
+          },
         )
-        .pipe(Effect.orDie)
       if (deleted) {
         OxpAttributionRevision.advance(id)
         yield* emit("removed", events.publish(OxpActivityContract.Event.Removed, { activityID: id }))
