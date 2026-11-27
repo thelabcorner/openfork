@@ -6,7 +6,7 @@ import type { SessionTurnProvenance as SharedTurnProvenance } from "@opencode-ai
 import type { WithParts } from "@opencode-ai/schema/session-v1"
 import { SessionContextStateTable } from "@opencode-ai/core/session/sql"
 import { Database } from "@opencode-ai/core/database/database"
-import { eq } from "drizzle-orm"
+import { and, eq, inArray, sql } from "drizzle-orm"
 import { Effect } from "effect"
 
 type StateMap = Map<string, { excluded: boolean; pinned: boolean; overrideData?: Record<string, unknown> }>
@@ -30,6 +30,12 @@ const overlayCache = new WeakMap<object, {
   consecutiveChanges: number
   bypassUntil: number
   directSessions: Set<string>
+  // Strategy hint only: a Session previously observed above
+  // MAX_DENSE_OVERLAY_ROWS. It NEVER asserts overlay completeness and is not
+  // cleared by data_version changes, so a stale hint can only pick the
+  // scoped read (which still re-reads every visible row in one snapshot), never
+  // hide data. It is bounded and self-heals when a fresh full read is small.
+  denseSessions: Set<string>
 }>()
 const MAX_CACHED_SESSIONS = 64
 const MAX_CACHED_ROWS = 64
@@ -41,6 +47,31 @@ const MAX_CACHE_AGE_MS = 60_000
 const CACHE_CHURN_WINDOW_MS = 1_000
 const CACHE_CHURN_BYPASS_MS = 300
 const MIN_CACHED_ROWS = 4
+
+// Dense Sessions can never be retained by the complete-row cache, so every
+// provider cycle would otherwise re-SELECT and Drizzle-JSON-decode their ENTIRE
+// historical overlay set even though compile() only consults rows whose message
+// id appears in input.messages. The first full read of a Session above
+// MAX_DENSE_OVERLAY_ROWS records a bounded strategy hint; later cycles use one
+// deferred read snapshot that validates JSON natively and re-queries the
+// composite primary key for the visible ids only. Sessions at or below the
+// threshold keep the EXACT legacy single-SELECT path (no probe, no second
+// statement), so the common/sparse/medium case cannot regress. Legacy
+// `text({ mode: "json" })` decoding throws on malformed override_data for ANY
+// row, including off-tail rows; skipping them would turn a fail-closed compile
+// into a silent success, so a dense read first proves every overlay JSON value
+// is valid with native `json_valid()` (bounded scan, no JS decode) and otherwise
+// falls back to the legacy all-overlay SELECT and its original failure.
+const MAX_DENSE_OVERLAY_ROWS = 4_096
+const MAX_DENSE_SESSIONS = 256
+const MAX_SCOPED_OVERLAY_MESSAGES = 512
+
+const overlaySelection = {
+  messageID: SessionContextStateTable.message_id,
+  excluded: SessionContextStateTable.excluded,
+  pinned: SessionContextStateTable.pinned,
+  overrideData: SessionContextStateTable.override_data,
+}
 
 // ── Validation & Safety ───────────────────────────────────────────
 
@@ -311,6 +342,7 @@ export const compileForSession = Effect.fn("EffectiveContextCompiler.compileForS
         consecutiveChanges: 0,
         bypassUntil: 0,
         directSessions: new Set(),
+        denseSessions: new Set(),
       }
       overlayCache.set(readDb, cache)
     } else if (cache.version !== version) {
@@ -328,26 +360,9 @@ export const compileForSession = Effect.fn("EffectiveContextCompiler.compileForS
   }
   const cacheAllowed = cache !== undefined && cache.version === version && now >= cache.bypassUntil
   const reused = cacheAllowed ? cache?.entries.get(input.sessionID) : undefined
-  let rows: readonly OverlayRow[]
-  if (reused && now - reused.cachedAt <= MAX_CACHE_AGE_MS) {
-    // Refresh only the LRU position, not the freshness deadline.
-    cache!.entries.delete(input.sessionID)
-    cache!.entries.set(input.sessionID, reused)
-    rows = reused.rows
-  } else {
-    rows = yield* readDb
-      // Large duplicate override_search_text and timestamps are irrelevant to
-      // provider compilation; avoid hydrating them across Session streams.
-      .select({
-        messageID: SessionContextStateTable.message_id,
-        excluded: SessionContextStateTable.excluded,
-        pinned: SessionContextStateTable.pinned,
-        overrideData: SessionContextStateTable.override_data,
-      })
-      .from(SessionContextStateTable)
-      .where(eq(SessionContextStateTable.session_id, input.sessionID as any))
-      .all()
-      .pipe(Effect.orDie)
+  // Row-count-independent cache bookkeeping for a COMPLETE overlay set. Never
+  // call this with a message-scoped subset.
+  const adoptComplete = (rows: readonly OverlayRow[]) => {
     if (cacheEligible && cache && rows.length < MIN_CACHED_ROWS) {
       cache.entries.delete(input.sessionID)
       cache.directSessions.delete(input.sessionID)
@@ -378,6 +393,123 @@ export const compileForSession = Effect.fn("EffectiveContextCompiler.compileForS
       }
     }
   }
+  const legacyRows = () =>
+    readDb
+      // Large duplicate override_search_text and timestamps are irrelevant to
+      // provider compilation; avoid hydrating them across Session streams.
+      .select(overlaySelection)
+      .from(SessionContextStateTable)
+      .where(eq(SessionContextStateTable.session_id, input.sessionID as any))
+      .all()
+      .pipe(Effect.orDie)
+
+  let rows: readonly OverlayRow[]
+  // Dense rows are a message-scoped subset. It MUST NOT be cached under the
+  // Session-only key and still means hadOverlays is true (off-tail overlays
+  // exist), exactly like the legacy all-row read.
+  let denseScoped = false
+  if (reused && now - reused.cachedAt <= MAX_CACHE_AGE_MS) {
+    // Refresh only the LRU position, not the freshness deadline.
+    cache!.entries.delete(input.sessionID)
+    cache!.entries.set(input.sessionID, reused)
+    rows = reused.rows
+  } else {
+    const ids = [...new Set(input.messages.map((message) => String(message.info.id)))]
+    // Under a write storm the churn bypass deliberately prefers the single
+    // canonical SELECT; avoid multiplying reader queries in that window.
+    const canScope =
+      ids.length > 0 &&
+      ids.length <= MAX_SCOPED_OVERLAY_MESSAGES &&
+      !(cache !== undefined && now < cache.bypassUntil) &&
+      // A direct-read Session was last observed below MIN_CACHED_ROWS; keep its
+      // canonical SELECT (and its immediate freshness) unchanged.
+      !directRead
+    if (!canScope || cache?.denseSessions.has(input.sessionID) !== true) {
+      rows = yield* legacyRows()
+      adoptComplete(rows)
+      // Record the bounded strategy hint only after a fresh full read actually
+      // observed a dense Session. The hint never asserts completeness and is
+      // not invalidated by data_version, so it can steer a later cycle to the
+      // scoped read but can never hide an overlay row.
+      if (canScope && cache && rows.length > MAX_DENSE_OVERLAY_ROWS) {
+        cache.denseSessions.delete(input.sessionID)
+        cache.denseSessions.add(input.sessionID)
+        while (cache.denseSessions.size > MAX_DENSE_SESSIONS) {
+          cache.denseSessions.delete(cache.denseSessions.values().next().value!)
+        }
+      }
+    } else {
+      // Known-dense Session: one deferred snapshot validates every overlay JSON
+      // value and re-reads only the visible message ids. It NEVER caches this
+      // message-scoped subset under the Session-only key.
+      const dense = yield* readDb
+        .transaction(
+          (tx) =>
+            Effect.gen(function* () {
+              // The strategy hint is intentionally version-independent, so it can
+              // outlive a writer that deleted every overlay row. Establish the
+              // CURRENT truth in this same snapshot: zero rows must reproduce the
+              // legacy empty read (hadOverlays=false), never a stale hint.
+              const any = yield* tx
+                .select({ messageID: SessionContextStateTable.message_id })
+                .from(SessionContextStateTable)
+                .where(eq(SessionContextStateTable.session_id, input.sessionID as any))
+                .limit(1)
+                .all()
+                .pipe(Effect.orDie)
+              if (any.length === 0) return { rows: [] as readonly OverlayRow[], scoped: false }
+              const malformed = yield* tx
+                .select({ messageID: SessionContextStateTable.message_id })
+                .from(SessionContextStateTable)
+                .where(
+                  and(
+                    eq(SessionContextStateTable.session_id, input.sessionID as any),
+                    sql`json_valid(${SessionContextStateTable.override_data}) = 0`,
+                  ),
+                )
+                .limit(1)
+                .all()
+                .pipe(Effect.orDie)
+              if (malformed.length > 0)
+                return {
+                  rows: (yield* tx
+                    .select(overlaySelection)
+                    .from(SessionContextStateTable)
+                    .where(eq(SessionContextStateTable.session_id, input.sessionID as any))
+                    .all()
+                    .pipe(Effect.orDie)) as readonly OverlayRow[],
+                  scoped: false,
+                }
+              return {
+                rows: (yield* tx
+                  .select(overlaySelection)
+                  .from(SessionContextStateTable)
+                  .where(
+                    and(
+                      eq(SessionContextStateTable.session_id, input.sessionID as any),
+                      inArray(SessionContextStateTable.message_id, ids as any),
+                    ),
+                  )
+                  .all()
+                  .pipe(Effect.orDie)) as readonly OverlayRow[],
+                scoped: true,
+              }
+            }),
+          { behavior: "deferred" },
+        )
+        .pipe(Effect.orDie)
+      rows = dense.rows
+      denseScoped = dense.scoped
+      if (dense.scoped) {
+        // NEVER cache a message-scoped subset under the Session-only key; a
+        // later cycle with a different visible message set would read an
+        // incomplete overlay set. The Session is known to exceed the bound.
+        cache?.directSessions.delete(input.sessionID)
+      } else {
+        adoptComplete(rows)
+      }
+    }
+  }
 
   // The overwhelming common case has no Conversation Control overlays.
   // Preserve the historical shallow-copy contract but skip N per-message
@@ -387,7 +519,16 @@ export const compileForSession = Effect.fn("EffectiveContextCompiler.compileForS
     // remains responsible for tool-pair normalization; rescanning every
     // assistant/tool part solely to fall back to these identical messages
     // wastes O(history length) per provider iteration.
-    return { effective: input.messages.slice(), excluded: [], pinned: [], warnings: [], hadOverlays: false }
+    return {
+      effective: input.messages.slice(),
+      excluded: [],
+      pinned: [],
+      warnings: [],
+      // A dense scoped read can return zero visible rows while off-tail
+      // overlays still exist; hadOverlays must stay true for prompt.ts to
+      // keep validating effective history exactly as the legacy read did.
+      hadOverlays: denseScoped,
+    }
   }
 
   const state: StateMap = new Map(
