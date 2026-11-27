@@ -8,6 +8,10 @@
   "scripts": {
     "dev": "bun run script/cleanup-dev-backend.ts && bun run --cwd packages/opencode src/index.ts",
     "dev:desktop": "bun --cwd packages/desktop dev",
+    "installer:dev": "bun run --cwd packages/desktop installer:dev",
+    "installer:dev:fast": "bun run --cwd packages/desktop installer:dev:fast",
+    "installer:dev:rapid": "bun run --cwd packages/desktop installer:dev:rapid",
+    "installer:benchmark": "bun packages/desktop/scripts/benchmark-installer-engines.ts",
     "dev:web": "bun --cwd packages/app dev",
     "lint": "oxlint",
     "typecheck": "bun turbo typecheck",
