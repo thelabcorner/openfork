@@ -7,6 +7,7 @@ import {
   getOrganizations,
   getProviderConfig,
   getUser,
+  consoleServerUrl,
   pollDeviceToken,
   refreshToken,
   resolveVerificationUrl,
@@ -48,6 +49,30 @@ const deviceGrant = {
 }
 
 describe("opencode console protocol", () => {
+  test("migrates only the retired Console origin, never an arbitrary caller host or lookalike", () => {
+    expect(consoleServerUrl("https://console.opencode.ai")).toBe(DEFAULT_SERVER)
+    expect(consoleServerUrl("https://console.opencode.ai/legacy/?from=old#hash")).toBe(
+      "https://opencode.ai/console/legacy",
+    )
+    expect(consoleServerUrl("https://console.opencode.ai.evil.test")).toBe("https://console.opencode.ai.evil.test")
+    expect(consoleServerUrl("http://console.opencode.ai")).toBe("http://console.opencode.ai")
+    expect(consoleServerUrl("https://console.test/custom/?a#b")).toBe("https://console.test/custom")
+    for (const invalid of ["ftp://console.opencode.ai", "javascript:alert(1)", "https://user:password@console.opencode.ai"]) {
+      expect(() => consoleServerUrl(invalid)).toThrow()
+    }
+  })
+
+  test("a legacy saved Console origin is canonicalized before sending bearer credentials", async () => {
+    const { http, seen } = makeClient(() => json({ config: { theme: "light" } }))
+    const config = await Effect.runPromise(
+      getProviderConfig(http, "https://console.opencode.ai", "sensitive-token", "org-selected"),
+    )
+    expect(config).toEqual({ theme: "light" })
+    expect(seen.map((entry) => entry.url)).toEqual(["https://opencode.ai/console/api/config"])
+    expect(seen[0]?.headers.authorization).toBe("Bearer sensitive-token")
+    expect(seen[0]?.headers["x-org-id"]).toBe("org-selected")
+  })
+
   test("exposes the canonical defaults", () => {
     expect(DEFAULT_SERVER).toBe("https://opencode.ai/console")
     expect(CLIENT_ID).toBe("opencode-cli")

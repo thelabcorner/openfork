@@ -162,12 +162,25 @@ const layer: Layer.Layer<Service, never, AccountRepo.Service | HttpClient.HttpCl
 
       const expiry = Option.some(now + parsed.expires_in * 1000)
       const accessToken = AccessToken.make(parsed.access_token)
+      // The Console token may have been renewed for a different selected
+      // organization. Do not attach that token to the previously selected
+      // workspace without checking the new member's organization list.
+      const orgID = parsed.org_id == null ? undefined : OrgID.make(parsed.org_id)
+      if (orgID !== undefined) {
+        const allowed = yield* getOrganizations(httpRead, row.url, accessToken).pipe(mapSharedAccountError)
+        if (!allowed.some((org) => org.id === orgID)) {
+          return yield* Effect.fail(
+            new AccountServiceError({ message: `OpenCode organization not found: ${orgID}` }),
+          )
+        }
+      }
 
       yield* repo.persistToken({
         accountID: row.id,
         accessToken,
         refreshToken: RefreshToken.make(parsed.refresh_token),
         expiry,
+        ...(orgID === undefined ? {} : { orgID }),
       })
 
       return accessToken

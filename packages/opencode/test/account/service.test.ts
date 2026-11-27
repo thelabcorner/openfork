@@ -72,6 +72,25 @@ const deviceTokenClient = (body: unknown, status = 400) =>
 const poll = (body: unknown, status = 400) =>
   Account.Service.use((s) => s.poll(login())).pipe(Effect.provide(live(deviceTokenClient(body, status))))
 
+it.live("login migrates an explicitly selected retired Console URL to the canonical origin", () =>
+  Effect.gen(function* () {
+    const seen: string[] = []
+    const client = HttpClient.make((req) =>
+      Effect.sync(() => {
+        seen.push(req.url)
+        return json(req, {
+          device_code: "device", user_code: "code", verification_uri_complete: "/console/device?user_code=code",
+          expires_in: 600, interval: 5,
+        })
+      }),
+    )
+    const result = yield* Account.use.login("https://console.opencode.ai").pipe(Effect.provide(live(client)))
+    expect(result.server).toBe("https://opencode.ai/console")
+    expect(result.url).toBe("https://opencode.ai/console/device?user_code=code")
+    expect(seen).toEqual(["https://opencode.ai/console/auth/device/code"])
+  }),
+)
+
 it.live("login resolves origin-rooted verification URLs from servers with base paths", () =>
   Effect.gen(function* () {
     const seen: Array<string> = []
@@ -279,6 +298,94 @@ it.live("token refresh persists the new token", () =>
     expect(value.access_token).toBe(AccessToken.make("at_new"))
     expect(value.refresh_token).toBe(RefreshToken.make("rt_new"))
     expect(value.token_expiry).toBeGreaterThan(Date.now())
+  }),
+)
+
+it.live("refresh persists the authorized selected org along with rotated tokens", () =>
+  Effect.gen(function* () {
+    const id = AccountID.make("refresh-user")
+    yield* AccountRepo.Service.use((repo) =>
+      repo.persistAccount({
+        id, email: "refresh@example.com", url: "https://one.example.com",
+        accessToken: AccessToken.make("at_old"), refreshToken: RefreshToken.make("rt_old"),
+        expiry: Date.now() - 1_000, orgID: Option.some(OrgID.make("org-1")),
+      }),
+    )
+    const seen: string[] = []
+    const client = HttpClient.make((req) =>
+      Effect.sync(() => {
+        seen.push(req.url)
+        if (req.url === "https://one.example.com/auth/device/token") {
+          return json(req, { access_token: "at_new", refresh_token: "rt_new", expires_in: 600, org_id: "org-2" })
+        }
+        if (req.url === "https://one.example.com/api/orgs") return json(req, [org("org-1", "One"), org("org-2", "Two")])
+        return json(req, {}, 404)
+      }),
+    )
+    expect(String(Option.getOrThrow(yield* Account.use.token(id).pipe(Effect.provide(live(client)))))).toBe("at_new")
+    expect(seen).toEqual(["https://one.example.com/auth/device/token", "https://one.example.com/api/orgs"])
+    const active = Option.getOrThrow(yield* AccountRepo.use.active())
+    expect(active.active_org_id).toBe(OrgID.make("org-2"))
+    const persisted = Option.getOrThrow(yield* AccountRepo.use.getRow(id))
+    expect(persisted.access_token).toBe(AccessToken.make("at_new"))
+    expect(persisted.refresh_token).toBe(RefreshToken.make("rt_new"))
+  }),
+)
+
+it.live("refresh rejects an inaccessible scoped org without persisting a rotated token", () =>
+  Effect.gen(function* () {
+    const id = AccountID.make("refresh-unknown-user")
+    yield* AccountRepo.Service.use((repo) =>
+      repo.persistAccount({
+        id, email: "refresh@example.com", url: "https://one.example.com",
+        accessToken: AccessToken.make("at_old"), refreshToken: RefreshToken.make("rt_old"),
+        expiry: Date.now() - 1_000, orgID: Option.some(OrgID.make("org-1")),
+      }),
+    )
+    const client = HttpClient.make((req) =>
+      Effect.succeed(
+        req.url === "https://one.example.com/auth/device/token"
+          ? json(req, { access_token: "at_new", refresh_token: "rt_new", expires_in: 600, org_id: "org-not-granted" })
+          : req.url === "https://one.example.com/api/orgs"
+            ? json(req, [org("org-1", "One")])
+            : json(req, {}, 404),
+      ),
+    )
+    const rejected = yield* Effect.flip(Account.use.token(id).pipe(Effect.provide(live(client))))
+    expect(rejected).toBeInstanceOf(AccountServiceError)
+    expect(rejected.message).toContain("organization not found")
+    const persisted = Option.getOrThrow(yield* AccountRepo.use.getRow(id))
+    expect(persisted.access_token).toBe(AccessToken.make("at_old"))
+    expect(persisted.refresh_token).toBe(RefreshToken.make("rt_old"))
+    expect(Option.getOrThrow(yield* AccountRepo.use.active()).active_org_id).toBe(OrgID.make("org-1"))
+  }),
+)
+
+it.live("refreshing an inactive account never switches the active account or organization", () =>
+  Effect.gen(function* () {
+    for (const [id, orgID] of [["inactive", "org-old"], ["active", "org-primary"]] as const) {
+      yield* AccountRepo.Service.use((repo) =>
+        repo.persistAccount({
+          id: AccountID.make(id), email: `${id}@example.com`, url: "https://one.example.com",
+          accessToken: AccessToken.make(`at_${id}`), refreshToken: RefreshToken.make(`rt_${id}`),
+          expiry: id === "inactive" ? Date.now() - 1_000 : Date.now() + outsideEagerRefreshWindow,
+          orgID: Option.some(OrgID.make(orgID)),
+        }),
+      )
+    }
+    const client = HttpClient.make((req) =>
+      Effect.succeed(
+        req.url === "https://one.example.com/auth/device/token"
+          ? json(req, { access_token: "at_new", refresh_token: "rt_new", expires_in: 600, org_id: "org-reassigned" })
+          : req.url === "https://one.example.com/api/orgs"
+            ? json(req, [org("org-reassigned", "New")])
+            : json(req, {}, 404),
+      ),
+    )
+    expect(String(Option.getOrThrow(yield* Account.use.token(AccountID.make("inactive")).pipe(Effect.provide(live(client)))))).toBe("at_new")
+    const active = Option.getOrThrow(yield* AccountRepo.use.active())
+    expect(active.id).toBe(AccountID.make("active"))
+    expect(active.active_org_id).toBe(OrgID.make("org-primary"))
   }),
 )
 

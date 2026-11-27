@@ -1,8 +1,4 @@
-export const normalizeServerUrl = (input: string): string => {
-  const url = new URL(input)
-  url.search = ""
-  url.hash = ""
+import { consoleServerUrl } from "@opencode-ai/core/plugin/provider/opencode-console"
 
-  const pathname = url.pathname.replace(/\/+$/, "")
-  return pathname.length === 0 ? url.origin : `${url.origin}${pathname}`
-}
+/** The V1 account store and Console wire share one canonical origin mapping. */
+export const normalizeServerUrl = consoleServerUrl

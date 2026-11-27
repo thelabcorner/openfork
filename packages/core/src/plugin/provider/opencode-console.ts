@@ -4,6 +4,20 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstab
 export const DEFAULT_SERVER = "https://opencode.ai/console"
 export const CLIENT_ID = "opencode-cli"
 
+/**
+ * Migrate the exact retired Console HTTPS origin to its current path-scoped
+ * home. Custom servers remain supported. Invalid schemes and embedded
+ * userinfo are refused before any bearer token reaches the HTTP client.
+ */
+export function consoleServerUrl(input: string): string {
+  const url = new URL(input)
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("expected HTTP(S) Console server")
+  if (url.username || url.password) throw new Error("Console server URL cannot contain credentials")
+  const pathname = url.pathname.replace(/\/+$/, "")
+  const retired = url.protocol === "https:" && url.hostname === "console.opencode.ai" && url.port === ""
+  return retired ? `${DEFAULT_SERVER}${pathname}` : `${url.origin}${pathname}`
+}
+
 export const DeviceAuthorization = Schema.Struct({
   device_code: Schema.String,
   user_code: Schema.String,
@@ -57,12 +71,12 @@ export function resolveVerificationUrl(server: string, verificationUriComplete: 
 }
 
 export const startDeviceAuthorization = (http: HttpClient.HttpClient, server: string) =>
-  post(http, `${server}/auth/device/code`, { client_id: CLIENT_ID, supports_org_scope: true }, DeviceAuthorization)
+  post(http, `${consoleServerUrl(server)}/auth/device/code`, { client_id: CLIENT_ID, supports_org_scope: true }, DeviceAuthorization)
 
 export const pollDeviceToken = (http: HttpClient.HttpClient, server: string, deviceCode: string) =>
   post(
     http,
-    `${server}/auth/device/token`,
+    `${consoleServerUrl(server)}/auth/device/token`,
     {
       grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       device_code: deviceCode,
@@ -75,16 +89,16 @@ export const pollDeviceToken = (http: HttpClient.HttpClient, server: string, dev
 export const refreshToken = (http: HttpClient.HttpClient, server: string, refreshToken: string) =>
   post(
     http,
-    `${server}/auth/device/token`,
+    `${consoleServerUrl(server)}/auth/device/token`,
     { grant_type: "refresh_token", refresh_token: refreshToken, client_id: CLIENT_ID },
     TokenSuccess,
   )
 
 export const getUser = (http: HttpClient.HttpClient, server: string, accessToken: string) =>
-  get(http, `${server}/api/user`, accessToken, User)
+  get(http, `${consoleServerUrl(server)}/api/user`, accessToken, User)
 
 export const getOrganizations = (http: HttpClient.HttpClient, server: string, accessToken: string) =>
-  get(http, `${server}/api/orgs`, accessToken, Schema.Array(Organization))
+  get(http, `${consoleServerUrl(server)}/api/orgs`, accessToken, Schema.Array(Organization))
 
 export const getProviderConfig = (
   http: HttpClient.HttpClient,
@@ -94,7 +108,7 @@ export const getProviderConfig = (
 ) =>
   http
     .execute(
-      HttpClientRequest.get(`${server}/api/config`).pipe(
+      HttpClientRequest.get(`${consoleServerUrl(server)}/api/config`).pipe(
         HttpClientRequest.acceptJson,
         HttpClientRequest.bearerToken(accessToken),
         HttpClientRequest.setHeaders(orgID ? { "x-org-id": orgID } : {}),
