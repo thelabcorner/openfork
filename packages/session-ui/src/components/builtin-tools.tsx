@@ -12,11 +12,12 @@ import {
   ToolNotice,
   ToolPath,
   ToolRow,
+  ToolRows,
   ToolScrollArea,
   ToolStats,
   type Tone,
 } from "./tool-parts"
-import { backgroundShape, parseMonitorBlock } from "./background-monitor-presentation"
+import { backgroundShape, pageWindow, parseMonitorBlock } from "./background-monitor-presentation"
 import { selfClosing, tagBlocks, tagText, unescapeXml } from "./tool-output-xml"
 
 /**
@@ -843,16 +844,19 @@ type BackgroundJobRow = {
 
 const BACKGROUND_TONE: Record<string, Tone> = {
   running: "info",
+  queued: "info",
+  stopping: "warning",
   completed: "success",
   error: "danger",
   cancelled: "warning",
+  unknown: "warning",
   stale: "warning",
 }
 
 function jobRows(metadata: Record<string, any> | undefined): BackgroundJobRow[] {
   const rows = metadata?.jobs
   if (!Array.isArray(rows)) return []
-  return rows.filter((row): row is BackgroundJobRow => !!row && typeof row.id === "string")
+  return rows.slice(0, 50).filter((row): row is BackgroundJobRow => !!row && typeof row.id === "string")
 }
 
 /** `<job id="…" status="…" kind="…">` … `</job>` — status and wait. */
@@ -886,25 +890,51 @@ function parseJobBlock(output: string) {
   return { attrs: block.attrs, command, fields, tail: tail.join("\n") }
 }
 
-function BackgroundJobList(props: { rows: BackgroundJobRow[] }) {
+function BackgroundJobList(props: { rows: BackgroundJobRow[]; metadata?: Record<string, any> }) {
   const i18n = useI18n()
+  const [page, setPage] = createSignal(0)
+  const window = createMemo(() => pageWindow(props.rows, page(), 8))
+  const total = createMemo(() => {
+    const value = props.metadata?.total
+    return typeof value === "number" && Number.isFinite(value) ? value : props.rows.length
+  })
+  const legacy = createMemo(() => Array.isArray(props.metadata?.jobs) && props.metadata.jobs.length > 50)
   return (
     <Show when={props.rows.length > 0} fallback={<ToolEmpty>{i18n.t("ui.tool.background.empty")}</ToolEmpty>}>
-      <ToolBoundedList items={props.rows} limit={8} scroll>
-        {(row) => (
-          <ToolRow
-            lead={<span data-component="tool-dot" data-tone={BACKGROUND_TONE[row.status] ?? "neutral"} />}
-            primary={row.description || row.command}
-            secondary={row.id}
-            mono={false}
-            trailing={
-              <ToolBadge tone={BACKGROUND_TONE[row.status] ?? "neutral"}>
-                {row.exit === null || row.exit === undefined ? row.status : `${row.status} · ${row.exit}`}
-              </ToolBadge>
-            }
-          />
-        )}
-      </ToolBoundedList>
+      <ToolRows>
+        <For each={window().items}>
+          {(row) => (
+            <ToolRow
+              lead={<span data-component="tool-dot" data-tone={BACKGROUND_TONE[row.status] ?? "neutral"} />}
+              primary={row.description || row.command}
+              secondary={row.id}
+              mono={false}
+              trailing={
+                <ToolBadge tone={BACKGROUND_TONE[row.status] ?? "neutral"}>
+                  {row.exit === null || row.exit === undefined ? row.status : `${row.status} · ${row.exit}`}
+                </ToolBadge>
+              }
+            />
+          )}
+        </For>
+      </ToolRows>
+      <Show when={total() > props.rows.length}>
+        <ToolNotice message={i18n.t("ui.tool.background.listSummary", { shown: props.rows.length, total: total() })} />
+      </Show>
+      <Show when={props.metadata?.hasMore === true}>
+        <ToolNotice message={i18n.t("ui.tool.background.listMore")} />
+      </Show>
+      <Show when={legacy()}>
+        <ToolNotice message={i18n.t("ui.tool.background.listLegacy")} />
+      </Show>
+      <Show when={window().hasPrevious || window().hasNext}>
+        <button type="button" data-component="tool-more" disabled={!window().hasPrevious} onClick={() => setPage(window().page - 1)}>
+          {i18n.t("common.showLess")}
+        </button>
+        <button type="button" data-component="tool-more" disabled={!window().hasNext} onClick={() => setPage(window().page + 1)}>
+          {i18n.t("common.showMore", { count: Math.min(8, props.rows.length - (window().page + 1) * 8) })}
+        </button>
+      </Show>
     </Show>
   )
 }
@@ -926,7 +956,7 @@ export function BackgroundOutput(props: {
   return (
     <Switch fallback={<SmartToolOutput output={props.output} />}>
       <Match when={shape() === "list"}>
-        <BackgroundJobList rows={rows()} />
+        <BackgroundJobList rows={rows()} metadata={props.metadata} />
       </Match>
 
       {/* `monitor` records a <monitor> block, not a <job> one. Without its own

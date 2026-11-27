@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { backgroundShape, parseMonitorBlock } from "./background-monitor-presentation"
+import { backgroundShape, pageWindow, parseMonitorBlock } from "./background-monitor-presentation"
 
 /** The shape `BackgroundTool` records for `action: "monitor"`, verbatim. */
 const RECORDED_MONITOR = [
@@ -22,6 +22,17 @@ const RECORDED_JOB_STATUS = [
   "Log: /data/opencode/job-output/job_01KABC.log",
   "</job>",
 ].join("\n")
+
+describe("pageWindow", () => {
+  test("never renders more than one bounded page", () => {
+    const items = Array.from({ length: 2_266 }, (_, index) => index)
+    expect(pageWindow(items, 0, 8)).toEqual({ items: [0, 1, 2, 3, 4, 5, 6, 7], page: 0, hasPrevious: false, hasNext: true })
+    expect(pageWindow(items, 999, 8).page).toBe(283)
+    expect(pageWindow(items, 999, 8).items).toHaveLength(2)
+    expect(pageWindow(items, 0, Number.NaN).items).toHaveLength(8)
+    expect(pageWindow(items, 0, 0.25)).toEqual({ items: [0], page: 0, hasPrevious: false, hasNext: true })
+  })
+})
 
 describe("backgroundShape", () => {
   // Regression: `background({ action: "monitor" })` records a <monitor> block, and

@@ -20,6 +20,24 @@ import { tagBlocks, tagText } from "./tool-output-xml"
 /** Which recorded shape a `background` tool part carries. */
 export type BackgroundShape = "list" | "monitor" | "job" | "read" | "text"
 
+export function pageWindow<T>(items: readonly T[], requestedPage: number, size: number): {
+  items: T[]
+  page: number
+  hasPrevious: boolean
+  hasNext: boolean
+} {
+  const safeSize = Number.isFinite(size) && size > 0 ? Math.max(1, Math.floor(size)) : 8
+  const pages = Math.max(1, Math.ceil(items.length / safeSize))
+  const page = Number.isFinite(requestedPage) ? Math.max(0, Math.min(pages - 1, Math.floor(requestedPage))) : 0
+  const start = page * safeSize
+  return {
+    items: items.slice(start, start + safeSize),
+    page,
+    hasPrevious: page > 0,
+    hasNext: start + safeSize < items.length,
+  }
+}
+
 /**
  * Routes a `background` part to its renderer.
  *
