@@ -11,6 +11,7 @@ import { Identifier } from "./util/identifier"
 import type { ToolOutput } from "@opencode-ai/llm"
 import { ToolOutputProjection } from "./tool-output-projection"
 import { ToolOutputRetention } from "./tool-output-retention"
+import { recordToolOutputPressure } from "./tool-output-pressure"
 
 export const MAX_LINES = 2_000
 export const MAX_BYTES = 50 * 1024
@@ -81,6 +82,9 @@ const layer = Layer.effect(
 
     const bound = Effect.fn("ToolOutputStore.bound")(function* (input: BoundInput) {
       const outputLimits = yield* limits()
+      // Count input ownership pressure before preview/archival. This only
+      // reads string lengths and keeps no tool payloads or per-call identity.
+      recordToolOutputPressure(input.output)
       const media = input.output.content.filter((item) => item.type === "file")
       const text = input.output.content.filter((item) => item.type === "text")
       const contextual =
