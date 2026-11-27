@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { join } from "node:path"
-import { Effect, Exit } from "effect"
+import { Effect, Exit, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
@@ -513,6 +513,130 @@ describe("ProviderRouteHealth", () => {
         }
         expect(serialized).toContain("stable-account")
         expect(serialized).toContain('"credential_revision":12')
+      }),
+    )
+  })
+})
+
+describe("ProviderRouteHealth statement resilience", () => {
+  const busy = () => Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" })
+
+  const scriptedDatabase = (options: {
+    readonly onWrite?: (attempt: number) => Error | undefined
+    readonly onRead?: (attempt: number) => Error | undefined
+  }) => {
+    const state = { writes: 0, reads: 0 }
+    const run = () =>
+      Effect.sync(() => {
+        state.writes++
+        const error = options.onWrite?.(state.writes)
+        if (error) throw error
+      })
+    const get = () =>
+      Effect.sync(() => {
+        state.reads++
+        const error = options.onRead?.(state.reads)
+        if (error) throw error
+        return undefined
+      })
+    const connection = {
+      delete: () => ({ where: () => ({ run }) }),
+      insert: () => ({ values: () => ({ onConflictDoUpdate: () => ({ run }) }) }),
+      select: () => ({ from: () => ({ where: () => ({ get }) }) }),
+    }
+    const layer = Layer.succeed(
+      Database.Service,
+      Database.Service.of({
+        db: connection as never,
+        readDb: connection as never,
+        scanDb: () => Effect.succeed(connection as never),
+        filename: ":mock:",
+      }),
+    )
+    return { state, layer }
+  }
+
+  const runMock = <A, E>(
+    layer: Layer.Layer<Database.Service>,
+    effect: Effect.Effect<A, E, ProviderRouteHealth.Service | Database.Service>,
+  ) =>
+    Effect.runPromise(
+      effect.pipe(
+        Effect.scoped,
+        Effect.provide(
+          AppNodeBuilder.build(
+            LayerNode.group([Database.node, ProviderRouteHealth.node]),
+            [[Database.node, layer]],
+          ),
+        ),
+      ),
+    )
+
+  test("retries a transient SQLITE_BUSY on the success-path delete", async () => {
+    const { state, layer } = scriptedDatabase({
+      onWrite: (attempt) => (attempt === 1 ? busy() : undefined),
+    })
+    await runMock(
+      layer,
+      Effect.gen(function* () {
+        const health = yield* ProviderRouteHealth.Service
+        yield* health.observeSuccess({ lease: accountLease(), modelID: "m", now: 1_000 })
+        expect(state.writes).toBe(2)
+      }),
+    )
+  })
+
+  test("retries a transient SQLITE_BUSY on the assessment read", async () => {
+    const { state, layer } = scriptedDatabase({
+      onRead: (attempt) => (attempt === 1 ? busy() : undefined),
+    })
+    await runMock(
+      layer,
+      Effect.gen(function* () {
+        const health = yield* ProviderRouteHealth.Service
+        expect(
+          yield* health.assessAccount({
+            providerID: "opencode",
+            accountID: "acct-a",
+            modelID: "m",
+            credentialRevision: 7,
+            now: 1_000,
+          }),
+        ).toEqual({ admissible: true, healthRank: 0, state: "ready" })
+        expect(state.reads).toBe(2)
+      }),
+    )
+  })
+
+  test("degrades to a warning when a write stays busy instead of defecting the caller", async () => {
+    const { state, layer } = scriptedDatabase({ onWrite: () => busy() })
+    await runMock(
+      layer,
+      Effect.gen(function* () {
+        const health = yield* ProviderRouteHealth.Service
+        yield* health.observeSuccess({ lease: accountLease(), modelID: "m", now: 1_000 })
+        // Bounded retry: never spin forever, never die.
+        expect(state.writes).toBeGreaterThanOrEqual(2)
+        expect(state.writes).toBeLessThan(50)
+      }),
+    )
+  }, 15_000)
+
+  test("does not retry non-contention SQL failures and still does not defect", async () => {
+    const { state, layer } = scriptedDatabase({
+      onWrite: () => new Error("no such table: provider_account_route_health"),
+    })
+    await runMock(
+      layer,
+      Effect.gen(function* () {
+        const health = yield* ProviderRouteHealth.Service
+        yield* health.observeFailure({
+          lease: accountLease(),
+          modelID: "m",
+          effect: "account-auth-invalid",
+          now: 1_000,
+        })
+        expect(state.writes).toBe(1)
       }),
     )
   })

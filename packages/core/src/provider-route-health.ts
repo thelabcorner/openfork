@@ -1,8 +1,9 @@
 export * as ProviderRouteHealth from "./provider-route-health"
 
 import { and, eq, lte, ne, or } from "drizzle-orm"
-import { Context, Effect, Layer, Schema } from "effect"
+import { Cause, Context, Effect, Layer, Schema } from "effect"
 import { Database } from "./database/database"
+import { isSqliteBusy, retrySqliteBusyCause } from "./database/sqlite-busy"
 import { makeGlobalNode } from "./effect/app-node"
 import type { ProviderAccountPolicy } from "./provider-account-policy"
 import type { ProviderRouteResolution } from "./provider-route-resolution"
@@ -141,6 +142,30 @@ function revision(value: number): Effect.Effect<number, InvalidHealthInputError>
   return Effect.succeed(value)
 }
 
+/**
+ * Route-health durability is opportunistic bookkeeping on the provider
+ * success/failure path. The native busy_timeout is intentionally tiny (75ms),
+ * so a peer WAL writer surfaces SQLITE_BUSY on these autocommit statements.
+ * Retry only the certified idempotent single statement, then degrade to a
+ * warning: lock contention must never defect a session turn whose real
+ * outcome (provider success or provider failure) already happened.
+ */
+const HEALTH_STATEMENT_RETRY = { maxElapsedMs: 1_000, delayMs: 30, maxDelayMs: 150 } as const
+
+function bestEffortWrite(operation: string, attempt: () => Effect.Effect<void>) {
+  return retrySqliteBusyCause(attempt, HEALTH_STATEMENT_RETRY).pipe(
+    Effect.catchCause((cause) => {
+      if (Cause.hasInterrupts(cause)) return Effect.failCause(cause)
+      const error = Cause.squash(cause)
+      return Effect.logWarning("provider route health write failed", {
+        operation,
+        busy: isSqliteBusy(error),
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }),
+  )
+}
+
 function accountKey(providerID: string, accountID: string, modelID: string) {
   return JSON.stringify(["account", providerID, accountID, modelID])
 }
@@ -209,18 +234,22 @@ const layer = Layer.effect(
       const credentialRevision = yield* revision(input.credentialRevision)
       const now = yield* timestamp("now", input.now ?? Date.now())
 
-      const row = yield* readDb
-        .select()
-        .from(ProviderAccountRouteHealthTable)
-        .where(
-          and(
-            eq(ProviderAccountRouteHealthTable.provider_id, providerID),
-            eq(ProviderAccountRouteHealthTable.account_id, accountID),
-            eq(ProviderAccountRouteHealthTable.model_id, modelID),
-          ),
-        )
-        .get()
-        .pipe(Effect.orDie)
+      const row = yield* retrySqliteBusyCause(
+        () =>
+          readDb
+            .select()
+            .from(ProviderAccountRouteHealthTable)
+            .where(
+              and(
+                eq(ProviderAccountRouteHealthTable.provider_id, providerID),
+                eq(ProviderAccountRouteHealthTable.account_id, accountID),
+                eq(ProviderAccountRouteHealthTable.model_id, modelID),
+              ),
+            )
+            .get()
+            .pipe(Effect.orDie),
+        HEALTH_STATEMENT_RETRY,
+      )
 
       let durable: ActiveAccount | undefined
       if (row?.state === "auth-invalid") {
@@ -273,17 +302,21 @@ const layer = Layer.effect(
       const modelID = yield* canonical("modelID", input.modelID)
       const now = yield* timestamp("now", input.now ?? Date.now())
 
-      const row = yield* readDb
-        .select()
-        .from(ProviderPublicRouteHealthTable)
-        .where(
-          and(
-            eq(ProviderPublicRouteHealthTable.provider_id, providerID),
-            eq(ProviderPublicRouteHealthTable.model_id, modelID),
-          ),
-        )
-        .get()
-        .pipe(Effect.orDie)
+      const row = yield* retrySqliteBusyCause(
+        () =>
+          readDb
+            .select()
+            .from(ProviderPublicRouteHealthTable)
+            .where(
+              and(
+                eq(ProviderPublicRouteHealthTable.provider_id, providerID),
+                eq(ProviderPublicRouteHealthTable.model_id, modelID),
+              ),
+            )
+            .get()
+            .pipe(Effect.orDie),
+        HEALTH_STATEMENT_RETRY,
+      )
 
       const durable: ActivePublic | undefined =
         row && row.expires_at > now
@@ -347,28 +380,30 @@ const layer = Layer.effect(
           return
         }
         ephemeral.delete(key)
-        yield* db
-          .insert(ProviderPublicRouteHealthTable)
-          .values({
-            provider_id: providerID,
-            model_id: modelID,
-            state: "quota-exhausted",
-            expires_at: resetAt,
-            observed_at: now,
-          })
-          .onConflictDoUpdate({
-            target: [
-              ProviderPublicRouteHealthTable.provider_id,
-              ProviderPublicRouteHealthTable.model_id,
-            ],
-            set: {
+        yield* bestEffortWrite("observeFailure.public-quota", () =>
+          db
+            .insert(ProviderPublicRouteHealthTable)
+            .values({
+              provider_id: providerID,
+              model_id: modelID,
               state: "quota-exhausted",
               expires_at: resetAt,
               observed_at: now,
-            },
-          })
-          .run()
-          .pipe(Effect.orDie)
+            })
+            .onConflictDoUpdate({
+              target: [
+                ProviderPublicRouteHealthTable.provider_id,
+                ProviderPublicRouteHealthTable.model_id,
+              ],
+              set: {
+                state: "quota-exhausted",
+                expires_at: resetAt,
+                observed_at: now,
+              },
+            })
+            .run()
+            .pipe(Effect.orDie),
+        )
         return
       }
 
@@ -391,32 +426,34 @@ const layer = Layer.effect(
           )
         }
         ephemeral.delete(key)
-        yield* db
-          .insert(ProviderAccountRouteHealthTable)
-          .values({
-            provider_id: providerID,
-            account_id: accountID,
-            model_id: modelID,
-            state: "auth-invalid",
-            credential_revision: credentialRevision,
-            expires_at: null,
-            observed_at: now,
-          })
-          .onConflictDoUpdate({
-            target: [
-              ProviderAccountRouteHealthTable.provider_id,
-              ProviderAccountRouteHealthTable.account_id,
-              ProviderAccountRouteHealthTable.model_id,
-            ],
-            set: {
+        yield* bestEffortWrite("observeFailure.account-auth-invalid", () =>
+          db
+            .insert(ProviderAccountRouteHealthTable)
+            .values({
+              provider_id: providerID,
+              account_id: accountID,
+              model_id: modelID,
               state: "auth-invalid",
               credential_revision: credentialRevision,
               expires_at: null,
               observed_at: now,
-            },
-          })
-          .run()
-          .pipe(Effect.orDie)
+            })
+            .onConflictDoUpdate({
+              target: [
+                ProviderAccountRouteHealthTable.provider_id,
+                ProviderAccountRouteHealthTable.account_id,
+                ProviderAccountRouteHealthTable.model_id,
+              ],
+              set: {
+                state: "auth-invalid",
+                credential_revision: credentialRevision,
+                expires_at: null,
+                observed_at: now,
+              },
+            })
+            .run()
+            .pipe(Effect.orDie),
+        )
         return
       }
 
@@ -433,32 +470,34 @@ const layer = Layer.effect(
       }
 
       ephemeral.delete(key)
-      yield* db
-        .insert(ProviderAccountRouteHealthTable)
-        .values({
-          provider_id: providerID,
-          account_id: accountID,
-          model_id: modelID,
-          state,
-          credential_revision: null,
-          expires_at: resetAt,
-          observed_at: now,
-        })
-        .onConflictDoUpdate({
-          target: [
-            ProviderAccountRouteHealthTable.provider_id,
-            ProviderAccountRouteHealthTable.account_id,
-            ProviderAccountRouteHealthTable.model_id,
-          ],
-          set: {
+      yield* bestEffortWrite("observeFailure.account", () =>
+        db
+          .insert(ProviderAccountRouteHealthTable)
+          .values({
+            provider_id: providerID,
+            account_id: accountID,
+            model_id: modelID,
             state,
             credential_revision: null,
             expires_at: resetAt,
             observed_at: now,
-          },
-        })
-        .run()
-        .pipe(Effect.orDie)
+          })
+          .onConflictDoUpdate({
+            target: [
+              ProviderAccountRouteHealthTable.provider_id,
+              ProviderAccountRouteHealthTable.account_id,
+              ProviderAccountRouteHealthTable.model_id,
+            ],
+            set: {
+              state,
+              credential_revision: null,
+              expires_at: resetAt,
+              observed_at: now,
+            },
+          })
+          .run()
+          .pipe(Effect.orDie),
+      )
     })
 
     const observeSuccess: Interface["observeSuccess"] = Effect.fn(
@@ -470,39 +509,43 @@ const layer = Layer.effect(
 
       if (input.lease.route.kind === "public") {
         clearMemoryThrough(publicKey(providerID, modelID), observedAt)
-        yield* db
-          .delete(ProviderPublicRouteHealthTable)
-          .where(
-            and(
-              eq(ProviderPublicRouteHealthTable.provider_id, providerID),
-              eq(ProviderPublicRouteHealthTable.model_id, modelID),
-              lte(ProviderPublicRouteHealthTable.observed_at, observedAt),
-            ),
-          )
-          .run()
-          .pipe(Effect.orDie)
+        yield* bestEffortWrite("observeSuccess.public", () =>
+          db
+            .delete(ProviderPublicRouteHealthTable)
+            .where(
+              and(
+                eq(ProviderPublicRouteHealthTable.provider_id, providerID),
+                eq(ProviderPublicRouteHealthTable.model_id, modelID),
+                lte(ProviderPublicRouteHealthTable.observed_at, observedAt),
+              ),
+            )
+            .run()
+            .pipe(Effect.orDie),
+        )
         return
       }
 
       const accountID = yield* canonical("accountID", input.lease.route.accountID)
       const credentialRevision = yield* revision(input.lease.route.credentialRevision)
       clearMemoryThrough(accountKey(providerID, accountID, modelID), observedAt)
-      yield* db
-        .delete(ProviderAccountRouteHealthTable)
-        .where(
-          and(
-            eq(ProviderAccountRouteHealthTable.provider_id, providerID),
-            eq(ProviderAccountRouteHealthTable.account_id, accountID),
-            eq(ProviderAccountRouteHealthTable.model_id, modelID),
-            lte(ProviderAccountRouteHealthTable.observed_at, observedAt),
-            or(
-              ne(ProviderAccountRouteHealthTable.state, "auth-invalid"),
-              eq(ProviderAccountRouteHealthTable.credential_revision, credentialRevision),
+      yield* bestEffortWrite("observeSuccess.account", () =>
+        db
+          .delete(ProviderAccountRouteHealthTable)
+          .where(
+            and(
+              eq(ProviderAccountRouteHealthTable.provider_id, providerID),
+              eq(ProviderAccountRouteHealthTable.account_id, accountID),
+              eq(ProviderAccountRouteHealthTable.model_id, modelID),
+              lte(ProviderAccountRouteHealthTable.observed_at, observedAt),
+              or(
+                ne(ProviderAccountRouteHealthTable.state, "auth-invalid"),
+                eq(ProviderAccountRouteHealthTable.credential_revision, credentialRevision),
+              ),
             ),
-          ),
-        )
-        .run()
-        .pipe(Effect.orDie)
+          )
+          .run()
+          .pipe(Effect.orDie),
+      )
     })
 
     return Service.of({
