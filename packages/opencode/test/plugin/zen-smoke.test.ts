@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test"
 import { ZenAccountPool, stableZenIdentity, zenEnvCredentials } from "@/plugin/zen-accounts"
 import { resetZenPoolForTest, setTestZenFetch, setTestZenVaultCredentials, zenLimitSnapshot, zenProviderFetch } from "@/plugin/zen"
 
-const DAY_MS = 86_400_000
 
 type CapturedCall = { url: RequestInfo | URL; init: RequestInit | undefined }
 
@@ -124,7 +123,7 @@ describe("zen pool", () => {
     expect(unflagged.defaultAccount()!.apiKey).toBe("key-a")
   })
 
-  test("observe: 429 cools with resetAt, 402 exhausts with no reset, 2xx clears", () => {
+  test("observe: known resets are honored and unknown quota exhaustion is rechecked", () => {
     const pool = new ZenAccountPool()
     pool.sync([{ vaultId: "v1", apiKey: "key-a", isDefault: false }])
     const id = pool.defaultAccount()!.id
@@ -135,8 +134,10 @@ describe("zen pool", () => {
     expect(pool.state(id, now + 61_000).state).toBe("READY")
 
     pool.observe(id, 402, undefined)
-    expect(pool.state(id, now + 10 * DAY_MS).state).toBe("QUOTA_EXHAUSTED")
+    expect(pool.state(id, now + 60_000)).toEqual({ state: "QUOTA_EXHAUSTED", resetAt: undefined })
+    expect(pool.state(id, now + 6 * 60_000).state).toBe("READY")
 
+    pool.observe(id, 402, undefined)
     pool.observe(id, 200, undefined)
     expect(pool.state(id, now).state).toBe("READY")
   })
@@ -182,12 +183,14 @@ describe("zen provider fetch wrapper", () => {
     }
   })
 
-  test("an unknown account suffix falls back to the default account and is still de-qualified", async () => {
+  test("an unknown account suffix fails closed without sending the request", async () => {
     const dispose = configureEnv({ OPENCODE_API_KEY: "key-a" })
     try {
-      const calls = await providerRequest("model-x@zen-deadbeef")
-      expect(lastCall(calls).body.model).toBe("model-x")
-      expect(lastCall(calls).headers.get("Authorization")).toBe("Bearer key-a")
+      const calls = captureFetch([{ status: 200 }])
+      await expect(zenProviderFetch("https://opencode.ai/zen/v1/chat/completions", {
+        method: "POST", body: JSON.stringify({ model: "model-x@zen-deadbeef" }),
+      })).rejects.toThrow("Selected OpenCode account zen-deadbeef is no longer available")
+      expect(calls).toHaveLength(0)
     } finally {
       dispose()
     }
@@ -228,14 +231,14 @@ describe("zen provider fetch wrapper", () => {
 })
 
 describe("zen suffix robustness + sentinel neutralization", () => {
-  test("@zen-auto:sticky sentinel never reaches the wire; routes to the default key", async () => {
+  test("unresolved @zen-auto:sticky sentinel fails closed before reaching the wire", async () => {
     const dispose = configureEnv({ OPENCODE_API_KEY: "key-a", OPENCODE_API_KEY_2: "key-b" })
     try {
-      const calls = await providerRequest("model-x@zen-auto:sticky")
-      expect(lastCall(calls).body.model).toBe("model-x")
-      expect(lastCall(calls).headers.get("Authorization")).toBe("Bearer key-a")
-      expect(lastCall(calls).body.model).not.toContain("zen-auto")
-      expect(lastCall(calls).body.model).not.toContain("sticky")
+      const calls = captureFetch([{ status: 200 }])
+      await expect(zenProviderFetch("https://opencode.ai/zen/v1/chat/completions", {
+        method: "POST", body: JSON.stringify({ model: "model-x@zen-auto:sticky" }),
+      })).rejects.toThrow("Selected OpenCode account zen-auto:sticky is no longer available")
+      expect(calls).toHaveLength(0)
     } finally {
       dispose()
     }

@@ -265,12 +265,14 @@ describe("verify: zenProviderFetch routing wrapper", () => {
     }
   })
 
-  test("an unknown account suffix falls back to the default key (never a 404)", async () => {
+  test("an unknown account suffix fails closed rather than silently changing accounts", async () => {
     const dispose = configure({ env: { OPENCODE_API_KEY: "key-a", OPENCODE_API_KEY_2: "key-b" } })
     try {
-      const calls = await providerRequest("big-pickle@zen-deadbeef")
-      expect(new Headers(calls[0]!.init?.headers).get("Authorization")).toBe("Bearer key-a")
-      expect(JSON.parse(String(calls[0]!.init?.body)).model).toBe("big-pickle")
+      const calls = captureFetch([{ status: 200 }])
+      await expect(zenProviderFetch(SERVER, {
+        method: "POST", body: JSON.stringify({ model: "big-pickle@zen-deadbeef" }),
+      })).rejects.toThrow("Selected OpenCode account zen-deadbeef is no longer available")
+      expect(calls).toHaveLength(0)
     } finally {
       dispose()
     }
@@ -371,7 +373,9 @@ describe("verify: zen plugin hooks", () => {
 
       await runEvent(hooks, apiErrorMessage(modelID, { statusCode: 429, responseBody: '{"error":"FreeUsageLimitError"}' }))
       expect(row().state).toBe("COOLING_DOWN")
-      expect(row().resetAt).not.toBeNull()
+      // The service did not supply a reset timestamp. Local bounded retry
+      // timing is not an authoritative remote quota-reset timestamp.
+      expect(row().resetAt).toBeNull()
 
       await runEvent(hooks, completedMessage(modelID, Date.now()))
       expect(row().state).toBe("READY")
