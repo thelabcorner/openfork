@@ -13,6 +13,7 @@ import { SessionSchema } from "./session/schema"
 import { SessionCheckpointSearchTable, SessionCheckpointTable, SessionTable } from "./session/sql"
 import { retrySqliteBusyCause } from "./database/sqlite-busy"
 import { File } from "./file"
+import { makeCheckpointDiffCache } from "./checkpoint-diff-cache"
 
 export const ID = Schema.String.pipe(Schema.brand("SessionCheckpoint.ID"))
 export type ID = typeof ID.Type
@@ -450,25 +451,16 @@ const layer = Layer.effect(
       },
     )
 
-    // §50: tree hashes are content-addressed, so a structured diff between two
-    // trees is immutable once both exist — a perfect cache boundary. Bounded
-    // LRU keeps memory flat across long sessions.
-    const diffCache = new Map<string, readonly File.Diff[]>()
-    const DIFF_CACHE_MAX = 128
+    // Content-addressed snapshot diffs are recomputable. Limit BOTH entry
+    // count and conservatively estimated retained bytes; oversized results
+    // still return intact without holding their patch bodies in this cache.
+    const diffCache = makeCheckpointDiffCache()
     const cachedDiff = (key: string, compute: Effect.Effect<readonly File.Diff[], Error>) =>
       Effect.gen(function* () {
         const hit = diffCache.get(key)
-        if (hit) {
-          diffCache.delete(key)
-          diffCache.set(key, hit)
-          return hit
-        }
+        if (hit) return hit
         const value = yield* compute
         diffCache.set(key, value)
-        if (diffCache.size > DIFF_CACHE_MAX) {
-          const oldest = diffCache.keys().next().value
-          if (oldest !== undefined) diffCache.delete(oldest)
-        }
         return value
       })
 
