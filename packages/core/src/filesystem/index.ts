@@ -312,7 +312,7 @@ export const layer = Layer.effect(
           state = { ...state, subtrees: {} }
           bytes = IndexSerialization.encode(state)
         }
-        const str = new TextDecoder().decode(bytes)
+        const str = IndexSerialization.encodeSqliteMeta(bytes)
         // Unified SQLite persistence: single `file-index/<hash>.db` holds both
         // the search chunks (`ChunkStore`) and the explorer snapshot
         // (`fileIndex` meta). No per-project JSON file is written anymore.
@@ -379,8 +379,8 @@ export const layer = Layer.effect(
         // Old versions could persist the entire repository here. Avoid paying a
         // large JSON parse + schema walk + canonical re-hash on startup. The
         // first lazy scan will replace it with the bounded hot-set format.
-        if (str.length > MAX_PERSISTED_BYTES) return false
-        const bytes = new TextEncoder().encode(str)
+        const bytes = IndexSerialization.decodeSqliteMeta(str)
+        if (!bytes) return false
         const blob = yield* IndexSerialization.decode(bytes).pipe(
           Effect.catch(() => Effect.succeed(undefined as IndexSerialization.IndexBlob | undefined)),
         )

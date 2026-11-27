@@ -46,6 +46,36 @@ test("encode -> decode round-trips the blob", () => {
   expect(decoded.digest).toBeTruthy()
 })
 
+test("SQLite Explorer hot-set uses compressed, digest-verified storage and reads legacy text", () => {
+  const many = {
+    ...input,
+    subtrees: {
+      "src/components": {
+        at: input.builtAt,
+        entries: Array.from({ length: 3000 }, (_, i) => ({
+          path: RelativePath.make(`src/components/widget-${String(i).padStart(5, "0")}.tsx`),
+          type: "file" as const,
+          size: 3000 + i,
+          mtime: input.builtAt + i,
+        })),
+      },
+    },
+  }
+  const original = IndexSerialization.encode(many)
+  const stored = IndexSerialization.encodeSqliteMeta(original)
+  expect(stored.startsWith("ocdb-zstd3:")).toBe(true)
+  expect(stored.length).toBeLessThan(original.length / 2)
+  const decoded = IndexSerialization.decodeSqliteMeta(stored)
+  expect(decoded).toEqual(original)
+  expect(run(IndexSerialization.decode(decoded!)).subtrees["src/components"].entries).toHaveLength(3000)
+
+  const legacy = new TextDecoder().decode(original)
+  expect(IndexSerialization.decodeSqliteMeta(legacy)).toEqual(original)
+  const corrupted = stored.slice(0, -25) + (stored.at(-25) === "A" ? "B" : "A") + stored.slice(-24)
+  expect(IndexSerialization.decodeSqliteMeta(corrupted)).toBeUndefined()
+  expect(IndexSerialization.decodeSqliteMeta("ocdb-zstd3:not valid base64")).toBeUndefined()
+})
+
 test("digest is byte-reproducible regardless of key insertion order", () => {
   const a = IndexSerialization.encode(input)
   const reordered = {

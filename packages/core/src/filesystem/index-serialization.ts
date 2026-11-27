@@ -1,6 +1,7 @@
 import { Effect, Schema } from "effect"
 import { RelativePath } from "../schema"
 import { Hash } from "../util/hash"
+import { compressText, decodeValueBytesRaw } from "../database/json-codec"
 
 /**
  * Serialization codec for the persisted per-project file index.
@@ -74,6 +75,45 @@ export function sha256Hex(bytes: Uint8Array): string {
 export function encode(input: IndexBlobInput): Uint8Array {
   const digest = sha256Hex(canonicalBytes(input))
   return canonicalBytes({ ...input, digest })
+}
+
+// The Explorer's bounded hot-set lives in ChunkStore's SQLite TEXT meta table.
+// Preserve the canonical v1 payload and digest but compress its representation
+// at rest. This is NOT a second path index or another SQLite database.
+const SQLITE_META_PREFIX = "ocdb-zstd3:"
+const SQLITE_META_MAX_RAW = 1024 * 1024
+const SQLITE_META_MAX_BASE64 = 4 * Math.ceil(SQLITE_META_MAX_RAW / 3) + 128
+
+export function encodeSqliteMeta(bytes: Uint8Array): string {
+  if (bytes.byteLength > SQLITE_META_MAX_RAW) throw new RangeError("file index exceeds persisted hot-set cap")
+  const json = new TextDecoder().decode(bytes)
+  const framed = compressText(json, { codec: 1, level: 3 })
+  return typeof framed === "string" ? framed : SQLITE_META_PREFIX + Buffer.from(framed).toString("base64")
+}
+
+/** Accept legacy canonical plaintext plus the current versioned Zstd-3 frame. */
+export function decodeSqliteMeta(value: string): Uint8Array | undefined {
+  if (!value.startsWith(SQLITE_META_PREFIX)) {
+    const bytes = new TextEncoder().encode(value)
+    return bytes.byteLength <= SQLITE_META_MAX_RAW ? bytes : undefined
+  }
+  const encoded = value.slice(SQLITE_META_PREFIX.length)
+  if (
+    encoded.length === 0 ||
+    encoded.length > SQLITE_META_MAX_BASE64 ||
+    encoded.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)
+  ) return undefined
+  try {
+    const framed = Buffer.from(encoded, "base64")
+    if (framed.byteLength < 14 || framed.toString("ascii", 0, 4) !== "OCDB") return undefined
+    // Only our fixed Zstd-3 v3/CRC frame is accepted under this prefix.
+    if (framed[4] !== 3 || framed[5] !== 1 || framed.readUInt32LE(6) > SQLITE_META_MAX_RAW) return undefined
+    const bytes = decodeValueBytesRaw(framed)
+    return bytes.byteLength <= SQLITE_META_MAX_RAW ? bytes : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Parse + validate + verify the digest of a persisted blob. */
