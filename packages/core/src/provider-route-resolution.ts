@@ -326,6 +326,13 @@ function safeCandidate(candidate: AccountCandidate): AccountCandidate {
     ...(candidate.quotaExpiryUrgency === undefined
       ? {}
       : { quotaExpiryUrgency: candidate.quotaExpiryUrgency }),
+    ...(candidate.quotaWindows === undefined
+      ? {}
+      : { quotaWindows: Object.fromEntries(
+          (["month", "week", "5h"] as const)
+            .filter((key) => candidate.quotaWindows?.[key] !== undefined)
+            .map((key) => [key, { ...candidate.quotaWindows![key]! }]),
+        ) }),
     ...(candidate.resetAt === undefined ? {} : { resetAt: candidate.resetAt }),
     ...(candidate.maxSessionBindings === undefined
       ? {}

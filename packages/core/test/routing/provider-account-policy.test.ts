@@ -47,6 +47,30 @@ const selectedHandle = (result: ProviderAccountPolicy.Result) => {
 }
 
 describe("ProviderAccountPolicy concentrate", () => {
+  test("concentrates by monthly, weekly, then five-hour actual utilization", () => {
+    const w = (usedPercent: number) => ({ usedPercent, hoursUntilReset: 100 })
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-b", { quotaWindows: { month: w(60), week: w(90), "5h": w(90) } }),
+      candidate("cred-a", { quotaWindows: { month: w(70), week: w(10), "5h": w(10) } }),
+    ] }))).toBe("cred-a")
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-a", { quotaWindows: { month: w(70), week: w(10), "5h": w(90) } }),
+      candidate("cred-b", { quotaWindows: { month: w(70), week: w(20), "5h": w(10) } }),
+    ] }))).toBe("cred-b")
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-a", { quotaWindows: { week: w(10), "5h": w(20) } }),
+      candidate("cred-b", { quotaWindows: { week: w(10), "5h": w(30) } }),
+    ] }))).toBe("cred-b")
+  })
+
+  test("compares only windows available for all eligible accounts", () => {
+    const w = (usedPercent: number) => ({ usedPercent, hoursUntilReset: 100 })
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-a", { quotaWindows: { month: w(90), week: w(10) } }),
+      candidate("cred-b", { quotaWindows: { week: w(20) } }),
+      candidate("cred-c", { quotaWindows: { week: w(99) }, admissible: false }),
+    ] }))).toBe("cred-b")
+  })
   test("Adaptive prefers actual quota utilization over historical assignment count", () => {
     const unused = candidate("cred-a", { healthRank: 0, usedPercent: 99 })
     const used = candidate("cred-b", { healthRank: 50, usedPercent: 1 })
@@ -61,15 +85,70 @@ describe("ProviderAccountPolicy concentrate", () => {
     expect(selectedHandle(result)).toBe("cred-a")
   })
 
-  test("Adaptive prioritizes time-adjusted expiry pressure and excludes ineligible accounts", () => {
-    const result = select({
-      candidates: [
-        candidate("cred-long", { quotaExpiryUrgency: 0.1, usedPercent: 95, resetAt: 10000 }),
-        candidate("cred-expiring", { quotaExpiryUrgency: 0.9, usedPercent: 70, resetAt: 500 }),
-        candidate("cred-blocked", { quotaExpiryUrgency: 2, usedPercent: 100, admissible: false, ineligibleReason: "cooldown" }),
-      ],
-    })
+  test("material monthly expiry overrides concentration but cannot revive ineligible accounts", () => {
+    const w = (usedPercent: number, hoursUntilReset: number) => ({ usedPercent, hoursUntilReset })
+    const result = select({ candidates: [
+      candidate("cred-primary", { quotaWindows: { month: w(90, 240), week: w(50, 100) } }),
+      candidate("cred-expiring", { quotaWindows: { month: w(30, 1), week: w(20, 100) } }),
+      candidate("cred-blocked", { admissible: false, ineligibleReason: "cooldown", quotaWindows: { month: w(10, 0.1) } }),
+    ] })
     expect(selectedHandle(result)).toBe("cred-expiring")
+  })
+
+  test("preserves concentrated usage when expiry is distant or insufficiently material", () => {
+    const w = (usedPercent: number, hoursUntilReset: number) => ({ usedPercent, hoursUntilReset })
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-primary", { quotaWindows: { month: w(80, 240), week: w(30, 24) } }),
+      candidate("cred-other", { quotaWindows: { month: w(10, 30), week: w(5, 24) } }),
+    ] }))).toBe("cred-primary")
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-primary", { quotaWindows: { month: w(93, 240) } }),
+      candidate("cred-other", { quotaWindows: { month: w(92, 0.1) } }),
+    ] }))).toBe("cred-primary") // eight percent about to expire is immaterial
+  })
+
+  test("protects soft headroom across all known windows and degrades gracefully", () => {
+    const w = (usedPercent: number) => ({ usedPercent, hoursUntilReset: 100 })
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-primary", { quotaWindows: { month: w(95), week: w(97), "5h": w(20) } }),
+      candidate("cred-buffer", { quotaWindows: { month: w(70), week: w(70), "5h": w(10) } }),
+    ] }))).toBe("cred-buffer")
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-primary", { quotaWindows: { month: w(98) } }),
+      candidate("cred-other", { quotaWindows: { month: w(97) } }),
+    ] }))).toBe("cred-primary")
+  })
+
+  test("does not spread across similarly timed resets, even with more unused allowance", () => {
+    const w = (usedPercent: number, hoursUntilReset: number) => ({ usedPercent, hoursUntilReset })
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-primary", { quotaWindows: { month: w(80, 1) } }),
+      candidate("cred-other", { quotaWindows: { month: w(10, 1) } }),
+    ] }))).toBe("cred-primary")
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-primary", { quotaWindows: { month: w(90, 6) } }),
+      candidate("cred-other", { quotaWindows: { month: w(10, 4) } }),
+    ] }))).toBe("cred-primary")
+  })
+
+  test("protects a material monthly expiry before considering weekly urgency", () => {
+    const w = (usedPercent: number, hoursUntilReset: number) => ({ usedPercent, hoursUntilReset })
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-primary", { quotaWindows: { month: w(80, 1), week: w(80, 20) } }),
+      candidate("cred-weekly", { quotaWindows: { month: w(30, 200), week: w(10, 0.1) } }),
+    ] }))).toBe("cred-primary")
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-primary", { quotaWindows: { month: w(80, 200), week: w(80, 20) } }),
+      candidate("cred-weekly", { quotaWindows: { month: w(30, 200), week: w(10, 0.1) } }),
+    ] }))).toBe("cred-weekly")
+  })
+
+  test("unknown quota is not proof of a healthy reserve", () => {
+    expect(selectedHandle(select({ candidates: [
+      candidate("cred-known-safe", { quotaWindows: { month: { usedPercent: 30, hoursUntilReset: 100 } } }),
+      candidate("cred-unknown", { usedPercent: 99 }),
+      candidate("cred-known-exhausted", { quotaWindows: { month: { usedPercent: 99, hoursUntilReset: 100 } } }),
+    ] }))).toBe("cred-known-safe")
   })
 
   test("Round Robin ignores Adaptive's quota and usage preference", () => {

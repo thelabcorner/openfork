@@ -734,6 +734,7 @@ describe("ProviderRouteResolution", () => {
       healthRank: 11,
       ineligibleReason: "quota-exhausted",
       usedPercent: 100,
+      quotaWindows: { month: { usedPercent: 10, hoursUntilReset: 100 }, week: { usedPercent: 20, hoursUntilReset: 50 } },
       resetAt: 12_345,
       maxSessionBindings: 1,
     }
@@ -768,6 +769,7 @@ describe("ProviderRouteResolution", () => {
         healthRank: 11,
         ineligibleReason: "quota-exhausted",
         usedPercent: 100,
+        quotaWindows: { month: { usedPercent: 10, hoursUntilReset: 100 }, week: { usedPercent: 20, hoursUntilReset: 50 } },
         resetAt: 12_345,
         maxSessionBindings: 1,
       },

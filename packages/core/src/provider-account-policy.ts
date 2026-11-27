@@ -36,8 +36,16 @@ export interface Candidate {
   readonly resetAt?: number
   /** Remaining quota fraction per hour until reset; higher means more urgent to use. */
   readonly quotaExpiryUrgency?: number
+  /** Fresh utilization and expiry observations; missing windows remain unknown. */
+  readonly quotaWindows?: Partial<Record<QuotaWindow, { readonly usedPercent: number; readonly hoursUntilReset: number }>>
   readonly maxSessionBindings?: number
 }
+
+export type QuotaWindow = "month" | "week" | "5h"
+const QUOTA_WINDOW_ORDER = ["month", "week", "5h"] as const
+const MIN_HEADROOM_PERCENT = 5
+const EXPIRY_HOURS: Record<QuotaWindow, number> = { month: 24, week: 6, "5h": 0.5 }
+const MIN_EXPIRY_SCORE = 0.15
 
 export interface CandidateStats {
   readonly activeBindings: number
@@ -167,11 +175,19 @@ interface PreparedCandidate {
   readonly usedPercent?: number
 }
 
-function concentrateCompare(left: PreparedCandidate, right: PreparedCandidate) {
-  // Adaptive spends the account under the greatest *time-adjusted quota
-  // pressure* first, preserving less-used/longer-lived budgets for later.
-  // These are provider-supplied signals for accounts already found admissible.
-  // Do not confuse assignment count with actual quota consumption.
+function concentrateCompare(left: PreparedCandidate, right: PreparedCandidate, windows: readonly QuotaWindow[] = []) {
+  // Concentrate on already-used allowance: monthly, weekly, five-hour.
+  // Assignment counts are not a substitute for observed quota consumption.
+  for (const window of windows) {
+    const difference = right.candidate.quotaWindows![window]!.usedPercent - left.candidate.quotaWindows![window]!.usedPercent
+    if (difference !== 0) return difference
+  }
+  if (left.usedPercent !== undefined || right.usedPercent !== undefined) {
+    if (left.usedPercent === undefined) return 1
+    if (right.usedPercent === undefined) return -1
+    if (left.usedPercent !== right.usedPercent) return right.usedPercent - left.usedPercent
+  }
+  // Legacy urgency is a secondary tie-break, not the primary account ranking.
   const leftUrgency = left.candidate.quotaExpiryUrgency
   const rightUrgency = right.candidate.quotaExpiryUrgency
   const safeUrgency = (value: number | undefined) =>
@@ -182,12 +198,6 @@ function concentrateCompare(left: PreparedCandidate, right: PreparedCandidate) {
     if (aUrgency === undefined) return 1
     if (bUrgency === undefined) return -1
     if (aUrgency !== bUrgency) return bUrgency - aUrgency
-  }
-
-  if (left.usedPercent !== undefined || right.usedPercent !== undefined) {
-    if (left.usedPercent === undefined) return 1
-    if (right.usedPercent === undefined) return -1
-    if (left.usedPercent !== right.usedPercent) return right.usedPercent - left.usedPercent
   }
 
   const leftReset = left.candidate.resetAt ?? Infinity
@@ -215,6 +225,41 @@ function concentrateCompare(left: PreparedCandidate, right: PreparedCandidate) {
     left.candidate.credentialHandle.localeCompare(right.candidate.credentialHandle) ||
     left.candidate.accountID.localeCompare(right.candidate.accountID)
   )
+}
+
+function hasHeadroom(candidate: PreparedCandidate): boolean {
+  const observed = Object.values(candidate.candidate.quotaWindows ?? {})
+  // An unknown quota is not proof of available headroom.
+  return observed.length > 0 && observed.every((window) => window.usedPercent <= 100 - MIN_HEADROOM_PERCENT)
+}
+
+function expiryScore(candidate: PreparedCandidate, window: QuotaWindow): number {
+  const observation = candidate.candidate.quotaWindows?.[window]
+  if (!observation || observation.hoursUntilReset > EXPIRY_HOURS[window]) return 0
+  const remaining = (100 - observation.usedPercent) / 100
+  const score = remaining * (1 - observation.hoursUntilReset / EXPIRY_HOURS[window])
+  return score >= MIN_EXPIRY_SCORE ? score : 0
+}
+
+function chooseMaterialExpiry(eligible: readonly PreparedCandidate[], concentrated: PreparedCandidate): PreparedCandidate | undefined {
+  // An expiry override requires a *substantially earlier* deadline than the
+  // concentrated account, not merely more remaining allowance at equal resets.
+  // This keeps similarly expiring accounts concentrated instead of spreading.
+  for (const window of QUOTA_WINDOW_ORDER) {
+    if (!eligible.every((item) => item.candidate.quotaWindows?.[window] !== undefined)) continue
+    // Do not sacrifice an already-imminent higher-priority window for a
+    // lower-priority refill on a different account.
+    if (expiryScore(concentrated, window) > 0) return undefined
+    const baseHours = concentrated.candidate.quotaWindows![window]!.hoursUntilReset
+    const ranked = eligible
+      .map((item) => ({ item, score: expiryScore(item, window) }))
+      .filter(({ item, score }) =>
+        score > 0 && item.candidate.quotaWindows![window]!.hoursUntilReset < baseHours / 2,
+      )
+      .sort((a, b) => b.score - a.score || compareIdentity(a.item.candidate, b.item.candidate))
+    if (ranked[0]) return ranked[0].item
+  }
+  return undefined
 }
 
 /**
@@ -269,6 +314,11 @@ export function select(input: SelectInput): Result {
   const targetHandles = new Set<string>()
 
   for (const candidate of ordered) {
+    if (candidate.quotaWindows && Object.values(candidate.quotaWindows).some((window) =>
+      !window || !Number.isFinite(window.usedPercent) || window.usedPercent < 0 || window.usedPercent > 100 ||
+      !finiteNonNegative(window.hoursUntilReset))) {
+      return invalid("candidate.quotaWindows", "utilization must be 0-100 and reset hours non-negative")
+    }
     const candidateProviderID = canonical(candidate.providerID)
     if (!candidateProviderID) return invalid("candidate.providerID", "must be non-empty")
     if (candidateProviderID !== candidate.providerID) {
@@ -369,7 +419,16 @@ export function select(input: SelectInput): Result {
 
   let selected: PreparedCandidate | undefined
   if (input.mode === "concentrate") {
-    selected = [...eligibleByHandle.values()].sort(concentrateCompare)[0]
+    const eligible = [...eligibleByHandle.values()]
+    // Prefer accounts with measured headroom before consuming reserves. A soft
+    // buffer is not a hard cap: if all candidates are near exhaustion, use one.
+    const buffered = eligible.filter(hasHeadroom)
+    const suitable = buffered.length ? buffered : eligible
+    const windows = QUOTA_WINDOW_ORDER.filter((key) =>
+      suitable.length > 0 && suitable.every((item) => item.candidate.quotaWindows?.[key] !== undefined),
+    )
+    const concentrated = [...suitable].sort((a, b) => concentrateCompare(a, b, windows))[0]
+    selected = concentrated ? chooseMaterialExpiry(suitable, concentrated) ?? concentrated : undefined
   } else {
     const eligible = [...eligibleByHandle.values()]
     let urgencyHandles: Set<string> | undefined
