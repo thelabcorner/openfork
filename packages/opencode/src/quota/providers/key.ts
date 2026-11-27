@@ -20,7 +20,13 @@ export const authKey = (auth: Auth.Interface, aliases: readonly string[]) =>
       const info = Option.getOrUndefined(result)
       if (info === undefined) continue
       const key = authKeyFor(info)
-      if (key !== undefined && key !== "") return { id: alias, key }
+      if (key !== undefined && key !== "") {
+        // V2 stores selected Console organization as metadata.orgID. Only
+        // explicitly attached organization evidence may scope a usage read.
+        // OAuth accountId and vault/storage aliases are NOT workspace IDs.
+        const workspaceID = info.type === "api" ? info.metadata?.orgID : undefined
+        return { id: alias, key, ...(workspaceID === undefined ? {} : { workspaceID }) }
+      }
     }
     return undefined
   })

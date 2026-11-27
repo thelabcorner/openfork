@@ -59,7 +59,8 @@ export type OfficialSnapshot = {
 export type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
 export interface OfficialUsageCache {
-  readonly get: (credentialID: string, key: string) => Effect.Effect<OfficialSnapshot>
+  /** Workspace is explicit; never derive it from a credential alias. */
+  readonly get: (credentialID: string, key: string, workspaceID?: string) => Effect.Effect<OfficialSnapshot>
 }
 
 export function createOfficialUsageCache(options: {
@@ -85,17 +86,25 @@ export function createOfficialUsageCache(options: {
   }
   const entries = new Map<string, Entry>()
 
-  // The remote gate is keyed by the physical bearer secret, not by a caller's
+  // The remote gate is keyed by the physical bearer secret and the selected
+  // workspace, not by a caller's
   // storage alias. The same Go key can simultaneously exist as an auth.json
   // provider credential, an env-backed Zen-pool account, and a vault UUID. If
   // those aliases received independent buckets they could each hit the official
-  // endpoint inside one 5-minute window. Hashing the secret gives one opaque
-  // process-local identity without retaining another plaintext-key map.
-  const gateIdentity = (key: string) => createHash("sha256").update(key).digest("hex")
+  // endpoint inside one 5-minute window for the same workspace. Distinct
+  // workspaces MUST NOT share cached allowances or stale fallback snapshots.
+  // Hash the tuple to avoid retaining bearer secrets in the bucket map.
+  const gateIdentity = (key: string, workspaceID?: string) =>
+    createHash("sha256").update(JSON.stringify([key, workspaceID ?? null])).digest("hex")
+  const validWorkspace = (workspaceID: string) =>
+    workspaceID.length > 0 && workspaceID.length <= 256 && !/[\x00-\x1f\x7f]/.test(workspaceID)
 
-  const runFetch = (key: string): Promise<OfficialUsage | undefined> =>
+  const runFetch = (key: string, workspaceID?: string): Promise<OfficialUsage | undefined> =>
     fetchImpl(GO_USAGE_URL, {
-      headers: { authorization: `Bearer ${key}` },
+      headers: {
+        authorization: `Bearer ${key}`,
+        ...(workspaceID === undefined ? {} : { "x-opencode-org-id": workspaceID }),
+      },
       // A hung official endpoint must not stall the usage request indefinitely.
       signal: AbortSignal.timeout(timeoutMs),
     })
@@ -103,8 +112,18 @@ export function createOfficialUsageCache(options: {
       .then(decodeOfficialUsage)
       .catch(() => undefined)
 
-  const get = Effect.fn("OfficialUsageCache.get")(function* (_credentialID: string, key: string) {
-    const identity = gateIdentity(key)
+  const get = Effect.fn("OfficialUsageCache.get")(function* (
+    _credentialID: string,
+    key: string,
+    workspaceID?: string,
+  ) {
+    // An explicitly selected but invalid workspace cannot safely fall back
+    // to an unscoped request: that would expose the wrong organization's
+    // allowance. Preserve the adapter's unavailable result instead.
+    if (workspaceID !== undefined && !validWorkspace(workspaceID)) {
+      return { snapshot: undefined, fetchedAt: 0, ageMs: 0, status: "error" as const }
+    }
+    const identity = gateIdentity(key, workspaceID)
     let entry = entries.get(identity)
     if (!entry) {
       entry = {
@@ -125,7 +144,7 @@ export function createOfficialUsageCache(options: {
       const startedAt = at
       const version = ++entry.flightVersion
       entry.inFlightAt = startedAt
-      entry.inFlight = runFetch(key).then((result) => {
+      entry.inFlight = runFetch(key, workspaceID).then((result) => {
         // Production timeout is far shorter than the gate TTL, but keep the
         // cache correct even under injected clocks/custom TTLs: an older slow
         // request must never overwrite a newer gate window.

@@ -233,11 +233,15 @@ describe("QuotaProviders", () => {
   test("opencode-go usage follows a direct provider key ahead of the shared pool default", async () => {
     setTestZenVaultCredentials([{ apiKey: "pool-usage-key", label: "pool", isDefault: true }])
     try {
-      const auth = authWith({ "opencode-go": { type: "api", key: "direct-go-usage-key" } })
+      const auth = authWith({
+        "opencode-go": { type: "api", key: "direct-go-usage-key", metadata: { orgID: "wrk_selected" } },
+      })
       let authorization: string | null = null
+      let workspace: string | null = null
       const usageCache = createOfficialUsageCache({
         fetch: (_input, init) => {
           authorization = new Headers(init?.headers).get("authorization")
+          workspace = new Headers(init?.headers).get("x-opencode-org-id")
           return Promise.resolve(
             new Response(
               JSON.stringify({
@@ -253,6 +257,7 @@ describe("QuotaProviders", () => {
       const result = await run(adapter.fetch())
       expect(result.ok).toBe(true)
       expect(authorization ?? "").toBe("Bearer direct-go-usage-key")
+      expect(String(workspace)).toBe("wrk_selected")
     } finally {
       setTestZenVaultCredentials(undefined)
       resetZenPoolForTest()

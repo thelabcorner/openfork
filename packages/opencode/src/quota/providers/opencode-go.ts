@@ -44,7 +44,7 @@ export const opencodeGo = (
     Effect.gen(function* () {
       const directGo = yield* authKey(auth, ["opencode-go"])
       if (directGo) {
-        return snapshotToResult(yield* usageCache.get(stableZenIdentity(directGo.key), directGo.key))
+        return snapshotToResult(yield* usageCache.get(stableZenIdentity(directGo.key), directGo.key, directGo.workspaceID))
       }
       const poolAccounts = zenQuotaAccounts()
       const poolDefault = poolAccounts.find((account) => account.isDefault) ?? poolAccounts[0]
@@ -57,7 +57,7 @@ export const opencodeGo = (
       if (!resolved) {
         return buildResult({ providerId: "opencode-go", providerName: NAME, ok: false, configured: false, error: "Not configured" })
       }
-      return snapshotToResult(yield* usageCache.get(stableZenIdentity(resolved.key), resolved.key))
+      return snapshotToResult(yield* usageCache.get(stableZenIdentity(resolved.key), resolved.key, resolved.workspaceID))
     }),
 })
 

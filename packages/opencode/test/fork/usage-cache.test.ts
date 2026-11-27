@@ -86,6 +86,64 @@ describe("OfficialUsageCache (L1 remote gate)", () => {
     expect(calls).toBe(1)
   })
 
+  test("Go usage gate is scoped by bearer and explicit workspace identity", async () => {
+    let now = 1_900_000
+    const headers: Array<{ authorization: string | null; org: string | null }> = []
+    const cache = createOfficialUsageCache({
+      now: () => now,
+      fetch: async (_url, init) => {
+        const h = new Headers(init?.headers)
+        const org = h.get("x-opencode-org-id")
+        headers.push({ authorization: h.get("authorization"), org })
+        return fakeResponse({
+          usage: { rolling: { percent: org === "wrk_a" ? 20 : 90, resetsAt: "2026-08-12T12:00:00.000Z" } },
+        })
+      },
+    })
+    const a = await Effect.runPromise(cache.get("vault-a", "same-key", "wrk_a"))
+    const b = await Effect.runPromise(cache.get("vault-b", "same-key", "wrk_b"))
+    const again = await Effect.runPromise(cache.get("auth-alias", "same-key", "wrk_a"))
+    expect(a.snapshot?.["5h"]?.percent).toBe(20)
+    expect(b.snapshot?.["5h"]?.percent).toBe(90)
+    expect(again.snapshot).toEqual(a.snapshot)
+    expect(headers).toEqual([
+      { authorization: "Bearer same-key", org: "wrk_a" },
+      { authorization: "Bearer same-key", org: "wrk_b" },
+    ])
+    const unscoped = await Effect.runPromise(cache.get("auth-legacy", "same-key"))
+    expect(unscoped.snapshot?.["5h"]?.percent).toBe(90)
+    expect(headers.at(-1)?.org).toBeNull()
+    expect(headers).toHaveLength(3)
+    now += 60_000
+    await Effect.runPromise(cache.get("vault-b", "same-key", "wrk_b"))
+    expect(headers).toHaveLength(3)
+  })
+
+  test("a failed workspace read never serves another workspace's last good snapshot", async () => {
+    const cache = createOfficialUsageCache({
+      fetch: async (_url, init) =>
+        new Headers(init?.headers).get("x-opencode-org-id") === "wrk_good"
+          ? fakeResponse(OK_PAYLOAD)
+          : fakeResponse(undefined, false),
+    })
+    const good = await Effect.runPromise(cache.get("one", "shared-key", "wrk_good"))
+    const denied = await Effect.runPromise(cache.get("two", "shared-key", "wrk_denied"))
+    expect(good.status).toBe("ok")
+    expect(denied.status).toBe("error")
+    expect(denied.snapshot).toBeUndefined()
+  })
+
+  test("refuses an invalid explicit workspace without falling back to an unscoped request", async () => {
+    let fetches = 0
+    const cache = createOfficialUsageCache({
+      fetch: async () => { fetches++; return fakeResponse(OK_PAYLOAD) },
+    })
+    const invalid = await Effect.runPromise(cache.get("vault", "key", "wrk_a\r\nx-opencode-org-id: wrk_other"))
+    expect(invalid.status).toBe("error")
+    expect(invalid.snapshot).toBeUndefined()
+    expect(fetches).toBe(0)
+  })
+
   test("concurrent callers share one in-flight fetch (single-flight)", async () => {
     let now = 2_000_000
     let calls = 0
