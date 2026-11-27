@@ -87,7 +87,7 @@ export const ModelsTool = Tool.define<typeof Parameters, Metadata, Provider.Serv
           advisory: "Published zero prices do not establish free access. Quota snapshots are advisory, may be stale and never block routing.",
         }
         const list = enriched.action !== "providers" ? enriched.models.map((m) =>
-          `${m.providerID}/${m.modelID} | ${m.name} | ctx=${m.context ?? "?"} | in=${m.inputCost ?? "?"} out=${m.outputCost ?? "?"}${m.usageMessages === undefined ? "" : ` | 30d uses=${m.usageMessages}`}`
+          `${m.providerID}/${m.modelID} | ${m.name} | ctx=${m.context ?? "?"} | in=${m.inputCost ?? "?"} out=${m.outputCost ?? "?"}${m.usageMessages === undefined ? "" : ` | 30d uses=${m.usageMessages}`} | variants=${m.variants.length ? m.variants.join(",") : "none"}`
         ) : enriched.providers.map((p) => `${p.providerID}: ${p.models} models`)
         return {
           title: "Models",

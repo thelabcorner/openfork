@@ -109,3 +109,69 @@ describe("shared models query", () => {
     expect(elapsedMs).toBeLessThan(2_000)
   })
 })
+
+describe("model variant IDs", () => {
+  const variantProviders = {
+    configured: {
+      name: "Configured",
+      models: {
+        "deepseek-v4": {
+          id: "deepseek-v4", name: "DeepSeek V4",
+          limit: { context: 100_000 },
+          variants: {
+            low: { reasoningEffort: "low", apiKey: "do-not-leak" },
+            high: { reasoningEffort: "high" },
+            max: { reasoningEffort: "max" },
+          },
+        },
+        plain: { id: "plain", name: "Plain", limit: { context: 1000 } },
+      },
+    },
+    public: {
+      name: "Public",
+      models: {
+        "effort-model": {
+          id: "effort-model", name: "Effort Model", limit: { context: 8000 },
+          reasoning_options: [{ type: "effort", values: ["minimal", "low", "medium", "high", "xhigh", "max", null] }],
+        },
+        "toggle-model": {
+          id: "toggle-model", name: "Toggle Model", limit: { context: 8000 },
+          reasoning_options: [{ type: "toggle" }],
+        },
+      },
+    },
+  }
+  const variantRows = ModelsQuery.rowsFromProviders(variantProviders)
+  const variantModels = (p: ModelsQuery.Input) => {
+    const result = ModelsQuery.queryModels(variantRows, p)
+    if (result.action === "providers") throw new Error("expected models")
+    return result
+  }
+
+  test("get reports exact variant IDs from configured provider variants", () => {
+    const row = variantModels({ action: "get", providerID: "configured", modelID: "deepseek-v4" }).models[0]!
+    expect(row.variants).toEqual(["high", "low", "max"])
+  })
+
+  test("get derives variant IDs from public catalog effort values and drops null", () => {
+    const row = variantModels({ action: "get", providerID: "public", modelID: "effort-model" }).models[0]!
+    expect(row.variants).toEqual(["high", "low", "max", "medium", "minimal", "xhigh"])
+  })
+
+  test("toggle reasoning yields none/high variant IDs", () => {
+    const row = variantModels({ action: "get", providerID: "public", modelID: "toggle-model" }).models[0]!
+    expect(row.variants).toEqual(["high", "none"])
+  })
+
+  test("models without variants report an empty list", () => {
+    const row = variantModels({ action: "get", providerID: "configured", modelID: "plain" }).models[0]!
+    expect(row.variants).toEqual([])
+  })
+
+  test("variant settings payloads and keys never leak into the projection", () => {
+    const json = JSON.stringify(variantRows)
+    expect(json).not.toContain("apiKey")
+    expect(json).not.toContain("do-not-leak")
+    expect(json).not.toContain("reasoningEffort")
+  })
+})

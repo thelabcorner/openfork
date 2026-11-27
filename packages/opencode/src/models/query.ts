@@ -65,6 +65,11 @@ type ModelLike = {
   readonly modalities?: { readonly input?: readonly string[] }
   readonly limit?: { readonly context?: number; readonly output?: number; readonly input?: number }
   readonly cost?: { readonly input?: number; readonly output?: number; readonly cache_read?: number; readonly cache_write?: number }
+  readonly variants?: Readonly<Record<string, unknown>>
+  readonly reasoning_options?: ReadonlyArray<{
+    readonly type: string
+    readonly values?: ReadonlyArray<string | null>
+  }>
 }
 type ProviderLike = { readonly name: string; readonly models: Readonly<Record<string, ModelLike>> }
 
@@ -84,11 +89,35 @@ export type ModelRow = {
   readonly tools: boolean
   readonly vision: boolean
   readonly publishedZeroCost: boolean
+  /** Exact variant IDs accepted by the model option in a provider/agent model ref. */
+  readonly variants: string[]
   readonly usageMessages?: number
   readonly quota?: { readonly advisory: true; readonly state: "exhausted-window" | "remaining" | "unknown"; readonly remainingPercent: number | null; readonly observedAt: number }
 }
 export type UsageIndex = ReadonlyMap<string, number>
 export const identity = (providerID: string, modelID: string) => JSON.stringify([providerID, modelID])
+
+/**
+ * Variant IDs come from two authoritative catalog shapes. Configured provider
+ * models carry `variants` as an object keyed by the accepted ID; public
+ * models.dev entries carry `reasoning_options`, whose effort values become the
+ * same IDs. Only the ID strings cross this boundary — never the variant
+ * settings payloads, which can contain provider request options.
+ */
+function variantIDs(model: ModelLike): string[] {
+  if (model.variants) return Object.keys(model.variants).sort()
+  const ids: string[] = []
+  for (const option of model.reasoning_options ?? []) {
+    if (option.type === "effort") {
+      for (const value of option.values ?? []) {
+        if (typeof value === "string" && !ids.includes(value)) ids.push(value)
+      }
+    } else if (option.type === "toggle") {
+      for (const id of ["none", "high"]) if (!ids.includes(id)) ids.push(id)
+    }
+  }
+  return ids.sort()
+}
 
 /** Enumerate once; only whitelisted scalar metadata survives egress. */
 export function rowsFromProviders(providers: Readonly<Record<string, ProviderLike>>): ModelRow[] {
@@ -113,6 +142,7 @@ export function rowsFromProviders(providers: Readonly<Record<string, ProviderLik
         tools: model.capabilities?.toolcall ?? model.tool_call ?? false,
         vision: model.capabilities?.input?.image ?? model.modalities?.input?.includes("image") ?? false,
         publishedZeroCost: inputCost === 0 && outputCost === 0,
+        variants: variantIDs(model),
       })
     }
   }
