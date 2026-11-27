@@ -330,6 +330,17 @@ export default {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_execution_generation_protocol\` (
+          \`session_id\` text NOT NULL,
+          \`generation\` integer NOT NULL,
+          \`owner_id\` text NOT NULL,
+          \`writer_protocol\` integer NOT NULL,
+          \`acquired_at\` integer NOT NULL,
+          CONSTRAINT \`session_execution_generation_protocol_pk\` PRIMARY KEY(\`session_id\`, \`generation\`),
+          CONSTRAINT \`fk_session_execution_generation_protocol_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`session_execution_owner\` (
           \`session_id\` text PRIMARY KEY,
           \`generation\` integer NOT NULL,
@@ -390,6 +401,21 @@ export default {
           \`started_at\` integer NOT NULL,
           \`completed_at\` integer NOT NULL,
           \`duration_ms\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_message_usage\` (
+          \`message_id\` text PRIMARY KEY,
+          \`session_id\` text NOT NULL,
+          \`cost\` real DEFAULT 0 NOT NULL,
+          \`tokens_input\` integer DEFAULT 0 NOT NULL,
+          \`tokens_output\` integer DEFAULT 0 NOT NULL,
+          \`tokens_reasoning\` integer DEFAULT 0 NOT NULL,
+          \`tokens_cache_read\` integer DEFAULT 0 NOT NULL,
+          \`tokens_cache_write\` integer DEFAULT 0 NOT NULL,
+          \`parts\` integer DEFAULT 0 NOT NULL,
+          CONSTRAINT \`fk_session_message_usage_message_id_message_id_fk\` FOREIGN KEY (\`message_id\`) REFERENCES \`message\`(\`id\`) ON DELETE CASCADE,
+          CONSTRAINT \`fk_session_message_usage_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
         );
       `)
       yield* tx.run(`
@@ -456,7 +482,23 @@ export default {
           \`chunk_index\` integer NOT NULL,
           \`text\` text NOT NULL,
           \`time_created\` integer NOT NULL,
+          \`stage_token\` text,
+          \`reclaim_token\` text,
+          \`utf16_units\` integer,
+          \`utf8_bytes\` integer,
           CONSTRAINT \`event_payload_chunk_pk\` PRIMARY KEY(\`payload_id\`, \`chunk_index\`)
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`event_payload_contract\` (
+          \`id\` integer PRIMARY KEY,
+          \`enabled\` integer DEFAULT 0 NOT NULL,
+          \`contract_version\` integer DEFAULT 3 NOT NULL,
+          \`activated_at\` integer,
+          CONSTRAINT "event_payload_contract_id_check" CHECK("id" = 1),
+          CONSTRAINT "event_payload_contract_enabled_check" CHECK("enabled" in (0, 1)),
+          CONSTRAINT "event_payload_contract_version_check" CHECK("contract_version" = 3),
+          CONSTRAINT "event_payload_contract_activation_check" CHECK(("enabled" = 0 and "activated_at" is null) or ("enabled" = 1 and "activated_at" is not null))
         );
       `)
       yield* tx.run(`
@@ -464,7 +506,22 @@ export default {
           \`payload_id\` text PRIMARY KEY,
           \`chunk_count\` integer NOT NULL,
           \`refs\` integer DEFAULT 0 NOT NULL,
-          \`time_touched\` integer NOT NULL
+          \`time_touched\` integer NOT NULL,
+          \`state\` text DEFAULT 'legacy' NOT NULL,
+          \`stage_token\` text,
+          \`stage_generation\` integer DEFAULT 0 NOT NULL,
+          \`stage_expires_at\` integer,
+          \`pin_token\` text,
+          \`pin_generation\` integer,
+          \`pin_expires_at\` integer,
+          \`reclaim_token\` text,
+          \`reclaim_expires_at\` integer,
+          \`content_sha256\` text,
+          \`content_bytes\` integer,
+          \`ready_at\` integer,
+          \`ready_origin\` text,
+          \`last_claim_token\` text,
+          \`last_decrement_token\` text
         );
       `)
       yield* tx.run(`
@@ -523,6 +580,7 @@ export default {
           \`continuation_source_message_id\` text,
           \`continuation_expected_user_seq\` integer,
           \`continuation_prompt\` text,
+          \`staged_audit\` text,
           \`time_updated\` integer NOT NULL,
           CONSTRAINT \`fk_goal_automation_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE,
           CONSTRAINT \`fk_goal_automation_goal_id_goal_id_fk\` FOREIGN KEY (\`goal_id\`) REFERENCES \`goal\`(\`id\`) ON DELETE CASCADE
@@ -610,6 +668,8 @@ export default {
           \`time_created\` integer NOT NULL,
           \`time_updated\` integer NOT NULL,
           \`time_completed\` integer,
+          \`time_active_ms\` integer DEFAULT 0 NOT NULL,
+          \`time_active_since\` integer,
           CONSTRAINT \`fk_goal_project_id_project_id_fk\` FOREIGN KEY (\`project_id\`) REFERENCES \`project\`(\`id\`) ON DELETE CASCADE,
           CONSTRAINT \`fk_goal_workspace_id_workspace_id_fk\` FOREIGN KEY (\`workspace_id\`) REFERENCES \`workspace\`(\`id\`) ON DELETE SET NULL
         );
@@ -777,6 +837,92 @@ export default {
           \`last_seen_at\` integer NOT NULL,
           CONSTRAINT \`oxp_correlation_ref_pk\` PRIMARY KEY(\`scheme\`, \`digest\`),
           CONSTRAINT \`fk_oxp_correlation_ref_activity_id_oxp_parent_activity_id_fk\` FOREIGN KEY (\`activity_id\`) REFERENCES \`oxp_parent_activity\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`oxp_history_outbox\` (
+          \`seq\` integer PRIMARY KEY AUTOINCREMENT,
+          \`activity_id\` text NOT NULL,
+          \`invocation_id\` text NOT NULL,
+          \`kind\` text NOT NULL,
+          \`event_id\` text NOT NULL,
+          \`event_type\` text NOT NULL,
+          \`event_version\` integer NOT NULL,
+          \`canonical_version\` integer DEFAULT 1 NOT NULL,
+          \`digest_algorithm\` text DEFAULT 'sha256' NOT NULL,
+          \`payload_digest\` text NOT NULL,
+          \`payload_bytes\` integer NOT NULL,
+          \`payload_storage\` text NOT NULL,
+          \`payload_inline\` blob,
+          \`payload_ref\` text,
+          \`status\` text DEFAULT 'pending' NOT NULL,
+          \`attempts\` integer DEFAULT 0 NOT NULL,
+          \`next_attempt_at\` integer DEFAULT 0 NOT NULL,
+          \`created_at\` integer NOT NULL,
+          \`published_at\` integer,
+          \`event_seq\` integer,
+          \`quarantined_at\` integer,
+          \`last_failure_code\` text,
+          CONSTRAINT \`fk_oxp_history_outbox_activity_id_oxp_parent_activity_id_fk\` FOREIGN KEY (\`activity_id\`) REFERENCES \`oxp_parent_activity\`(\`id\`) ON DELETE RESTRICT,
+          CONSTRAINT \`fk_oxp_history_outbox_invocation_id_oxp_invocation_id_fk\` FOREIGN KEY (\`invocation_id\`) REFERENCES \`oxp_invocation\`(\`id\`) ON DELETE RESTRICT,
+          CONSTRAINT \`fk_oxp_history_outbox_payload_ref_oxp_history_payload_snapshot_payload_id_fk\` FOREIGN KEY (\`payload_ref\`) REFERENCES \`oxp_history_payload_snapshot\`(\`payload_id\`) ON DELETE RESTRICT,
+          CONSTRAINT "oxp_history_outbox_identity_check" CHECK(length("event_id") > 0 AND length("event_type") > 0),
+          CONSTRAINT "oxp_history_outbox_kind_check" CHECK("kind" IN ('admitted', 'settled')),
+          CONSTRAINT "oxp_history_outbox_status_check" CHECK("status" IN ('pending', 'published', 'quarantined')),
+          CONSTRAINT "oxp_history_outbox_algorithm_check" CHECK("digest_algorithm" = 'sha256'),
+          CONSTRAINT "oxp_history_outbox_storage_enum_check" CHECK("payload_storage" IN ('inline', 'content_addressed')),
+          CONSTRAINT "oxp_history_outbox_versions_check" CHECK("event_version" > 0 AND "canonical_version" > 0),
+          CONSTRAINT "oxp_history_outbox_attempts_check" CHECK("attempts" >= 0 AND "next_attempt_at" >= 0),
+          CONSTRAINT "oxp_history_outbox_created_check" CHECK("created_at" > 0),
+          CONSTRAINT "oxp_history_outbox_digest_check" CHECK(length("payload_digest") = 64 AND "payload_digest" NOT GLOB '*[^0-9a-f]*'),
+          CONSTRAINT "oxp_history_outbox_storage_check" CHECK(("payload_storage" = 'inline' AND "payload_inline" IS NOT NULL AND "payload_ref" IS NULL) OR ("payload_storage" = 'content_addressed' AND "payload_ref" IS NOT NULL AND "payload_inline" IS NULL)),
+          CONSTRAINT "oxp_history_outbox_inline_check" CHECK("payload_inline" IS NULL OR (typeof("payload_inline") = 'blob' AND "payload_bytes" = length("payload_inline") AND "payload_bytes" BETWEEN 1 AND 65536)),
+          CONSTRAINT "oxp_history_outbox_content_check" CHECK("payload_storage" <> 'content_addressed' OR ("payload_bytes" > 65536 AND "payload_bytes" <= 1048576 AND "payload_ref" = 'sha256:' || "payload_digest")),
+          CONSTRAINT "oxp_history_outbox_status_timestamp_check" CHECK((
+                ("status" = 'pending' AND "published_at" IS NULL AND "event_seq" IS NULL AND "quarantined_at" IS NULL AND (
+                  ("attempts" = 0 AND "last_failure_code" IS NULL AND "next_attempt_at" = 0) OR
+                  ("attempts" > 0 AND "last_failure_code" IS NOT NULL AND "next_attempt_at" > 0)
+                ))
+                OR ("status" = 'published' AND "published_at" IS NOT NULL AND "event_seq" IS NOT NULL AND "quarantined_at" IS NULL AND "last_failure_code" IS NULL)
+                OR ("status" = 'quarantined' AND "quarantined_at" IS NOT NULL AND "last_failure_code" IS NOT NULL AND "published_at" IS NULL AND "event_seq" IS NULL)
+              )),
+          CONSTRAINT "oxp_history_outbox_failure_code_check" CHECK("last_failure_code" IS NULL OR (length("last_failure_code") BETWEEN 1 AND 64 AND "last_failure_code" NOT GLOB '*[^A-Za-z0-9_.:-]*'))
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`oxp_history_payload_snapshot\` (
+          \`payload_id\` text PRIMARY KEY,
+          \`payload_bytes\` integer NOT NULL,
+          \`payload\` blob NOT NULL,
+          \`refs\` integer DEFAULT 0 NOT NULL,
+          \`created_at\` integer NOT NULL,
+          \`retired_at\` integer,
+          \`last_failure_code\` text,
+          CONSTRAINT "oxp_history_payload_snapshot_id_check" CHECK(length("payload_id") = 71 AND substr("payload_id", 1, 7) = 'sha256:' AND substr("payload_id", 8) NOT GLOB '*[^0-9a-f]*'),
+          CONSTRAINT "oxp_history_payload_snapshot_bytes_check" CHECK("payload_bytes" > 65536 AND "payload_bytes" <= 1048576),
+          CONSTRAINT "oxp_history_payload_snapshot_blob_check" CHECK(typeof("payload") = 'blob'),
+          CONSTRAINT "oxp_history_payload_snapshot_length_check" CHECK(length("payload") = "payload_bytes"),
+          CONSTRAINT "oxp_history_payload_snapshot_refs_check" CHECK("refs" >= 0),
+          CONSTRAINT "oxp_history_payload_snapshot_retired_check" CHECK("retired_at" IS NULL OR "refs" = 0),
+          CONSTRAINT "oxp_history_payload_snapshot_created_check" CHECK("created_at" > 0),
+          CONSTRAINT "oxp_history_payload_snapshot_failure_code_check" CHECK("last_failure_code" IS NULL OR (length("last_failure_code") BETWEEN 1 AND 64 AND "last_failure_code" NOT GLOB '*[^A-Za-z0-9_.:-]*'))
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`oxp_history_payload\` (
+          \`invocation_id\` text PRIMARY KEY,
+          \`activity_id\` text NOT NULL,
+          \`admitted_seq\` integer,
+          \`settled_seq\` integer,
+          \`request_provenance\` text DEFAULT 'original' NOT NULL,
+          \`outcome_provenance\` text DEFAULT 'original' NOT NULL,
+          \`request_state\` text DEFAULT 'inline' NOT NULL,
+          \`outcome_state\` text DEFAULT 'inline' NOT NULL,
+          \`truncated\` integer DEFAULT false NOT NULL,
+          \`redacted\` integer DEFAULT false NOT NULL,
+          \`media_omitted\` integer DEFAULT false NOT NULL,
+          \`migrated_from\` text,
+          CONSTRAINT \`fk_oxp_history_payload_invocation_id_oxp_invocation_id_fk\` FOREIGN KEY (\`invocation_id\`) REFERENCES \`oxp_invocation\`(\`id\`) ON DELETE CASCADE
         );
       `)
       yield* tx.run(`
@@ -991,6 +1137,7 @@ export default {
           \`data\` text NOT NULL,
           \`context_summary\` integer DEFAULT false NOT NULL,
           \`context_opaque\` integer DEFAULT false NOT NULL,
+          \`recovery_state\` text,
           CONSTRAINT \`fk_message_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
         );
       `)
@@ -1190,6 +1337,29 @@ export default {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_recovery_budget_call\` (
+          \`id\` text PRIMARY KEY NOT NULL,
+          \`budget_id\` text NOT NULL,
+          \`fingerprint\` text NOT NULL,
+          \`outcome\` text NOT NULL,
+          \`requested_bytes\` integer NOT NULL,
+          \`charged_bytes\` integer NOT NULL,
+          \`created_at\` integer NOT NULL,
+          CONSTRAINT \`fk_session_recovery_budget_call_budget_id_session_recovery_budget_id_fk\` FOREIGN KEY (\`budget_id\`) REFERENCES \`session_recovery_budget\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_recovery_budget\` (
+          \`id\` text PRIMARY KEY NOT NULL,
+          \`session_id\` text NOT NULL,
+          \`boundary\` text NOT NULL,
+          \`limit_bytes\` integer NOT NULL,
+          \`used_bytes\` integer DEFAULT 0 NOT NULL,
+          \`updated_at\` integer NOT NULL,
+          CONSTRAINT \`fk_session_recovery_budget_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`session\` (
           \`id\` text PRIMARY KEY,
           \`project_id\` text NOT NULL,
@@ -1285,6 +1455,25 @@ export default {
           \`time_created\` integer NOT NULL,
           \`search_text\` text NOT NULL,
           CONSTRAINT \`fk_session_tool_recall_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_v1_generation_step\` (
+          \`message_id\` text PRIMARY KEY,
+          \`session_id\` text NOT NULL,
+          \`generation\` integer NOT NULL,
+          \`owner_id\` text NOT NULL,
+          \`start_event_seq\` integer NOT NULL,
+          \`finish_event_seq\` integer,
+          \`state\` text NOT NULL,
+          CONSTRAINT \`fk_session_v1_generation_step_message_id_message_id_fk\` FOREIGN KEY (\`message_id\`) REFERENCES \`message\`(\`id\`) ON DELETE CASCADE,
+          CONSTRAINT \`fk_session_v1_generation_step_session_id_session_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_v1_recovery_backfill\` (
+          \`id\` integer PRIMARY KEY,
+          \`watermark_rowid\` integer DEFAULT 0 NOT NULL
         );
       `)
       yield* tx.run(`
@@ -1737,6 +1926,9 @@ export default {
       yield* tx.run(
         `CREATE INDEX \`session_attachment_session_index_idx\` ON \`session_attachment\` (\`session_id\`,\`time_created\`,\`id\`);`,
       )
+      yield* tx.run(
+        `CREATE INDEX \`session_execution_generation_protocol_owner_idx\` ON \`session_execution_generation_protocol\` (\`owner_id\`);`,
+      )
       yield* tx.run(`CREATE INDEX \`session_execution_owner_owner_idx\` ON \`session_execution_owner\` (\`owner_id\`);`)
       yield* tx.run(
         `CREATE INDEX \`session_execution_owner_recovery_owner_idx\` ON \`session_execution_owner\` (\`recovery_owner_id\`);`,
@@ -1762,11 +1954,24 @@ export default {
       yield* tx.run(
         `CREATE INDEX \`native_tool_settlement_provider_model_completed_idx\` ON \`native_tool_settlement\` (\`provider_id\`,\`model_id\`,\`completed_at\`);`,
       )
+      yield* tx.run(`CREATE INDEX \`session_message_usage_session_idx\` ON \`session_message_usage\` (\`session_id\`);`)
       yield* tx.run(
         `CREATE INDEX \`event_payload_chunk_time_created_idx\` ON \`event_payload_chunk\` (\`time_created\`);`,
       )
       yield* tx.run(
         `CREATE INDEX \`event_payload_meta_orphan_idx\` ON \`event_payload_meta\` (\`refs\`,\`time_touched\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`event_payload_meta_state_refs_touched_idx\` ON \`event_payload_meta\` (\`state\`,\`refs\`,\`time_touched\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`event_payload_meta_state_reclaim_expires_idx\` ON \`event_payload_meta\` (\`state\`,\`reclaim_expires_at\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`event_payload_meta_state_refs_pin_expires_idx\` ON \`event_payload_meta\` (\`state\`,\`refs\`,\`pin_expires_at\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`event_payload_meta_state_stage_expires_idx\` ON \`event_payload_meta\` (\`state\`,\`stage_expires_at\`);`,
       )
       yield* tx.run(`CREATE UNIQUE INDEX \`event_aggregate_seq_idx\` ON \`event\` (\`aggregate_id\`,\`seq\`);`)
       yield* tx.run(`CREATE INDEX \`event_aggregate_type_seq_idx\` ON \`event\` (\`aggregate_id\`,\`type\`,\`seq\`);`)
@@ -1838,6 +2043,31 @@ export default {
         `CREATE INDEX \`ofxp_peer_active_seen_idx\` ON \`ofxp_peer\` (\`revoked_at\`,\`last_seen_at\`,\`id\`);`,
       )
       yield* tx.run(`CREATE INDEX \`oxp_correlation_ref_activity_idx\` ON \`oxp_correlation_ref\` (\`activity_id\`);`)
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`oxp_history_outbox_canonical_event_id_idx\` ON \`oxp_history_outbox\` (\`event_id\`);`,
+      )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`oxp_history_outbox_canonical_invocation_kind_idx\` ON \`oxp_history_outbox\` (\`invocation_id\`,\`kind\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`oxp_history_outbox_canonical_pending_due_idx\` ON \`oxp_history_outbox\` (\`next_attempt_at\`,\`seq\`) WHERE "oxp_history_outbox"."status" = 'pending';`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`oxp_history_outbox_canonical_pending_activity_idx\` ON \`oxp_history_outbox\` (\`activity_id\`,\`seq\`) WHERE "oxp_history_outbox"."status" = 'pending';`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`oxp_history_outbox_canonical_payload_ref_idx\` ON \`oxp_history_outbox\` (\`payload_ref\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`oxp_history_outbox_canonical_quarantined_idx\` ON \`oxp_history_outbox\` (\`quarantined_at\`,\`seq\`) WHERE "oxp_history_outbox"."status" = 'quarantined';`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`oxp_history_outbox_canonical_status_published_idx\` ON \`oxp_history_outbox\` (\`status\`,\`published_at\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`oxp_history_payload_snapshot_refs_retired_idx\` ON \`oxp_history_payload_snapshot\` (\`refs\`,\`retired_at\`);`,
+      )
+      yield* tx.run(`CREATE INDEX \`oxp_history_payload_activity_idx\` ON \`oxp_history_payload\` (\`activity_id\`);`)
       yield* tx.run(`CREATE INDEX \`oxp_invocation_link_ref_idx\` ON \`oxp_invocation_link\` (\`kind\`,\`ref\`);`)
       yield* tx.run(
         `CREATE INDEX \`oxp_invocation_activity_started_idx\` ON \`oxp_invocation\` (\`activity_id\`,\`time_started\`,\`id\`);`,
@@ -1888,6 +2118,12 @@ export default {
         `CREATE INDEX \`message_session_time_created_id_idx\` ON \`message\` (\`session_id\`,\`time_created\`,\`id\`);`,
       )
       yield* tx.run(
+        `CREATE INDEX \`message_session_recovery_candidate_idx\` ON \`message\` (\`session_id\`,\`time_created\`,\`id\`) WHERE "message"."recovery_state" IS NULL OR "message"."recovery_state" = 'assistant_open';`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`message_session_recovery_updated_idx\` ON \`message\` (\`session_id\`,\`time_updated\`,\`id\`) WHERE "message"."recovery_state" IS NULL OR "message"."recovery_state" = 'assistant_open';`,
+      )
+      yield* tx.run(
         `CREATE INDEX \`message_session_summary_probe_idx\` ON \`message\` (\`session_id\`) WHERE "message"."context_summary" = 1;`,
       )
       yield* tx.run(
@@ -1897,6 +2133,9 @@ export default {
       yield* tx.run(`CREATE INDEX \`part_session_idx\` ON \`part\` (\`session_id\`);`)
       yield* tx.run(
         `CREATE INDEX \`part_session_opaque_context_probe_idx\` ON \`part\` (\`session_id\`) WHERE "part"."context_opaque" = 1;`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`part_session_compaction_probe_idx\` ON \`part\` (\`session_id\`) WHERE "part"."context_compaction" = 1;`,
       )
       yield* tx.run(`CREATE INDEX \`session_checkpoint_session_id_idx\` ON \`session_checkpoint\` (\`session_id\`);`)
       yield* tx.run(
@@ -1957,6 +2196,12 @@ export default {
       yield* tx.run(
         `CREATE INDEX \`session_message_tool_overlay_unsettled_idx\` ON \`session_message_tool_overlay\` (\`message_id\`,\`call_id\`) WHERE ("session_message_tool_overlay"."settlement_event_id" is null);`,
       )
+      yield* tx.run(
+        `CREATE INDEX \`session_recovery_budget_call_budget_idx\` ON \`session_recovery_budget_call\` (\`budget_id\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`session_recovery_budget_session_idx\` ON \`session_recovery_budget\` (\`session_id\`);`,
+      )
       yield* tx.run(`CREATE INDEX \`session_project_idx\` ON \`session\` (\`project_id\`);`)
       yield* tx.run(`CREATE INDEX \`session_directory_idx\` ON \`session\` (\`directory\`);`)
       yield* tx.run(
@@ -1988,6 +2233,9 @@ export default {
       )
       yield* tx.run(
         `CREATE INDEX \`session_tool_recall_session_tool_time_idx\` ON \`session_tool_recall\` (\`session_id\`,\`tool\`,\`time_created\`,\`id\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`session_v1_generation_step_generation_state_idx\` ON \`session_v1_generation_step\` (\`session_id\`,\`generation\`,\`state\`,\`message_id\`);`,
       )
       yield* tx.run(
         `CREATE INDEX \`session_v1_shadow_session_message_idx\` ON \`session_v1_shadow\` (\`session_id\`,\`message_id\`);`,
