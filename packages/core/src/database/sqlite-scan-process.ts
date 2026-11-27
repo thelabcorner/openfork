@@ -242,6 +242,11 @@ export class SqliteScanProcessClient {
   // subprocess generations until their IPC/OS handles have actually closed.
   private readonly liveChildren = new Set<Promise<void>>()
   private inFlight = "none"
+  // Native subprocess completion and the Effect caller's finalizer are distinct
+  // phases. When a permit is still held after processPending reaches zero, the
+  // age of this acknowledgement isolates JS scheduling/IPC continuation delay
+  // from a slow sqlite3_step(). No SQL text or bind values are retained.
+  private lastReplyAt = 0
   private discardedReadTransaction = false
   private readonly budget: number
   readonly ready: Promise<void>
@@ -342,6 +347,7 @@ export class SqliteScanProcessClient {
         }
         const job = this.jobs.get(message.id ?? -1)
         if (!job) return
+        this.lastReplyAt = performance.now()
         this.jobs.delete(message.id!)
         clearTimeout(job.timer)
         this.inFlight="none"
@@ -358,7 +364,10 @@ export class SqliteScanProcessClient {
   }
 
   activitySnapshot() {
-    return `processStage=${this.inFlight==="none"?"idle":"executing"} processSql=${this.inFlight} processPending=${this.jobs.size}`
+    const ackAgeMs = this.lastReplyAt > 0 && this.jobs.size === 0
+      ? Math.max(0, Math.round(performance.now() - this.lastReplyAt))
+      : -1
+    return `processStage=${this.inFlight==="none"?"idle":"executing"} processSql=${this.inFlight} processPending=${this.jobs.size} processReplyAgeMs=${ackAgeMs}`
   }
 
   /** Cancellation is safe ONLY for isolated, query-only analytics. */

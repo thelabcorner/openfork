@@ -43,6 +43,9 @@ test("native read-only SELECT is forcibly terminated; the next request reopens a
     await expect(query("INSERT INTO witness VALUES (99)")).rejects.toThrow()
     expect(await query("SELECT count(*) AS n FROM witness")).toEqual([{n:1}])
     expect(client.activitySnapshot()).toContain("processStage=idle")
+    // A previous reply's age distinguishes a completed native operation from
+    // an Effect continuation that has not yet released the reader permit.
+    expect(client.activitySnapshot()).toMatch(/processPending=0 processReplyAgeMs=\d+/)
   } finally {
     await client.close()
     await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:70})
