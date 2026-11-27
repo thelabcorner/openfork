@@ -63,8 +63,24 @@ export function readChronologicalTotals(
 
     // Shared provenance policy defines the set of host STATE kinds; avoid
     // hand-maintained SQL copies of this security-sensitive classification.
+    //
+    // Provenance JSON is evaluated once per message instead of once per joined
+    // part, and the per-message context-state row is resolved before the part
+    // loop. Those two LEFT JOINs are independent and may be reordered. Keep
+    // the original NULL-sensitive override predicate verbatim: SQLite's text
+    // primary keys can historically contain NULL, and COALESCE(p.id = extract,
+    // 1) would classify such a row differently.
     const row = yield* reader.get<Record<keyof ContextTotals, number>>(sql`
-      WITH per_message AS (
+      WITH session_message AS MATERIALIZED (
+        SELECT
+          m.id,
+          m.session_id,
+          CASE WHEN json_extract(m.data, '$.provenance.owner') = 'host'
+            AND json_extract(m.data, '$.provenance.source') IN (${stateList})
+            THEN 1 ELSE 0 END AS state_owned
+        FROM message m
+        WHERE m.session_id = ${sessionID}
+      ), per_message AS (
         SELECT
           m.id,
           4 + COALESCE(SUM(p.context_tokens), 0) AS tokens,
@@ -80,13 +96,10 @@ export function readChronologicalTotals(
           COALESCE(s.pinned, 0) AS requested_pinned,
           json_type(s.override_data, '$.text') AS override_text_type,
           json_extract(s.override_data, '$.collapsed') AS override_collapsed,
-          CASE WHEN json_extract(m.data, '$.provenance.owner') = 'host'
-            AND json_extract(m.data, '$.provenance.source') IN (${stateList})
-            THEN 1 ELSE 0 END AS state_owned
-        FROM message m
-        LEFT JOIN part p ON p.message_id = m.id
+          m.state_owned AS state_owned
+        FROM session_message m
         LEFT JOIN session_context_state s ON s.session_id = m.session_id AND s.message_id = m.id
-        WHERE m.session_id = ${sessionID}
+        LEFT JOIN part p ON p.message_id = m.id
         GROUP BY m.id
       ), decisions AS (
         SELECT *,
