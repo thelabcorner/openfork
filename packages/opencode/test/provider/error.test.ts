@@ -101,6 +101,32 @@ describe("provider stream errors", () => {
     })
   })
 
+  test("treats streamed Go billing exhaustion as terminal despite server_error wrapper", () => {
+    for (const [field, code] of [["type", "BudgetLimitError"], ["code", "CreditLimitExceeded"]] as const) {
+      const body = { type: "error", error: { type: "server_error", [field]: code, message: "No allowance remains" } }
+      expect(ProviderError.parseStreamError(body)).toEqual({
+        type: "api_error", message: "No allowance remains", isRetryable: false, responseBody: JSON.stringify(body),
+      })
+    }
+    const unrelated = { type: "error", error: { code: "server_error", message: "Unavailable" }, request: { text: "BudgetLimitError" } }
+    expect(ProviderError.parseStreamError(unrelated)).toMatchObject({ type: "api_error", isRetryable: true })
+  })
+
+  test("does not re-enable retry for gateway-wrapped Go billing HTTP errors", () => {
+    const error = new APICallError({
+      message: "Upstream request failed: [CreditLimitExceeded] no credits",
+      url: "https://opencode.ai/inference/go/openai/v1/chat/completions",
+      requestBodyValues: { userText: "not-for-display" },
+      statusCode: 502,
+      responseHeaders: {},
+      responseBody: JSON.stringify({ error: { code: "CreditLimitExceeded", message: "No credits" } }),
+      isRetryable: true,
+    })
+    const parsed = ProviderError.parseAPICallError({ providerID: ProviderV2.ID.make("opencode-go"), error })
+    expect(parsed).toMatchObject({ type: "api_error", statusCode: 502, isRetryable: false })
+    expect(parsed.message).not.toContain("not-for-display")
+  })
+
   test("retries provider stream errors without a code", () => {
     const messages = [
       "The model is currently at capacity due to high demand. Please try again in a few minutes, or use a higher service tier for priority processing: https://docs.x.ai/developers/advanced-api-usage/priority-processing",

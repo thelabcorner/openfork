@@ -8,6 +8,7 @@ import { isRecord } from "@/util/record"
 import { retryAfterAt } from "./limit-recovery-reset"
 import { explicitGatewayOverload } from "./limit-recovery-overload"
 import { isStaleReasoning } from "@opencode-ai/llm"
+import { hostedBillingQuotaCode } from "@/provider/hosted-billing-quota"
 
 export type Err = ReturnType<NamedError["toObject"]>
 
@@ -158,6 +159,10 @@ export function retryable(error: Err, provider: string) {
       matchesNonRetryableMessage(error.data.responseBody)
     )
       return undefined
+    // Go may return 429, 402 or a gateway-wrapped 5xx for an exhausted
+    // workspace budget/credit. Replaying the committed request cannot fix it.
+    if (hostedBillingQuotaCode(error.data.message, error.data.responseBody))
+      return { message: error.data.message, terminal: true }
     const status = error.data.statusCode
     // 5xx errors are transient server failures and should always be retried,
     // even when the provider SDK doesn't explicitly mark them as retryable.
@@ -331,6 +336,22 @@ export function classify(
         message: legacy?.message ?? error.data.message,
         ...(route?.routeKind === "account" && resetAt !== undefined ? { resetAt } : {}),
         ...(legacy?.action ? { action: legacy.action } : {}),
+      }
+    }
+
+    if (hostedBillingQuotaCode(error.data.message, body)) {
+      // A billing limit belongs only to the account that executed the route.
+      // Neither Public nor an unattributed legacy request may mark that
+      // account exhausted (or manufacture a Public quota incident).
+      if (route?.routeKind !== "account") {
+        return { class: "request-admission", retry: "none", routeEffect: "none", message: error.data.message }
+      }
+      return {
+        class: "account-quota",
+        retry: "none",
+        routeEffect: "account-quota-exhausted",
+        message: error.data.message,
+        ...(resetAt === undefined ? {} : { resetAt }),
       }
     }
 

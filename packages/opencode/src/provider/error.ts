@@ -3,6 +3,7 @@ import { STATUS_CODES } from "http"
 import { iife } from "@/util/iife"
 import type { ProviderV2 } from "@opencode-ai/core/provider"
 import { isContextOverflow, isStaleReasoning } from "@opencode-ai/llm"
+import { hostedBillingQuotaCode } from "./hosted-billing-quota"
 
 export class HeaderTimeoutError extends Error {
   public override readonly name = "ProviderHeaderTimeoutError"
@@ -141,6 +142,21 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
 
   const responseBody = JSON.stringify(body)
   if (body.type !== "error") return
+
+  // A provider may wrap its typed Go billing rejection in server_error while
+  // streaming. The structured code is authoritative; do not retry it as 5xx.
+  if (
+    body?.error?.code !== "context_length_exceeded" &&
+    body?.error?.code !== "invalid_encrypted_content" &&
+    hostedBillingQuotaCode(body?.error?.message, body)
+  ) {
+    return {
+      type: "api_error",
+      message: typeof body?.error?.message === "string" ? body.error.message : "Hosted usage budget exhausted.",
+      isRetryable: false,
+      responseBody,
+    }
+  }
 
   switch (body?.error?.code) {
     case "context_length_exceeded":
@@ -300,7 +316,9 @@ export function parseAPICallError(input: { providerID: ProviderV2.ID; error: API
     type: "api_error",
     message: m,
     statusCode: input.error.statusCode,
-    isRetryable: input.providerID.startsWith("openai") ? isOpenAiErrorRetryable(input.error) : input.error.isRetryable,
+    isRetryable: hostedBillingQuotaCode(input.error.message, input.error.responseBody)
+      ? false
+      : input.providerID.startsWith("openai") ? isOpenAiErrorRetryable(input.error) : input.error.isRetryable,
     responseHeaders: input.error.responseHeaders,
     responseBody: input.error.responseBody,
     metadata,

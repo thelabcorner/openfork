@@ -789,6 +789,53 @@ describe("session.retry.classify", () => {
     })
   })
 
+  test("distinguishes Go billing exhaustion from transient limits and unrelated request text", () => {
+    for (const [statusCode, code] of [[429, "BudgetLimitError"], [402, "CreditLimitExceeded"]] as const) {
+      const failure = error({
+        message: "Upstream gateway rejected the request",
+        statusCode,
+        isRetryable: false,
+        responseBody: JSON.stringify({ type: "error", error: { type: code, message: "No allowance remains" } }),
+      })
+      expect(SessionRetry.classify(failure, "opencode-go", { routeKind: "account", accountID: "acct-a" })).toEqual({
+        class: "account-quota", retry: "none", routeEffect: "account-quota-exhausted",
+        message: "Upstream gateway rejected the request",
+      })
+      expect(SessionRetry.classify(failure, "opencode-go", { routeKind: "public" })).toMatchObject({
+        class: "request-admission", retry: "none", routeEffect: "none",
+      })
+      expect(SessionRetry.classify(failure, "opencode-go")).toMatchObject({
+        class: "request-admission", retry: "none", routeEffect: "none",
+      })
+    }
+    const gateway = error({
+      message: "Upstream request failed: [BudgetLimitError] workspace budget reached",
+      statusCode: 502,
+      responseBody: JSON.stringify({ error: { code: "server_error", message: "Upstream budget reached" } }),
+    })
+    expect(SessionRetry.classify(gateway, "opencode-go", { routeKind: "account", accountID: "acct-a" })).toMatchObject({
+      class: "account-quota", retry: "none", routeEffect: "account-quota-exhausted",
+    })
+    const unrelated = error({
+      message: "Bad gateway",
+      statusCode: 502,
+      responseBody: JSON.stringify({ error: { code: "server_error" }, echoedUserText: "BudgetLimitError" }),
+    })
+    expect(SessionRetry.classify(unrelated, "opencode-go", { routeKind: "account", accountID: "acct-a" })).toMatchObject({
+      class: "provider-transient", retry: "same-route", routeEffect: "none",
+    })
+  })
+
+  test("legacy retry helper reports recognized billing exhaustion as terminal", () => {
+    const failure = error({
+      message: "Upstream request failed: [CreditLimitExceeded] no credits",
+      statusCode: 502,
+      isRetryable: true,
+      responseBody: JSON.stringify({ error: { code: "server_error" } }),
+    })
+    expect(SessionRetry.retryable(failure, "opencode-go")).toMatchObject({ terminal: true })
+  })
+
   test("parses standardized Retry-After evidence without inventing a durable deadline", () => {
     const now = Date.UTC(2026, 8, 26, 18, 0, 0)
     const seconds = error({
