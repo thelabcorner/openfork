@@ -10,7 +10,7 @@ import {
   Timeline,
   TimelineRow,
 } from "./rows"
-import { projectWorkingAssistantParts, workingAssistantPartsEqual } from "./working-part-structure"
+import { reuseWorkingAssistantPartsProjection } from "./working-part-structure"
 import { compareMessages, isStateProjectionMessage, userTurnPresentation } from "@/utils/session-message"
 import { sessionStatusIsWorking } from "@/utils/session-status"
 
@@ -375,9 +375,8 @@ export function createTimelineProjection(input: {
       // After text becomes non-empty, another 100k streamed characters compare
       // equal to the same one-character marker.
       const structuralParts = createMemo(
-        () => projectWorkingAssistantParts(input.parts(assistantID)),
+        (previous: Part[]) => reuseWorkingAssistantPartsProjection(input.parts(assistantID), previous),
         emptyParts,
-        { equals: workingAssistantPartsEqual },
       )
       return { id: assistantID, message, structuralParts }
     })
