@@ -2,13 +2,15 @@ import { createRequire, enableCompileCache, registerHooks } from "node:module"
 import * as http from "node:http"
 import path from "node:path"
 import * as tls from "node:tls"
+import { getHeapStatistics } from "node:v8"
 import { pathToFileURL } from "node:url"
 import { autopsyMark } from "./autopsy-timing" // STARTUP-AUTOPSY: temporary probe, see 02-main-process.md
 import { childRuntimeEnvPatch } from "./child-runtime-env"
+import { getSidecarParentPort } from "./sidecar-parent-port"
+import { startSidecarMemoryDiagnostics } from "./sidecar-memory"
 import {
   parseSidecarCommand,
   type OxpSidecarRequest,
-  type SidecarMessage,
 } from "./sidecar-protocol"
 import {
   RuntimeRefreshCoordinator,
@@ -48,19 +50,36 @@ type StartCommand = Extract<ReturnType<typeof parseSidecarCommand>, { type: "sta
 type OxpHostModule = RuntimeBackendModule["OxpHost"]
 type OxpHostState = Awaited<ReturnType<OxpHostModule["restore"]>>
 
-type ParentPort = {
-  postMessage(message: SidecarMessage): void
-  on(event: "message", listener: (event: { data: unknown }) => void): void
+const parentPort = getSidecarParentPort()
+const PARENT_DISCONNECT_CLEANUP_TIMEOUT = 6_000
+if (parentPort.transport === "node") {
+  parentPort.postMessage({
+    type: "runtime-info",
+    nodeVersion: process.versions.node,
+    arch: process.arch,
+    heapLimitMiB: Math.floor(getHeapStatistics().heap_size_limit / 1024 / 1024),
+  })
 }
-
-const parentPort = getParentPort()
 let httpBackend: RuntimeHttpBackendOwner | undefined
 let oxpHost: OxpHostModule | undefined
 let runtimeRefresh: RuntimeRefreshCoordinator | undefined
 let oxpRestore: Promise<OxpHostState> | undefined
+let stopping: Promise<void> | undefined
+let disconnectWatchdog: NodeJS.Timeout | undefined
 const oxpStateProjection = new OxpRuntimeStateProjection()
 
 autopsyMark("sidecar-module-eval") // STARTUP-AUTOPSY (utility process module graph loaded)
+const stopSidecarMemoryDiagnostics = startSidecarMemoryDiagnostics({
+  // The HTTP owner tracks the CURRENT accepted backend module, including an
+  // OXP runtime refresh. Sampling must never hold an obsolete runtime graph.
+  // A missing export (e.g. an old accepted bundle) simply omits owner counts.
+  ownerCounts: () => {
+    const backend = httpBackend?.current() as
+      | (RuntimeBackendModule & { residencyMemoryOwnerStats?: () => unknown })
+      | undefined
+    return backend?.residencyMemoryOwnerStats?.()
+  },
+})
 
 parentPort.on("message", (event) => {
   const command = parseCommand(event.data)
@@ -86,6 +105,12 @@ parentPort.on("message", (event) => {
   }
   void start(command)
 })
+parentPort.onDisconnect(() => {
+  // Close HTTP/runtime owners before a detached child exits so it cannot retain
+  // a database writer after Electron main has disconnected.
+  disconnectWatchdog = setTimeout(() => process.exit(1), PARENT_DISCONNECT_CLEANUP_TIMEOUT)
+  void stop()
+})
 
 /**
  * OXP transactional runtime refresh is disabled.
@@ -98,6 +123,8 @@ parentPort.on("message", (event) => {
  * flip this to true to re-enable the full flow.
  */
 const RUNTIME_REFRESH_ENABLED: boolean = false
+
+const parseCommand = parseSidecarCommand
 
 async function start(command: StartCommand) {
   try {
@@ -193,16 +220,28 @@ async function start(command: StartCommand) {
   }
 }
 
-async function stop() {
+function stop() {
+  if (stopping) return stopping
+  stopping = stopSidecar()
+  return stopping
+}
+
+async function stopSidecar() {
+  stopSidecarMemoryDiagnostics()
   try {
     if (runtimeRefresh) await runtimeRefresh.dispose().catch(() => undefined)
     else await oxpHost?.dispose().catch(() => undefined)
     await httpBackend?.stop()
   } finally {
+    if (disconnectWatchdog) clearTimeout(disconnectWatchdog)
     httpBackend = undefined
     runtimeRefresh = undefined
     oxpHost = undefined
-    parentPort.postMessage({ type: "stopped" })
+    try {
+      parentPort.postMessage({ type: "stopped" })
+    } catch {
+      // The parent may have disconnected; resource teardown is authoritative.
+    }
     setImmediate(() => process.exit(0))
   }
 }
@@ -405,8 +444,6 @@ function useEnvProxy() {
   }
 }
 
-const parseCommand = parseSidecarCommand
-
 function serializeError(error: unknown) {
   if (error instanceof Error) {
     const cause = (error as Error & { cause?: unknown }).cause
@@ -416,10 +453,4 @@ function serializeError(error: unknown) {
     return { message, stack }
   }
   return { message: String(error) }
-}
-
-function getParentPort() {
-  const port = process.parentPort as ParentPort | undefined
-  if (!port) throw new Error("Sidecar parent port unavailable")
-  return port
 }

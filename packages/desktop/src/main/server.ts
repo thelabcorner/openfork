@@ -1,18 +1,22 @@
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { existsSync } from "node:fs"
 import { app, utilityProcess } from "electron"
 import type { Details } from "electron"
 import { getLogger } from "./logging"
 import { startSidecarLiveness } from "./sidecar-liveness"
 import { sidecarInspectorExecArgv, sidecarInspectorURL } from "./sidecar-inspector"
+import { planSidecarHeapOverride, SIDECAR_HEAP_OVERRIDE_ENV } from "./sidecar-heap-budget"
 import { getUserShell, loadShellEnv } from "./shell-env"
 import { getStore } from "./store"
 import { DEFAULT_SERVER_URL_KEY } from "./store-keys"
 import { waitForServerHealth } from "./server-health"
 import { resolveWorktreeStoreSidecarEnv } from "./worktree-store-env"
 import { dispatchOxpState } from "./oxp-state-dispatch"
+import { externalNodeRequested, forkExternalNodeSidecar, resolveExternalNodePlan } from "./sidecar-node-host"
 import {
   isSidecarMessage,
+  type SidecarCommand,
   type OxpSidecarRequest,
   type SidecarOxpAgentCatalog,
   type SidecarOxpState,
@@ -41,6 +45,22 @@ type SpawnLocalServerOptions = {
   onStderr?: (message: string) => void
   onExit?: (code: number) => void
   onLiveness?: (state: "healthy" | "suspected-hang" | "stopped", details: { consecutiveFailures: number; checkedAt: string }) => void
+  /** Prevents a failed external startup from recursively selecting Node again. */
+  forceUtilityHost?: boolean
+}
+
+type SidecarChild = {
+  pid?: number
+  stdout?: NodeJS.ReadableStream
+  stderr?: NodeJS.ReadableStream
+  on(event: "message", listener: (value: unknown) => void): unknown
+  on(event: "error", listener: (error: Error) => void): unknown
+  once(event: "exit", listener: (code: number) => void): unknown
+  once(event: "error", listener: (error: Error) => void): unknown
+  off(event: "message", listener: (value: unknown) => void): unknown
+  off(event: "exit", listener: (code: number) => void): unknown
+  off(event: "error", listener: (error: Error) => void): unknown
+  kill(): unknown
 }
 export function getDefaultServerUrl(): string | null {
   const value = getStore().get(DEFAULT_SERVER_URL_KEY)
@@ -72,31 +92,55 @@ export async function spawnLocalServer(
   options: SpawnLocalServerOptions,
 ) {
   const sidecar = join(dirname(fileURLToPath(import.meta.url)), "sidecar.js")
-  const child = utilityProcess.fork(sidecar, [], {
-    cwd: process.cwd(),
-    env: createSidecarEnv(options.env),
-    serviceName: SIDECAR_SERVICE_NAME,
-    stdio: "pipe",
-    // Node's inspector binds an OS-assigned loopback port; never enabled in packaged builds.
-    ...(sidecarInspectorExecArgv(app.isPackaged).length ? { execArgv: sidecarInspectorExecArgv(app.isPackaged) } : {}),
-  })
+  const externalScript = app.isPackaged
+    ? join(process.resourcesPath, "node-sidecar", "sidecar.js")
+    : sidecar
+  const packagedNodeResourcesReady = !app.isPackaged || [
+    externalScript,
+    join(process.resourcesPath, "node-sidecar", "package.json"),
+    join(process.resourcesPath, "node-sidecar", "node_modules", "@lydell", "node-pty-win32-x64", "package.json"),
+  ].every((location) => existsSync(location))
+  const requestedExternal = externalNodeRequested() && !options.forceUtilityHost
+  let external = false
+  let externalHeapMiB = 0
+  let child: SidecarChild
+  if (requestedExternal && packagedNodeResourcesReady) {
+    try {
+      const plan = await resolveExternalNodePlan()
+      child = forkExternalNodeSidecar(plan.executable, externalScript, createSidecarEnv(options.env), plan.heapMiB) as unknown as SidecarChild
+      external = true
+      externalHeapMiB = plan.heapMiB
+      options.onStderr?.(`external Node sidecar selected (Node 24 x64, verified heap ${plan.heapMiB} MiB)`)
+    } catch (error) {
+      options.onStderr?.(`external Node sidecar unavailable; using Electron utilityProcess (${safeErrorName(error)})`)
+      child = spawnUtilitySidecar(sidecar, options)
+    }
+  } else {
+    if (requestedExternal && !packagedNodeResourcesReady) {
+      options.onStderr?.("external Node sidecar resources were not staged; using Electron utilityProcess")
+    }
+    child = spawnUtilitySidecar(sidecar, options)
+  }
   let exited = false
   const sidecarStartedAt = new Date().toISOString()
   let inspectorURL: string | undefined
   let stderrRemainder = ""
+  let runtimeVerified = !external
   const exit = defer<number>()
   const onProcessGone = (_event: unknown, details: Details) => {
+    if (external) return
     if (details.type !== "Utility" || details.name !== SIDECAR_SERVICE_NAME) return
     options.onStderr?.(`utility process gone reason=${details.reason} exitCode=${details.exitCode}`)
   }
-  app.on("child-process-gone", onProcessGone)
+  if (!external) app.on("child-process-gone", onProcessGone)
   child.once("exit", (code) => {
     exited = true
-    app.off("child-process-gone", onProcessGone)
-    options.onExit?.(code)
-    exit.resolve(code)
+    if (!external) app.off("child-process-gone", onProcessGone)
+    const exitCode = Number.isSafeInteger(code) ? code : 1
+    options.onExit?.(exitCode)
+    exit.resolve(exitCode)
   })
-  child.on("error", (error) => options.onStderr?.(`utility process error: ${serializeError(error).message}`))
+  child.on("error", (error) => options.onStderr?.(`${external ? "Node child" : "utility process"} error: ${safeErrorName(error)}`))
   child.stdout?.on("data", (chunk: Buffer) => options.onStdout?.(chunk.toString("utf8").trimEnd()))
   child.stderr?.on("data", (chunk: Buffer) => {
     const lines = (stderrRemainder + chunk.toString("utf8")).split(/\r?\n/)
@@ -109,7 +153,8 @@ export async function spawnLocalServer(
       } else if (text.trim()) options.onStderr?.(text)
     }
   })
-  await new Promise<void>((resolve, reject) => {
+  try {
+    await new Promise<void>((resolve, reject) => {
     let done = false
     let timeout: NodeJS.Timeout
     const fail = (error: Error) => {
@@ -127,8 +172,22 @@ export async function spawnLocalServer(
     const onMessage = (value: unknown) => {
       if (!isSidecarMessage(value)) return
       const message = value
+      if (message.type === "runtime-info") {
+        if (!external) return
+        const major = Number(message.nodeVersion.split(".")[0])
+        if (major !== 24 || message.arch !== "x64" || message.heapLimitMiB < externalHeapMiB + 128) {
+          fail(new Error("External Node sidecar runtime verification failed"))
+          return
+        }
+        runtimeVerified = true
+        return
+      }
       if (message.type === "ready") {
         if (done) return
+        if (!runtimeVerified) {
+          fail(new Error("External Node sidecar became ready before runtime verification"))
+          return
+        }
         done = true
         cleanup()
         resolve()
@@ -152,25 +211,36 @@ export async function spawnLocalServer(
     const onExit = (code: number) => {
       fail(new Error(`Sidecar exited before ready with code ${code}`))
     }
+    const onStartupError = (error: Error) => {
+      fail(new Error(`Sidecar failed before ready (${safeErrorName(error)})`))
+    }
     const cleanup = () => {
       clearTimeout(timeout)
       child.off("message", onMessage)
       child.off("exit", onExit)
+      child.off("error", onStartupError)
     }
     child.on("message", onMessage)
-    child.on("exit", onExit)
+    child.once("exit", onExit)
+    child.once("error", onStartupError)
     refreshTimeout()
-    child.postMessage({
+    postSidecarMessage(child, {
       type: "start",
       hostname,
       port,
       password,
       userDataPath: options.userDataPath,
     })
-  }).catch((error) => {
+    })
+  } catch (error) {
     if (!exited) child.kill()
+    if (external && await awaitExit(exit.promise, SIDECAR_STOP_TIMEOUT)) {
+      // Return the replacement *server*, never a client still bound to the
+      // failed child. The fallback is a new lifetime and must own its IPC.
+      return await spawnLocalServer(hostname, port, password, { ...options, forceUtilityHost: true })
+    }
     throw error
-  })
+  }
   const wait = waitForServerHealth(
     (signal) => checkHealth(`http://${hostname}:${port}`, password, signal),
     exit.promise,
@@ -187,7 +257,7 @@ export async function spawnLocalServer(
       stop: () => {
         if (stopping) return stopping
         if (exited) return Promise.resolve()
-        child.postMessage({ type: "stop" })
+        postSidecarMessage(child, { type: "stop" })
         stopping = Promise.race([
           exit.promise.then(() => undefined),
           delay(SIDECAR_STOP_TIMEOUT).then(() => {
@@ -204,7 +274,7 @@ export async function spawnLocalServer(
 }
 
 function createOxpSidecarClient(
-  child: ReturnType<typeof utilityProcess.fork>,
+  child: SidecarChild,
   exit: Promise<number>,
 ): OxpSidecarClient {
   let sequence = 0
@@ -229,7 +299,7 @@ function createOxpSidecarClient(
         // state. If this private IPC send fails, the coordinator's deadline
         // remains authoritative and automatically rolls the candidate back.
         try {
-          child.postMessage({
+          postSidecarMessage(child, {
             type: "oxp-runtime-accept",
             trialID: value.trialID,
           })
@@ -288,7 +358,7 @@ function createOxpSidecarClient(
         timer.unref?.()
         pending.set(id, { resolve, reject, timer })
         try {
-          child.postMessage({ type: "oxp-request", id, request })
+          postSidecarMessage(child, { type: "oxp-request", id, request })
         } catch (error) {
           clearTimeout(timer)
           pending.delete(id)
@@ -307,7 +377,7 @@ function createOxpSidecarClient(
         timer.unref?.()
         catalogPending.set(id, { resolve, reject, timer })
         try {
-          child.postMessage({
+          postSidecarMessage(child, {
             type: "oxp-request",
             id,
             request: { action: "list-worker-agents", rootID },
@@ -356,6 +426,49 @@ export async function checkHealth(url: string, password?: string | null, signal?
   }
   return false
 }
+
+function spawnUtilitySidecar(sidecar: string, options: SpawnLocalServerOptions): SidecarChild {
+  const heap = planSidecarHeapOverride(process.env[SIDECAR_HEAP_OVERRIDE_ENV])
+  if (heap.error) options.onStderr?.(`sidecar heap override ignored: ${heap.error}`)
+  // Keep Electron NodeService's independently verified 4096 MiB ceiling.
+  const execArgv = [...sidecarInspectorExecArgv(app.isPackaged), ...heap.execArgv]
+  return utilityProcess.fork(sidecar, [], {
+    cwd: process.cwd(),
+    env: createSidecarEnv(options.env),
+    serviceName: SIDECAR_SERVICE_NAME,
+    stdio: "pipe",
+    ...(execArgv.length ? { execArgv } : {}),
+  }) as unknown as SidecarChild
+}
+
+function postSidecarMessage(child: SidecarChild, message: SidecarCommand) {
+  const utility = child as SidecarChild & { postMessage?: (value: unknown) => void }
+  if (utility.postMessage) {
+    utility.postMessage(message)
+    return
+  }
+  const node = child as SidecarChild & {
+    connected?: boolean
+    send?: (value: unknown, callback?: (error: Error | null) => void) => unknown
+  }
+  if (node.connected === false || !node.send) throw new Error("Sidecar IPC channel is closed")
+  // A false return is backpressure, not rejection. Never retry this message.
+  node.send(message, (error) => {
+    if (error) console.warn("Sidecar IPC send failed")
+  })
+}
+
+async function awaitExit(exit: Promise<number>, timeoutMs: number) {
+  return Promise.race([
+    exit.then(() => true),
+    delay(timeoutMs).then(() => false),
+  ])
+}
+
+function safeErrorName(error: unknown) {
+  return error instanceof Error ? error.name : "Error"
+}
+
 function createSidecarEnv(extra?: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {
     ...Object.fromEntries(

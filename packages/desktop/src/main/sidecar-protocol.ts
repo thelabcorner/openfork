@@ -132,6 +132,7 @@ export type SidecarCommand =
   | { type: "oxp-request"; id: number; request: OxpSidecarRequest }
 
 export type SidecarMessage =
+  | { type: "runtime-info"; nodeVersion: string; arch: string; heapLimitMiB: number }
   | { type: "ready" }
   | { type: "stopped" }
   | { type: "error"; error: { message: string; stack?: string } }
@@ -556,6 +557,10 @@ export function parseSidecarCommand(value: unknown): SidecarCommand | undefined 
 
 export function isSidecarMessage(value: unknown): value is SidecarMessage {
   if (!isRecord(value) || typeof value.type !== "string") return false
+  if (value.type === "runtime-info") {
+    return isBoundedString(value.nodeVersion, 32) && isBoundedString(value.arch, 16) &&
+      Number.isSafeInteger(value.heapLimitMiB) && Number(value.heapLimitMiB) >= 1_024 && Number(value.heapLimitMiB) <= 131_072
+  }
   if (value.type === "ready" || value.type === "stopped") return true
   if (value.type === "error") {
     return isRecord(value.error) && isBoundedString(value.error.message, 4096, true) && (value.error.stack === undefined || isBoundedString(value.error.stack, 64 * 1024, true))

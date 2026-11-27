@@ -1,0 +1,4 @@
+{"timeUtc":"2026-11-17T20:06:19.4111150Z","status":"sample","role":"openfork-dev-node-service","pid":18312,"parentPid":93036,"rssBytes":1075191808,"privateBytes":1371533312,"userCpu100ns":7124843750,"kernelCpu100ns":10678750000}
+{"timeUtc":"2026-11-17T20:06:25.9324128Z","status":"sample","role":"openfork-dev-node-service","pid":18312,"parentPid":93036,"rssBytes":1111851008,"privateBytes":1401937920,"userCpu100ns":7130312500,"kernelCpu100ns":10682968750}
+{"timeUtc":"2026-11-17T20:06:32.3858144Z","status":"sample","role":"openfork-dev-node-service","pid":18312,"parentPid":93036,"rssBytes":1130872832,"privateBytes":1419345920,"userCpu100ns":7138125000,"kernelCpu100ns":10690312500}
+{"timeUtc":"2026-11-17T20:06:38.5802107Z","status":"sample","role":"openfork-dev-node-service","pid":18312,"parentPid":93036,"rssBytes":1145978880,"privateBytes":1438109696,"userCpu100ns":7146562500,"kernelCpu100ns":10691406250}

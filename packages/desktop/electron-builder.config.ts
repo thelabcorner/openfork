@@ -148,6 +148,29 @@ const getBase = (appId: string): Configuration => ({
   },
   win: {
     icon: `${packagedIcons}/icon.ico`,
+    ...(channel === "dev"
+      ? {
+          // The optional 32 GiB Node backend cannot execute files inside
+          // Electron's proprietary app.asar virtual filesystem. Stage only its
+          // compiled ESM entry/chunks and required native PTY package as real
+          // files. Electron's default utilityProcess still loads app.asar.
+          extraResources: [
+            {
+              from: "out/main/",
+              to: "node-sidecar/",
+              filter: ["sidecar.js", "chunks/**"],
+            },
+            {
+              from: "resources/node-sidecar-package.json",
+              to: "node-sidecar/package.json",
+            },
+            {
+              from: "node_modules/@lydell/node-pty-win32-x64/",
+              to: "node-sidecar/node_modules/@lydell/node-pty-win32-x64/",
+            },
+          ],
+        }
+      : {}),
     signtoolOptions: {
       sign: signWindows,
     },

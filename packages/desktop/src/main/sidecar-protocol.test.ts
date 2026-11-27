@@ -65,6 +65,21 @@ const state = (): SidecarOxpState => ({
 })
 
 describe("desktop sidecar protocol", () => {
+  test("accepts bounded external Node runtime reports for startup verification", () => {
+    expect(isSidecarMessage({
+      type: "runtime-info",
+      nodeVersion: "24.21.0",
+      arch: "x64",
+      heapLimitMiB: 32960,
+    })).toBe(true)
+    expect(isSidecarMessage({
+      type: "runtime-info",
+      nodeVersion: "24.21.0",
+      arch: "x64",
+      heapLimitMiB: 999999,
+    })).toBe(false)
+  })
+
   test("accepts the closed OXP request union and rejects forged grant fields", () => {
     expect(
       parseSidecarCommand({
