@@ -1,10 +1,10 @@
 export * as EventV2 from "./event"
 
-import { Cause, Context, Duration, Effect, Layer, Option, PubSub, Queue, Schema, Stream } from "effect"
+import { Cause, Context, Duration, Effect, Layer, Option, PubSub, Queue, Result, Schema, Stream } from "effect"
 import { Event } from "@opencode-ai/schema/event"
 import type { Data, Definition, Payload } from "@opencode-ai/schema/event"
-import { and, asc, eq, gt, inArray } from "drizzle-orm"
-import { Database } from "./database/database"
+import { and, asc, eq, gt, inArray, sql } from "drizzle-orm"
+import { Database, isHistoryConnection } from "./database/database"
 import type { DatabaseShape } from "./database/database"
 import {
   decodeValueBytesObject,
@@ -62,7 +62,7 @@ export const ID = Event.ID
 export type ID = import("@opencode-ai/schema/event").ID
 export type { Data, Definition, Payload } from "@opencode-ai/schema/event"
 
-export type Subscriber<D extends Definition = Definition> = (event: Payload<D>) => Effect.Effect<void>
+export type Subscriber<D extends Definition = Definition> = (event: Payload<D>, writer?: DatabaseShape) => Effect.Effect<void>
 export type Unsubscribe = Effect.Effect<void>
 
 export const latestSequence = Effect.fn("EventV2.latestSequence")(function* (
@@ -92,6 +92,36 @@ export class InvalidDurableEventError extends Schema.TaggedErrorClass<InvalidDur
     type: Schema.String,
     message: Schema.String,
   },
+) {}
+
+/** Internal outbox writer rejected before any durable write. */
+export class OutboxWriterRejected extends Schema.TaggedErrorClass<OutboxWriterRejected>()(
+  "EventV2.OutboxWriterRejected",
+  { reason: Schema.String },
+) {}
+
+/** Opt-in atomic-admission conflict. Raised before any new durable write. */
+export class AtomicSeamConflict extends Schema.TaggedErrorClass<AtomicSeamConflict>()(
+  "EventV2.AtomicSeamConflict",
+  { eventID: Schema.String, reason: Schema.String },
+) {}
+
+/** Opt-in atomic admission refuses staged/jumbo payloads until staged ownership is verified. */
+export class AtomicSeamStagedPayloadOpen extends Schema.TaggedErrorClass<AtomicSeamStagedPayloadOpen>()(
+  "EventV2.AtomicSeamStagedPayloadOpen",
+  { codeUnits: Schema.Int },
+) {}
+
+/** Opt-in atomic admission can suppress a new event after its own fence refuses. */
+export class AtomicSeamSuppressed extends Schema.TaggedErrorClass<AtomicSeamSuppressed>()(
+  "EventV2.AtomicSeamSuppressed",
+  { reason: Schema.Literals(["already_settled"]) },
+) {}
+
+/** Opt-in atomic admission could not prove the commit outcome; reconcile by event id. */
+export class AtomicSeamUnknown extends Schema.TaggedErrorClass<AtomicSeamUnknown>()(
+  "EventV2.AtomicSeamUnknown",
+  { eventID: Schema.String, reason: Schema.String, cause: Schema.Unknown },
 ) {}
 
 /**
@@ -329,6 +359,8 @@ export const resolveCdbRef = Effect.fn("EventV2.resolveCdbRef")(function* (
   const failSoft = opts?.failSoft ?? false
   let cache = rehydrateCache.get(db)
   if (cache === undefined) {
+    // The single-ref reader must honor the SAME bounded policy as the batch
+    // reader. Whichever path creates this per-DB cache first owns its budget.
     cache = new RehydrateCache(REHYDRATE_CACHE_ENTRIES, REHYDRATE_CACHE_BYTES)
     rehydrateCache.set(db, cache)
   }
@@ -774,10 +806,24 @@ export interface PublishOptions {
   readonly metadata?: Record<string, unknown>
   readonly location?: Location.Ref
   /** Validate admission under the durable event's writer transaction, before projectors. Not replayed. */
-  readonly admit?: (seq: number) => Effect.Effect<void>
+  readonly admit?: (seq: number, database: DatabaseShape) => Effect.Effect<void>
   /** Local operational projection committed atomically with a new durable event. Not replayed or serialized. */
   readonly commit?: (seq: number) => Effect.Effect<void>
 }
+
+export interface PublishWithAdmissionOptions {
+  /** Stable event identity. A retry must reuse this exact id. */
+  readonly id: ID
+  /** Durable sequence owner. A retry must reuse the exact owner. */
+  readonly ownerID?: string
+  /** Writes the caller's domain rows through the EventV2 transaction. */
+  readonly admit: (seq: number, database: DatabaseShape) => Effect.Effect<void>
+}
+
+export type PublishWithAdmissionResult<D extends Definition> =
+  | { readonly event: Payload<D>; readonly admission: "inserted"; readonly seq: number }
+  | { readonly event: Payload<D>; readonly admission: "existing"; readonly seq: number }
+  | { readonly admission: "suppressed"; readonly reason: "already_settled" }
 
 export interface Interface {
   readonly publish: <D extends Definition>(
@@ -785,6 +831,29 @@ export interface Interface {
     data: Data<D>,
     options?: PublishOptions,
   ) => Effect.Effect<Payload<D>>
+  /**
+   * Internal durable-history outbox writer. Only the cached Database.historyDb
+   * connection is accepted, and every projector for the event type must be
+   * explicitly writer-aware. Normal publish callers must use `publish`.
+   */
+  readonly publishOutbox: <D extends Definition>(
+    definition: D,
+    data: Data<D>,
+    options: { readonly id: ID; readonly writer: DatabaseShape; readonly admit?: (seq: number, database: DatabaseShape) => Effect.Effect<void> },
+  ) => Effect.Effect<Payload<D>, OutboxWriterRejected>
+  /**
+   * Opt-in atomic admission. Checks the stable event id inside the same
+   * immediate transaction and returns `existing` without a second event or
+   * notification; a divergent id/content/owner is a typed conflict. The
+   * caller's `admit` writes its domain rows through that transaction. Staged
+   * jumbo payloads are rejected before staging until staged ownership is
+   * verified. No production caller is enabled.
+   */
+  readonly publishWithAdmission: <D extends Definition>(
+    definition: D,
+    data: Data<D>,
+    options: PublishWithAdmissionOptions,
+  ) => Effect.Effect<PublishWithAdmissionResult<D>, AtomicSeamConflict | AtomicSeamStagedPayloadOpen | AtomicSeamUnknown>
   readonly subscribe: <D extends Definition>(definition: D) => Stream.Stream<Payload<D>>
   readonly all: () => Stream.Stream<Payload>
   readonly durable: (input: { readonly aggregateID: string; readonly after?: number }) => Stream.Stream<Payload>
@@ -848,7 +917,11 @@ export interface Interface {
   ) => Effect.Effect<Unsubscribe>
   /** Subscribe synchronously to one durable aggregate without process-global fanout. */
   readonly listenAggregate: (aggregateID: string, listener: Subscriber) => Effect.Effect<Unsubscribe>
-  readonly project: <D extends Definition>(definition: D, projector: Subscriber<D>) => Effect.Effect<void>
+  readonly project: <D extends Definition>(
+    definition: D,
+    projector: Subscriber<D>,
+    options?: { readonly writerAware?: boolean },
+  ) => Effect.Effect<void>
   readonly replay: (
     event: SerializedEvent,
     options?: { readonly publish?: boolean; readonly ownerID?: string; readonly strictOwner?: boolean },
@@ -857,6 +930,24 @@ export interface Interface {
     events: SerializedEvent[],
     options?: { readonly publish?: boolean; readonly ownerID?: string; readonly strictOwner?: boolean },
   ) => Effect.Effect<string | undefined>
+  /**
+   * Delete an owning domain aggregate and EventV2 history in the SAME writer
+   * transaction. A false domain result skips event removal unless an explicit
+   * domain-owned orphan verifier proves the parent was already deleted while
+   * durable history remains. That verifier runs under the SAME writer lock,
+   * must be fail-closed for foreign/ambiguous aggregates, and does not turn
+   * a missing parent into a reported new deletion. Any failure rolls back
+   * event sequence and staged payload reference decrements as one unit.
+   * An unknown COMMIT result must be reconciled, never blindly retried.
+   */
+  readonly removeWithDomain: (
+    aggregateID: string,
+    removeDomain: (writer: DatabaseShape) => Effect.Effect<boolean>,
+    options?: {
+      readonly purgeCanonicalValues?: boolean
+      readonly verifyOrphan?: (writer: DatabaseShape) => Effect.Effect<boolean>
+    },
+  ) => Effect.Effect<boolean>
   readonly remove: (aggregateID: string) => Effect.Effect<void>
   readonly claim: (aggregateID: string, ownerID: string) => Effect.Effect<void>
 }
@@ -1061,7 +1152,8 @@ export const layerWith = (options?: LayerOptions) =>
         durable: new Map<string, Set<PubSub.PubSub<void>>>(),
         typed: new Map<string, PubSub.PubSub<Payload>>(),
       }
-      const projectors = new Map<string, Subscriber[]>()
+      type ProjectorEntry = { readonly run: Subscriber; readonly writerAware: boolean }
+      const projectors = new Map<string, ProjectorEntry[]>()
       // TODO: Bind durable projectors to exact type+version before supporting incompatible historical payloads.
       const listeners = new Array<Subscriber>()
       const typeListeners = new Map<string, Subscriber[]>()
@@ -1070,7 +1162,7 @@ export const layerWith = (options?: LayerOptions) =>
       const directoryListeners = new Map<string, Subscriber[]>()
       const directoryTypeListeners = new Map<string, Subscriber[]>()
       const aggregateListeners = new Map<string, Subscriber[]>()
-       const { db, readDb, filename } = yield* Database.Service
+       const { db, readDb, filename, historyDb } = yield* Database.Service
        // Orphan cleanup is never a Session/HTTP startup dependency. The
        // maintenance owner is isolated from the foreground writer and has a
        // cross-process lease. Stagger it away from 10s planner optimization
@@ -1170,9 +1262,16 @@ export const layerWith = (options?: LayerOptions) =>
           readonly strictOwner?: boolean
         },
         commit?: (seq: number) => Effect.Effect<void>,
-        admit?: (seq: number) => Effect.Effect<void>,
+        admit?: (seq: number, database: DatabaseShape) => Effect.Effect<void>,
+        writer?: DatabaseShape,
+        admission?: {
+          readonly ownerID?: string
+          readonly duplicate?: "compare"
+          readonly rejectStaged?: boolean
+        },
       ) {
         return Effect.gen(function* () {
+          const txDb = writer ?? db
           const durable = definition?.durable
           if (durable) {
             const aggregateID = (event.data as Record<string, unknown>)[durable.aggregate]
@@ -1207,7 +1306,11 @@ export const layerWith = (options?: LayerOptions) =>
               // The semantic transaction below then inserts only a tiny ref.
               // Small events stay inline, but their JSON is still pre-encoded so
               // Drizzle does not stringify under the global writer permit.
-              const staged = yield* stageEventPayload(db, encodedText)
+              // Preserve the legacy staged-reference owner until V3's
+              // generation-fenced contract is approved and enabled.
+              const staged = admission?.rejectStaged
+                ? undefined
+                : yield* stageEventPayload(txDb, encodedText)
               const storedData = staged ? preencodeJson(staged) : preencodedJsonText(encodedText)
                const sparseCheckpoint = definition.type === Event.Compacted.type
                const storedType = versionedType(definition.type, durable.version)
@@ -1228,7 +1331,7 @@ export const layerWith = (options?: LayerOptions) =>
                      // Never wrap the entire transaction in a BUSY retry:
                      // admission/projector/commit effects may already have
                      // run, and a failed COMMIT must remain outcome-unknown.
-                     const committed = yield* db.transaction(
+                     const committed = yield* txDb.transaction(
                        () =>
                          Effect.gen(function* () {
                            if (tracing) {
@@ -1239,7 +1342,7 @@ export const layerWith = (options?: LayerOptions) =>
                               // systematically hides the worst contention.
                               beginWaitMs = transactionStarted - writerStarted
                            }
-                          const row = yield* db
+                          const row = yield* txDb
                             .select({ seq: EventSequenceTable.seq, ownerID: EventSequenceTable.owner_id })
                             .from(EventSequenceTable)
                             .where(eq(EventSequenceTable.aggregate_id, aggregateID))
@@ -1256,10 +1359,10 @@ export const layerWith = (options?: LayerOptions) =>
                           }
                           if (input && input.seq <= latest) {
                             if (sparseCheckpoint) {
-                              const compaction = yield* loadCompaction(db, aggregateID)
+                              const compaction = yield* loadCompaction(txDb, aggregateID)
                               if (isCompactedSequence(compaction?.bitmap, input.seq)) {
                                 if (input.ownerID && row?.ownerID == null) {
-                                  yield* db
+                                  yield* txDb
                                     .update(EventSequenceTable)
                                     .set({ owner_id: input.ownerID })
                                     .where(eq(EventSequenceTable.aggregate_id, aggregateID))
@@ -1269,14 +1372,14 @@ export const layerWith = (options?: LayerOptions) =>
                                 return
                               }
                             }
-                            const stored = yield* db
+                            const stored = yield* txDb
                               .select()
                               .from(EventTable)
                               .where(and(eq(EventTable.aggregate_id, aggregateID), eq(EventTable.seq, input.seq)))
                               .get()
                               .pipe(Effect.orDie)
                             const canonicalStored = stored
-                              ? (yield* rehydrateEvents(db, aggregateID, [stored]))[0]
+                              ? (yield* rehydrateEvents(txDb, aggregateID, [stored]))[0]
                               : undefined
                             if (
                               canonicalStored?.id === event.id &&
@@ -1284,7 +1387,7 @@ export const layerWith = (options?: LayerOptions) =>
                               isDeepStrictEqual(canonicalStored.data, encoded)
                             ) {
                               if (input.ownerID && row?.ownerID == null) {
-                                yield* db
+                                yield* txDb
                                   .update(EventSequenceTable)
                                   .set({ owner_id: input.ownerID })
                                   .where(eq(EventSequenceTable.aggregate_id, aggregateID))
@@ -1312,19 +1415,75 @@ export const layerWith = (options?: LayerOptions) =>
                               }),
                             )
                           }
-                          const stored = yield* db
+                          const stored = yield* txDb
                             .select({ aggregateID: EventTable.aggregate_id, seq: EventTable.seq })
                             .from(EventTable)
                             .where(eq(EventTable.id, event.id))
                             .get()
                             .pipe(Effect.orDie)
-                          if (stored)
+                          if (stored) {
+                            if (admission?.duplicate === "compare") {
+                              if (!row) {
+                                return yield* Effect.die(
+                                  new AtomicSeamConflict({
+                                    eventID: event.id,
+                                    reason: "partial sequence row missing",
+                                  }),
+                                )
+                              }
+                              if (row.seq < stored.seq) {
+                                return yield* Effect.die(
+                                  new AtomicSeamConflict({
+                                    eventID: event.id,
+                                    reason: "partial sequence frontier behind event",
+                                  }),
+                                )
+                              }
+                              if (stored.aggregateID !== aggregateID) {
+                                return yield* Effect.die(
+                                  new AtomicSeamConflict({
+                                    eventID: event.id,
+                                    reason: "cross-aggregate identity mismatch",
+                                  }),
+                                )
+                              }
+                              const full = yield* txDb
+                                .select()
+                                .from(EventTable)
+                                .where(eq(EventTable.id, event.id))
+                                .get()
+                                .pipe(Effect.orDie)
+                              const canonical = full
+                                ? (yield* rehydrateEvents(txDb, aggregateID, [full]))[0]
+                                : undefined
+                              if (
+                                canonical?.id === event.id &&
+                                canonical.type === storedType &&
+                                canonical.aggregate_id === aggregateID &&
+                                isDeepStrictEqual(canonical.data, encoded) &&
+                                (row.ownerID ?? undefined) === admission.ownerID
+                              ) {
+                                return { aggregateID, seq: stored.seq, existing: true }
+                              }
+                              return yield* Effect.die(
+                                new AtomicSeamConflict({
+                                  eventID: event.id,
+                                  reason: "existing event content or owner diverged",
+                                }),
+                              )
+                            }
                             yield* Effect.die(
                               new InvalidDurableEventError({
                                 type: event.type,
                                 message: `Event ${event.id} already exists at aggregate ${stored.aggregateID} sequence ${stored.seq}`,
                               }),
                             )
+                          }
+                          if (admission?.rejectStaged && encodedText.length > EVENT_PAYLOAD_CHUNK_CHARS) {
+                            return yield* Effect.die(
+                              new AtomicSeamStagedPayloadOpen({ codeUnits: encodedText.length }),
+                            )
+                          }
                           const committed = {
                             ...event,
                             durable: { aggregateID, seq, version: durable.version },
@@ -1332,19 +1491,27 @@ export const layerWith = (options?: LayerOptions) =>
                           // Admission must see authoritative writer-transaction
                           // state, not an earlier WAL reader snapshot. A refusal
                           // leaves zero durable events/projector writes/notifies.
-                          if (admit) yield* admit(seq)
+                           if (admit) yield* admit(seq, txDb)
+                          const projectorStarted = tracing ? performance.now() : 0
                           for (const projector of list) {
-                            yield* projector(committed)
+                            yield* projector.run(committed, txDb)
+                          }
+                          if (tracing) {
+                            const elapsed = performance.now() - projectorStarted
+                            EventTrace.timing("durable.projectors", elapsed)
+                            EventTrace.timing(`durable.projectors.${definition.type}`, elapsed)
                           }
                           if (commit) yield* commit(seq)
-                          yield* db
+                          yield* txDb
                             .insert(EventSequenceTable)
-                            .values([{ aggregate_id: aggregateID, seq, owner_id: input?.ownerID }])
+                            .values([{ aggregate_id: aggregateID, seq, owner_id: admission?.ownerID ?? input?.ownerID }])
                             .onConflictDoUpdate({
                               target: EventSequenceTable.aggregate_id,
                               set: {
                                 seq,
-                                ...(input?.ownerID && row?.ownerID == null ? { owner_id: input.ownerID } : {}),
+                                ...((admission?.ownerID ?? input?.ownerID) && row?.ownerID == null
+                                  ? { owner_id: admission?.ownerID ?? input?.ownerID }
+                                  : {}),
                               },
                             })
                             .run()
@@ -1355,10 +1522,10 @@ export const layerWith = (options?: LayerOptions) =>
                             // single bit for this sequence instead of inserting a
                             // physical event row. Replays remain idempotent via
                             // the bitmap check above.
-                            yield* recordCompactedSequences(db, aggregateID, [seq])
+                            yield* recordCompactedSequences(txDb, aggregateID, [seq])
                             return { aggregateID, seq }
                           }
-                          yield* db
+                          yield* txDb
                             .insert(EventTable)
                             .values([
                               {
@@ -1372,11 +1539,10 @@ export const layerWith = (options?: LayerOptions) =>
                             .run()
                             .pipe(Effect.orDie)
                           if (staged) {
-                            const payloadID = staged[EVENT_PAYLOAD_REF].id
-                            yield* incrementEventPayloadRef(db, payloadID)
+                            yield* incrementEventPayloadRef(txDb, staged[EVENT_PAYLOAD_REF].id)
                           }
                           if (Flag.OPENCODE_SEAL_PRUNE) {
-                            yield* indexSemanticEvent(db, {
+                            yield* indexSemanticEvent(txDb, {
                               aggregateID,
                               seq,
                               type: definition.type,
@@ -1412,7 +1578,7 @@ export const layerWith = (options?: LayerOptions) =>
 
       function publishEvent<D extends Definition>(
         definition: D, event: Payload<D>,
-        commit?: PublishOptions["commit"], admit?: PublishOptions["admit"],
+        commit?: PublishOptions["commit"], admit?: PublishOptions["admit"], writer?: DatabaseShape,
       ) {
         return Effect.gen(function* () {
           if (!definition?.durable && (commit || admit))
@@ -1423,7 +1589,7 @@ export const layerWith = (options?: LayerOptions) =>
               }),
             )
           if (definition?.durable) {
-            const committed = yield* commitDurableEvent(definition, event as Payload, undefined, commit, admit)
+            const committed = yield* commitDurableEvent(definition, event as Payload, undefined, commit, admit, writer)
             if (committed) {
               event = {
                 ...event,
@@ -1637,7 +1803,199 @@ export const layerWith = (options?: LayerOptions) =>
             } as Payload<D>,
             options?.commit,
             options?.admit,
+            undefined,
           )
+        })
+      }
+
+      function publishOutbox<D extends Definition>(
+        definition: D,
+        data: Data<D>,
+        options: {
+          readonly id: ID
+          readonly writer: DatabaseShape
+          readonly admit?: (seq: number, database: DatabaseShape) => Effect.Effect<void>
+        },
+      ): Effect.Effect<Payload<D>, OutboxWriterRejected> {
+        return Effect.gen(function* () {
+          if (!definition.durable) {
+            return yield* new OutboxWriterRejected({ reason: "definition is not durable" })
+          }
+          if (!options.admit) {
+            return yield* new OutboxWriterRejected({ reason: "admit mark is required" })
+          }
+          const history = historyDb
+            ? yield* historyDb().pipe(
+                Effect.mapError(() => new OutboxWriterRejected({ reason: "history connection unavailable" })),
+              )
+            : undefined
+          if (!history || options.writer !== history || !isHistoryConnection(options.writer)) {
+            return yield* new OutboxWriterRejected({ reason: "writer is not the cached history connection" })
+          }
+          const journal = yield* options.writer
+            .get<{ journal_mode: string }>("PRAGMA journal_mode")
+            .pipe(Effect.mapError(() => new OutboxWriterRejected({ reason: "writer journal_mode unavailable" })))
+          if (journal?.journal_mode?.toLowerCase() !== "wal") {
+            return yield* new OutboxWriterRejected({ reason: "writer is not WAL" })
+          }
+          const list = projectors.get(definition.type) ?? []
+          if (list.some((entry) => !entry.writerAware)) {
+            return yield* new OutboxWriterRejected({ reason: "non-writer-aware projector" })
+          }
+          return yield* publishEvent(
+            definition,
+            { id: options.id, type: definition.type, data } as Payload<D>,
+            undefined,
+            options.admit,
+            options.writer,
+          )
+        })
+      }
+
+      function admissionExisting<D extends Definition>(
+        definition: D,
+        encoded: Record<string, unknown>,
+        options: PublishWithAdmissionOptions,
+      ) {
+        return Effect.gen(function* () {
+          const durable = definition.durable
+          if (!durable) {
+            return yield* Effect.die(
+              new InvalidDurableEventError({ type: definition.type, message: "Atomic admission requires a durable event" }),
+            )
+          }
+          const expectedAggregate = encoded[durable.aggregate]
+          if (typeof expectedAggregate !== "string") {
+            return yield* Effect.fail(
+              new AtomicSeamConflict({ eventID: options.id, reason: "requested aggregate is not a string" }),
+            )
+          }
+          const stored = yield* db
+            .select()
+            .from(EventTable)
+            .where(eq(EventTable.id, options.id))
+            .get()
+            .pipe(Effect.orDie)
+          if (!stored) return undefined
+          const sequence = yield* db
+            .select({ seq: EventSequenceTable.seq, ownerID: EventSequenceTable.owner_id })
+            .from(EventSequenceTable)
+            .where(eq(EventSequenceTable.aggregate_id, stored.aggregate_id))
+            .get()
+            .pipe(Effect.orDie)
+          if (!sequence) {
+            return yield* Effect.fail(
+              new AtomicSeamConflict({ eventID: options.id, reason: "partial sequence row missing" }),
+            )
+          }
+          if (sequence.seq < stored.seq) {
+            return yield* Effect.fail(
+              new AtomicSeamConflict({ eventID: options.id, reason: "partial sequence frontier behind event" }),
+            )
+          }
+          if (stored.aggregate_id !== expectedAggregate) {
+            return yield* Effect.fail(
+              new AtomicSeamConflict({ eventID: options.id, reason: "cross-aggregate identity mismatch" }),
+            )
+          }
+          const canonical = (yield* rehydrateEvents(db, stored.aggregate_id, [stored]))[0]
+          if (
+            canonical?.id === options.id &&
+            canonical.type === versionedType(definition.type, durable.version) &&
+            canonical.aggregate_id === expectedAggregate &&
+            isDeepStrictEqual(canonical.data, encoded) &&
+            (sequence.ownerID ?? undefined) === options.ownerID
+          ) {
+            return {
+              admission: "existing" as const,
+              event: {
+                id: options.id,
+                type: definition.type,
+                data: canonical.data,
+                durable: { aggregateID: stored.aggregate_id, seq: stored.seq, version: durable.version },
+              } as Payload<D>,
+              seq: stored.seq,
+            }
+          }
+          return yield* Effect.fail(
+            new AtomicSeamConflict({ eventID: options.id, reason: "existing event content or owner diverged" }),
+          )
+        })
+      }
+
+      function publishWithAdmission<D extends Definition>(
+        definition: D,
+        data: Data<D>,
+        options: PublishWithAdmissionOptions,
+      ): Effect.Effect<PublishWithAdmissionResult<D>, AtomicSeamConflict | AtomicSeamStagedPayloadOpen | AtomicSeamUnknown> {
+        return Effect.gen(function* () {
+          const durable = definition.durable
+          if (!durable) {
+            return yield* Effect.die(
+              new InvalidDurableEventError({ type: definition.type, message: "Atomic admission requires a durable event" }),
+            )
+          }
+          if (definition.type === Event.Compacted.type) {
+            return yield* Effect.fail(
+              new AtomicSeamConflict({
+                eventID: options.id,
+                reason: "sparse checkpoint definitions are unsupported",
+              }),
+            )
+          }
+          const encoded = Schema.encodeUnknownSync(definition.data)(data) as Record<string, unknown>
+          const existing = yield* admissionExisting(definition, encoded, options)
+          if (existing) return existing
+          const committed: { aggregateID: string; seq: number; existing?: boolean } | { suppressed: "already_settled" } | undefined =
+            yield* commitDurableEvent(
+              definition,
+              { id: options.id, type: definition.type, data } as Payload<D>,
+              undefined,
+              undefined,
+              options.admit,
+              undefined,
+              { ownerID: options.ownerID, duplicate: "compare", rejectStaged: true },
+            ).pipe(
+              Effect.catchCause((cause): Effect.Effect<{ aggregateID: string; seq: number; existing?: boolean } | { suppressed: "already_settled" }, AtomicSeamConflict | AtomicSeamStagedPayloadOpen | AtomicSeamUnknown> => {
+                const defect = Cause.findDefect(cause)
+                if (Result.isSuccess(defect)) {
+                  const value = defect.success as { _tag?: string; reason?: "already_settled" }
+                  if (value._tag === "EventV2.AtomicSeamConflict") return Effect.fail(value as AtomicSeamConflict)
+                  if (value._tag === "EventV2.AtomicSeamStagedPayloadOpen") {
+                    return Effect.fail(value as AtomicSeamStagedPayloadOpen)
+                  }
+                  if (value._tag === "EventV2.AtomicSeamSuppressed") {
+                    return Effect.succeed({ suppressed: value.reason ?? "already_settled" } as const)
+                  }
+                  return Effect.fail(
+                    new AtomicSeamUnknown({
+                      eventID: options.id,
+                      reason: "unknown commit outcome; reconcile by event id",
+                      cause: value,
+                    }),
+                  )
+                }
+                return Effect.fail(
+                  new AtomicSeamUnknown({
+                    eventID: options.id,
+                    reason: "unknown commit outcome; reconcile by event id",
+                    cause,
+                  }),
+                )
+              }),
+            )
+          if (!committed) return yield* Effect.die("Durable event did not commit")
+          if ("suppressed" in committed) return { admission: "suppressed" as const, reason: committed.suppressed }
+          const event = {
+            id: options.id,
+            type: definition.type,
+            data,
+            durable: { aggregateID: committed.aggregateID, seq: committed.seq, version: durable.version },
+          } as Payload<D>
+          if (!committed.existing) yield* notify(event, true)
+          return committed.existing
+            ? { admission: "existing" as const, event, seq: committed.seq }
+            : { admission: "inserted" as const, event, seq: committed.seq }
         })
       }
 
@@ -1714,33 +2072,84 @@ export const layerWith = (options?: LayerOptions) =>
         })
       }
 
-      function remove(aggregateID: string) {
+      /**
+       * EventV2 owns the deletion lifecycle; the caller owns only its domain
+       * predicate. Both use the same transaction-bound SQLite writer so a
+       * failed parent or event/payload statement leaves NEITHER half committed.
+       */
+      function removeWithDomain(
+        aggregateID: string,
+        removeDomain: (writer: DatabaseShape) => Effect.Effect<boolean>,
+        options?: {
+          readonly purgeCanonicalValues?: boolean
+          readonly verifyOrphan?: (writer: DatabaseShape) => Effect.Effect<boolean>
+        },
+      ) {
         return db
           .transaction(
             () =>
-            Effect.gen(function* () {
-              const payloadRows = yield* db
-                .select({ data: EventTable.data })
-                .from(EventTable)
-                .where(eq(EventTable.aggregate_id, aggregateID))
-                .all()
-                .pipe(Effect.orDie)
-              const payloadRefs = new Map<string, number>()
-              for (const row of payloadRows) {
-                if (!isEventPayloadRef(row.data)) continue
-                const payloadID = row.data[EVENT_PAYLOAD_REF].id
-                payloadRefs.set(payloadID, (payloadRefs.get(payloadID) ?? 0) + 1)
-              }
-              yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
-              yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
-              yield* decrementEventPayloadRefs(
-                db,
-                Array.from(payloadRefs, ([payloadID, count]) => ({ payloadID, count })),
-              )
-            }),
+              Effect.gen(function* () {
+                const deleted = yield* removeDomain(db)
+                if (!deleted && !(options?.verifyOrphan && (yield* options.verifyOrphan(db)))) return false
+                // A verified orphan is reclaimed without pretending that a
+                // parent row was deleted on this retry. The same transaction
+                // fences competing writers and all subsequent ref decrements.
+                // Event histories can be multi-GiB. Never decode the entire
+                // aggregate into memory (nor construct one unbounded VALUES
+                // statement) merely to decrement staged ownership. Seek by
+                // indexed (aggregate_id, seq) in small pages; every decrement
+                // remains in THIS transaction and rolls back on any later
+                // delete failure, including a failed COMMIT.
+                let afterSeq = -1
+                while (true) {
+                  const page = yield* db
+                    .select({ seq: EventTable.seq, data: EventTable.data })
+                    .from(EventTable)
+                    .where(and(eq(EventTable.aggregate_id, aggregateID), gt(EventTable.seq, afterSeq)))
+                    .orderBy(EventTable.seq)
+                    .limit(32)
+                    .all()
+                    .pipe(Effect.orDie)
+                  if (page.length === 0) break
+                  const pageRefs = new Map<string, number>()
+                  for (const row of page) {
+                    if (!isEventPayloadRef(row.data)) continue
+                    const payloadID = row.data[EVENT_PAYLOAD_REF].id
+                    pageRefs.set(payloadID, (pageRefs.get(payloadID) ?? 0) + 1)
+                  }
+                  yield* decrementEventPayloadRefs(
+                    db,
+                    Array.from(pageRefs, ([payloadID, count]) => ({ payloadID, count })),
+                  )
+                  afterSeq = page[page.length - 1]!.seq
+                }
+                if (options?.purgeCanonicalValues === true) {
+                  // Explicit domain deletion means no projection may retain this
+                  // aggregate. Some older DB schemas have event_value WITHOUT
+                  // the event_sequence cascade FK; relying on cascade alone
+                  // leaves canonical OXP transcript bytes permanently reachable.
+                  // Clear delta dependencies before their bases, all inside
+                  // this same writer transaction so any later failure restores
+                  // both domain and canonical value state.
+                  const dependencyTable = yield* db.get<{ name: string }>(
+                    sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'event_value_dependency'`,
+                  ).pipe(Effect.orDie)
+                  if (dependencyTable) {
+                    yield* db.run(sql`DELETE FROM event_value_dependency WHERE aggregate_id = ${aggregateID}`).pipe(Effect.orDie)
+                  }
+                  yield* db.delete(EventValueTable).where(eq(EventValueTable.aggregate_id, aggregateID)).run().pipe(Effect.orDie)
+                }
+                yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
+                yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
+                return deleted
+              }),
             { behavior: "immediate" },
           )
           .pipe(Effect.orDie)
+      }
+
+      function remove(aggregateID: string) {
+        return removeWithDomain(aggregateID, () => Effect.succeed(true)).pipe(Effect.asVoid)
       }
 
       function claim(aggregateID: string, ownerID: string) {
@@ -1943,15 +2352,24 @@ export const layerWith = (options?: LayerOptions) =>
           return Effect.sync(() => removeFrom(aggregateListeners, aggregateID, listener))
         })
 
-      const project = <D extends Definition>(definition: D, projector: Subscriber<D>): Effect.Effect<void> =>
+      const project = <D extends Definition>(
+        definition: D,
+        projector: Subscriber<D>,
+        options?: { readonly writerAware?: boolean },
+      ): Effect.Effect<void> =>
         Effect.sync(() => {
           const list = projectors.get(definition.type) ?? []
-          list.push((event) => projector(event as Payload<D>))
+          list.push({
+            run: (event, writer) => projector(event as Payload<D>, writer),
+            writerAware: options?.writerAware === true,
+          })
           projectors.set(definition.type, list)
         })
 
       return Service.of({
         publish,
+        publishOutbox,
+        publishWithAdmission,
         subscribe,
         all: streamAll,
         durable,
@@ -1966,6 +2384,7 @@ export const layerWith = (options?: LayerOptions) =>
         project,
         replay,
         replayAll,
+        removeWithDomain,
         remove,
         claim,
       })
