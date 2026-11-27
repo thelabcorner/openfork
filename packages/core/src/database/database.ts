@@ -2,12 +2,13 @@ export * as Database from "./database"
 
 import { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
 import { layer as sqliteLayer } from "#sqlite"
-import { Context, Duration, Effect, Exit, Layer, Scope, Semaphore } from "effect"
+import { Cause, Context, Duration, Effect, Exit, Layer, Schema, Scope, Semaphore } from "effect"
 import { Global } from "../global"
 import { Flag } from "../flag/flag"
 import { dirname, isAbsolute, join, resolve } from "path"
-import { stat } from "node:fs/promises"
+import { realpath, stat } from "node:fs/promises"
 import { DatabaseMigration } from "./migration"
+import { isSqliteBusy } from "./sqlite-busy"
 import { ensureChunkDB, CHUNKDB_PAGE_SIZE, CHUNKDB_AUTO_VACUUM } from "./chunkdb"
 import { runSealerLoop } from "./chunk-sealer"
 import { compactDatabase } from "./chunk-compact"
@@ -21,6 +22,31 @@ import { DATABASE_BASENAME, RUNTIME_LOCK_DIRNAME, STORAGE_NAMESPACE } from "../s
 
 const makeDatabase = EffectDrizzleSqlite.makeWithDefaults()
 export type DatabaseShape = Effect.Success<typeof makeDatabase>
+
+/** Module-private identity for the single lazy OXP history writer connection. */
+const historyConnections = new WeakSet<object>()
+const historyConnectionFiles = new WeakMap<object, string>()
+
+/** Test-visible lifecycle counters; no paths, SQL, or payloads. */
+export const historyDbProbe = { opened: 0, closed: 0 }
+
+export function resetHistoryDbProbe() {
+  historyDbProbe.opened = 0
+  historyDbProbe.closed = 0
+}
+
+export function isHistoryConnection(value: object): boolean {
+  return historyConnections.has(value)
+}
+
+export function historyConnectionFile(value: object): string | undefined {
+  return historyConnectionFiles.get(value)
+}
+
+export class HistoryDbUnavailable extends Schema.TaggedErrorClass<HistoryDbUnavailable>()(
+  "Database.HistoryDbUnavailable",
+  { code: Schema.String },
+) {}
 
 export const WAL_PRESSURE_BYTES = 64 * 1024 * 1024
 export const WAL_CHECK_INTERVAL_MS = 30_000
@@ -91,6 +117,12 @@ export interface Interface {
    * path and from control-plane lease/heartbeat writes. In-memory aliases db.
    */
   activityDb?: () => Effect.Effect<DatabaseShape>
+  /**
+   * Lazy, lifetime-scoped dedicated writer for the OXP history outbox. Opens
+   * the existing WAL database without migrations, bootstrap, or DDL; the
+   * maintenance permit is bounded and a peer writer can never be displaced.
+   */
+  historyDb?: () => Effect.Effect<DatabaseShape, HistoryDbUnavailable>
   /** Exclusively owns one read connection for all statements in a callback. */
   /** Optional on legacy injectable fixtures; the production Database always implements it. */
   withScanDb?: <A, E, R>(
@@ -382,6 +414,79 @@ const layer = (filename: string, scanReaders: number, asyncReadWorker: boolean) 
           ),
         )
       })
+      // Dedicated low-priority writer for the OXP history outbox. It opens the
+      // existing WAL database only: no migration, ensureChunkDB, bootstrap
+      // lease, or DDL. The maintenance lane keeps its BEGIN retry bounded at
+      // 350ms and busy_timeout at 25ms; a peer writer is delayed, never
+      // displaced. The primary Database owns PASSIVE checkpointing for the
+      // shared WAL, so this connection disables implicit autocheckpoint.
+      const historyAdmission = yield* Semaphore.make(1)
+      let historyConnection: DatabaseShape | undefined
+      const historyDb = Effect.fn("Database.historyDb")(function* () {
+        if (filename === ":memory:") {
+          historyConnections.add(db)
+          historyConnectionFiles.set(db, filename)
+          return db
+        }
+        if (historyConnection) return historyConnection
+        return yield* historyAdmission.withPermits(1)(
+          Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              if (historyConnection) return historyConnection
+              const connection = yield* acquireScopedResource<DatabaseShape, HistoryDbUnavailable, never>(
+                lifetimeScope,
+                (candidate) =>
+                  restore(
+                    Effect.gen(function* () {
+                      const context = yield* Layer.buildWithScope(
+                        sqliteLayer({
+                          filename,
+                          permitLane: "maintenance",
+                          disableWAL: true,
+                          checkpointOnClose: false,
+                          asyncWorker: true,
+                          create: false,
+                          readwrite: true,
+                        }),
+                        candidate,
+                      )
+                      const connection = yield* makeDatabase.pipe(Effect.provide(context))
+                      yield* connection.run("PRAGMA busy_timeout = 25")
+                      yield* connection.run("PRAGMA wal_autocheckpoint = 0")
+                      yield* connection.run("PRAGMA synchronous = NORMAL")
+                      yield* connection.run("PRAGMA foreign_keys = ON")
+                      const journal = yield* connection.get<{ journal_mode: string }>("PRAGMA journal_mode")
+                      if (journal?.journal_mode?.toLowerCase() !== "wal") {
+                        return yield* new HistoryDbUnavailable({ code: "NOT_WAL" })
+                      }
+                      const schema = yield* connection.get<{ name: string }>(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'event' LIMIT 1",
+                      )
+                      if (!schema) return yield* new HistoryDbUnavailable({ code: "SCHEMA_MISSING" })
+                      const resolved = yield* Effect.promise(() => realpath(filename).catch(() => resolve(filename)))
+                      historyConnections.add(connection)
+                      historyConnectionFiles.set(connection, resolved)
+                      historyDbProbe.opened++
+                      yield* Effect.addFinalizer(() => Effect.sync(() => { historyDbProbe.closed++ }))
+                      return connection
+                    }).pipe(
+                      Effect.catchCause((cause) => {
+                        const squashed = Cause.squash(cause)
+                        if (squashed instanceof HistoryDbUnavailable) return Effect.fail(squashed)
+                        return Effect.fail(
+                          new HistoryDbUnavailable({ code: isSqliteBusy(squashed) ? "BUSY" : "OPEN_FAILED" }),
+                        )
+                      }),
+                      Effect.provideService(Scope.Scope, candidate),
+                    ),
+                  ),
+              )
+              historyConnection = connection
+              return connection
+            }),
+          ),
+        )
+      })
       // The sealer intentionally owns a second SQLite connection so maintenance
       // cannot monopolize the foreground client's single permit. Plain
       // `:memory:` handles are independent databases, not shared connections;
@@ -488,7 +593,7 @@ const layer = (filename: string, scanReaders: number, asyncReadWorker: boolean) 
         )
       }
 
-      return { db, readDb, scanDb, controlDb, activityDb, withScanDb: scanPool.withLease, filename }
+      return { db, readDb, scanDb, controlDb, activityDb, historyDb, withScanDb: scanPool.withLease, filename }
     }).pipe(Effect.orDie),
   )
 
