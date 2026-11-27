@@ -39,6 +39,7 @@ type OwnedHandle = {
   readonly generation: number
   readonly sessionID?: string
   readonly parentSessionID?: string
+  readonly sessionBacked: boolean
   readonly admissionEpoch: bigint
   background: boolean
   readonly cancel: Effect.Effect<Info | undefined>
@@ -128,8 +129,9 @@ export const cancelOwnedBySession = Effect.fn("BackgroundJob.cancelOwnedBySessio
             pending.delete(key)
             const candidates = [...(ownedHandles.get(key) ?? [])]
             for (const handle of candidates) {
-               if (cancelled.has(handle) || handle.admissionEpoch >= admittedBefore) continue
-              const direct = handle.id === sessionID || handle.sessionID === sessionID
+              if (cancelled.has(handle) || handle.admissionEpoch >= admittedBefore) continue
+              if (handle.id === key && !handle.sessionBacked) continue
+              const direct = (handle.sessionBacked && handle.id === sessionID) || handle.sessionID === sessionID
               if (!direct && handle.background) continue
               cancelled.add(handle)
               for (const childKey of [handle.id, handle.sessionID]) {
@@ -217,8 +219,22 @@ export type WaitAnyInput = {
   readonly timeout?: number
 }
 
+export type ListInput = {
+  readonly offset?: number
+  readonly limit?: number
+  readonly filter?: (info: Info) => boolean
+  readonly compare?: (left: Info, right: Info) => number
+  readonly summary?: boolean
+}
+
+export type ListPage = {
+  readonly items: Info[]
+  readonly total: number
+}
+
 export interface Interface {
   readonly list: () => Effect.Effect<Info[]>
+  readonly listPage: (input?: ListInput) => Effect.Effect<ListPage>
   readonly get: (id: string) => Effect.Effect<Info | undefined>
   /** One registry admission for many authenticated IDs, without history scans. */
   readonly getMany: (ids: readonly string[]) => Effect.Effect<ReadonlyMap<string, Info>>
@@ -236,11 +252,21 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/BackgroundJob") {}
 
-function snapshot(job: Active): Info {
+function snapshot(job: Active, summary = false): Info {
+  const { output: _output, error: _error, ...info } = job.info
   return {
-    ...job.info,
+    ...info,
+    ...(summary ? {} : job.info.output !== undefined ? { output: job.info.output } : {}),
+    ...(summary ? {} : job.info.error !== undefined ? { error: job.info.error } : {}),
     ...(job.info.metadata ? { metadata: { ...job.info.metadata } } : {}),
   }
+}
+
+export function executionSessionID(metadata: Record<string, unknown> | undefined): string | undefined {
+  const direct = metadata?.sessionId
+  if (typeof direct === "string" && direct.length > 0) return direct
+  const legacy = metadata?.sessionID
+  return typeof legacy === "string" && legacy.length > 0 ? legacy : undefined
 }
 
 function errorText(error: unknown) {
@@ -353,13 +379,37 @@ export const make = Effect.gen(function* () {
     )
   })
 
+  const listPage: Interface["listPage"] = Effect.fn("BackgroundJob.listPage")(function* (input = {}) {
+    return yield* SynchronizedRef.modify(state.jobs, (jobs): readonly [ListPage, Map<string, Active>] => {
+      const offset = Math.max(0, Math.floor(input.offset ?? 0))
+      const limit = Math.max(0, Math.floor(input.limit ?? Number.POSITIVE_INFINITY))
+      const keep = offset + limit
+      const compare = input.compare ?? ((left: Info, right: Info) =>
+        (left.started_at - right.started_at || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+      )
+      let total = 0
+      const selected: Active[] = []
+      for (const job of jobs.values()) {
+        if (input.filter && !input.filter(job.info)) continue
+        total++
+        if (keep === 0) continue
+        let low = 0
+        let high = selected.length
+        while (low < high) {
+          const middle = (low + high) >>> 1
+          if (compare(selected[middle]!.info, job.info) <= 0) low = middle + 1
+          else high = middle
+        }
+        if (low >= keep) continue
+        selected.splice(low, 0, job)
+        if (selected.length > keep) selected.pop()
+      }
+      return [{ items: selected.slice(offset, offset + limit).map((job) => snapshot(job, input.summary === true)), total }, jobs]
+    })
+  })
+
   const list: Interface["list"] = Effect.fn("BackgroundJob.list")(function* () {
-    return yield* SynchronizedRef.modify(state.jobs, (jobs) => [
-      Array.from(jobs.values())
-        .map(snapshot)
-        .toSorted((a, b) => a.started_at - b.started_at),
-      jobs,
-    ])
+    return (yield* listPage()).items
   })
 
   const get: Interface["get"] = Effect.fn("BackgroundJob.get")(function* (id) {
@@ -446,7 +496,7 @@ export const make = Effect.gen(function* () {
         )
         if ("scope" in result) {
           const metadata = result.info.metadata
-          const sessionID = typeof metadata?.sessionId === "string" ? metadata.sessionId : undefined
+          const sessionID = executionSessionID(metadata)
           const parentSessionID = typeof metadata?.parentSessionId === "string" ? metadata.parentSessionId : undefined
           const activeFence = oldestCancellationFence([id, sessionID, parentSessionID])
           const handle: OwnedHandle = {
@@ -454,6 +504,7 @@ export const make = Effect.gen(function* () {
             generation: result.info.generation ?? 0,
             sessionID,
             parentSessionID,
+            sessionBacked: result.info.type === "task" || result.info.type === "delegated-worker",
             // Work admitted while one or more matching cancellation fences are
             // active must compare older than *every* such fence. Using the
             // oldest matching epoch avoids cross-session interference when an
@@ -642,7 +693,7 @@ export const make = Effect.gen(function* () {
     return yield* cancelToken(id, job.token)
   })
 
-  return Service.of({ list, get, getMany, start, tryStart, extend, wait, waitAny, waitForPromotion, promote, foreground, cancel })
+  return Service.of({ list, listPage, get, getMany, start, tryStart, extend, wait, waitAny, waitForPromotion, promote, foreground, cancel })
 })
 
 const layer = Layer.effect(Service, make)

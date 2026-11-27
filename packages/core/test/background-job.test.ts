@@ -271,6 +271,38 @@ describe("BackgroundJob", () => {
     }).pipe(Effect.provide(jobsLayer)),
   )
 
+  it.live("lists bounded summaries with exact totals and without terminal output bodies", () =>
+    Effect.gen(function* () {
+      const jobs = yield* BackgroundJob.Service
+      const old = yield* jobs.start({ id: "job_summary_old", type: "test", run: Effect.succeed("x".repeat(10_000)) })
+      yield* jobs.wait({ id: old.id })
+      const active = yield* jobs.start({ id: "job_summary_active", type: "test", run: Effect.never })
+      const page = yield* jobs.listPage({
+        limit: 1,
+        summary: true,
+        compare: (left, right) => Number(left.status !== "running") - Number(right.status !== "running") || right.id.localeCompare(left.id),
+      })
+      expect(page.total).toBe(2)
+      expect(page.items.map((item) => item.id)).toEqual([active.id])
+      expect(page.items[0]?.output).toBeUndefined()
+      expect((yield* jobs.get(old.id))?.output).toHaveLength(10_000)
+      yield* jobs.cancel(active.id)
+    }).pipe(Effect.provide(jobsLayer)),
+  )
+
+  it.live("normalizes worker sessionID without treating a shell id as session ownership", () =>
+    Effect.gen(function* () {
+      const jobs = yield* BackgroundJob.Service
+      const sessionID = "ses_collision"
+      const shell = yield* jobs.start({ id: sessionID, type: "shell", metadata: { ownerSessionID: sessionID }, run: Effect.never })
+      const worker = yield* jobs.start({ id: "job_worker", type: "delegated-worker", metadata: { sessionID }, run: Effect.never })
+      yield* BackgroundJob.cancelOwnedBySession(sessionID)
+      expect((yield* jobs.get(shell.id))?.status).toBe("running")
+      expect((yield* jobs.get(worker.id))?.status).toBe("cancelled")
+      yield* jobs.cancel(shell.id)
+    }).pipe(Effect.provide(jobsLayer)),
+  )
+
   it.live("reads a consistent batch of job projections with no missing or duplicate entries", () =>
     Effect.gen(function* () {
       const jobs = yield* BackgroundJob.Service
