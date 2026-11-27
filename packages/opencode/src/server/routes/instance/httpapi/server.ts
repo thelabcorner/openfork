@@ -116,6 +116,7 @@ import { RevisionDraft } from "@opencode-ai/core/revision-draft"
 import { RevisionProgress } from "@opencode-ai/core/revision-progress"
 import { OxpActivity } from "@opencode-ai/core/oxp-activity/activity"
 import { OxpActivityInspection } from "@opencode-ai/core/oxp-activity/inspection"
+import { OxpHistoryProjector } from "@opencode-ai/core/oxp-activity/projector"
 import { OxpAttribution } from "@opencode-ai/core/oxp-attribution/attribution"
 import { OfxpInvocation } from "@opencode-ai/core/ofxp-invocation"
 import { OfxpPeer } from "@opencode-ai/core/ofxp-peer"
@@ -586,6 +587,8 @@ const app = LayerNode.group([
   SessionTelemetry.node,
   OxpActivity.node,
   OxpActivityInspection.node,
+  // History pointer projection shares EventV2's writer transaction.
+  OxpHistoryProjector.node,
   OxpAttribution.node,
   UsageRecord.node,
   RevisionDraft.node,

@@ -364,7 +364,7 @@ describe("OXP Gate C endpoint boundary", () => {
     expect(idle).not.toContain("OxpServer.node")
     expect(idle).not.toContain("CrossSpawnSpawner.node")
     expect(active).toMatch(
-      /LayerNode\.group\(\[\s*CrossSpawnSpawner\.node,\s*OxpConfig\.node,\s*OxpRoot\.node,\s*OxpAgentCatalog\.node,\s*OxpModelCatalog\.node,\s*OxpServer\.node,\s*\]\)/,
+      /LayerNode\.group\(\[\s*CrossSpawnSpawner\.node,\s*OxpConfig\.node,\s*OxpRoot\.node,\s*OxpAgentCatalog\.node,\s*OxpModelCatalog\.node,\s*OxpHistoryProjector\.node,\s*OxpServer\.node,\s*\]\)/,
     )
     expect(active).toContain("activeLayer ??= buildActiveLayer()")
     expect(text).toContain('import("./active-runtime")')

@@ -4,6 +4,7 @@ import * as Observability from "@opencode-ai/core/observability"
 
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Database } from "@opencode-ai/core/database/database"
+import { EventV2 } from "@opencode-ai/core/event"
 import { OfxpPeer } from "@opencode-ai/core/ofxp-peer"
 import { Auth } from "@/auth"
 import { ForkCredentials } from "@/fork/credentials"
@@ -63,6 +64,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppNodeBuilderV1 } from "./app-node-builder-v1"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { OxpHistoryProjector } from "@opencode-ai/core/oxp-activity/projector"
 import { SessionExecutionOwner } from "@opencode-ai/core/session/execution-owner"
 import { RuntimeOwner } from "@opencode-ai/core/runtime-owner"
 import { DirectoryMaintenanceGuard } from "@opencode-ai/core/directory-maintenance-guard"
@@ -96,6 +98,10 @@ export const AppLayer = AppNodeBuilderV1.build(
     Npm.node,
     FSUtil.node,
     Database.node,
+    // Share the actual EventV2 writer across direct AppRuntime and OXP.
+    EventV2.node,
+    // Direct CLI/worker paths do not construct the HTTP served graph.
+    OxpHistoryProjector.node,
     // OFXP trust is a global runtime dependency, not merely a transitive tool
     // implementation detail. Keep it explicit at the AppRuntime boundary so
     // SessionPrompt/ToolRegistry initialization can never observe a partially

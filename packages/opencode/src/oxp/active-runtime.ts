@@ -9,8 +9,10 @@
  */
 import { ManagedRuntime } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { memoMap } from "@opencode-ai/core/effect/memo-map"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { OxpHistoryProjector } from "@opencode-ai/core/oxp-activity/projector"
 import { OxpConfig } from "./config"
 import { OxpRoot } from "./root"
 import { OxpAgentCatalog } from "./agent-catalog"
@@ -33,6 +35,8 @@ import { OxpSystemOneControlV1 } from "./system-one-control-v1"
 // admission. Export identity, not synthetic sessions or service adapters.
 export { OxpServer, OxpAgentCatalog }
 
+// Register the writer-aware history projector in OXP's independent active graph.
+// It must share a process-scoped EventV2 owner with HTTP and AppRuntime.
 const buildActiveLayer = () => AppNodeBuilder.build(
   LayerNode.group([
     CrossSpawnSpawner.node,
@@ -40,6 +44,7 @@ const buildActiveLayer = () => AppNodeBuilder.build(
     OxpRoot.node,
     OxpAgentCatalog.node,
     OxpModelCatalog.node,
+    OxpHistoryProjector.node,
     OxpServer.node,
   ]),
   [
@@ -54,4 +59,9 @@ const buildActiveLayer = () => AppNodeBuilder.build(
 )
 
 let activeLayer: ReturnType<typeof buildActiveLayer> | undefined
-export const makeActiveRuntime = () => ManagedRuntime.make(activeLayer ??= buildActiveLayer())
+// OXP is an independently activated execution graph inside the same sidecar
+// process as the HTTP server. Its browser capability must dispatch through the
+// SAME BrowserHostBroker instance that receives Desktop's /browser/host/hello.
+// Without the process-wide layer memo map, OXP constructs a second, empty
+// browser registry even while the Desktop host is connected to HTTP.
+export const makeActiveRuntime = () => ManagedRuntime.make(activeLayer ??= buildActiveLayer(), { memoMap })
