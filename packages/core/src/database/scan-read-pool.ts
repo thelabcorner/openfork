@@ -22,12 +22,17 @@ export function makeLeasedReaderPool<Reader>(
     const slots: Array<{ busy: boolean; reader?: Reader }> =
       Array.from({ length: capacity }, () => ({ busy: false }))
 
-    const withLease = <A, E, R>(body: (reader: Reader) => Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-      Effect.acquireUseRelease(
-        // Fail the queued caller promptly: an unconstrained backlog of agent
-        // scans must not accumulate behind two expensive running statements.
-        // The deadline applies ONLY to acquiring a lease, never its callback.
-        boundedSqlitePermit(admission.take(1), admissionTimeoutMs, () =>
+  const withLease = <A, E, R>(
+    body: (reader: Reader) => Effect.Effect<A, E, R>,
+    options?: { admissionTimeoutMs?: number },
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      // Ordinary analytics fail admission promptly. Explicit high-priority
+      // consumers (such as canonical agent history) may opt into a longer,
+      // still-bounded wait without changing the default for background scans.
+      // The deadline applies ONLY to acquiring a lease, never its callback.
+      boundedSqlitePermit(admission.take(1), options?.admissionTimeoutMs ?? admissionTimeoutMs, () =>
+
           ` scanPoolCapacity=${capacity} busy=${slots.filter((slot) => slot.busy).length}`,
         ).pipe(Effect.orDie),
         () => Effect.acquireUseRelease(

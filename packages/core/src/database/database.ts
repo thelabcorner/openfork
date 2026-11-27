@@ -93,7 +93,10 @@ export interface Interface {
   activityDb?: () => Effect.Effect<DatabaseShape>
   /** Exclusively owns one read connection for all statements in a callback. */
   /** Optional on legacy injectable fixtures; the production Database always implements it. */
-  withScanDb?: <A, E, R>(read: (connection: DatabaseShape) => Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  withScanDb?: <A, E, R>(
+    read: (connection: DatabaseShape) => Effect.Effect<A, E, R>,
+    options?: { admissionTimeoutMs?: number },
+  ) => Effect.Effect<A, E, R>
   filename: string
 }
 

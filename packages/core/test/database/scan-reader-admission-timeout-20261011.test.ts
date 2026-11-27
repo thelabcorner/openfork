@@ -27,3 +27,35 @@ test("bounded scanner backlog fails while the only lease is held, then recovers 
     expect(created).toBe(1)
   })))
 }, 7_000)
+
+test("execution-critical reads can outwait the analytics admission budget without leaking a lease", async () => {
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    let created = 0
+    const pool = yield* makeLeasedReaderPool(1, () => Effect.sync(() => ++created), 75)
+    const held = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const first = yield* Effect.forkScoped(pool.withLease((value) => Effect.gen(function* () {
+      yield* Deferred.succeed(held, undefined)
+      yield* Deferred.await(release)
+      return value
+    })))
+    yield* Deferred.await(held)
+
+    // Default analytics preserve the fast-fail overload contract.
+    const rejected = yield* Effect.exit(pool.withLease((value) => Effect.succeed(value)))
+    expect(Exit.isFailure(rejected)).toBe(true)
+
+    // Canonical agent history may queue longer, but only while the existing
+    // pool owns a slot; this does not start an extra SQLite connection.
+    const queued = yield* Effect.forkScoped(pool.withLease(
+      (value) => Effect.succeed(value),
+      { admissionTimeoutMs: 1_000 },
+    ))
+    yield* Effect.sleep("125 millis")
+    yield* Deferred.succeed(release, undefined)
+    expect(yield* Fiber.join(first)).toBe(1)
+    expect(yield* Fiber.join(queued)).toBe(1)
+    expect(created).toBe(1)
+    expect(yield* pool.withLease((value) => Effect.succeed(value))).toBe(1)
+  })))
+}, 7_000)
