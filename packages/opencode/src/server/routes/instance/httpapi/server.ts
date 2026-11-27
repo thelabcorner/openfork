@@ -70,7 +70,9 @@ import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
 import { SessionShare } from "@/share/session"
 import { Skill } from "@/skill"
+import { SkillCatalog } from "@/skill/catalog"
 import { Discovery } from "@/skill/discovery"
+import { DirectoryCatalog } from "@/directory/catalog"
 import { Snapshot } from "@/snapshot"
 import { Storage } from "@/storage/storage"
 import { ToolRegistry } from "@/tool/registry"
@@ -137,6 +139,7 @@ import {
 } from "./middleware/authorization"
 import { EventApi } from "./groups/event"
 import { AgentCatalogApi } from "./groups/agent-catalog"
+import { DirectoryMetadataApi } from "./groups/directory-metadata"
 import { ProviderCatalogApi } from "./groups/provider-catalog"
 import { OpenRouterReferenceApi } from "./groups/openrouter-reference"
 import { OpenRouterFreeUsageApi } from "./groups/openrouter-free-usage"
@@ -158,6 +161,7 @@ import { pairHandlers, pairClaimHandlers } from "./handlers/pair"
 import { deviceHandlers } from "./handlers/device"
 import { configHandlers, configReadHandlers } from "./handlers/config"
 import { agentCatalogHandlers } from "./handlers/agent-catalog"
+import { directoryMetadataHandlers } from "./handlers/directory-metadata"
 import { providerCatalogHandlers } from "./handlers/provider-catalog"
 import { openRouterReferenceHandlers } from "./handlers/openrouter-reference"
 import { openRouterFreeUsageHandlers } from "./handlers/openrouter-free-usage"
@@ -312,6 +316,10 @@ const sessionAttachmentRoutes = HttpApiBuilder.layer(SessionAttachmentApi).pipe(
 )
 const agentCatalogRoutes = HttpApiBuilder.layer(AgentCatalogApi).pipe(
   Layer.provide(agentCatalogHandlers),
+  Layer.provide([schemaErrorLayer, httpApiAuthLayer, workspaceRoutingLive]),
+)
+const directoryMetadataRoutes = HttpApiBuilder.layer(DirectoryMetadataApi).pipe(
+  Layer.provide(directoryMetadataHandlers),
   Layer.provide([schemaErrorLayer, httpApiAuthLayer, workspaceRoutingLive]),
 )
 const providerCatalogRoutes = HttpApiBuilder.layer(ProviderCatalogApi).pipe(
@@ -541,6 +549,9 @@ const app = LayerNode.group([
   // service to sibling handlers in this served graph.
   ProviderRoute.node,
   ProviderCatalog.node,
+  // Tier-2 picker graph only; no execution Instance or prompt/tool runtime.
+  SkillCatalog.node,
+  DirectoryCatalog.node,
   SystemOne.node,
   ProviderAuth.node,
   Agent.node,
@@ -663,6 +674,7 @@ export function createRoutes(
     sessionLimitRecoveryRoutes,
     sessionAttachmentRoutes,
     agentCatalogRoutes,
+    directoryMetadataRoutes,
     providerCatalogRoutes,
     openRouterReferenceRoutes,
     openRouterFreeUsageRoutes,

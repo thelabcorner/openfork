@@ -9,6 +9,7 @@ import { InstanceDisposed } from "@/server/event"
 import { Question } from "@/question"
 import { ConfigApi, ConfigReadApi } from "./groups/config"
 import { AgentCatalogApi } from "./groups/agent-catalog"
+import { DirectoryMetadataApi } from "./groups/directory-metadata"
 import { ProviderCatalogApi } from "./groups/provider-catalog"
 import { OpenRouterReferenceApi } from "./groups/openrouter-reference"
 import { OpenRouterFreeUsageApi } from "./groups/openrouter-free-usage"
@@ -150,6 +151,7 @@ export const OpenCodeHttpApi = HttpApi.make("opencode")
   .addHttpApi(SessionLimitRecoveryApi)
   .addHttpApi(SessionAttachmentApi)
   .addHttpApi(AgentCatalogApi)
+  .addHttpApi(DirectoryMetadataApi)
   .addHttpApi(ProviderCatalogApi)
   // Tier-0 public reference metadata. Keep this out of RootHttpApi as well as
   // InstanceHttpApi: narrow root/control test graphs should not acquire an
