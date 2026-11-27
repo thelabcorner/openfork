@@ -217,3 +217,21 @@ See [the v1.19.6 handoff](../architecture/2026-11-27-upstream-v1.19.6-integratio
 for exact baselines, dispositions, evidence, and unresolved gates. This is
 not a main promotion or an installed-build certification. Release ancestry
 and static hosted identity do not establish successful hosted inference.
+
+The official upstream release feed was checked on November 27 and still
+identified `v1.19.6` (tag
+`f4e363c8295fa90a03dddc451882fffe8fbce357`) as the latest published
+stable release. Upstream V2/dev remains a **selective fix donor**, not the
+release branch to merge or a new OpenFork local compatibility target.
+
+Read-only external-donor review also inspected
+[`openchamber/openchamber`](https://github.com/openchamber/openchamber)
+(main at `dd70d9fc848b9b9b84b027bde0cedb562e9226f4`),
+especially `packages/web/server/lib/quota/providers/opencode-go.ts` and
+its quota documentation. OpenChamber's Console Go-status microcent meters,
+API-key usage fallback, and Console billing balance are useful *remote-wire
+references*, but its OpenCode-wrapper credential precedence and local API
+assumptions do **not** transfer into OpenFork. Keep Go usage isolation,
+account ownership, remote-meter admission and provider credential routing
+within the fork-owned V1 boundaries and require real authorized acceptance
+before changing which hosted endpoints a credential is sent to.
