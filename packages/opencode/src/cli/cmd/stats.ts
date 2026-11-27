@@ -1,6 +1,9 @@
 import { Effect } from "effect"
 import { effectCmd } from "../effect-cmd"
 import { Session } from "@/session/session"
+import { MessageV2 } from "@/session/message-v2"
+import type { SessionID } from "@/session/schema"
+import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { NotFoundError } from "@/storage/storage"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionTable } from "@opencode-ai/core/session/sql"
@@ -46,6 +49,54 @@ interface SessionStats {
   medianTokensPerSession: number
 }
 
+/** Slim per-message scalar facts retained while streaming history pages. */
+export type SessionMessageFact = {
+  readonly assistant: boolean
+  readonly providerID?: string
+  readonly modelID?: string
+  readonly cost: number
+  readonly tokens?: SessionV1.Assistant["tokens"]
+  readonly tools: readonly string[]
+}
+
+const STATS_MESSAGE_PAGE = 50
+
+/**
+ * Stream canonical V1 history pages instead of retaining every hydrated
+ * message/part. This uses the exact `MessageV2.historyPage` reader (including
+ * scan-pool admission and OPCL handling) but keeps only the small facts the CLI
+ * aggregates, so a large tool output is discarded with its page.
+ */
+export const readSessionFacts = Effect.fnUntraced(function* (sessionID: SessionID) {
+  const pages: SessionMessageFact[][] = []
+  let before: string | undefined
+  while (true) {
+    const page = yield* MessageV2.historyPage({ sessionID, limit: STATS_MESSAGE_PAGE, before })
+    if (page.items.length === 0) break
+    pages.push(
+      page.items.map((message) => {
+        const info = message.info
+        const tools: string[] = []
+        for (const part of message.parts) {
+          if (part.type === "tool" && part.tool) tools.push(part.tool)
+        }
+        if (info.role !== "assistant") return { assistant: false, cost: 0, tools }
+        return {
+          assistant: true,
+          providerID: info.providerID,
+          modelID: info.modelID,
+          cost: info.cost || 0,
+          tokens: info.tokens,
+          tools,
+        }
+      }),
+    )
+    if (!page.more || !page.cursor) break
+    before = page.cursor
+  }
+  return pages
+})
+
 export const StatsCommand = effectCmd({
   command: "stats",
   describe: "show token usage and cost statistics",
@@ -85,12 +136,11 @@ const getAllSessions = Effect.fnUntraced(function* () {
   return (yield* db.select().from(SessionTable).all().pipe(Effect.orDie)).map((row) => Session.fromRow(row))
 })
 
-const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
+export const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
   days?: number,
   projectFilter?: string,
   currentProject?: Project.Info,
 ) {
-  const svc = yield* Session.Service
   const sessions = yield* getAllSessions()
   const MS_IN_DAY = 24 * 60 * 60 * 1000
 
@@ -164,14 +214,15 @@ const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
     filteredSessions,
     (session) =>
       Effect.gen(function* () {
-        const messages = yield* svc
-          .messages({ sessionID: session.id })
-          .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed([])))
+        const pages = yield* readSessionFacts(session.id).pipe(
+          Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed([] as SessionMessageFact[][])),
+        )
 
         const sessionCost = session.cost ?? 0
         const sessionTokens = session.tokens ?? { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
-        let sessionToolUsage: Record<string, number> = {}
-        let sessionModelUsage: Record<
+        let messageCount = 0
+        const sessionToolUsage: Record<string, number> = {}
+        const sessionModelUsage: Record<
           string,
           {
             messages: number
@@ -180,37 +231,43 @@ const aggregateSessionStats = Effect.fn("Cli.stats.aggregate")(function* (
           }
         > = {}
 
-        for (const message of messages) {
-          if (message.info.role === "assistant") {
-            const modelKey = `${message.info.providerID}/${message.info.modelID}`
-            if (!sessionModelUsage[modelKey]) {
-              sessionModelUsage[modelKey] = {
-                messages: 0,
-                tokens: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-                cost: 0,
+        // Pages arrive newest-first; the previous wrapper reversed the whole
+        // transcript to chronological order before aggregating. Reduce
+        // oldest-page-first and chronological within each page so floating
+        // point cost addition and model/tool key insertion order stay exact.
+        for (let page = pages.length - 1; page >= 0; page--) {
+          for (const fact of pages[page]!) {
+            messageCount++
+
+            if (fact.assistant) {
+              const modelKey = `${fact.providerID}/${fact.modelID}`
+              if (!sessionModelUsage[modelKey]) {
+                sessionModelUsage[modelKey] = {
+                  messages: 0,
+                  tokens: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+                  cost: 0,
+                }
+              }
+              sessionModelUsage[modelKey].messages++
+              sessionModelUsage[modelKey].cost += fact.cost
+
+              if (fact.tokens) {
+                sessionModelUsage[modelKey].tokens.input += fact.tokens.input || 0
+                sessionModelUsage[modelKey].tokens.output +=
+                  (fact.tokens.output || 0) + (fact.tokens.reasoning || 0)
+                sessionModelUsage[modelKey].tokens.cache.read += fact.tokens.cache?.read || 0
+                sessionModelUsage[modelKey].tokens.cache.write += fact.tokens.cache?.write || 0
               }
             }
-            sessionModelUsage[modelKey].messages++
-            sessionModelUsage[modelKey].cost += message.info.cost || 0
 
-            if (message.info.tokens) {
-              sessionModelUsage[modelKey].tokens.input += message.info.tokens.input || 0
-              sessionModelUsage[modelKey].tokens.output +=
-                (message.info.tokens.output || 0) + (message.info.tokens.reasoning || 0)
-              sessionModelUsage[modelKey].tokens.cache.read += message.info.tokens.cache?.read || 0
-              sessionModelUsage[modelKey].tokens.cache.write += message.info.tokens.cache?.write || 0
-            }
-          }
-
-          for (const part of message.parts) {
-            if (part.type === "tool" && part.tool) {
-              sessionToolUsage[part.tool] = (sessionToolUsage[part.tool] || 0) + 1
+            for (const tool of fact.tools) {
+              sessionToolUsage[tool] = (sessionToolUsage[tool] || 0) + 1
             }
           }
         }
 
         return {
-          messageCount: messages.length,
+          messageCount,
           sessionCost,
           sessionTokens,
           sessionTotalTokens:
