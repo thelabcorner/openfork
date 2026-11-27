@@ -2,7 +2,7 @@ export * as FileSystemSearch from "./search"
 
 import { makeLocationNode } from "../effect/app-node"
 import path from "path"
-import { Context, Effect, Layer, Option, Queue, Scope } from "effect"
+import { Context, Effect, Exit, Fiber, Layer, Option, Queue, Scope, SynchronizedRef } from "effect"
 import { EventV2 } from "../event"
 import { Fff } from "#fff"
 import fuzzysort from "fuzzysort"
@@ -152,7 +152,7 @@ export const ripgrepLayer = Layer.effect(
       return false
     }
 
-    yield* ripgrep
+    const seedOnDemand = ripgrep
       .find({
         cwd: location.directory,
         pattern: "*",
@@ -174,8 +174,29 @@ export const ripgrepLayer = Layer.effect(
           }),
         ),
         Effect.asVoid,
-        Effect.forkIn(scope),
       )
+
+    // Custom watcher-ignore rules must use this ripgrep backend rather than the
+    // generic persisted SearchIndex. Previously simply creating its location
+    // service forked a whole-root rg scan that competed with HTTP/session work
+    // even if nobody searched. Start only on an actual indexed find/mention.
+    // Own the scan in the location scope, not the first request's lifetime.
+    const seedSlot = yield* SynchronizedRef.make<Fiber.Fiber<void> | undefined>(undefined)
+    const ensureSeed = Effect.gen(function* () {
+      const producer = yield* SynchronizedRef.modifyEffect(seedSlot, (current) =>
+        current
+          ? Effect.succeed([current, current] as const)
+          : Effect.gen(function* () {
+              const started = yield* Effect.forkIn(seedOnDemand, scope)
+              return [started, started] as const
+            }),
+      )
+      const exit = yield* Fiber.await(producer)
+      if (Exit.isFailure(exit)) {
+        yield* SynchronizedRef.update(seedSlot, (current) => current === producer ? undefined : current)
+      }
+      return yield* Fiber.join(producer)
+    })
 
     // Incremental freshness: consume file.watcher.updated events (location-filtered,
     // debounced batch, latest event per path wins) so the frozen rg snapshot stays
@@ -265,6 +286,7 @@ export const ripgrepLayer = Layer.effect(
         }),
       find: (input) =>
         Effect.gen(function* () {
+          yield* ensureSeed
           const items =
             input.type === "file"
               ? state.files
@@ -282,6 +304,7 @@ export const ripgrepLayer = Layer.effect(
         }),
       searchMentions: (input) =>
         Effect.gen(function* () {
+          yield* ensureSeed
           const paths = mentionPaths()
           if (!input.symbols) {
             const page = searchFileMentionsFast(paths, input)

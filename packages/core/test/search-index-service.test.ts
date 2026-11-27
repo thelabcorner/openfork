@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
-import { Effect, Layer, Option } from "effect"
+import { Effect, Exit, Fiber, Layer, Option } from "effect"
 import { SearchIndex } from "@opencode-ai/core/search/index-service"
 import { ChunkStore } from "@opencode-ai/core/search/chunk-store"
 import { Location } from "@opencode-ai/core/location"
@@ -96,6 +96,124 @@ const run = (effect: Effect.Effect<void, unknown, unknown>) =>
   Effect.runPromise(effect as Effect.Effect<void, unknown, never>)
 
 describe("SearchIndex", () => {
+  test("restores a stale compressed index without walking until requested, then reconciles only once", async () => {
+    const tmp = await tmpdir()
+    try {
+      const dataDir = path.join(tmp.path, "data")
+      await run(
+        Effect.gen(function* () {
+          const index = yield* SearchIndex.Service
+          const paths = (yield* index.loadAll()).paths
+          expect(paths.map((entry) => entry.path)).toContain("old/one.ts")
+        }).pipe(Effect.provide(makeLayer(tmp.path, dataDir, ["old/one.ts"])), Effect.scoped),
+      )
+      await run(
+        Effect.gen(function* () {
+          const store = yield* ChunkStore.Service
+          yield* store.putMeta("indexedAt", String(Date.now() - SearchIndex.RECONCILE_TTL_MS - 1_000))
+        }).pipe(
+          Effect.provide(ChunkStore.layerFromPath(ChunkStore.dbPathFor(tmp.path, dataDir))),
+          Effect.scoped,
+        ),
+      )
+
+      let scans = 0
+      await run(
+        Effect.gen(function* () {
+          const index = yield* SearchIndex.Service
+          // Acquiring a location service is not authorization to walk a repository.
+          expect(scans).toBe(0)
+          const pages = yield* Effect.all([index.loadAll(), index.loadAll(), index.loadAll()], {
+            concurrency: 3,
+          })
+          expect(scans).toBe(1)
+          for (const page of pages) {
+            const paths = new Set(page.paths.map((entry) => entry.path))
+            expect(paths.has("new/two.ts")).toBe(true)
+            expect(paths.has("old/one.ts")).toBe(false)
+            expect(paths.has("new")).toBe(true)
+            expect(paths.has("old")).toBe(false)
+          }
+        }).pipe(
+          Effect.provide(
+            makeLayer(tmp.path, dataDir, ["new/two.ts"], {
+              onSeed: () => scans++,
+            }),
+          ),
+          Effect.scoped,
+        ),
+      )
+    } finally {
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 20_000)
+
+  test("cancelling the first search waiter does not cancel or duplicate shared reconciliation", async () => {
+    const tmp = await tmpdir()
+    let releaseSeed!: () => void
+    const seedGate = new Promise<void>((resolve) => {
+      releaseSeed = resolve
+    })
+    const safety = setTimeout(() => releaseSeed(), 3_000)
+    try {
+      let scans = 0
+      await run(
+        Effect.gen(function* () {
+          const index = yield* SearchIndex.Service
+          const first = yield* Effect.forkChild(index.loadAll(), { startImmediately: true })
+          const started = yield* Effect.promise(() => pollUntil(async () => scans === 1, 1_500))
+          expect(started).toBe(true)
+          const survivor = yield* Effect.forkChild(index.loadAll(), { startImmediately: true })
+          yield* Fiber.interrupt(first)
+          releaseSeed()
+          const result = yield* Fiber.join(survivor)
+          expect(result.paths.some((entry) => entry.path === "src/live.ts")).toBe(true)
+          expect(scans).toBe(1)
+        }).pipe(
+          Effect.provide(
+            makeLayer(tmp.path, path.join(tmp.path, "data"), ["src/live.ts"], {
+              onSeed: () => scans++,
+              seedGate,
+            }),
+          ),
+          Effect.scoped,
+        ),
+      )
+    } finally {
+      releaseSeed()
+      clearTimeout(safety)
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 10_000)
+
+  test("a failed demand-owned seed evicts its producer so a later search can recover", async () => {
+    const tmp = await tmpdir()
+    try {
+      let attempts = 0
+      await run(
+        Effect.gen(function* () {
+          const index = yield* SearchIndex.Service
+          const first = yield* Effect.exit(index.loadAll())
+          expect(Exit.isFailure(first)).toBe(true)
+          const recovered = yield* index.loadAll()
+          expect(recovered.paths.some((entry) => entry.path === "src/recovered.ts")).toBe(true)
+          expect(attempts).toBe(2)
+        }).pipe(
+          Effect.provide(
+            makeLayer(tmp.path, path.join(tmp.path, "data"), ["src/recovered.ts"], {
+              onSeed: () => {
+                if (++attempts === 1) throw new Error("injected first-seed failure")
+              },
+            }),
+          ),
+          Effect.scoped,
+        ),
+      )
+    } finally {
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 15_000)
+
   test("seeds files and first-class directories, seals, removes, compacts", async () => {
     const tmp = await tmpdir()
     try {
@@ -110,7 +228,7 @@ describe("SearchIndex", () => {
         Effect.gen(function* () {
           const index = yield* SearchIndex.Service
 
-          // Seed is awaited during layer build; snapshot is complete.
+          // The first indexed reader demands the authoritative cold seed.
           const seeded = yield* Effect.promise(() => pollUntil(async () => (await load(index)).paths.length >= 5))
           expect(seeded).toBe(true)
           const byPath = new Map((yield* Effect.promise(() => load(index))).paths.map((entry) => [entry.path, entry]))

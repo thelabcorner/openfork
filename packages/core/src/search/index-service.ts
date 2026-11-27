@@ -1,7 +1,7 @@
 export * as SearchIndex from "./index-service"
 
 import path from "path"
-import { Context, Effect, Layer, Option, Queue, Scope } from "effect"
+import { Context, Effect, Exit, Fiber, Layer, Option, Queue, Scope, SynchronizedRef } from "effect"
 import { EventV2 } from "../event"
 import { FSUtil } from "../fs-util"
 import { Global } from "../global"
@@ -391,8 +391,14 @@ const serviceLayer = Layer.effect(
     )
     const freshEnough = (hasChunks: boolean, at: number | undefined) =>
       hasChunks && at !== undefined && Date.now() - at < RECONCILE_TTL_MS
-    const persistedChunks = rawFileChunks.length > 0 || rawDirChunks.length > 0
-    if (!freshEnough(persistedChunks, yield* readIndexedAt)) {
+    // Constructing a project/location service is not a filesystem search. In
+    // particular, returning to a project after RECONCILE_TTL_MS must not put a
+    // complete rg walk on the Instance/HTTP bootstrap path. The first consumer
+    // needing authoritative paths starts a service-owned producer; concurrent
+    // consumers join it, and cross-process instances elect one writer via Flock.
+    const reconcileOnDemand = Effect.gen(function* () {
+      const persistedChunks = rawFileChunks.length > 0 || rawDirChunks.length > 0
+      if (freshEnough(persistedChunks, yield* readIndexedAt)) return
       yield* Effect.scoped(
         Flock.effect(`search-index-cold-seed:${dbPath}`, {
           dir: lockDir,
@@ -435,7 +441,7 @@ const serviceLayer = Layer.effect(
           ),
         ),
       ).pipe(Effect.orDie)
-    }
+    })
 
     // Low-priority metadata hydrator. Bulk seed/backfill does stat-only work;
     // line counts are reserved for small watcher batches where reading one or a
@@ -497,18 +503,44 @@ const serviceLayer = Layer.effect(
       scope,
     )
 
-    // Existing persisted indexes may predate metadata. Even materializing the
-    // full path snapshot can cost tens of milliseconds at 100k+ entries, so do
-    // not do that while building the service. Schedule the entire discovery +
-    // stat-only backfill after the interactive grace period instead.
-    yield* Effect.forkIn(
-      Effect.gen(function* () {
-        yield* Effect.sleep(BULK_METADATA_GRACE_MS)
-        const missing = snapshot().filter((p) => !p.isDir && !fileMeta.has(p.path))
-        if (missing.length > 0) yield* queueMetadata(missing, false)
-      }),
-      scope,
-    )
+    // Backfill is a consequence of a real index consumer, not of project
+    // selection. In the prior lifecycle this detached 200ms timer still
+    // materialized all paths on every location-service construction.
+    const producerSlot = yield* SynchronizedRef.make<Fiber.Fiber<void> | undefined>(undefined)
+    const ensureReady = Effect.gen(function* () {
+      // Effect.cached alone runs its first producer in the first caller's
+      // lifetime: cancelling that caller interrupts every sibling. Retain an
+      // independent service-owned fiber, like Snapshot's shared capture owner.
+      const producer = yield* SynchronizedRef.modifyEffect(producerSlot, (current) =>
+        current
+          ? Effect.succeed([current, current] as const)
+          : Effect.gen(function* () {
+              const started = yield* Effect.forkIn(
+                reconcileOnDemand.pipe(
+                  Effect.tap(() =>
+                    Effect.forkIn(
+                      Effect.gen(function* () {
+                        yield* Effect.sleep(BULK_METADATA_GRACE_MS)
+                        const missing = snapshot().filter((p) => !p.isDir && !fileMeta.has(p.path))
+                        if (missing.length > 0) yield* queueMetadata(missing, false)
+                      }),
+                      scope,
+                    ),
+                  ),
+                ),
+                scope,
+              )
+              return [started, started] as const
+            }),
+      )
+      const exit = yield* Fiber.await(producer)
+      if (Exit.isFailure(exit)) {
+        // Only a failed PRODUCER, not an interrupted waiter, invalidates the
+        // slot. A replacement's token must never be cleared by the old one.
+        yield* SynchronizedRef.update(producerSlot, (current) => current === producer ? undefined : current)
+      }
+      return yield* Fiber.join(producer)
+    })
 
     const queue = yield* Queue.dropping<void>(256)
     yield* events.listenLocation(
@@ -543,12 +575,12 @@ const serviceLayer = Layer.effect(
 
     return Service.of({
       loadAll: () =>
-        Effect.succeed({
+        ensureReady.pipe(Effect.map(() => ({
           paths: snapshot(),
           symbols: [...symbols.values()].flat(),
-        }),
-      readRawChunks: (isDir) => store.readRaw(isDir ? KIND_DIR : KIND_FILE),
-      decodeChunk: (seq) => store.decodeChunk(seq),
+        }))),
+      readRawChunks: (isDir) => ensureReady.pipe(Effect.andThen(store.readRaw(isDir ? KIND_DIR : KIND_FILE))),
+      decodeChunk: (seq) => ensureReady.pipe(Effect.andThen(store.decodeChunk(seq))),
       fileMetadata: (entryPath) => fileMeta.get(entryPath),
       subscribe: (listener) =>
         Effect.sync(() => {
