@@ -238,10 +238,8 @@ describe("ACP directory snapshot", () => {
       const alpha = yield* directory.get("alpha")
       const model = alpha.defaultModel!
 
-      expect(directory.variants(alpha, model)).toEqual({
-        low: { reasoningEffort: "low" },
-        high: { reasoningEffort: "high" },
-      })
+      // A picker needs selectable IDs, never provider request settings.
+      expect(directory.variants(alpha, model)).toEqual({ low: {}, high: {} })
       expect(directory.variants(alpha, { ...model, modelID: ModelV2.ID.make("missing") })).toBeUndefined()
     }).pipe(Effect.provide(fakeLayer([]))),
   )
