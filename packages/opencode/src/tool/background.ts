@@ -3,12 +3,13 @@ import path from "path"
 import * as Tool from "./tool"
 import DESCRIPTION from "./background.txt"
 import { BackgroundJob } from "@/background/job"
-import { ShellJobs, jobLogPath, jobMetaPath, jobMetaPathLegacy, jobFileStem } from "@/background/shell-jobs"
+import { BackgroundList } from "@/background/list"
+import { JobArtifacts } from "@/background/job-artifacts"
+import { ShellJobs } from "@/background/shell-jobs"
 import { ShellID } from "./shell/id"
 import { BashArity } from "@/permission/arity"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { NonNegativeInt, PositiveInt } from "@opencode-ai/core/schema"
-import { TRUNCATION_DIR } from "./truncation-dir"
 import { Config } from "@/config/config"
 import { Shell } from "@opencode-ai/core/shell"
 import { containsPath } from "../project/instance-context"
@@ -34,7 +35,19 @@ export const Parameters = Schema.Struct({
     description: "For 'read': 1-indexed line to start from (default 1)",
   }),
   limit: Schema.optional(PositiveInt).annotate({
-    description: "For 'read': max number of lines to return (default 2000)",
+    description: "For 'read': max lines (default 2000). For 'list': max rows (default 20, maximum 50).",
+  }),
+  scope: Schema.optional(Schema.Literals(["project", "session", "global"])).annotate({
+    description: "For 'list': project (default, cross-session), current session, or explicit bounded global artifact history.",
+  }),
+  status: Schema.optional(Schema.Literals(["operational", "active", "terminal", "all", "unknown"])).annotate({
+    description: "For 'list': operational (default, active plus recent terminal), active, terminal, all retained, or disk-only unknown.",
+  }),
+  kind: Schema.optional(Schema.Literals(["all", "shell", "monitor", "task", "delegated-worker"])).annotate({
+    description: "For 'list': optional job kind filter (default all).",
+  }),
+  cursor: Schema.optional(Schema.String).annotate({
+    description: "For 'list': opaque continuation cursor returned by the previous page.",
   }),
   timeout: Schema.optional(NonNegativeInt).annotate({
     description:
@@ -60,18 +73,6 @@ export const Parameters = Schema.Struct({
 
 type Params = Schema.Schema.Type<typeof Parameters>
 
-type Row = {
-  id: string
-  status: string
-  kind: string
-  description?: string
-  command: string
-  startedAt?: number
-  timeoutMs?: number
-  logPath?: string
-  exit?: number | null
-}
-
 const exitOf = (info: BackgroundJob.Info | undefined): number | null => {
   if (!info) return null
   if (info.status === "completed") return 0
@@ -90,33 +91,6 @@ const metaString = (meta: Record<string, unknown> | undefined, key: string): str
 const metaNumber = (meta: Record<string, unknown> | undefined, key: string): number | undefined => {
   const value = meta?.[key]
   return typeof value === "number" ? value : undefined
-}
-
-function renderList(rows: Row[]): string {
-  if (rows.length === 0) return "No background jobs."
-  const header = `${"Job".padEnd(24)} ${"Status".padEnd(14)} ${"Kind".padEnd(10)} Command`
-  const lines = [header]
-  for (const row of rows) {
-    const status =
-      row.status === "stale"
-        ? "stale"
-        : row.status === "running"
-          ? "running"
-          : row.exit !== null && row.exit !== undefined
-            ? `${row.status} (exit ${row.exit})`
-            : row.status
-    const kind = (row.kind ?? "shell").padEnd(10)
-    const cmd = row.description ? `${row.command.slice(0, 45)} — ${row.description}` : row.command.slice(0, 60)
-    lines.push(`${row.id.padEnd(24)} ${status.padEnd(14)} ${kind} ${cmd}`)
-  }
-  if (rows.length > 0) {
-    lines.push("")
-    lines.push(
-      "Use `background status {id}` for details, `background read {id}` for output, `background kill {id}` to terminate.",
-    )
-    lines.push('Start event-driven monitors with background({ action: "monitor", command, description }).')
-  }
-  return lines.join("\n")
 }
 
 const escapeXML = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -185,51 +159,32 @@ export const BackgroundTool = Tool.define(
     const jobRow = Effect.fn("BackgroundTool.jobRow")(function* (id: string) {
       const entry = yield* jobs.get(id)
       const info = yield* background.get(id)
-      if (entry || info) {
-        const kind = (entry as any)?.kind ?? (info?.metadata as any)?.kind ?? "shell"
-        const description = (entry as any)?.description ?? metaString(info?.metadata, "description")
-        return {
-          id,
-          status: info?.status === "running" && kind === "monitor" && !entry ? "queued" : (info?.status ?? "running"),
-          kind,
-          description,
-          command: entry?.command ?? info?.title ?? id,
-          startedAt: info?.started_at,
-          timeoutMs: metaNumber(info?.metadata, "timeoutMs"),
-          logPath: entry?.logPath ?? metaString(info?.metadata, "logPath"),
-          exit: exitOf(info),
-        }
-      }
-      // stale leftover on disk — try new subdir then legacy
-      const meta = yield* fs
-        .readJson(jobMetaPath(id))
-        .pipe(Effect.catch(() => fs.readJson(jobMetaPathLegacy(id))))
-        .pipe(Effect.catch(() => Effect.succeed(undefined)))
-      if (meta && typeof meta === "object" && "id" in meta && typeof meta.id === "string") {
-        const record = meta as Record<string, unknown>
-        const metaId = record.id as string
-        const command = typeof record.command === "string" ? record.command : undefined
-        const startedAt = typeof record.startedAt === "number" ? record.startedAt : undefined
-        const logPath = typeof record.logPath === "string" ? record.logPath : undefined
-        const kind = typeof record.kind === "string" ? record.kind : "shell"
-        const description = typeof record.description === "string" ? record.description : undefined
-        return {
-          id: metaId,
-          status: "stale",
-          kind,
-          description,
-          command: command ?? metaId,
-          startedAt,
-          logPath: logPath ?? jobLogPath(metaId),
-        }
-      }
-      return undefined
+      if (entry && !info) return BackgroundList.rowFromEntry(entry)
+      if (info) return BackgroundList.rowFromInfo(info, new Set(entry ? [id] : []))
+      const artifact = yield* JobArtifacts.readJobArtifact(fs, id)
+      if (!artifact) return undefined
+      const metadata = artifact.metadata
+      const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined)
+      const finite = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
+      return BackgroundList.rowFromArtifact({
+        id: text(metadata.id) ?? id,
+        command: text(metadata.command),
+        startedAt: finite(metadata.startedAt),
+        terminalAt: finite(metadata.terminalAt),
+        kind: text(metadata.kind),
+        description: text(metadata.description),
+        timeoutMs: finite(metadata.timeoutMs),
+        ownerSessionID: text(metadata.ownerSessionID),
+        state: text(metadata.state),
+        exitCode: finite(metadata.exitCode),
+        logPath: artifact.logPath,
+      })
     })
 
     const askCommand = Effect.fn("BackgroundTool.askCommand")(function* (
       ctx: Tool.Context,
       action: "kill" | "send",
-      row: Row,
+      row: BackgroundList.Row,
     ) {
       const command = row.command
       const tokens = command.split(/\s+/)
@@ -370,62 +325,90 @@ export const BackgroundTool = Tool.define(
                 }
 
                 case "list": {
-                  const infos = yield* background.list()
-                  const admitted = new Set((yield* jobs.list()).map((job) => job.id))
-                  const rows: Row[] = infos.map((info) => ({
-                    id: info.id,
-                    status: info.status === "running" && metaString(info.metadata, "kind") === "monitor" && !admitted.has(info.id)
-                      ? "queued"
-                      : info.status,
-                    kind: metaString(info.metadata, "kind") ?? "shell",
-                    description: metaString(info.metadata, "description"),
-                    command: info.title ?? info.id,
-                    startedAt: info.started_at,
-                    logPath: metaString(info.metadata, "logPath"),
-                    exit: exitOf(info),
-                  }))
-                  // stale leftovers from disk — check both legacy flat dir and new subdir
-                  const live = new Set(rows.map((row) => row.id))
-                  const scanDirs = [TRUNCATION_DIR, path.join(TRUNCATION_DIR, "job-output")]
-                  const entries: Array<{ name: string; dir: string }> = []
-                  for (const dir of scanDirs) {
-                    const chunk = yield* fs
-                      .readDirectoryEntries(dir)
-                      .pipe(Effect.catch(() => Effect.succeed([] as any[])))
-                    for (const e of chunk as any[]) entries.push({ name: e.name, dir })
+                  const query: BackgroundList.Query = {
+                    scope: params.scope ?? "project",
+                    status: params.status ?? "operational",
+                    kind: params.kind ?? "all",
+                    sessionID: String(ctx.sessionID),
+                    limit: Math.min(BackgroundList.MAX_LIST_LIMIT, Math.max(1, Math.floor(params.limit ?? BackgroundList.DEFAULT_LIST_LIMIT))),
                   }
-                  for (const { name, dir } of entries) {
-                    if (!name.startsWith("job_") || !name.endsWith(".json")) continue
-                    const meta = yield* fs
-                      .readJson(path.join(dir, name))
-                      .pipe(Effect.catch(() => Effect.succeed(undefined)))
-                    if (!meta || typeof meta !== "object") continue
-                    const m = meta as {
-                      id?: string
-                      command?: string
-                      startedAt?: number
-                      kind?: string
-                      description?: string
+                  const cursor = BackgroundList.decodeCursor(params.cursor, query)
+                  if (query.scope === "global") {
+                    if (query.status === "operational" || query.status === "active") {
+                      throw new Error("Global artifact history cannot prove active liveness; use project scope for active jobs")
                     }
-                    const id = m.id ?? jobFileStem(name.slice(0, -".json".length))
-                    if (!id || live.has(id)) continue
-                    rows.push({
-                      id,
-                      status: "stale",
-                      kind: m.kind ?? "shell",
-                      description: m.description,
-                      command: m.command ?? id,
-                      startedAt: m.startedAt,
-                      logPath: jobLogPath(id),
+                    const files = (yield* JobArtifacts.listJobArtifactFiles(fs)).filter((file) => !cursor.key || file > cursor.key)
+                    const rows: BackgroundList.Row[] = []
+                    const seen = new Set<string>()
+                    let fallbackSourceKey = cursor.key
+                    let parsedFiles = 0
+                    for (const file of files) {
+                      if (rows.length > query.limit) break
+                      if (parsedFiles >= BackgroundList.MAX_GLOBAL_SCAN_FILES) break
+                      parsedFiles++
+                      fallbackSourceKey = file
+                      const metadata = yield* JobArtifacts.readJobArtifactFile(fs, file)
+                      const id = typeof metadata.id === "string" ? metadata.id : undefined
+                      if (!id || seen.has(id)) continue
+                      const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined)
+                      const finite = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
+                      const row = BackgroundList.rowFromArtifact({
+                        id,
+                        command: text(metadata.command),
+                        startedAt: finite(metadata.startedAt),
+                        terminalAt: finite(metadata.terminalAt),
+                        kind: text(metadata.kind),
+                        description: text(metadata.description),
+                        timeoutMs: finite(metadata.timeoutMs),
+                        ownerSessionID: text(metadata.ownerSessionID),
+                        state: text(metadata.state),
+                        exitCode: finite(metadata.exitCode),
+                        logPath: JobArtifacts.logPathForMetaFile(file),
+                        sourceKey: file,
+                      })
+                      if (!row) continue
+                      if (query.kind !== "all" && row.kind !== query.kind) continue
+                      if (query.status === "unknown" && row.status !== "unknown") continue
+                      if (query.status === "terminal" && !["completed", "error", "cancelled"].includes(row.status)) continue
+                      seen.add(row.id)
+                      rows.push(row)
+                    }
+                    const projected = BackgroundList.projectList({
+                      candidates: rows,
+                      total: null,
+                      offset: 0,
+                      query,
+                      sourceHasMore: files.length > parsedFiles,
+                      fallbackSourceKey,
+                      sort: false,
                     })
-                    live.add(id)
+                    return { title: "background list", metadata: projected.metadata, output: projected.output }
                   }
-                  rows.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))
-                  return {
-                    title: "background list",
-                    metadata: { action: "list", count: rows.length, jobs: rows },
-                    output: renderList(rows),
-                  }
+
+                  const entries = (yield* jobs.list()).filter((entry) =>
+                    BackgroundList.validID(entry.id) &&
+                    BackgroundList.matchesEntryKind(entry, query) &&
+                    (query.scope !== "session" || BackgroundList.matchesEntrySession(entry, query.sessionID!)) &&
+                    query.status !== "terminal" && query.status !== "unknown",
+                  )
+                  const entryIDs = new Set(entries.map((entry) => entry.id))
+                  const page = yield* background.listPage({
+                    offset: 0,
+                    limit: cursor.offset + query.limit + 1,
+                    summary: true,
+                    filter: (info) => !entryIDs.has(info.id) && BackgroundList.includeInfo(info, query, Date.now()),
+                  })
+                  const rows = [
+                    ...entries.map(BackgroundList.rowFromEntry),
+                    ...page.items.map((info) => BackgroundList.rowFromInfo(info, new Set())),
+                  ]
+                  const projected = BackgroundList.projectList({
+                    candidates: rows,
+                    total: page.total + entries.length,
+                    offset: cursor.offset,
+                    query,
+                  })
+                  return { title: "background list", metadata: projected.metadata, output: projected.output }
                 }
 
                 case "status": {
@@ -434,9 +417,9 @@ export const BackgroundTool = Tool.define(
                   if (!row) throw new Error(`No such job: ${params.id}`)
                   const lines = [
                     `<job id="${row.id}" status="${row.status}" kind="${row.kind}">`,
-                    `<command>${row.command}</command>`,
+                    `<command>${BackgroundList.clipUtf8(row.command, 192)}</command>`,
                     `Kind: ${row.kind}`,
-                    ...(row.description ? [`Description: ${row.description}`] : []),
+                    ...(row.description ? [`Description: ${BackgroundList.clipUtf8(row.description, 128)}`] : []),
                     `Status: ${row.status}${row.exit !== null && row.exit !== undefined ? ` (exit ${row.exit})` : ""}`,
                   ]
                   if (row.startedAt) lines.push(`Started: ${new Date(row.startedAt).toISOString()}`)
@@ -468,7 +451,8 @@ export const BackgroundTool = Tool.define(
                   if (!params.id) throw new Error("read requires an id")
                   const row = yield* jobRow(params.id)
                   if (!row) throw new Error(`No such job: ${params.id}`)
-                  const logPath = row.logPath ?? jobLogPath(params.id)
+                  const logPath = row.logPath ?? (BackgroundList.validID(params.id) ? JobArtifacts.artifactPaths(params.id).logPath : undefined)
+                  if (!logPath) throw new Error(`No such job: ${params.id}`)
                   const offset = params.offset ?? 1
                   const limit = params.limit ?? 2000
                   const output = yield* readLog(logPath, offset, limit)
@@ -487,8 +471,8 @@ export const BackgroundTool = Tool.define(
                   })
                   if (!result.info) {
                     const stale = yield* jobRow(params.id)
-                    if (stale?.status === "stale")
-                      throw new Error(`job no longer running (instance restarted): ${params.id}`)
+                    if (stale?.status === "unknown")
+                      throw new Error(`Job ${params.id} is not attached to this instance; its runtime state is unknown`)
                     throw new Error(`No such job: ${params.id}`)
                   }
                   const info = result.info
@@ -547,10 +531,15 @@ export const BackgroundTool = Tool.define(
                   const entry = yield* jobs.get(params.id)
                   const info = yield* background.get(params.id)
                   if (!entry && !info) {
-                    const stale = yield* jobRow(params.id)
-                    if (stale?.status === "stale")
-                      throw new Error(`job no longer running (instance restarted): ${params.id}`)
-                    throw new Error(`No such job: ${params.id}`)
+                    const row = yield* jobRow(params.id)
+                    if (!row) throw new Error(`No such job: ${params.id}`)
+                    if (row.status === "unknown")
+                      throw new Error(`Job ${params.id} is not attached to this instance; refusing to cancel an unknown or foreign job`)
+                    return {
+                      title: `background kill ${params.id}`,
+                      metadata: { action: "kill", jobId: params.id, status: row.status },
+                      output: `Job ${params.id} is already ${row.status}; no cancellation was needed.`,
+                    }
                   }
                   const command = entry?.command ?? info?.title ?? params.id
                   const kind = (entry as any)?.kind ?? (info?.metadata as any)?.kind ?? "shell"

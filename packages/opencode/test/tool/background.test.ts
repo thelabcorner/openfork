@@ -2,6 +2,7 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Effect, Exit } from "effect"
 import { afterEach, describe, expect, test } from "bun:test"
+import * as nodeFs from "node:fs/promises"
 import path from "path"
 import type { Tool } from "../../src/tool/tool"
 import { Shell } from "@opencode-ai/core/shell"
@@ -86,7 +87,13 @@ const toolByID = (registry: ToolRegistry.Interface, id: string) =>
 
 const bin = `"${process.execPath.replaceAll("\\", "/")}"`
 const shName = () => Shell.name(Shell.acceptable())
-const evalarg = (text: string) => (shName() === "cmd" ? `"${text}"` : `'${text}'`)
+// PowerShell's legacy Windows native argument quoting strips nested JS string
+// quotes even inside a single-quoted PowerShell token. Keep lifecycle tests
+// independent of that shell-specific encoding by sending quote-free JS.
+const evalarg = (text: string) => {
+  const code = `eval(String.fromCharCode(${text.split("").map((char) => char.charCodeAt(0)).join(",")}))`
+  return shName() === "cmd" ? `"${code}"` : `'${code}'`
+}
 const powershells =
   process.platform === "win32"
     ? [Bun.which("pwsh"), Bun.which("powershell")]
@@ -372,7 +379,10 @@ describe("tool.background", () => {
       expect(status).toBe("error")
       const detail = yield* backgroundTool.execute({ action: "status", id: jobId }, ctx)
       expect(detail.output).toContain("7")
-      expect(detail.output).toContain("fail-line")
+      // Status is deliberately bounded; the command need not contain the
+      // literal output marker after shell-neutral JS argument transport.
+      const read = yield* backgroundTool.execute({ action: "read", id: jobId }, ctx)
+      expect(read.output).toContain("fail-line")
     }),
   )
 
@@ -655,6 +665,7 @@ describe("tool.background", () => {
 
   it.instance("custom id collisions are rejected", () =>
     Effect.gen(function* () {
+      try {
       const { shellTool, backgroundTool } = yield* shell()
       const { ctx } = harness()
 
@@ -682,27 +693,199 @@ describe("tool.background", () => {
       // this test measures id semantics rather than background-scope cleanup.
       const settled = yield* backgroundTool.execute({ action: "wait", id: "bg2", timeout: 10_000 }, ctx)
       expect(settled.metadata.status).toBe("completed")
+      } finally {
+      yield* Effect.promise(() =>
+        Promise.allSettled([
+          nodeFs.unlink(path.join(TRUNCATION_DIR, "job_custom1.log")),
+          nodeFs.unlink(path.join(TRUNCATION_DIR, "job-output", `job_bg2.log`)),
+          nodeFs.unlink(path.join(TRUNCATION_DIR, "job-output", `job_bg2.json`)),
+        ]),
+      )
+    }
     }),
   )
 
-  it.instance("list shows stale jobs from on-disk meta after restart", () =>
+  it.instance("separates operational discovery from explicit global artifact history", () =>
     Effect.gen(function* () {
       const { backgroundTool } = yield* shell()
       const { ctx } = harness()
-      yield* Effect.promise(() =>
-        Bun.write(
-          path.join(TRUNCATION_DIR, "job_ghost.json"),
-          JSON.stringify({ id: "job_ghost", command: "echo ghost", startedAt: Date.now() }),
-        ),
-      )
-      const listed = yield* backgroundTool.execute({ action: "list" }, ctx)
-      // jobFileStem strips a leading "job_" prefix, so "job_ghost" displays as "ghost"
-      expect(listed.output).toContain("ghost")
-      expect(listed.output).toContain("stale")
-      expect(listed.output).toContain("echo ghost")
-      // read works on a stale job (id still resolves through the on-disk meta)
-      const read = yield* backgroundTool.execute({ action: "read", id: "job_ghost" }, ctx)
-      expect(read.output).toBe("(no output yet)")
+      const ghost = path.join(TRUNCATION_DIR, "job_ghost.json")
+      const created = Array.from({ length: 200 }, (_, index) => `job_zzz_${process.pid}_${index}`)
+      try {
+        yield* Effect.promise(() =>
+          Bun.write(ghost, JSON.stringify({ id: "job_ghost", command: "echo ghost", startedAt: Date.now() })),
+        )
+        yield* Effect.forEach(
+          created,
+          (id) =>
+            Effect.promise(() =>
+              Bun.write(path.join(TRUNCATION_DIR, `${id}.json`), JSON.stringify({ id, command: `bulk ${id}`, startedAt: 1 })),
+            ),
+          { concurrency: 8, discard: true },
+        )
+        const operational = yield* backgroundTool.execute({ action: "list" }, ctx)
+        expect(operational.metadata.total).toBe(0)
+        expect(operational.output).toBe("No background jobs match this view.")
+        const history = yield* backgroundTool.execute({ action: "list", scope: "global", status: "unknown", limit: 50 }, ctx)
+        expect(history.output).toContain("ghost")
+        expect(history.output).toContain("unknown")
+        expect(history.output).toContain("echo ghost")
+        expect(history.metadata.hasMore).toBe(true)
+        expect(history.metadata.total).toBeNull()
+        expect(history.metadata.nextCursor).toBeDefined()
+        expect(history.metadata.jobs.length).toBeGreaterThan(0)
+        expect(history.metadata.jobs.length).toBeLessThanOrEqual(50)
+        const continued = yield* backgroundTool.execute(
+          { action: "list", scope: "global", status: "unknown", limit: 50, cursor: history.metadata.nextCursor },
+          ctx,
+        )
+        expect(continued.metadata.jobs.some((job: { id: string }) => job.id === "job_ghost")).toBe(false)
+        expect(continued.metadata.hasMore).toBe(true)
+        const read = yield* backgroundTool.execute({ action: "read", id: "job_ghost" }, ctx)
+        expect(read.output).toBe("(no output yet)")
+        const status = yield* backgroundTool.execute({ action: "status", id: "job_ghost" }, ctx)
+        expect(status.metadata.status).toBe("unknown")
+        const kill = yield* backgroundTool.execute({ action: "kill", id: "job_ghost" }, ctx).pipe(Effect.exit)
+        expect(Exit.isFailure(kill)).toBe(true)
+        const scoped = yield* backgroundTool.execute({ action: "list", scope: "global", status: "operational" } as any, ctx).pipe(Effect.exit)
+        expect(Exit.isFailure(scoped)).toBe(true)
+      } finally {
+        yield* Effect.promise(() => nodeFs.unlink(ghost).catch(() => undefined))
+        yield* Effect.forEach(created, (id) => Effect.promise(() => nodeFs.unlink(path.join(TRUNCATION_DIR, `${id}.json`)).catch(() => undefined)), {
+          concurrency: 8,
+          discard: true,
+        })
+      }
+    }),
+  )
+
+  it.instance(
+    "ignores a 2,266-file legacy backlog on default discovery",
+    () =>
+      Effect.gen(function* () {
+        const { backgroundTool } = yield* shell()
+        const { ctx } = harness()
+        const created = Array.from({ length: 2_266 }, (_, index) => `job_scale_${process.pid}_${index}`)
+        try {
+          yield* Effect.forEach(
+            created,
+            (id) =>
+              Effect.promise(() =>
+                Bun.write(path.join(TRUNCATION_DIR, `${id}.json`), JSON.stringify({ id, command: `scale ${id}`, startedAt: 1 })),
+              ),
+            { concurrency: 32, discard: true },
+          )
+          const listed = yield* backgroundTool.execute({ action: "list" }, ctx)
+          expect(listed.metadata.total).toBe(0)
+          expect(listed.output).toBe("No background jobs match this view.")
+          expect(Buffer.byteLength(JSON.stringify(listed.metadata), "utf8")).toBeLessThan(12_288)
+        } finally {
+          yield* Effect.forEach(
+            created,
+            (id) => Effect.promise(() => nodeFs.unlink(path.join(TRUNCATION_DIR, `${id}.json`)).catch(() => undefined)),
+            { concurrency: 32, discard: true },
+          )
+        }
+      }),
+    30_000,
+  )
+
+  it.instance("discovers jobs across sessions without narrowing project management", () =>
+    Effect.gen(function* () {
+      const { shellTool, backgroundTool } = yield* shell()
+      const { ctx } = harness()
+      const other = harness()
+      const otherCtx = { ...other.ctx, sessionID: SessionID.make("ses_other") }
+      const started = yield* shellTool.execute({ command: slow, background: true, notify: false }, ctx)
+      const jobId = started.metadata.jobId as string
+      try {
+        const shared = yield* backgroundTool.execute({ action: "list", scope: "project", status: "all" }, otherCtx)
+        expect(shared.metadata.jobs.map((job: { id: string }) => job.id)).toContain(jobId)
+        const filtered = yield* backgroundTool.execute({ action: "list", scope: "session", status: "all" }, otherCtx)
+        expect(filtered.metadata.jobs.map((job: { id: string }) => job.id)).not.toContain(jobId)
+        const owned = yield* backgroundTool.execute({ action: "list", scope: "session", status: "all" }, ctx)
+        expect(owned.metadata.jobs.map((job: { id: string }) => job.id)).toContain(jobId)
+      } finally {
+        yield* backgroundTool.execute({ action: "kill", id: jobId }, ctx).pipe(Effect.ignore)
+        const metaPath = String(started.metadata.logPath).replace(/\.log$/, ".json")
+        yield* pollWithTimeout(
+          Effect.promise(async () => {
+            try {
+              const metadata = JSON.parse(await nodeFs.readFile(metaPath, "utf8")) as { state?: unknown }
+              return metadata.state === "completed" || metadata.state === "error" || metadata.state === "cancelled" ? true : undefined
+            } catch {
+              return undefined
+            }
+          }),
+          `terminal artifact for ${jobId} was never written`,
+          "2 seconds",
+        ).pipe(Effect.ignore)
+        yield* Effect.promise(() =>
+          Promise.allSettled([nodeFs.unlink(String(started.metadata.logPath)), nodeFs.unlink(metaPath)]),
+        )
+      }
+    }),
+  )
+
+  it.instance("writes a durable terminal receipt for a launched shell job", () =>
+    Effect.gen(function* () {
+      const { shellTool, backgroundTool } = yield* shell()
+      const { ctx } = harness()
+      const started = yield* shellTool.execute({ command: "exit 0", background: true, notify: false, id: `job_receipt_${process.pid}` }, ctx)
+      const jobId = started.metadata.jobId as string
+      const logPath = String(started.metadata.logPath)
+      const metaPath = logPath.replace(/\.log$/, ".json")
+      try {
+        const waited = yield* backgroundTool.execute({ action: "wait", id: jobId, timeout: 10_000 }, ctx)
+        expect(["completed", "error"]).toContain(waited.metadata.status)
+        const metadata = (yield* Effect.promise(() => nodeFs.readFile(metaPath, "utf8").then((text) => JSON.parse(text) as Record<string, unknown>)))
+        expect(metadata).toMatchObject({ id: jobId, formatVersion: 1, state: waited.metadata.status, ownerSessionID: String(baseCtx.sessionID) })
+        expect(typeof metadata.terminalAt).toBe("number")
+      } finally {
+        yield* backgroundTool.execute({ action: "kill", id: jobId }, ctx).pipe(Effect.ignore)
+        yield* Effect.promise(() => Promise.allSettled([nodeFs.unlink(logPath), nodeFs.unlink(metaPath)]))
+      }
+    }),
+  )
+
+  it.instance("resolves direct terminal artifacts after list exclusion", () =>
+    Effect.gen(function* () {
+      const { backgroundTool } = yield* shell()
+      const { ctx } = harness()
+      const id = `job_terminal_${process.pid}`
+      const directory = path.join(TRUNCATION_DIR, "job-output")
+      const metaPath = path.join(directory, `${id}.json`)
+      const logPath = path.join(directory, `${id}.log`)
+      try {
+        yield* Effect.promise(() => nodeFs.mkdir(directory, { recursive: true }))
+        yield* Effect.promise(() =>
+          Bun.write(
+            metaPath,
+            JSON.stringify({
+              id,
+              command: "echo terminal",
+              startedAt: 1,
+              formatVersion: 1,
+              state: "completed",
+              terminalAt: Date.now() - 3_600_000,
+              exitCode: 0,
+            }),
+          ),
+        )
+        yield* Effect.promise(() => Bun.write(logPath, "terminal output\n"))
+        const operational = yield* backgroundTool.execute({ action: "list" }, ctx)
+        expect(operational.metadata.jobs.map((job: { id: string }) => job.id)).not.toContain(id)
+        const status = yield* backgroundTool.execute({ action: "status", id }, ctx)
+        expect(status.metadata).toMatchObject({ status: "completed", logPath })
+        const read = yield* backgroundTool.execute({ action: "read", id }, ctx)
+        expect(read.output).toContain("terminal output")
+        const kill = yield* backgroundTool.execute({ action: "kill", id }, ctx)
+        expect(kill.metadata).toMatchObject({ status: "completed" })
+        expect(kill.output).toContain("already completed")
+      } finally {
+        yield* Effect.promise(() => nodeFs.unlink(metaPath).catch(() => undefined))
+        yield* Effect.promise(() => nodeFs.unlink(logPath).catch(() => undefined))
+      }
     }),
   )
 })

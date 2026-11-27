@@ -1,24 +1,15 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Identifier } from "@/id/id"
 import { BackgroundJob } from "@/background/job"
-import {
-  ShellJobs,
-  jobLogPath,
-  jobMetaPath,
-  jobLogPathLegacy,
-  jobMetaPathLegacy,
-  type ShellJobDelivery,
-  type ShellJobKind,
-} from "@/background/shell-jobs"
+import { ShellJobs, jobLogPath, jobMetaPath, jobLogPathLegacy, jobMetaPathLegacy, type ShellJobDelivery, type ShellJobKind } from "@/background/shell-jobs"
+import { JobArtifacts } from "@/background/job-artifacts"
 import { withBackgroundProcessSlot, withMonitorProcessSlot, needsBackgroundSnapshotMutationLease } from "./process-concurrency"
 import { MonitorDelivery } from "@/background/monitor-delivery"
-import { TRUNCATION_DIR } from "@/tool/truncation-dir"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import { Deferred, Effect, Layer, Context, Stream, Scope } from "effect"
 import { createWriteStream } from "node:fs"
-import path from "node:path"
 import * as Truncate from "@/tool/truncate"
 import { MessageID, type SessionID } from "@/session/schema"
 import { ShellLaunch } from "@/tool/shell/launch"
@@ -142,8 +133,6 @@ const layer = Layer.effect(
 
     const launch: Interface["launch"] = Effect.fn("ShellJob.launch")(function* (input, ctx) {
       const jobId = yield* ensureJobId(input.id)
-      const logPath = jobLogPath(jobId)
-      const metaPath = jobMetaPath(jobId)
       const startedAt = Date.now()
       const timeoutMs = input.timeoutMs
       const kind = input.kind
@@ -153,38 +142,10 @@ const layer = Layer.effect(
       // launch. It retains proof for a process that starts and exits before
       // the launching Session resumes, without retaining its live job handle.
       const registered = yield* Deferred.make<boolean>()
-
-      yield* fs.ensureDir(path.dirname(logPath))
-      yield* fs.writeFileString(logPath, "")
-      const meta: Record<string, unknown> = {
-        id: jobId,
-        command: input.command,
-        shell: input.shell,
-        cwd: input.cwd,
-        startedAt,
-        kind,
-        delivery,
-        ...(description ? { description } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        // legacy compat
-        notify: delivery.mode === "completion",
-      }
-      yield* fs.writeJson(metaPath, meta)
-
-      // For monitor kind, attach delivery pipeline before spawn so ingest is ready
-      if (delivery.mode === "events") {
-        yield* monitor.attach({
-          jobID: jobId,
-          ownerSessionID: delivery.ownerSessionID as any as SessionID,
-          description: delivery.description,
-          debounceMs: delivery.debounceMs,
-        })
-      }
-
+      const ownerSessionID = String(ctx.sessionID)
       const metadata: Record<string, unknown> = {
         background: true,
         jobId,
-        logPath,
         kind,
         delivery,
         startedAt,
@@ -192,10 +153,53 @@ const layer = Layer.effect(
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         // legacy notify flag for old readers
         notify: delivery.mode === "completion",
+        ownerSessionID,
+        processId: process.pid,
       }
 
+      const artifacts = yield* Effect.acquireUseRelease(
+        JobArtifacts.acquireJobArtifactLease(jobId),
+        () =>
+          JobArtifacts.prepareJobArtifacts(fs, jobId, {
+              command: input.command,
+              shell: input.shell,
+              cwd: input.cwd,
+              startedAt,
+              kind,
+              delivery,
+              ...(description ? { description } : {}),
+              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              notify: delivery.mode === "completion",
+              ownerSessionID: metadata.ownerSessionID,
+              processId: metadata.processId,
+            }),
+          (lease) => Effect.promise(() => lease.release()).pipe(Effect.ignore),
+        )
+      const launched = { ...metadata, logPath: artifacts.paths.logPath }
+      const { logPath, metaPath } = artifacts.paths
+      if (delivery.mode === "events") {
+        yield* monitor.attach({
+          jobID: jobId,
+          ownerSessionID: delivery.ownerSessionID as any as SessionID,
+          description: delivery.description,
+          debounceMs: delivery.debounceMs,
+        })}
+
       // Define the background run effect
-      const run = Effect.gen(function* () {
+      let receiptWritten = false
+      const writeTerminal = Effect.fn("ShellJob.writeTerminal")(function* (terminal: { status: "completed" | "error" | "cancelled"; at: number; exitCode?: number }) {
+        receiptWritten = true
+        yield* Effect.acquireUseRelease(
+          JobArtifacts.acquireJobArtifactLease(jobId),
+          () => JobArtifacts.finalizeJobArtifacts(fs, artifacts.paths, artifacts.metadata, terminal),
+          (lease) => Effect.promise(() => lease.release()).pipe(Effect.ignore),
+        ).pipe(Effect.ignore)
+      })
+
+      let timedOut = false
+      let childPid: number | undefined
+      const run = Effect.ensuring(
+        Effect.gen(function* () {
         const limits = yield* trunc.limits()
         const keep = limits.maxBytes * 2
         type Chunk = { text: string; size: number }
@@ -203,8 +207,6 @@ const layer = Layer.effect(
         let used = 0
         let last = ""
         let sink: ReturnType<typeof createWriteStream> | undefined
-        let timedOut = false
-
         const closeSink = Effect.fnUntraced(function* () {
           const stream = sink
           if (!stream) return
@@ -268,6 +270,7 @@ const layer = Layer.effect(
               description,
             })
             yield* Effect.addFinalizer(() => jobs.remove(jobId).pipe(Effect.ignore))
+            childPid = typeof handle.pid === "number" ? handle.pid : undefined
             yield* Deferred.succeed(registered, true)
 
             const recordChunk = (chunk: string) => {
@@ -317,16 +320,20 @@ const layer = Layer.effect(
                 ])
               : handle.exitCode.pipe(Effect.map((code) => ({ kind: "exit" as const, code })))
 
-            if (exit.kind === "timeout") {
-              timedOut = true
-              yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
-              // For completion delivery, injection will happen via background.wait path in caller
-              // For monitor, delivery complete will handle timeout terminal
-              if (delivery.mode === "events") {
-                yield* monitor.complete(jobId, null, true).pipe(Effect.ignore)
-              }
-              yield* background.cancel(jobId).pipe(Effect.ignore)
-            } else {
+          if (exit.kind === "timeout") {
+            timedOut = true
+            yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
+            if (typeof handle.pid === "number") {
+              yield* JobArtifacts.writeJobArtifactMetadata(fs, artifacts.paths, { ...artifacts.metadata, childPid: handle.pid }).pipe(Effect.ignore)
+            }
+            // For completion delivery, injection will happen via background.wait path in caller
+            // For monitor, delivery complete will handle timeout terminal
+            if (delivery.mode === "events") {
+              yield* monitor.complete(jobId, null, true).pipe(Effect.ignore)
+            }
+            yield* background.cancel(jobId).pipe(Effect.ignore)
+          yield* writeTerminal({ status: "cancelled", at: Date.now() })
+          } else {
               if (delivery.mode === "events") {
                 yield* monitor.complete(jobId, exit.code, false).pipe(Effect.ignore)
               }
@@ -335,21 +342,30 @@ const layer = Layer.effect(
           }),
         ).pipe(Effect.orDie)
 
-        if (!timedOut && code !== null && code !== 0) {
-          return yield* Effect.fail(new Error(`Command exited with code ${code}`))
+        if (!timedOut) {
+          yield* JobArtifacts.writeJobArtifactMetadata(fs, artifacts.paths, { ...artifacts.metadata, ...(childPid !== undefined ? { childPid } : {}) }).pipe(Effect.ignore)
+          if (code !== null && code !== 0) {
+            yield* writeTerminal({ status: "error", at: Date.now(), exitCode: code })
+            return yield* Effect.fail(new Error(`Command exited with code ${code}`))
+          }
+          yield* writeTerminal({ status: "completed", at: Date.now(), exitCode: code ?? 0 })
         }
         return yield* previewText()
-      })
+        }),
+        Effect.suspend(() => (receiptWritten ? Effect.void : writeTerminal({ status: "cancelled", at: Date.now() }))),
+      )
 
       const admittedRun = needsBackgroundSnapshotMutationLease(kind)
         ? withBackgroundProcessSlot(snapshot.withMutation(run, `background:${kind}`))
         : withMonitorProcessSlot(run)
 
+      let admittedStart = false
+      try {
       yield* background.start({
         id: jobId,
         type: "shell",
         title: input.command,
-        metadata,
+        metadata: launched,
         // Capacity precedes mutation admission. A queued shell has not touched
         // the worktree, so it must not hold Snapshot's read/mutation barrier
         // while waiting for an unrelated machine process slot. Only actually
@@ -364,6 +380,13 @@ const layer = Layer.effect(
           delivery.mode === "events" ? monitor.detach(jobId).pipe(Effect.ignore) : Effect.void,
         ),
       })
+      admittedStart = true
+      } finally {
+        if (!admittedStart) {
+          if (delivery.mode === "events") yield* monitor.detach(jobId).pipe(Effect.ignore)
+          yield* JobArtifacts.finalizeJobArtifacts(fs, artifacts.paths, artifacts.metadata, { status: "cancelled", at: Date.now() }).pipe(Effect.ignore)
+        }
+      }
 
       const admitted = yield* awaitShellRegistration(registered)
       if (!admitted) {

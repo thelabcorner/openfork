@@ -3,17 +3,16 @@ Manages background jobs and starts event-driven monitors. Ordinary long-running 
 Actions (use the `action` parameter):
 
 - `monitor` — Start a long-running **read-only observation** command whose meaningful stdout lines may wake this session in future turns. Requires `command` and a short `description`. Never mutate workspace files in a monitor: use `bash` with `background:true` for mutations. The command should stay quiet unless state actually changes. `persistent:true` runs until killed; otherwise `timeout` defaults to 300000 ms. Persistent watches use a separate bounded capacity pool from background servers/builds. The returned id is managed by the same status/read/wait/send/kill actions below.
-
-- `list` — List every background job in this project plus `stale` leftovers from before a restart. Columns: id, status, kind (shell|monitor), command (+ monitor description), started time, log path.
-- `status` — Full status for one job: status (running/completed/error/cancelled/stale), kind, description (for monitors), exit code, command, started/completed times, and the log path. Pass the job `id` returned at launch.
-- `read` — Read the job's log file (live progress while running, full output after it finishes). `offset` is the 1-indexed line to start from (default 1); `limit` is the max number of lines to return (default 2000). Returns `(no output yet)` when the job has not produced output. Full logs are never truncated by this tool — use `offset`/`limit` to page.
-- `wait` — Block until the job finishes (or until `timeout` ms, if given; `0` polls once). Returns the final status, exit code, and a tail of the output. Omit `timeout` to wait indefinitely.
-- `send` — Write `input` to the job's stdin (a newline is appended if the input does not end with one). Only works while the job is running; errors if the job already exited. Requires the same `bash` permission as the job's original command.
-- `kill` — Terminate a running job and mark it cancelled. Never triggers a notification. Requires the same `bash` permission as the job's original command.
+- `list` — Bounded operational discovery. Default scope is the current project instance, shared across Sessions; default status is active/queued jobs plus terminal jobs completed in the last 15 minutes. Active jobs sort first, then newest terminal jobs, with id as a deterministic tie-break. `scope:"session"` restricts discovery to the current Session without changing management authority. `scope:"global"` explicitly pages bounded disk artifact history; it cannot prove active liveness. `status` accepts operational/active/terminal/all/unknown; `kind` accepts all/shell/monitor/task/delegated-worker. `limit` defaults to 20 and is capped at 50. Both text and structured metadata have hard UTF-8 byte budgets. Continue only with the returned opaque `cursor`; live inserts/settlements can shift an in-memory page, so start a fresh list when authoritative current state is required.
+- `status` — Status for one exact id: running/queued/stopping/completed/error/cancelled/unknown, kind, description, exit code, command, timestamps, and log path. Disk-only `unknown` means the job is not attached to this instance; it may be active elsewhere and is not proof of death.
+- `read` — Read the exact job log with `offset`/`limit` (default offset 1, limit 2000). Legacy and current artifact layouts are supported. Metadata-supplied paths are never used as read authority.
+- `wait` — Wait on an attached job until it finishes or `timeout` elapses (`0` polls once). Unknown/foreign disk-only jobs cannot be waited on.
+- `send` — Write `input` to an attached running job's stdin. Requires the same `bash` permission as the original command.
+- `kill` — Cancel an attached running job. Unknown/foreign disk-only jobs are never killed based on missing local state. Requires the same `bash` permission as the original command.
 
 Notes:
 
-- Jobs are scoped to the project instance and die on restart; leftover logs are listed as `stale` and remain readable for 7 days.
-- A job started in one session can be managed from any session in the same project; only the launching session receives the completion notification (when launched with `notify: true`). Monitor jobs use the same manager and are started with `action:"monitor"`.
-- `kill`/`send` ask for the `bash` permission using the job's original command, so an existing "always allow" rule for that command covers them with no extra prompts.
-- Monitor jobs appear with `kind=monitor` and their `description` in `list`/`status`; they share the same `read`/`wait`/`send`/`kill` lifecycle. Every stdout line can trigger a future model wake, so filter noisy streams at the source. Monitors are primary-session only in V1.
+- Jobs are project-instance scoped for live management. A job started in one Session can be discovered and managed by another Session in the same project; notification delivery remains pinned to the launching Session.
+- Normal operational `list` never scans global disk history. Explicit global history is bounded and labels unattached artifacts `unknown` unless they contain durable terminal evidence.
+- Current-format artifact leases protect queued, quiet, and foreign live jobs. Terminal log/metadata pairs are retained for seven days after terminal evidence. Ambiguous pre-lease legacy artifacts are preserved rather than deleted without proof.
+- Direct id operations remain available even when a job is omitted from a list page. Use the exact id returned at launch.
