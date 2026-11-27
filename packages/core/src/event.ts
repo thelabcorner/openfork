@@ -20,6 +20,7 @@ import {
   preencodedJsonText,
 } from "./database/json-codec"
 import { decompressValueAsync, shouldUseDecompressPool } from "./database/decompress-pool"
+import { rehydrateCacheBudget } from "./database/rehydrate-cache-budget"
 import {
   EventPayloadChunkTable,
   EventPayloadMetaTable,
@@ -328,7 +329,7 @@ export const resolveCdbRef = Effect.fn("EventV2.resolveCdbRef")(function* (
   const failSoft = opts?.failSoft ?? false
   let cache = rehydrateCache.get(db)
   if (cache === undefined) {
-    cache = new RehydrateCache(REHYDRATE_CACHE_MAX_ENTRIES, REHYDRATE_CACHE_MAX_BYTES)
+    cache = new RehydrateCache(REHYDRATE_CACHE_ENTRIES, REHYDRATE_CACHE_BYTES)
     rehydrateCache.set(db, cache)
   }
   const cacheKey = rehydrateCacheKey(aggregateID, valueID)
@@ -385,7 +386,7 @@ export const resolveCdbRef = Effect.fn("EventV2.resolveCdbRef")(function* (
   }
   const useWorkers = Flag.OPENCODE_SEAL_WORKERS
   const decoded =
-    useWorkers && shouldUseDecompressPool(bytes.length)
+    useWorkers && shouldUseDecompressPool(bytes)
       ? yield* Effect.promise(() => decompressValueAsync(bytes))
       : yield* decodeValueBytesObjectStreaming(bytes)
   const { value, raw } = decoded
@@ -445,18 +446,14 @@ export const resetRehydrateCache = (db: object) => {
 }
 
 /**
- * Per-device cache tuning. Memory-constrained or hot-replay devices can shrink
- * the cache via env; large/replay-heavy servers can grow it. Read once at module
- * load (process-wide policy). Falls back to the defaults when unset/invalid.
+ * Per-device cache tuning. Read once at module load; preserve defaults while
+ * refusing NaN, Infinity, and effectively unbounded environment overrides.
+ * raw_len/source bytes are NOT a measured parsed-object heap budget.
  */
-const REHYDRATE_CACHE_ENTRIES = Math.max(
-  1,
-  Number(process.env.OPENCODE_SEAL_CACHE_ENTRIES) || REHYDRATE_CACHE_MAX_ENTRIES,
-)
-const REHYDRATE_CACHE_BYTES = Math.max(
-  1024 * 1024,
-  (Number(process.env.OPENCODE_SEAL_CACHE_BYTES_MB) || REHYDRATE_CACHE_MAX_BYTES / (1024 * 1024)) * 1024 * 1024,
-)
+const { entries: REHYDRATE_CACHE_ENTRIES, rawBytes: REHYDRATE_CACHE_BYTES } = rehydrateCacheBudget({
+  entries: process.env.OPENCODE_SEAL_CACHE_ENTRIES,
+  rawMiB: process.env.OPENCODE_SEAL_CACHE_BYTES_MB,
+})
 
 /** Epoch-3 rehydration cache capacity (entries). Exposed for tests. */
 export const REHYDRATE_CACHE_CAP_ENTRIES = REHYDRATE_CACHE_MAX_ENTRIES
@@ -672,7 +669,7 @@ export const rehydrateEvents = Effect.fn("EventV2.rehydrateEvents")(function* <
         }
       }
       const decodedBytes =
-        useWorkers && shouldUseDecompressPool(bytes.length)
+        useWorkers && shouldUseDecompressPool(bytes)
           ? yield* Effect.promise(() => decompressValueAsync(bytes))
           : yield* decodeValueBytesObjectStreaming(bytes)
       const { value, raw } = decodedBytes
