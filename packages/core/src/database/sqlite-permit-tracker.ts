@@ -5,6 +5,7 @@ import { sqliteStatementClass } from "./sqlite-diagnostics"
 import { sqliteQueryShape } from "./sqlite-query-shape"
 import { sqliteFingerprint } from "./sqlite-query-forensics"
 import { boundedSqlitePermit } from "./sqlite-acquire-timeout"
+import { recordSqlitePermitWait, sqliteWorkerTimingEnabled } from "./sqlite-worker-timing"
 
 /**
  * Connection-local contention diagnostics. A timed-out waiter cannot reveal
@@ -36,6 +37,7 @@ export function makeSqlitePermitTracker(
   let generation = 0
   let watching = false
   let statementGeneration = 0
+  const measureWait = sqliteWorkerTimingEnabled()
   // Bounded fingerprint-only cooldown: one pathological query can otherwise
   // flood production logs while many concurrent sessions run it.
   const slowReported = new Map<string, number>()
@@ -45,6 +47,7 @@ export function makeSqlitePermitTracker(
     generation: number
     fiberID: number
     acquiredAt: number
+    permitWaitMs: number
     /** In insertion order: the oldest outstanding worker RPC is first. */
     inFlight: Map<number, { kind: string; startedAt: number; fingerprint: string; length: number; shape: string; origin: string }>
     lastStatement?: { kind: string; finishedAt: number; durationMs: number }
@@ -60,7 +63,7 @@ export function makeSqlitePermitTracker(
     const heldMs = owner ? Math.max(0, Math.round(now - owner.acquiredAt)) : -1
     const sqlMs = active ? Math.max(0, Math.round(now - active.startedAt)) : -1
     const idleMs = active || !owner?.lastStatement ? -1 : Math.max(0, Math.round(now - owner.lastStatement.finishedAt))
-    return ` [permit lane=${lane} owner=${owner?.generation ?? "unknown"} ownerFiber=${owner?.fiberID ?? "unknown"} heldMs=${heldMs} pending=${waiting} sql=${active?.kind ?? "idle"} sqlMs=${sqlMs} sqlHash=${active?.fingerprint ?? "none"} sqlLen=${active?.length ?? 0} sqlShape=${active?.shape ?? "none"} sqlOrigin=${active?.origin ?? "unknown"} sqlInFlight=${owner?.inFlight.size ?? 0} lastSql=${owner?.lastStatement?.kind ?? "none"} lastSqlMs=${owner?.lastStatement?.durationMs ?? -1} idleMs=${idleMs} statements=${owner?.statements ?? 0}${monitor?.worker ? ` ${monitor.worker()}` : ""}]`
+    return ` [permit lane=${lane} owner=${owner?.generation ?? "unknown"} ownerFiber=${owner?.fiberID ?? "unknown"} heldMs=${heldMs} permitWaitMs=${Math.round(owner?.permitWaitMs ?? 0)} pending=${waiting} sql=${active?.kind ?? "idle"} sqlMs=${sqlMs} sqlHash=${active?.fingerprint ?? "none"} sqlLen=${active?.length ?? 0} sqlShape=${active?.shape ?? "none"} sqlOrigin=${active?.origin ?? "unknown"} sqlInFlight=${owner?.inFlight.size ?? 0} lastSql=${owner?.lastStatement?.kind ?? "none"} lastSqlMs=${owner?.lastStatement?.durationMs ?? -1} idleMs=${idleMs} statements=${owner?.statements ?? 0}${monitor?.worker ? ` ${monitor.worker()}` : ""}]`
   }
 
   // An unbounded retained permit is otherwise silent for 30 seconds, after
@@ -94,6 +97,7 @@ export function makeSqlitePermitTracker(
         ),
       }))
     }
+    const requestedAt = measureWait ? performance.now() : undefined
     waiting++
     const monitorStart = owner && !watching
       ? Effect.sync(() => {
@@ -103,7 +107,10 @@ export function makeSqlitePermitTracker(
       : Effect.void
     return monitorStart.pipe(Effect.andThen(boundedSqlitePermit(semaphore.take(1), timeoutMs, diagnostic)),
       Effect.tap(() => Effect.sync(() => {
-        owner = { generation: ++generation, fiberID: fiber.id, acquiredAt: performance.now(), statements: 0, inFlight: new Map() }
+        const acquiredAt = performance.now()
+        const permitWaitMs = requestedAt === undefined ? 0 : Math.max(0, acquiredAt - requestedAt)
+        owner = { generation: ++generation, fiberID: fiber.id, acquiredAt, permitWaitMs, statements: 0, inFlight: new Map() }
+        if (requestedAt !== undefined) recordSqlitePermitWait(lane, permitWaitMs)
       })),
       Effect.ensuring(Effect.sync(() => { waiting-- })),
     )
@@ -133,7 +140,7 @@ export function makeSqlitePermitTracker(
             if (slowReported.size > 128) slowReported.delete(slowReported.keys().next().value!)
             // No SQL text, bind values or call-site stacks. A detached log
             // never delays native worker acknowledgement/permit release.
-            void Effect.runFork(slowWarn(`lane=${lane} sql=${active.kind} sqlMs=${durationMs} sqlHash=${active.fingerprint} sqlLen=${active.length} sqlShape=${active.shape} sqlOrigin=${active.origin}`))
+            void Effect.runFork(slowWarn(`lane=${lane} sql=${active.kind} sqlMs=${durationMs} permitWaitMs=${Math.round(held.permitWaitMs)} sqlHash=${active.fingerprint} sqlLen=${active.length} sqlShape=${active.shape} sqlOrigin=${active.origin}`))
           }
         }
       }

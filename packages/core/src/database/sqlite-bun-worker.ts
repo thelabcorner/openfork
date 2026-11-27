@@ -19,6 +19,7 @@ type Query = {
   arrays: boolean
   safeIntegers: boolean
   diagnosePlan?: string
+  sentAtMs?: number
 }
 type Request =
   | Query
@@ -103,6 +104,9 @@ if (database) {
         }
         port.postMessage({ planDiagnostic: result })
       }
+      const workerQueueMs = options.workerTiming && Number.isFinite(request.sentAtMs)
+        ? Math.max(0, Number(process.hrtime.bigint()) / 1e6 - request.sentAtMs!) : 0
+      const prepareStartedMs = options.workerTiming ? Number(process.hrtime.bigint()) / 1e6 : 0
       const key = (request.arrays ? "a:" : "o:") + request.query
       let statement = cache.get(key)
       if (statement) {
@@ -115,11 +119,17 @@ if (database) {
           if (cache.size > 128) cache.delete(cache.keys().next().value!)
         }
       }
+      const nativePrepareMs = options.workerTiming
+        ? Math.max(0, Number(process.hrtime.bigint()) / 1e6 - prepareStartedMs) : 0
       // @ts-ignore Bun exposes this at runtime; its Statement type omits it.
       statement.safeIntegers(request.safeIntegers)
       const params = request.params as any[]
+      const executeStartedMs = options.workerTiming ? Number(process.hrtime.bigint()) / 1e6 : 0
       const value = request.arrays ? statement.values(...params) : statement.all(...params)
-      port.postMessage({ id: request.id, value })
+      const nativeExecuteMs = options.workerTiming
+        ? Math.max(0, Number(process.hrtime.bigint()) / 1e6 - executeStartedMs) : 0
+      const timing = options.workerTiming ? { workerQueueMs, nativePrepareMs, nativeExecuteMs } : undefined
+      port.postMessage({ id: request.id, value, ...(timing ? { timing } : {}) })
     } catch (cause) {
       port.postMessage({ id: request.id, error: error(cause) })
     }

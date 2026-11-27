@@ -2,6 +2,7 @@ import { Worker } from "node:worker_threads"
 import * as Effect from "effect/Effect"
 import { sqliteStatementClass } from "./sqlite-diagnostics"
 import type { SqlitePlanDiagnostic } from "./sqlite-query-forensics"
+import { recordSqliteWorkerTiming, sqliteWorkerTimingEnabled, type SqliteWorkerTiming } from "./sqlite-worker-timing"
 
 export interface SqliteWorkerOptions {
   readonly filename: string
@@ -18,6 +19,8 @@ export interface SqliteWorkerOptions {
   readonly disableWAL?: boolean
   readonly checkpointOnClose?: boolean
   readonly createTimePragmas?: { readonly page_size: number; readonly auto_vacuum: number }
+  readonly workerTiming?: boolean
+  readonly workerTimingThresholdMs?: number
 }
 
 // A self-contained Node worker avoids depending on source-tree paths in the
@@ -88,6 +91,9 @@ parentPort.on('message', (request) => {
   Atomics.store(activity, 1, 1);
   try {
     let value;
+    let timing;
+    const workerQueueMs = config.workerTiming && Number.isFinite(request.sentAtMs)
+      ? Math.max(0, Number(process.hrtime.bigint()) / 1e6 - request.sentAtMs) : 0;
     if (request.kind === 'close') {
       statements.clear();
       if (config.checkpointOnClose !== false) {
@@ -98,6 +104,7 @@ parentPort.on('message', (request) => {
       db.loadExtension(request.path);
     } else {
       if (request.diagnosePlan) capturePlan(request);
+      const prepareStartedMs = config.workerTiming ? Number(process.hrtime.bigint()) / 1e6 : 0;
       const key = (request.arrays ? 'a:' : 'o:') + request.query;
       let statement = statements.get(key);
       if (statement) { statements.delete(key); statements.set(key, statement); }
@@ -109,11 +116,17 @@ parentPort.on('message', (request) => {
           if (statements.size > 128) statements.delete(statements.keys().next().value);
         }
       }
+      const nativePrepareMs = config.workerTiming
+        ? Math.max(0, Number(process.hrtime.bigint()) / 1e6 - prepareStartedMs) : 0;
       statement.setReadBigInts(request.safeIntegers);
+      const executeStartedMs = config.workerTiming ? Number(process.hrtime.bigint()) / 1e6 : 0;
       value = statement.all(...request.params);
+      const nativeExecuteMs = config.workerTiming
+        ? Math.max(0, Number(process.hrtime.bigint()) / 1e6 - executeStartedMs) : 0;
+      if (config.workerTiming) timing = { workerQueueMs, nativePrepareMs, nativeExecuteMs };
     }
     Atomics.store(activity, 1, 2);
-    parentPort.postMessage({ id: request.id, value });
+    parentPort.postMessage({ id: request.id, value, ...(timing ? { timing } : {}) });
     if (request.kind === 'close') parentPort.close();
   } catch (cause) {
     Atomics.store(activity, 1, 2);
@@ -126,7 +139,7 @@ parentPort.on('message', (request) => {
 `
 
 type Request =
-  | { kind: "query"; query: string; params: ReadonlyArray<unknown>; arrays: boolean; safeIntegers: boolean; diagnosePlan?: string }
+  | { kind: "query"; query: string; params: ReadonlyArray<unknown>; arrays: boolean; safeIntegers: boolean; diagnosePlan?: string; sentAtMs?: number }
   | { kind: "extension"; path: string }
   | { kind: "close" }
 
@@ -137,15 +150,33 @@ function restoreError(value: Record<string, unknown>) {
 export class SqliteWorkerClient {
   private readonly worker: Worker
   private readonly activity = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2))
-  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void; kind: string }>()
+  private readonly pending = new Map<number, {
+    resolve: (value: unknown) => void
+    reject: (error: unknown) => void
+    kind: string
+    sentAtMs?: number
+  }>()
   private nextID = 0
   private failed: Error | undefined
   private closing = false
   private closePromise: Promise<void> | undefined
+  private readonly timingEnabled: boolean
+  private readonly timingThresholdMs: number
+  private readonly workerLane: string
   readonly ready: Promise<void>
 
-  constructor(options: SqliteWorkerOptions, private readonly onPlanDiagnostic?: (entry: SqlitePlanDiagnostic) => void) {
-    this.worker = new Worker(source, { eval: true, workerData: { ...options, activity: this.activity.buffer } })
+  constructor(
+    options: SqliteWorkerOptions,
+    private readonly onPlanDiagnostic?: (entry: SqlitePlanDiagnostic) => void,
+    private readonly onTiming?: (entry: SqliteWorkerTiming) => void,
+  ) {
+    this.timingEnabled = options.workerTiming ?? sqliteWorkerTimingEnabled()
+    this.timingThresholdMs = Math.max(1, options.workerTimingThresholdMs ?? 500)
+    this.workerLane = options.permitLane ?? "unspecified"
+    this.worker = new Worker(source, {
+      eval: true,
+      workerData: { ...options, workerTiming: this.timingEnabled, activity: this.activity.buffer },
+    })
     this.ready = new Promise((resolve, reject) => {
       this.worker.on("message", (message) => {
         if ("ready" in message) {
@@ -163,7 +194,27 @@ export class SqliteWorkerClient {
         if (!job) return
         this.pending.delete(message.id)
         if (message.error) job.reject(restoreError(message.error))
-        else job.resolve(message.value)
+        else {
+          if (job.sentAtMs !== undefined && message.timing) {
+            const roundTripMs = Math.max(0, Number(process.hrtime.bigint()) / 1e6 - job.sentAtMs)
+            const workerQueueMs = Math.max(0, message.timing.workerQueueMs)
+            const nativePrepareMs = Math.max(0, message.timing.nativePrepareMs)
+            const nativeExecuteMs = Math.max(0, message.timing.nativeExecuteMs)
+            const sample: SqliteWorkerTiming = {
+              lane: this.workerLane,
+              operation: job.kind,
+              roundTripMs,
+              workerQueueMs,
+              nativePrepareMs,
+              nativeExecuteMs,
+              deliveryMs: Math.max(0, roundTripMs - workerQueueMs - nativePrepareMs - nativeExecuteMs),
+              workerPending: this.pending.size,
+            }
+            recordSqliteWorkerTiming(sample, this.timingThresholdMs)
+            this.onTiming?.(sample)
+          }
+          job.resolve(message.value)
+        }
       })
       this.worker.on("error", (error) => { reject(error); this.fail(error) })
       this.worker.on("exit", (code) => {
@@ -197,12 +248,14 @@ export class SqliteWorkerClient {
     // also bounds parallel queries issued inside a transaction or raw callers.
     if (request.kind !== "close" && this.pending.size >= 64) throw new Error("SQLite worker admission capacity exceeded")
     const id = ++this.nextID
+    const sentAtMs = this.timingEnabled ? Number(process.hrtime.bigint()) / 1e6 : undefined
     return new Promise((resolve, reject) => {
       this.pending.set(id, {
         resolve, reject,
         kind: request.kind === "query" ? sqliteStatementClass(request.query) : request.kind,
+        ...(sentAtMs === undefined ? {} : { sentAtMs }),
       })
-      try { this.worker.postMessage({ ...request, id }) }
+      try { this.worker.postMessage({ ...request, id, ...(sentAtMs === undefined ? {} : { sentAtMs }) }) }
       catch (error) { this.pending.delete(id); reject(error) }
     })
   }
