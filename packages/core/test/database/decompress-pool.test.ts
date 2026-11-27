@@ -1,12 +1,41 @@
 import { describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
-import type { Worker } from "node:worker_threads"
+import { Worker } from "node:worker_threads"
+import { OCDBFrameError, compressText, decodeValueBytesRaw } from "../../src/database/json-codec"
 import {
   DECOMPRESS_POOL_MIN_BYTES,
   DecompressPool,
   DecompressPoolCapacityError,
+  decompressPoolClose,
+  decompressPoolStats,
+  decompressValueAsync,
   shouldUseDecompressPool,
 } from "../../src/database/decompress-pool"
+
+const realWorkerUrl = new URL("../../src/database/decompress-worker.ts", import.meta.url)
+const encoder = new TextEncoder()
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
+
+function frameFor(raw: string) {
+  const stored = compressText(raw)
+  return typeof stored === "string" ? encoder.encode(stored) : stored
+}
+
+/** Magic + v3 + deflate + 1 MiB rawLen + deliberately wrong compressed CRC. */
+const CORRUPT_JUMBO_FRAME = new Uint8Array([
+  0x4f, 0x43, 0x44, 0x42, 3, 3, 0x00, 0x00, 0x10, 0x00, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3,
+])
+
+/** Legacy v2: CRC covers raw bytes, so garbage reaches inflate before integrity checks. */
+const CORRUPT_V2_FRAME = new Uint8Array([
+  0x4f, 0x43, 0x44, 0x42, 2, 3, 0x00, 0x90, 0x01, 0x00, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4,
+])
+
+/** v5 is pre-routed by event.ts; direct pool admission must still be a data error. */
+const V5_FRAME = new Uint8Array([
+  0x4f, 0x43, 0x44, 0x42, 5, 3, 0x00, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x61, 0xde, 0xad, 0xbe, 0xef, 1,
+])
 
 class FakeWorker extends EventEmitter {
   request?: { id: number; bytes: Uint8Array }
@@ -32,6 +61,17 @@ describe("decompression pool settlement", () => {
     expect(DECOMPRESS_POOL_MIN_BYTES).toBe(64 * 1024)
     expect(shouldUseDecompressPool(DECOMPRESS_POOL_MIN_BYTES - 1)).toBe(false)
     expect(shouldUseDecompressPool(DECOMPRESS_POOL_MIN_BYTES)).toBe(true)
+  })
+
+  test("admits by decoded length so a tiny compressed frame cannot bypass the pool", () => {
+    const raw = JSON.stringify({ text: "x".repeat(100 * 1024), index: 1 })
+    const frame = frameFor(raw)
+    expect(frame.byteLength).toBeLessThan(DECOMPRESS_POOL_MIN_BYTES)
+    expect(shouldUseDecompressPool(frame)).toBe(true)
+    expect(shouldUseDecompressPool(frameFor(JSON.stringify({ text: "x".repeat(1000) })))).toBe(false)
+    // Corrupt frames have no trustworthy length; route them to the fail-closed
+    // decode path rather than the small-frame sync shortcut.
+    expect(shouldUseDecompressPool(CORRUPT_JUMBO_FRAME)).toBe(true)
   })
 
   test("parses at most one completed worker result per scheduler turn", async () => {
@@ -67,6 +107,40 @@ describe("decompression pool settlement", () => {
     const results = await Promise.all([first, second])
     expect(results.map((result) => (result.value as { job: number }).job).sort()).toEqual([1, 2])
     expect(results.every((result) => result.raw instanceof Uint8Array)).toBe(true)
+    expect(pool.stats().parsedJobs).toBe(2)
+    expect(pool.stats().parseMaxMs).toBeGreaterThanOrEqual(0)
+    expect(pool.stats().parseTotalMs).toBeGreaterThanOrEqual(pool.stats().parseMaxMs)
+    await pool.close()
+  })
+
+  test("reports queued/in-flight/parse ownership without retaining request payloads in metrics", async () => {
+    const worker = new FakeWorker()
+    const scheduled: Array<() => void> = []
+    const pool = new DecompressPool(1, () => worker as unknown as Worker, 64, (task) => scheduled.push(task))
+    const first = pool.submit(new Uint8Array([1]))
+    const second = pool.submit(new Uint8Array([2]))
+    expect(pool.stats()).toMatchObject({
+      queuedJobs: 1,
+      inFlightJobs: 1,
+      parseQueuedJobs: 0,
+      retainedEstimatedBytes: 4,
+      peakRetainedEstimatedBytes: 4,
+      maxRetainedEstimatedBytes: 64,
+    })
+    worker.reply('{"job":1}')
+    expect(pool.stats()).toMatchObject({
+      queuedJobs: 0,
+      inFlightJobs: 1,
+      parseQueuedJobs: 1,
+      retainedEstimatedBytes: 4,
+    })
+    scheduled.shift()!()
+    await first
+    expect(pool.stats()).toMatchObject({ retainedEstimatedBytes: 2, parseQueuedJobs: 0 })
+    worker.reply('{"job":2}')
+    scheduled.shift()!()
+    await second
+    expect(pool.stats()).toMatchObject({ retainedEstimatedBytes: 0, inFlightJobs: 0, queuedJobs: 0 })
     await pool.close()
   })
 
@@ -137,7 +211,7 @@ describe("decompression pool settlement", () => {
         const worker = new FakeWorker()
         workers.push(worker)
         return worker as unknown as Worker
-      }, 8)
+      }, 8, undefined, 0, 0)
       return { pool, workers }
     })()
     const first = pool.submit(new Uint8Array(3))
@@ -149,5 +223,235 @@ describe("decompression pool settlement", () => {
     workers[0]!.reply()
     await first
     await pool.close()
+  })
+
+  test("waits for capacity in FIFO order without retaining a second copy", async () => {
+    const workers: FakeWorker[] = []
+    const pool = new DecompressPool(
+      1,
+      () => {
+        const worker = new FakeWorker()
+        workers.push(worker)
+        return worker as unknown as Worker
+      },
+      2,
+      undefined,
+      4,
+      1000,
+    )
+    const first = pool.submit(new Uint8Array(1))
+    const second = pool.submit(new Uint8Array(1))
+    const third = pool.submit(new Uint8Array(1))
+    expect(pool.stats()).toMatchObject({
+      queuedJobs: 0,
+      inFlightJobs: 1,
+      waitingJobs: 2,
+      retainedEstimatedBytes: 2,
+    })
+
+    workers[0]!.reply('{"job":1}')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(pool.stats()).toMatchObject({ inFlightJobs: 1, waitingJobs: 1, retainedEstimatedBytes: 2 })
+    workers[0]!.reply('{"job":2}')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(pool.stats()).toMatchObject({ inFlightJobs: 1, waitingJobs: 0, retainedEstimatedBytes: 2 })
+    workers[0]!.reply('{"job":3}')
+
+    const results = await Promise.all([first, second, third])
+    expect(results.map((result) => (result.value as { job: number }).job)).toEqual([1, 2, 3])
+    expect(pool.stats().capacityWaits).toBe(2)
+    expect(pool.stats().capacityWaitTimeouts).toBe(0)
+    await pool.close()
+  })
+
+  test("times out a capacity waiter with a typed capacity error", async () => {
+    const { pool, workers } = (() => {
+      const workers: FakeWorker[] = []
+      const pool = new DecompressPool(
+        1,
+        () => {
+          const worker = new FakeWorker()
+          workers.push(worker)
+          return worker as unknown as Worker
+        },
+        2,
+        undefined,
+        4,
+        10,
+      )
+      return { pool, workers }
+    })()
+    const first = pool.submit(new Uint8Array(1))
+    const second = pool.submit(new Uint8Array(1))
+    await expect(second).rejects.toBeInstanceOf(DecompressPoolCapacityError)
+    expect(pool.stats()).toMatchObject({ waitingJobs: 0, capacityWaitTimeouts: 1 })
+    workers[0]!.reply()
+    await first
+    await pool.close()
+  })
+
+  test("close rejects capacity waiters and clears their timers", async () => {
+    const pool = new DecompressPool(
+      1,
+      () => new FakeWorker() as unknown as Worker,
+      2,
+      undefined,
+      4,
+      1000,
+    )
+    const first = pool.submit(new Uint8Array(1))
+    const second = pool.submit(new Uint8Array(1)).catch((error: Error) => error.message)
+    await pool.close()
+    expect(await second).toBe("Decompression pool is closed")
+    await expect(first).rejects.toThrow("closed")
+    expect(pool.stats().waitingJobs).toBe(0)
+  })
+
+  test("rejects an impossible capacity waiter immediately and still admits a later waiter", async () => {
+    const workers: FakeWorker[] = []
+    const pool = new DecompressPool(
+      1,
+      () => {
+        const worker = new FakeWorker()
+        workers.push(worker)
+        return worker as unknown as Worker
+      },
+      2,
+      undefined,
+      4,
+      1000,
+    )
+    const first = pool.submit(new Uint8Array(1))
+    const started = performance.now()
+    await expect(pool.submit(new Uint8Array(100))).rejects.toBeInstanceOf(DecompressPoolCapacityError)
+    expect(performance.now() - started).toBeLessThan(100)
+    expect(pool.stats()).toMatchObject({ waitingJobs: 0, capacityWaitTimeouts: 0 })
+
+    const second = pool.submit(new Uint8Array(1))
+    expect(pool.stats().waitingJobs).toBe(1)
+    workers[0]!.reply('{"job":1}')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    workers[0]!.reply('{"job":2}')
+    await Promise.all([first, second])
+    await pool.close()
+  })
+
+  test("reports a structured worker data error without retiring the worker", async () => {
+    const { pool, workers } = fixture()
+    const first = pool.submit(new Uint8Array([1])).catch((error: Error) => error)
+    workers[0]!.emit("message", { id: workers[0]!.request!.id, error: { name: "OCDBFrameError", message: "CRC mismatch" } })
+    const error = (await first) as Error
+    expect(error).toBeInstanceOf(OCDBFrameError)
+    expect(error.name).toBe("OCDBFrameError")
+    const second = pool.submit(new Uint8Array([2]))
+    workers[0]!.reply()
+    expect((await second).value).toEqual({ ok: true })
+    expect(workers).toHaveLength(1)
+    await pool.close()
+  })
+})
+
+describe("decompression pool real worker", () => {
+  test("returns byte-identical raw bytes and the canonical parsed value", async () => {
+    const raw = JSON.stringify({ text: "x".repeat(100 * 1024), index: 7 })
+    const frame = frameFor(raw)
+    const pool = new DecompressPool(1, () => new Worker(realWorkerUrl))
+    const decoded = await pool.submit(frame)
+    expect(sha256(decoded.raw)).toBe(sha256(decodeValueBytesRaw(frame)))
+    expect(decoded.value).toEqual(JSON.parse(raw))
+    await pool.close()
+  })
+
+  test("keeps the real worker alive after a corrupt-frame error", async () => {
+    let spawned = 0
+    const pool = new DecompressPool(1, () => {
+      spawned++
+      return new Worker(realWorkerUrl)
+    })
+    await expect(pool.submit(CORRUPT_JUMBO_FRAME)).rejects.toMatchObject({ name: "OCDBFrameError" })
+    const raw = JSON.stringify({ text: "y".repeat(100 * 1024), index: 8 })
+    const decoded = await pool.submit(frameFor(raw))
+    expect(decoded.value).toEqual(JSON.parse(raw))
+    expect(spawned).toBe(1)
+    expect(pool.stats()).toMatchObject({ queuedJobs: 0, inFlightJobs: 0, parsedJobs: 1 })
+    await pool.close()
+  })
+
+  test("global pool stays enabled after a real data error and serves the next jumbo frame", async () => {
+    await decompressPoolClose()
+    const before = decompressPoolStats()
+    await expect(decompressValueAsync(CORRUPT_JUMBO_FRAME)).rejects.toMatchObject({ name: "OCDBFrameError" })
+    const afterError = decompressPoolStats()
+    expect(afterError.poolDisabled).toBe(0)
+    expect(afterError.workerDataErrors - before.workerDataErrors).toBe(1)
+
+    const raw = JSON.stringify({ text: "z".repeat(100 * 1024), index: 9 })
+    const decoded = await decompressValueAsync(frameFor(raw))
+    expect(decoded.value).toEqual(JSON.parse(raw))
+    const afterSuccess = decompressPoolStats()
+    expect(afterSuccess.parsedJobs - before.parsedJobs).toBe(1)
+    expect(afterSuccess.poolDisabled).toBe(0)
+    await decompressPoolClose()
+  })
+
+  test("real worker exit is replaced and the next job succeeds", async () => {
+    let worker: Worker | undefined
+    const pool = new DecompressPool(1, () => {
+      worker = new Worker(realWorkerUrl)
+      return worker
+    })
+    await pool.submit(frameFor(JSON.stringify({ text: "warm", index: 0 })))
+    await worker!.terminate()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    const raw = JSON.stringify({ text: "w".repeat(100 * 1024), index: 10 })
+    const decoded = await pool.submit(frameFor(raw))
+    expect(decoded.value).toEqual(JSON.parse(raw))
+    await pool.close()
+  })
+
+  test("real worker decodes a v4 segmented frame byte-identically", async () => {
+    const raw = JSON.stringify({ text: "v".repeat(5 * 1024 * 1024), index: 12 })
+    const frame = frameFor(raw)
+    expect(frame[4]).toBe(4)
+    const pool = new DecompressPool(1, () => new Worker(realWorkerUrl))
+    const decoded = await pool.submit(frame)
+    expect(sha256(decoded.raw)).toBe(sha256(decodeValueBytesRaw(frame)))
+    expect(decoded.value).toEqual(JSON.parse(raw))
+    await pool.close()
+  })
+
+  test("a corrupt legacy v2 frame is a data error, not infrastructure", async () => {
+    expect(() => decodeValueBytesRaw(CORRUPT_V2_FRAME)).toThrow(OCDBFrameError)
+    await decompressPoolClose()
+    const before = decompressPoolStats()
+    await expect(decompressValueAsync(CORRUPT_V2_FRAME)).rejects.toBeInstanceOf(OCDBFrameError)
+    const afterError = decompressPoolStats()
+    expect(afterError.poolDisabled).toBe(0)
+    expect(afterError.workerDataErrors - before.workerDataErrors).toBe(1)
+    expect(afterError.workerInfrastructureErrors - before.workerInfrastructureErrors).toBe(0)
+
+    const raw = JSON.stringify({ text: "h".repeat(100 * 1024), index: 11 })
+    const decoded = await decompressValueAsync(frameFor(raw))
+    expect(decoded.value).toEqual(JSON.parse(raw))
+    await decompressPoolClose()
+  })
+
+  test("a direct v5 frame is a data error and leaves the pool enabled", async () => {
+    await decompressPoolClose()
+    const before = decompressPoolStats()
+    await expect(decompressValueAsync(V5_FRAME)).rejects.toBeInstanceOf(OCDBFrameError)
+    const after = decompressPoolStats()
+    expect(after.poolDisabled).toBe(0)
+    expect(after.workerDataErrors - before.workerDataErrors).toBe(1)
+    await decompressPoolClose()
+  })
+
+  test("real worker close rejects queued jobs and refuses later submissions", async () => {
+    const pool = new DecompressPool(1, () => new Worker(realWorkerUrl))
+    const raw = JSON.stringify({ text: "q".repeat(100 * 1024) })
+    const jobs = Array.from({ length: 4 }, () => pool.submit(frameFor(raw)).catch((error: Error) => error.message))
+    await pool.close()
+    expect(await Promise.all(jobs)).toEqual(Array(4).fill("Decompression pool is closed"))
+    await expect(pool.submit(frameFor(raw))).rejects.toThrow("closed")
   })
 })

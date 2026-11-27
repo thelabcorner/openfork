@@ -160,11 +160,31 @@ function frameCompressed(raw: Uint8Array, payload: Uint8Array, codec: number): U
   return output
 }
 
+function isCodecDataError(error: unknown): boolean {
+  if (error instanceof OCDBFrameError) return true
+  // Allocation/range failures are infrastructure-class, not corrupt payloads.
+  if (error instanceof RangeError) return false
+  if (!(error instanceof Error)) return true
+  const code = (error as { code?: unknown }).code
+  if (typeof code === "string" && /^(Z_|ZSTD|ERR_ZLIB|ERR_BROTLI|ERR_PADDING)/.test(code)) return true
+  return /invalid|corrupt|unexpected end|decompress|data error|padding/i.test(error.message)
+}
+
 function decompressWith(payload: Uint8Array, codec: number): Uint8Array {
-  if (codec === CODEC_BROTLI) return brotliDecompressSync(payload)
-  if (codec === CODEC_DEFLATE) return inflateRawSync(payload)
-  if (codec === CODEC_ZSTD) return zstdDecompressSync(payload)
-  throw new OCDBFrameError(`unsupported codec ${codec} — ${restoreHint}`)
+  try {
+    if (codec === CODEC_BROTLI) return brotliDecompressSync(payload)
+    if (codec === CODEC_DEFLATE) return inflateRawSync(payload)
+    if (codec === CODEC_ZSTD) return zstdDecompressSync(payload)
+  } catch (error) {
+    // Legacy v1/v2 frames verify their CRC AFTER decompression, so a corrupt
+    // payload surfaces as a raw zlib/brotli/zstd error. Normalize known codec
+    // data failures into the frame-error contract so callers (notably the
+    // decompression worker pool) classify them as data corruption, not broken
+    // worker infrastructure. Allocation-shaped errors stay infrastructure.
+    if (!isCodecDataError(error)) throw error
+    throw new OCDBFrameError(`decompress failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  throw new OCDBFrameError(`unsupported codec ${codec} - ${restoreHint}`)
 }
 
 function assertCodec(codec: number): void {
@@ -411,15 +431,22 @@ export function isV4Frame(bytes: Uint8Array): boolean {
 /** Decodes a v4 SEGMENTED frame into its raw UTF-8 bytes, fail-closed. */
 function decompressSegmented(bytes: Uint8Array, codec: number): Uint8Array {
   const { totalRawLen, decompressors } = v4SegmentDecompressors(bytes, codec)
-  const parts = decompressors.map((d) => d())
-  const total = parts.reduce((s, p) => s + p.byteLength, 0)
-  if (total !== totalRawLen) throw new OCDBFrameError(`corrupt frame: expected ${totalRawLen}, got ${total}`)
-  const out = new Uint8Array(total)
-  let o = 0
-  for (const part of parts) {
-    out.set(part, o)
-    o += part.byteLength
+  // Decode one segment at a time into the final output. The previous
+  // `parts.map(...)` + `out` shape held every segment plus the assembled copy,
+  // so a v4 job peaked near input + 2x decoded while the pool charged only
+  // input + decoded. One preallocated output plus one segment temp keeps the
+  // admission charge a real peak bound.
+  const out = new Uint8Array(totalRawLen)
+  let offset = 0
+  for (const decompress of decompressors) {
+    const part = decompress()
+    if (offset + part.byteLength > totalRawLen) {
+      throw new OCDBFrameError(`corrupt frame: expected ${totalRawLen}, got more`)
+    }
+    out.set(part, offset)
+    offset += part.byteLength
   }
+  if (offset !== totalRawLen) throw new OCDBFrameError(`corrupt frame: expected ${totalRawLen}, got ${offset}`)
   return out
 }
 
