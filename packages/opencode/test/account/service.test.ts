@@ -467,6 +467,53 @@ it.live("poll stores the account and first org on success", () =>
   }),
 )
 
+it.live("poll honors the organization selected by the Console device grant", () =>
+  Effect.gen(function* () {
+    const client = HttpClient.make((req) =>
+      Effect.succeed(
+        req.url === "https://one.example.com/auth/device/token"
+          ? json(req, {
+              access_token: "at_scoped", refresh_token: "rt_scoped", expires_in: 60,
+              org_id: "org-b",
+            })
+          : req.url === "https://one.example.com/api/user"
+            ? json(req, { id: "scoped-user", email: "scoped@example.com" })
+            : req.url === "https://one.example.com/api/orgs"
+              ? json(req, [org("org-a", "Alpha"), org("org-b", "Bravo")])
+              : json(req, {}, 404),
+      ),
+    )
+    const result = yield* Account.use.poll(login()).pipe(Effect.provide(live(client)))
+    expect(result._tag).toBe("PollSuccess")
+    const active = yield* AccountRepo.use.active()
+    expect(Option.getOrThrow(active).active_org_id).toBe(OrgID.make("org-b"))
+  }),
+)
+
+it.live("poll rejects an unknown token-scoped organization without persisting an account", () =>
+  Effect.gen(function* () {
+    const client = HttpClient.make((req) =>
+      Effect.succeed(
+        req.url === "https://one.example.com/auth/device/token"
+          ? json(req, {
+              access_token: "at_scoped", refresh_token: "rt_scoped", expires_in: 60,
+              org_id: "org-missing",
+            })
+          : req.url === "https://one.example.com/api/user"
+            ? json(req, { id: "scoped-user", email: "scoped@example.com" })
+            : req.url === "https://one.example.com/api/orgs"
+              ? json(req, [org("org-a", "Alpha")])
+              : json(req, {}, 404),
+      ),
+    )
+    const rejected = yield* Effect.flip(Account.use.poll(login()).pipe(Effect.provide(live(client))))
+    expect(rejected).toBeInstanceOf(AccountServiceError)
+    expect(rejected.message).toContain("OpenCode organization not found")
+    expect(Option.isNone(yield* AccountRepo.use.active())).toBe(true)
+    expect(yield* AccountRepo.use.list()).toHaveLength(0)
+  }),
+)
+
 for (const [name, body, expectedTag] of [
   [
     "pending",

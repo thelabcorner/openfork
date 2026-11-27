@@ -17,6 +17,8 @@ export const TokenSuccess = Schema.Struct({
   access_token: Schema.String,
   refresh_token: Schema.String,
   expires_in: Schema.Number,
+  /** Selected organization bound to the scoped Console device grant. */
+  org_id: Schema.optional(Schema.NullOr(Schema.String)),
 })
 export type TokenSuccess = Schema.Schema.Type<typeof TokenSuccess>
 
@@ -41,7 +43,7 @@ export const RemoteConfig = Schema.Struct({
 export type RemoteConfig = Schema.Schema.Type<typeof RemoteConfig>
 
 export type PollResult =
-  | { readonly _tag: "success"; readonly accessToken: string; readonly refreshToken: string; readonly expiresIn: number }
+  | { readonly _tag: "success"; readonly accessToken: string; readonly refreshToken: string; readonly expiresIn: number; readonly orgID?: string }
   | { readonly _tag: "pending"; readonly error: string }
   | { readonly _tag: "slow_down"; readonly error: string }
   | { readonly _tag: "expired"; readonly error: string }
@@ -55,7 +57,7 @@ export function resolveVerificationUrl(server: string, verificationUriComplete: 
 }
 
 export const startDeviceAuthorization = (http: HttpClient.HttpClient, server: string) =>
-  post(http, `${server}/auth/device/code`, { client_id: CLIENT_ID }, DeviceAuthorization)
+  post(http, `${server}/auth/device/code`, { client_id: CLIENT_ID, supports_org_scope: true }, DeviceAuthorization)
 
 export const pollDeviceToken = (http: HttpClient.HttpClient, server: string, deviceCode: string) =>
   post(
@@ -115,6 +117,7 @@ function toPollResult(result: DeviceToken): PollResult {
       accessToken: result.access_token,
       refreshToken: result.refresh_token,
       expiresIn: result.expires_in,
+      ...(result.org_id == null ? {} : { orgID: result.org_id }),
     }
   }
   if (result.error === "authorization_pending") return { _tag: "pending", error: result.error }
@@ -133,13 +136,13 @@ function get<S extends Schema.Top>(http: HttpClient.HttpClient, url: string, tok
 function post<S extends Schema.Top>(
   http: HttpClient.HttpClient,
   url: string,
-  body: Record<string, string>,
+  body: Record<string, string | boolean>,
   schema: S,
   statusOk = true,
 ) {
   return HttpClientRequest.post(url).pipe(
     HttpClientRequest.acceptJson,
-    HttpClientRequest.schemaBodyJson(Schema.Record(Schema.String, Schema.String))(body),
+    HttpClientRequest.schemaBodyJson(Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Boolean])))(body),
     Effect.flatMap((request) => http.execute(request)),
     Effect.flatMap((response) => (statusOk ? HttpClientResponse.filterStatusOk(response) : Effect.succeed(response))),
     Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),

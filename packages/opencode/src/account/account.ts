@@ -313,8 +313,19 @@ const layer: Layer.Layer<Service, never, AccountRepo.Service | HttpClient.HttpCl
 
       const [account, remoteOrgs] = yield* Effect.all([user, orgs], { concurrency: 2 })
 
-      // TODO: When there are multiple orgs, let the user choose
-      const firstOrgID = remoteOrgs.length > 0 ? Option.some(remoteOrgs[0].id) : Option.none<OrgID>()
+      // A scoped device grant selects one organization on the authorization
+      // server. Never substitute the first returned organization when that
+      // selection cannot be found: it may have a different billing/SSO policy.
+      const chosen = result.orgID !== undefined
+        ? remoteOrgs.find((item) => item.id === result.orgID)
+        : remoteOrgs[0]
+      if (result.orgID !== undefined && !chosen) {
+        return yield* Effect.fail(
+          new AccountServiceError({ message: `OpenCode organization not found: ${result.orgID}` }),
+        )
+      }
+      // Legacy unscoped credentials retain their existing first-org default.
+      const firstOrgID = chosen ? Option.some(chosen.id) : Option.none<OrgID>()
 
       const now = yield* Clock.currentTimeMillis
       const expiry = now + result.expiresIn * 1000

@@ -53,7 +53,7 @@ describe("opencode console protocol", () => {
     expect(CLIENT_ID).toBe("opencode-cli")
   })
 
-  test("startDeviceAuthorization posts the client id", async () => {
+  test("startDeviceAuthorization requests org-scoped device authorization", async () => {
     const { http, seen } = makeClient(() => json(deviceGrant))
 
     const device = await Effect.runPromise(startDeviceAuthorization(http, server))
@@ -63,7 +63,7 @@ describe("opencode console protocol", () => {
     expect(seen[0]!.method).toBe("POST")
     expect(seen[0]!.url).toBe(`${server}/auth/device/code`)
     expect(seen[0]!.headers["content-type"]).toBe("application/json")
-    expect(JSON.parse(seen[0]!.body!)).toEqual({ client_id: CLIENT_ID })
+    expect(JSON.parse(seen[0]!.body!)).toEqual({ client_id: CLIENT_ID, supports_org_scope: true })
   })
 
   test("pollDeviceToken returns success with the token bundle", async () => {
@@ -80,6 +80,19 @@ describe("opencode console protocol", () => {
       grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       device_code: "device-code",
       client_id: CLIENT_ID,
+    })
+  })
+
+  test("pollDeviceToken preserves an authorization-selected organization", async () => {
+    const { http } = makeClient(() =>
+      json({ access_token: "at", refresh_token: "rt", expires_in: 60, org_id: "org-selected" }),
+    )
+    expect(await Effect.runPromise(pollDeviceToken(http, server, "device-code"))).toEqual({
+      _tag: "success",
+      accessToken: "at",
+      refreshToken: "rt",
+      expiresIn: 60,
+      orgID: "org-selected",
     })
   })
 
