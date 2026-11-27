@@ -473,8 +473,8 @@ const fromRequest = Effect.fn("OpenAIChat.fromRequest")(function* (request: LLMR
 // because OpenAI streams JSON arguments across multiple deltas.
 const mapFinishReason = (reason: string | null | undefined): FinishReason => {
   if (reason === "stop") return "stop"
-  if (reason === "length") return "length"
-  if (reason === "content_filter") return "content-filter"
+  if (reason === "length" || reason === "model_context_window_exceeded") return "length"
+  if (reason === "content_filter" || reason === "sensitive") return "content-filter"
   if (reason === "function_call" || reason === "tool_calls") return "tool-calls"
   return "unknown"
 }

@@ -50,6 +50,26 @@ const providerFamilies = [
 ] as const
 
 describe("OpenAI-compatible Chat route", () => {
+  for (const [raw, normalized] of [
+    ["model_context_window_exceeded", "length"],
+    ["sensitive", "content-filter"],
+  ] as const) {
+    it.effect(`normalizes Z.AI finish ${raw}`, () =>
+      Effect.gen(function* () {
+        const response = yield* LLMClient.generate(request).pipe(
+          Effect.provide(
+            dynamicResponse((input) =>
+              Effect.succeed(input.respond(sseEvents(deltaChunk({}, raw)), {
+                headers: { "content-type": "text/event-stream" },
+              })),
+            ),
+          ),
+        )
+        expect(response.events.at(-1)).toMatchObject({ type: "finish", reason: normalized })
+      }),
+    )
+  }
+
   it.effect("prepares generic Chat target", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare(

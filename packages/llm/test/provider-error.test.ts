@@ -16,6 +16,9 @@ describe("provider error classification", () => {
       "litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call. No models have context window large enough for this call.",
       "Request body too large",
       "multimodal data size is too large",
+      "[400003] Input tokens exceed the model context limit.",
+      "The number of input tokens exceeds the model's context limit.",
+      '{"error":{"type":"server_error","message":"Upstream request failed: [400003] Input tokens exceed the model context limit."}}',
     ]
 
     expect(messages.every(isContextOverflow)).toBe(true)
