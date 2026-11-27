@@ -1,4 +1,4 @@
-import { FinishReason, LLMEvent, ProviderMetadata, ToolResultValue } from "@opencode-ai/llm"
+import { FinishReason, LLMEvent, ProviderMetadata, ToolResultValue, reportedCost } from "@opencode-ai/llm"
 import { Effect, Schema } from "effect"
 import { type streamText } from "ai"
 import { errorMessage } from "@/util/error"
@@ -50,6 +50,7 @@ function copilotTotalNanoAiu(value: unknown) {
 function usage(value: unknown) {
   if (!value || typeof value !== "object") return undefined
   const item = value as {
+    cost?: unknown
     inputTokens?: number
     outputTokens?: number
     totalTokens?: number
@@ -59,6 +60,7 @@ function usage(value: unknown) {
     outputTokenDetails?: { reasoningTokens?: number }
   }
   const entries = Object.entries({
+    cost: reportedCost(item.cost),
     inputTokens: item.inputTokens,
     outputTokens: item.outputTokens,
     totalTokens: item.totalTokens,

@@ -2609,6 +2609,41 @@ describe("SessionNs.getUsage", () => {
     expect(result.cost).toBe(3 + 1.5)
   })
 
+  test("prefers reported hosted USD billing including zero over estimated catalog and Copilot cost", () => {
+    const model = createModel({
+      context: 100_000,
+      output: 32_000,
+      cost: { input: 10, output: 100, cache: { read: 2, write: 5 } },
+    })
+    for (const reported of [0, 0.00475]) {
+      const result = SessionNs.getUsage({
+        model,
+        usage: usage({ inputTokens: 1_000_000, outputTokens: 100_000, totalTokens: 1_100_000, cost: reported }),
+        metadata: { copilot: { totalNanoAiu: 4_473_525_000 } },
+      })
+      expect(result.cost).toBe(reported)
+      expect(result.tokens.total).toBe(1_100_000)
+    }
+  })
+
+  test("uses model estimate when endpoint supplies an invalid, negative or absent USD charge", () => {
+    const model = createModel({
+      context: 100_000,
+      output: 32_000,
+      cost: { input: 3, output: 15, cache: { read: 0, write: 0 } },
+    })
+    // Reject invalid prices at the Usage schema boundary; the shared native
+    // and SDK adapters discard malformed endpoint prices before construction.
+    for (const bad of [-1, NaN, Infinity]) {
+      expect(() => usage({ inputTokens: 1_000_000, outputTokens: 0, cost: bad })).toThrow()
+    }
+    const result = SessionNs.getUsage({
+      model,
+      usage: usage({ inputTokens: 1_000_000, outputTokens: 0, totalTokens: 1_000_000 }),
+    })
+    expect(result.cost).toBe(3)
+  })
+
   test("uses authoritative Copilot billed cost when provided", () => {
     const result = SessionNs.getUsage({
       model: createModel({
