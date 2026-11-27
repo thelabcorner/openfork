@@ -1423,13 +1423,17 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
     const oxpInvocationDetail = Effect.fn("GlobalHttpApi.oxpInvocationDetail")(function* (ctx: {
       params: { invocationID: Parameters<typeof oxpInspection.invocationDetail>[0] }
     }) {
-      const row = yield* oxpInspection.invocationDetail(ctx.params.invocationID)
+      // An optional short-lived legacy detail projection is not an existence
+      // oracle. The durable invocation PK and exact EventV2 phases are.
+      const legacyRow = yield* oxpInspection.invocationDetail(ctx.params.invocationID)
+      const database = yield* Database.Service
+      const row = yield* resolveOxpInvocationDetailRow(database.readDb, ctx.params.invocationID, legacyRow)
       if (!row) return null
-      return {
-        invocationID: row.invocation_id,
-        ...(row.request ? { request: row.request } : {}),
-        ...(row.outcome ? { outcome: row.outcome } : {}),
-      }
+      // A corrupt exact history event fails the request; no unrelated legacy
+      // detail can silently impersonate it. Existing safe SQLite detail only
+      // fills fields whose durable phase is genuinely unavailable.
+      const history = yield* readHistoryPayload(ctx.params.invocationID)
+      return projectInvocationDetail({ row, history })
     })
 
     const oxpResource = Effect.fn("GlobalHttpApi.oxpResource")(function* (ctx: {
