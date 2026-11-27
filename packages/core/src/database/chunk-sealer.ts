@@ -92,24 +92,26 @@ const MAX_ROWS_PER_PASS = 5_000
 // raised cap so a large existing DB first-seals in hours, not days. Batch size
 // stays 128; the cap only bounds batches-per-pass, so write-lock granularity is
 // unchanged.
-const CHUNKDB_BACKFILL_MAX_ROWS_PER_PASS = 50_000
+// Interactive desktop/ACP traffic must not share a full minute of sustained
+// compression/I/O with one backfill pass. Bound each drain burst, then yield.
+const CHUNKDB_BACKFILL_MAX_ROWS_PER_PASS = 8_192
 const MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000
 // A backfill pass is deliberately followed by a proportional cool-off. The
 // sealer is background maintenance, not a benchmark loop: even one correctly
 // elected owner should leave sustained CPU/IO headroom for interactive work.
-const CHUNKDB_BACKFILL_COOLDOWN_RATIO = 0.5
+const CHUNKDB_BACKFILL_COOLDOWN_RATIO = 1
 const CHUNKDB_BACKFILL_COOLDOWN_MIN_MS = 1_000
-const CHUNKDB_BACKFILL_COOLDOWN_MAX_MS = 30_000
+const CHUNKDB_BACKFILL_COOLDOWN_MAX_MS = 60_000
 // Semantic pruning can discover a large run of historical candidates whose
 // current projections no longer prove safe compaction. Those are useful
 // fail-closed scans, but they make ZERO storage progress. Treating `hasMore`
 // alone as a reason for 1s back-to-back passes made startup maintenance scan
 // hundreds of stale aggregates while interactive sessions were running.
-// Consecutive no-progress scans therefore back off exponentially, capped at the
-// same 30s thermal ceiling as productive backfill. Productive semantic work
-// resets the streak and keeps the fast drain path.
+// Repeated scans of the SAME aggregate back off exponentially, capped at five
+// minutes. Advancing across different mismatched aggregates follows a separate
+// bounded-duty sweep schedule so later reclaimable histories remain reachable.
 const CHUNKDB_SEMANTIC_SCAN_COOLDOWN_MIN_MS = 5_000
-const CHUNKDB_SEMANTIC_SCAN_COOLDOWN_MAX_MS = 30_000
+const CHUNKDB_SEMANTIC_SCAN_COOLDOWN_MAX_MS = 5 * 60_000
 // Failure backoff: a failed pass doubles the wait (exponential, capped) so a
 // broken DB isn't hammered; reset on success.
 const BACKOFF_BASE_MS = 10 * 60 * 1000
@@ -192,6 +194,20 @@ export function semanticScanCooldownMs(noProgressStreak: number, passDurationMs:
     CHUNKDB_SEMANTIC_SCAN_COOLDOWN_MIN_MS * 2 ** Math.min(16, streak - 1),
   )
   return Math.max(backfillCooldownMs(passDurationMs), exponential)
+}
+
+/**
+ * A negative proof for aggregate A is still useful progress: the prune cursor
+ * moves past A and can discover reclaimable aggregates B, C, ... . Applying
+ * exponential retry backoff to every distinct A/B/C makes a large database
+ * effectively never finish its first sweep. Budget scan duty instead: no
+ * more than ~20% of elapsed time spent proving mismatch-only aggregates.
+ * A repeated SAME aggregate or an unadvanced index uses the longer retry
+ * backoff above because it is not making traversal progress.
+ */
+export function semanticSweepCooldownMs(passDurationMs: number): number {
+  if (!Number.isFinite(passDurationMs) || passDurationMs <= 0) return 250
+  return Math.max(250, Math.min(10_000, Math.ceil(passDurationMs * 4)))
 }
 
 /** Optional tuning knobs for a sealer pass (epoch-3 storage-frontier-v3). */
@@ -753,8 +769,9 @@ export function runPassV2(
       }
 
       // Fill the worker pool instead of awaiting one compression job at a time.
-      // The pool itself caps CPU concurrency; Effect concurrency only keeps its
-      // queue fed. Sync mode intentionally remains serial.
+      // Match the pool's maximum of two workers. Permitting 16 concurrent
+      // requests only retained more raw input and posted-message copies while
+      // two worker threads handled the actual compression.
       const compressionTargets = pending.filter(
         (plan): plan is Extract<PendingPlan, { kind: "inline" | "first" }> =>
           plan.kind === "inline" || plan.kind === "first",
@@ -769,7 +786,7 @@ export function runPassV2(
               : Effect.sync(() => compressText(raw))
           return effect.pipe(Effect.map((frame) => [plan.prepared.candidate.id, frame] as const))
         }),
-        { concurrency: useWorkers ? 16 : 1 },
+        { concurrency: useWorkers ? 2 : 1 },
       )
       const frameByID = new Map(compressed)
 
@@ -1130,8 +1147,9 @@ export function runSealerLoop(filename: string): Effect.Effect<void> {
            let previousHitCap: boolean = false
            let reclaimDraining = false
            let backoffMs = BACKOFF_BASE_MS
-           let busyBackoffMs = CHUNKDB_BUSY_PASS_BACKOFF_BASE_MS
-           let semanticNoProgressStreak = 0
+            let busyBackoffMs = CHUNKDB_BUSY_PASS_BACKOFF_BASE_MS
+            let semanticNoProgressStreak = 0
+            let lastUnproductiveAggregate: string | undefined
           for (;;) {
             const draining: boolean = previousHitCap && backfillAllowed
             const cap: number = draining ? CHUNKDB_BACKFILL_MAX_ROWS_PER_PASS : MAX_ROWS_PER_PASS
@@ -1184,28 +1202,41 @@ export function runSealerLoop(filename: string): Effect.Effect<void> {
                 yield* Effect.logInfo("ChunkDB semantic prune pass complete", { filename, ...pruned })
               }
               const semanticProgress = semanticPruneProgress(pruned)
-              if (semanticProgress > 0) semanticNoProgressStreak = 0
+               if (semanticProgress > 0) {
+                 semanticNoProgressStreak = 0
+                 lastUnproductiveAggregate = undefined
+               }
               // Semantic elimination has priority over representation-level
               // compression. If we just proved and compacted snapshots, start
               // another semantic pass before the normal sealer can frame/ref the
               // remaining JSON and hide its entity key from candidate discovery.
               //
-              // Crucially, `hasMore` by itself is NOT progress. Projection-
-              // mismatch-only passes used to loop here at the 1s minimum and
-              // starve both the normal sealer and foreground work. A no-progress
-              // backlog instead shares this cycle with representation sealing,
-              // then receives an adaptive 5s -> 10s -> 20s -> 30s cool-off.
+               // Crucially, `hasMore` by itself is NOT compaction progress.
+               // Repeating an identical aggregate uses exponential backoff;
+               // traversing to a distinct mismatched aggregate has a bounded
+               // 20%-duty sweep, allowing later reclaimable histories to be
+               // reached without starving foreground work.
               if (pruned.compacted > 0 || (semanticProgress > 0 && pruned.hasMore)) {
                 yield* Effect.sleep(Duration.millis(backfillCooldownMs(Date.now() - started)))
                 continue
               }
-              if (pruned.hasMore) {
-                semanticNoProgressStreak += 1
-                semanticScanBacklog = true
-                semanticScanWaitMs = semanticScanCooldownMs(semanticNoProgressStreak, Date.now() - started)
-              } else {
-                semanticNoProgressStreak = 0
-              }
+               if (pruned.hasMore) {
+                 semanticScanBacklog = true
+                 if (pruned.aggregateID && pruned.aggregateID !== lastUnproductiveAggregate) {
+                   // The durable cursor advanced to a different aggregate.
+                   // Constrain maintenance duty without penalizing the next
+                   // eligible session for the previous one's invalid proof.
+                   semanticNoProgressStreak = 0
+                   lastUnproductiveAggregate = pruned.aggregateID
+                   semanticScanWaitMs = semanticSweepCooldownMs(Date.now() - started)
+                 } else {
+                   semanticNoProgressStreak += 1
+                   semanticScanWaitMs = semanticScanCooldownMs(semanticNoProgressStreak, Date.now() - started)
+                 }
+               } else {
+                 semanticNoProgressStreak = 0
+                 lastUnproductiveAggregate = undefined
+               }
             }
             const outcome: SealerPassOutcome = yield* runSealerPass(db, {
               maxRowsPerPass: cap,

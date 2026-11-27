@@ -37,6 +37,7 @@ import {
   inspectSealerBacklog,
   runPassV2,
   semanticScanCooldownMs,
+  semanticSweepCooldownMs,
   shouldDrainFreelist,
 } from "../../src/database/chunk-sealer"
 import { compressDeltaRef, compressText, isV5Frame } from "../../src/database/json-codec"
@@ -215,20 +216,35 @@ describe("ChunkDB crash recovery", () => {
   test("THERMAL BUDGET: backfill cool-off scales with CPU pass duration and stays bounded", () => {
     expect(backfillCooldownMs(0)).toBe(1_000)
     expect(backfillCooldownMs(500)).toBe(1_000)
-    expect(backfillCooldownMs(10_000)).toBe(5_000)
-    expect(backfillCooldownMs(60_000)).toBe(30_000)
-    expect(backfillCooldownMs(600_000)).toBe(30_000)
+    expect(backfillCooldownMs(10_000)).toBe(10_000)
+    expect(backfillCooldownMs(60_000)).toBe(60_000)
+    expect(backfillCooldownMs(600_000)).toBe(60_000)
   })
 
   test("FOREGROUND PRIORITY: mismatch-only semantic scans back off exponentially", () => {
     expect(semanticScanCooldownMs(1, 100)).toBe(5_000)
     expect(semanticScanCooldownMs(2, 100)).toBe(10_000)
     expect(semanticScanCooldownMs(3, 100)).toBe(20_000)
-    expect(semanticScanCooldownMs(4, 100)).toBe(30_000)
-    expect(semanticScanCooldownMs(20, 100)).toBe(30_000)
+    expect(semanticScanCooldownMs(4, 100)).toBe(40_000)
+    expect(semanticScanCooldownMs(5, 100)).toBe(80_000)
+    expect(semanticScanCooldownMs(6, 100)).toBe(160_000)
+    expect(semanticScanCooldownMs(7, 100)).toBe(300_000)
+    expect(semanticScanCooldownMs(20, 100)).toBe(300_000)
     // A genuinely expensive pass keeps its thermal budget even on the first
     // no-progress streak rather than immediately retrying at the 5s floor.
-    expect(semanticScanCooldownMs(1, 60_000)).toBe(30_000)
+    expect(semanticScanCooldownMs(1, 60_000)).toBe(60_000)
+  })
+
+  test("SEMANTIC SWEEP: advancing between mismatched aggregates remains bounded by maintenance duty", () => {
+    expect(semanticSweepCooldownMs(0)).toBe(250)
+    expect(semanticSweepCooldownMs(50)).toBe(250)
+    expect(semanticSweepCooldownMs(100)).toBe(400)
+    expect(semanticSweepCooldownMs(1000)).toBe(4000)
+    expect(semanticSweepCooldownMs(4000)).toBe(10_000)
+    expect(semanticSweepCooldownMs(Number.NaN)).toBe(250)
+    // A repeated blocked aggregate is not sweep progress and must retain
+    // its independent exponential backoff.
+    expect(semanticScanCooldownMs(7, 100)).toBe(300_000)
   })
 
   test("RECLAIM POLICY: large freelists stay in accelerated drain while normal slack does not", () => {
