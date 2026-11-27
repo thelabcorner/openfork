@@ -82,6 +82,14 @@ const FIXTURES = {
   ],
 }
 
+const interleavedOpaqueChunks = [
+  `data: {"choices":[{"index":0,"delta":{"content":null,"role":"assistant","reasoning_text":"Read the readme first."}}],"created":1791590400,"id":"interleaved","model":"claude-opus-5.5"}`,
+  `data: {"choices":[{"index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"function":{"arguments":"{\\"filePath\\":\\"/README.md\\"}","name":"read_file"},"id":"call_first","index":0,"type":"function"}],"reasoning_opaque":"opaque-first"}}],"created":1791590400,"id":"interleaved","model":"claude-opus-5.5"}`,
+  `data: {"choices":[{"index":0,"delta":{"content":null,"role":"assistant","reasoning_text":"Then the manifest."}}],"created":1791590401,"id":"interleaved","model":"claude-opus-5.5"}`,
+  `data: {"choices":[{"finish_reason":"tool_calls","index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"function":{"arguments":"{\\"filePath\\":\\"/package.json\\"}","name":"read_file"},"id":"call_second","index":1,"type":"function"}],"reasoning_opaque":"opaque-second"}}],"created":1791590401,"id":"interleaved","usage":{"completion_tokens":42,"prompt_tokens":1200,"total_tokens":1242},"model":"claude-opus-5.5"}`,
+  `data: [DONE]`,
+]
+
 function createMockFetch(chunks: string[]) {
   return mock(async () => {
     const body = new ReadableStream({
@@ -491,35 +499,20 @@ describe("doStream", () => {
     })
   })
 
-  test("should pair each interleaved reasoning segment with its own reasoning_opaque", async () => {
-    const mockFetch = createMockFetch(FIXTURES.interleavedReasoningOpaque)
-    const model = createModel(mockFetch)
-
-    const { stream } = await model.doStream({
-      prompt: TEST_PROMPT,
-      includeRawChunks: false,
-    })
-
+  test("should accept repeated Copilot reasoning_opaque values in a single streamed turn", async () => {
+    const model = createModel(createMockFetch(interleavedOpaqueChunks))
+    const { stream } = await model.doStream({ prompt: TEST_PROMPT, includeRawChunks: false })
     const parts = await convertReadableStreamToArray(stream)
-
     expect(parts.filter((p) => p.type === "error")).toEqual([])
     expect(
       parts.filter((p) => p.type === "reasoning-delta" || p.type === "reasoning-end" || p.type === "tool-call"),
     ).toMatchObject([
       { type: "reasoning-delta", delta: "Read the readme first." },
       { type: "reasoning-end", providerMetadata: { copilot: { reasoningOpaque: "opaque-first" } } },
-      {
-        type: "tool-call",
-        toolCallId: "call_first",
-        providerMetadata: { copilot: { reasoningOpaque: "opaque-first" } },
-      },
+      { type: "tool-call", toolCallId: "call_first", providerMetadata: { copilot: { reasoningOpaque: "opaque-first" } } },
       { type: "reasoning-delta", delta: "Then the manifest." },
       { type: "reasoning-end", providerMetadata: { copilot: { reasoningOpaque: "opaque-second" } } },
-      {
-        type: "tool-call",
-        toolCallId: "call_second",
-        providerMetadata: { copilot: { reasoningOpaque: "opaque-second" } },
-      },
+      { type: "tool-call", toolCallId: "call_second", providerMetadata: { copilot: { reasoningOpaque: "opaque-second" } } },
     ])
     expect(parts.at(-1)).toMatchObject({
       type: "finish",

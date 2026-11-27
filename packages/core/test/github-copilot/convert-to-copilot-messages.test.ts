@@ -519,6 +519,47 @@ describe("reasoning (copilot-specific)", () => {
   })
 })
 
+test("Copilot interleaved reasoning replays concatenated segments and latest opaque value", () => {
+  const result = convertToCopilotMessages([
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "reasoning",
+          text: "Read the readme first.",
+          providerOptions: { copilot: { reasoningOpaque: "opaque-first" } },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "call_first",
+          toolName: "read_file",
+          input: { filePath: "/README.md" },
+          providerOptions: { copilot: { reasoningOpaque: "opaque-first" } },
+        },
+        {
+          type: "reasoning",
+          text: "Then the manifest.",
+          providerOptions: { copilot: { reasoningOpaque: "opaque-second" } },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "call_second",
+          toolName: "read_file",
+          input: { filePath: "/package.json" },
+          providerOptions: { copilot: { reasoningOpaque: "opaque-second" } },
+        },
+      ],
+    },
+  ])
+  expect(result).toMatchObject([
+    {
+      role: "assistant",
+      reasoning_text: "Read the readme first.Then the manifest.",
+      reasoning_opaque: "opaque-second",
+    },
+  ])
+})
+
 describe("full conversation", () => {
   test("should convert a multi-turn conversation with reasoning", () => {
     const result = convertToCopilotMessages([

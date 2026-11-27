@@ -82,9 +82,8 @@ export function convertToOpenAICompatibleChatMessages(prompt: LanguageModelV3Pro
 
         for (const part of content) {
           const partMetadata = getOpenAIMetadata(part)
-          // reasoningOpaque may be attached to any part. Interleaved thinking yields one per
-          // reasoning segment; like the Copilot VS Code client, replay the latest opaque value
-          // with the concatenated reasoning text.
+          // Copilot interleaved reasoning yields one opaque value per segment.
+          // Replay the latest one with the concatenated thinking text.
           const partOpaque = (part.providerOptions as { copilot?: { reasoningOpaque?: string } })?.copilot
             ?.reasoningOpaque
           if (partOpaque) {

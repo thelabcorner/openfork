@@ -465,8 +465,8 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
 
             const delta = choice.delta
 
-            // Interleaved thinking (Claude) sends a new reasoning_opaque before each tool call.
-            // Keep the latest, matching the Copilot VS Code client, which replays only that one.
+            // Interleaved thinking can supply a fresh opaque state before
+            // each tool call. Preserve the latest valid value for replay.
             if (delta.reasoning_opaque) reasoningOpaque = delta.reasoning_opaque
 
             // enqueue reasoning before text deltas (Copilot uses reasoning_text):
