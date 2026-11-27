@@ -88,6 +88,7 @@ import { Credential } from "@opencode-ai/core/credential"
 import * as CredentialResolver from "@opencode-ai/core/credential/resolver"
 import { Device } from "@opencode-ai/core/device"
 import * as AgentCatalog from "@opencode-ai/core/agent/catalog"
+import { agentCatalogMap } from "@/server/agent-catalog-map"
 import { AppNodeBuilderV1 } from "@/effect/app-node-builder-v1"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
@@ -311,7 +312,7 @@ const sessionAttachmentRoutes = HttpApiBuilder.layer(SessionAttachmentApi).pipe(
 )
 const agentCatalogRoutes = HttpApiBuilder.layer(AgentCatalogApi).pipe(
   Layer.provide(agentCatalogHandlers),
-  Layer.provide([schemaErrorLayer, httpApiAuthLayer, workspaceRoutingLive, AgentCatalog.buildMap()]),
+  Layer.provide([schemaErrorLayer, httpApiAuthLayer, workspaceRoutingLive]),
 )
 const providerCatalogRoutes = HttpApiBuilder.layer(ProviderCatalogApi).pipe(
   Layer.provide(providerCatalogHandlers),
@@ -365,7 +366,7 @@ const sessionCreateRoutes = HttpApiBuilder.layer(SessionCreateApi).pipe(
   Layer.provide(sessionCreateHandlers),
   // Durable Tier-1 admission: resolve only explicit workspace/project metadata,
   // then persist the Session without acquiring an execution Instance.
-  Layer.provide([httpApiAuthLayer, workspaceRoutingLive, AgentCatalog.buildMap()]),
+  Layer.provide([httpApiAuthLayer, workspaceRoutingLive]),
 )
 const sessionControlRoutes = HttpApiBuilder.layer(SessionControlApi).pipe(
   Layer.provide(sessionControlHandlers),
@@ -684,6 +685,8 @@ export function createRoutes(
   ).pipe(
     Layer.provide([
       errorLayer,
+      // One process-scoped, revision-fenced catalog map for every route consumer.
+      agentCatalogMap,
       compressionLayer,
       corsVaryFix,
       instancePin,
@@ -711,7 +714,12 @@ export function createRoutes(
     // could therefore own duplicate watcher/index/search/snapshot graphs.
     // Replace by service identity at the V1 app boundary so every consumer
     // shares the server-owned map and its canonicalized location cache.
-    Layer.provide(AppNodeBuilderV1.build(app, [[LocationServiceMap.node, locationServiceMapV2]])),
+    Layer.provide(
+      AppNodeBuilderV1.build(app, [
+        [LocationServiceMap.node, locationServiceMapV2],
+        [AgentCatalog.mapNode, agentCatalogMap],
+      ]),
+    ),
     // Must stay last: layers provided later in this pipe build beneath earlier ones,
     // so Observability must come after every service graph. Otherwise eagerly forked
     // fibers (e.g. the ModelsDev background refresh) capture Effect's default stdout
