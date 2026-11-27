@@ -17,6 +17,7 @@ import { RelativePath } from "../schema"
 import { lazy } from "../util/lazy"
 import { Ignore } from "./ignore"
 import { Protected } from "./protected"
+import { makeWindowsSafeWatcher } from "./windows-safe-watcher"
 
 declare const OPENCODE_LIBC: string | undefined
 
@@ -59,6 +60,14 @@ function retainRoot(directory: string) {
 export const Event = FileSystemWatcher.Event
 
 const watcher = lazy((): typeof import("@parcel/watcher") | undefined => {
+  // The Windows packaged Electron sidecar must never load Parcel's native
+  // watcher.node in-process: confirmed 0xc0000005 faults and 0xc0000409 exits
+  // take the entire OpenFork backend (and its active sessions) offline.
+  // Node fs.watch preserves the existing subscription/event contract without
+  // routing long filenames through Parcel's native glob regex implementation.
+  if (process.platform === "win32" && Flag.OPENCODE_CLIENT === "desktop") {
+    return makeWindowsSafeWatcher() as unknown as typeof import("@parcel/watcher")
+  }
   try {
     const libc = typeof OPENCODE_LIBC === "undefined" ? undefined : OPENCODE_LIBC
     const binding = require(
@@ -83,10 +92,18 @@ function protecteds(dir: string) {
   })
 }
 
-export const hasNativeBinding = () => !!watcher()
+export const hasNativeBinding = () =>
+  !(process.platform === "win32" && Flag.OPENCODE_CLIENT === "desktop") && !!watcher()
 
 /** Number of live native project-root subscriptions for this canonical path. */
 export const activeRootCount = (directory: string) => activeRoots.get(rootKey(directory)) ?? 0
+
+/** Payload-free process-local watcher ownership counts for opt-in diagnostics. */
+export function watcherResidencyStats() {
+  let subscriptions = 0
+  for (const count of activeRoots.values()) subscriptions += count
+  return { activeRoots: activeRoots.size, activeSubscriptions: subscriptions }
+}
 
 /**
  * Whether the owning Core watcher has successfully subscribed this project
@@ -335,8 +352,12 @@ const layer = Layer.effect(
       )
     }
 
-    const callback = (gitDirectory?: string): ParcelWatcher.SubscribeCallback => (_error, updates) => {
+    const callback = (gitDirectory?: string): ParcelWatcher.SubscribeCallback => (error, updates) => {
       if (stopped) return
+      if (error) {
+        runFork(Effect.logError("watcher backend error", { directory: gitDirectory ?? location.directory, error: String(error) }))
+        return
+      }
       if (updates.length === 0) return
       if (gitDirectory) {
         refreshWhitelistSoon()

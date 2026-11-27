@@ -16,7 +16,13 @@ import { location } from "../fixture/location"
 import { tmpdir } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
 
-const describeWatcher = Watcher.hasNativeBinding() && !process.env.CI ? describe : describe.skip
+// The desktop Windows safety backend is a supported watcher, but deliberately
+// does not load Parcel's native addon. Exercise its normal service contract too.
+const describeWatcher =
+  (Watcher.hasNativeBinding() || (process.platform === "win32" && process.env.OPENCODE_CLIENT === "desktop")) &&
+  !process.env.CI
+    ? describe
+    : describe.skip
 
 test("watcher deduplication preserves create-delete-create terminal state", () => {
   const updates = ["create", "create", "delete", "create"].map((type) => ({ path: "a", type }))
