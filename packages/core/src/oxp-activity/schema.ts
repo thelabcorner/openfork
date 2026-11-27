@@ -32,6 +32,12 @@ export type ContextSchema = typeof ContextSchema.Type
 export const LinkKind = OxpActivity.LinkKind
 export type LinkKind = typeof LinkKind.Type
 
+export const HistoryProvenance = OxpActivity.PayloadProvenance
+export type HistoryProvenance = typeof HistoryProvenance.Type
+
+export const HistoryPayloadState = OxpActivity.PayloadRefField
+export type HistoryPayloadState = typeof HistoryPayloadState.Type
+
 export type SafeSummary = Readonly<Record<string, unknown>>
 export type InvocationDetail = Readonly<Record<string, unknown>>
 

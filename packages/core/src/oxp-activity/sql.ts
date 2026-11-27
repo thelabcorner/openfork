@@ -87,6 +87,40 @@ export const OxpInvocationDetailTable = sqliteTable("oxp_invocation_detail", {
   outcome: text({ mode: "json" }).$type<OxpActivitySchema.InvocationDetail>(),
 })
 
+export const OxpHistoryPayloadTable = sqliteTable(
+  "oxp_history_payload",
+  {
+    invocation_id: text()
+      .$type<OxpActivitySchema.InvocationID>()
+      .primaryKey()
+      .references(() => OxpInvocationTable.id, { onDelete: "cascade" }),
+    activity_id: text().$type<OxpActivitySchema.ActivityID>().notNull(),
+    admitted_seq: integer(),
+    settled_seq: integer(),
+    request_provenance: text()
+      .$type<OxpActivitySchema.HistoryProvenance>()
+      .notNull()
+      .default("original"),
+    outcome_provenance: text()
+      .$type<OxpActivitySchema.HistoryProvenance>()
+      .notNull()
+      .default("original"),
+    request_state: text()
+      .$type<OxpActivitySchema.HistoryPayloadState>()
+      .notNull()
+      .default("inline"),
+    outcome_state: text()
+      .$type<OxpActivitySchema.HistoryPayloadState>()
+      .notNull()
+      .default("inline"),
+    truncated: integer({ mode: "boolean" }).notNull().default(false),
+    redacted: integer({ mode: "boolean" }).notNull().default(false),
+    media_omitted: integer({ mode: "boolean" }).notNull().default(false),
+    migrated_from: text(),
+  },
+  (table) => [index("oxp_history_payload_activity_idx").on(table.activity_id)],
+)
+
 export const OxpInvocationLinkTable = sqliteTable(
   "oxp_invocation_link",
   {

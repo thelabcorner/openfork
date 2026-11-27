@@ -4,6 +4,7 @@ import { Schema } from "effect"
 import { define, inventory } from "./event"
 import { ascending } from "./identifier"
 import { statics } from "./schema"
+import { optional } from "./schema"
 
 export const ActivityID = Schema.String.check(Schema.isStartsWith("oxpa_")).pipe(
   Schema.brand("OxpParentActivityID"),
@@ -114,3 +115,111 @@ export const Event = {
   LinkAdded,
   Definitions: inventory(Created, Updated, Removed, InvocationStarted, InvocationSettled, LinkAdded),
 } as const
+
+/**
+ * Durable EventV2 history for OXP tool executions. Aggregate is the parent
+ * activity ID; invocations under one activity share one sequence so delete is a
+ * single `EventV2.remove(activityID)` cascade. Payloads travel as event data;
+ * ChunkDB sealing externalizes cold large payloads to `event_value` (DEDUP is
+ * per-aggregate, so deletion never strands other activities' refs).
+ */
+const historyOptions = { durable: { aggregate: "activityID", version: 1 } } as const
+
+export const OutcomeStatus = Schema.Literals([
+  "success",
+  "committed",
+  "cancelled_before_commit",
+  "cancelled_after_commit",
+  "denied",
+  "conflict",
+  "failed",
+  "ambiguous_external_result",
+  "interrupted",
+]).annotate({ identifier: "OxpHistory.OutcomeStatus" })
+export type OutcomeStatus = typeof OutcomeStatus.Type
+
+export const PayloadRefField = Schema.Literals(["inline", "cdb", "unavailable", "corrupt"]).annotate({
+  identifier: "OxpHistory.PayloadRefField",
+})
+export type PayloadRefField = typeof PayloadRefField.Type
+
+export const PayloadProvenance = Schema.Literals([
+  "original",
+  "legacy_transcript_v1",
+  "legacy_sqlite_detail",
+  "summary_only",
+]).annotate({ identifier: "OxpHistory.PayloadProvenance" })
+export type PayloadProvenance = typeof PayloadProvenance.Type
+
+export const InvocationAdmitted = define({
+  type: "oxpHistory.invocation.admitted",
+  ...historyOptions,
+  schema: {
+    activityID: ActivityID,
+    invocationID: InvocationID,
+    hostRunID: Schema.String,
+    observedEpoch: Schema.Int.pipe(optional),
+    plane: Plane,
+    tool: Schema.String,
+    action: Schema.String.pipe(optional),
+    rootID: Schema.String.pipe(optional),
+    rootAlias: Schema.String.pipe(optional),
+    request: Schema.Record(Schema.String, Schema.Unknown).pipe(optional),
+    requestProvenance: PayloadProvenance.pipe(optional),
+    requestPayloadState: PayloadRefField.pipe(optional),
+    truncated: Schema.Boolean.pipe(optional),
+    redacted: Schema.Boolean.pipe(optional),
+    mediaOmitted: Schema.Boolean.pipe(optional),
+    startedAt: Schema.Int,
+    turnKind: Schema.Literals(["attributed", "unattributed"]).pipe(optional),
+  },
+})
+export type InvocationAdmitted = typeof InvocationAdmitted.Type
+
+export const InvocationProgress = define({
+  type: "oxpHistory.invocation.progress",
+  ...historyOptions,
+  schema: {
+    activityID: ActivityID,
+    invocationID: InvocationID,
+    outputChars: Schema.Int,
+    progressAt: Schema.Int,
+  },
+})
+export type InvocationProgress = typeof InvocationProgress.Type
+
+export const HistoryInvocationSettled = define({
+  type: "oxpHistory.invocation.settled",
+  ...historyOptions,
+  schema: {
+    activityID: ActivityID,
+    invocationID: InvocationID,
+    status: OutcomeStatus,
+    errorCode: Schema.String.pipe(optional),
+    mutationAttempted: Schema.Boolean.pipe(optional),
+    mutationCommitted: Schema.Boolean.pipe(optional),
+    outcome: Schema.Record(Schema.String, Schema.Unknown).pipe(optional),
+    outcomeProvenance: PayloadProvenance.pipe(optional),
+    outcomePayloadState: PayloadRefField.pipe(optional),
+    truncated: Schema.Boolean.pipe(optional),
+    redacted: Schema.Boolean.pipe(optional),
+    mediaOmitted: Schema.Boolean.pipe(optional),
+    completedAt: Schema.Int,
+  },
+})
+export type HistoryInvocationSettled = typeof HistoryInvocationSettled.Type
+
+export const HistoryEvent = {
+  InvocationAdmitted,
+  InvocationProgress,
+  InvocationSettled: HistoryInvocationSettled,
+  DurableDefinitions: inventory(InvocationAdmitted, InvocationProgress, HistoryInvocationSettled),
+} as const
+
+export const HistoryDurable = Schema.Union(
+  [InvocationAdmitted, InvocationProgress, HistoryInvocationSettled],
+  { mode: "oneOf" },
+)
+  .pipe(Schema.toTaggedUnion("type"))
+  .annotate({ identifier: "OxpHistoryDurableEvent" })
+export type HistoryDurableEvent = typeof HistoryDurable.Type
