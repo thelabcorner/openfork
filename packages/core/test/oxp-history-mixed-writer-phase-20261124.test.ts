@@ -47,7 +47,10 @@ for(const firstWriter of ["backfill","recorder"] as const) {
           yield* OxpHistoryRecorder.admit(events,input)
         }else{
           yield* OxpHistoryRecorder.admit(events,input)
-          expect(yield* backfillLegacyHistory(db,events,{limit:1})).toEqual({migrated:0,skipped:1})
+          // A canonical phase with no projector pointer must NOT be treated
+          // as successful migration. Only pointer-only repair can resolve it.
+          const backfill = yield* Effect.exit(backfillLegacyHistory(db,events,{limit:1}))
+          expect(Exit.isFailure(backfill)).toBe(true)
         }
         const def=Contract.HistoryEvent.InvocationAdmitted
         if(!def.durable) throw new Error("missing durable admission definition")

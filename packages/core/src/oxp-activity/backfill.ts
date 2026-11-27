@@ -239,32 +239,21 @@ export const backfillLegacyHistory = Effect.fn("OxpHistoryBackfill.backfill")(fu
 
       // The immutable EventV2 row can predate projector installation. A
       // missing pointer must never license a second claim of the stable ID.
-      const stored = yield* db.select().from(EventTable)
+      // Only inspect the indexed owner/type fields. A pre-projector canonical
+      // admission can be staged or corrupt; reading/hydrating its huge payload
+      // cannot safely repair its missing pointer. A silent successful "skip"
+      // would falsely certify completeness, including for still-running rows.
+      const stored = yield* db.select({
+        activityID: EventTable.aggregate_id,
+        type: EventTable.type,
+      }).from(EventTable)
         .where(eq(EventTable.id, phaseEventID(row.id, "admitted")))
         .get().pipe(Effect.orDie)
       if (stored) {
-        const conflict = (reason: string) =>
-          Effect.die(new BackfillPhaseUncertain(row.activity_id, row.id, "admitted", reason))
-        if (stored.aggregate_id !== row.activity_id || stored.type !== admittedType) {
-          return yield* conflict("stable admission ID belongs to a different owner or type")
-        }
-        const hydrated = yield* Effect.exit(EventV2.rehydrateEvents(db, row.activity_id, [stored]))
-        if (Exit.isFailure(hydrated)) return yield* conflict("existing admission cannot be verified")
-        const data = hydrated.value[0]?.data
-        if (!isRecord(data) || data.activityID !== row.activity_id ||
-          data.invocationID !== row.id || data.hostRunID !== row.host_run_id ||
-          data.plane !== row.plane || data.tool !== row.tool ||
-          data.startedAt !== row.time_started) {
-          return yield* conflict("stable admission ID has inconsistent invocation identity")
-        }
-        // Terminal settlement/pointer-only repair requires a separate audited
-        // procedure. Skipping may preserve a live row, but must not certify a
-        // terminal invocation whose history pointer is still missing.
-        if (row.status !== "running") {
-          return yield* conflict("terminal admission exists without an authoritative pointer")
-        }
-        skipped++
-        continue
+        const reason = stored.activityID !== row.activity_id || stored.type !== admittedType
+          ? "stable admission ID belongs to a different owner or type"
+          : "canonical admission exists without an authoritative pointer; audited repair required"
+        return yield* Effect.die(new BackfillPhaseUncertain(row.activity_id, row.id, "admitted", reason))
       }
 
       // (a) gzip transcript, lossless: request = transcript.args, outcome = full transcript object.
