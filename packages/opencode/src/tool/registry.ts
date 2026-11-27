@@ -20,6 +20,7 @@ import { InvalidTool } from "./invalid"
 import { SkillTool } from "./skill"
 import { ArchiveTool } from "./archive"
 import { DownloadTool } from "./download"
+import { PdfTool } from "./pdf"
 import { JsonTool } from "./json"
 import { BackgroundTool } from "./background"
 import { MemoryTool } from "./memory"
@@ -416,6 +417,7 @@ const layer = Layer.effect(
     const skilltool = yield* SkillTool
     const archivetool = yield* ArchiveTool
     const downloadtool = yield* DownloadTool
+    const pdftool = yield* PdfTool
     const jsontool = yield* JsonTool
     const backgroundtool = yield* BackgroundTool
     const memorytool = yield* MemoryTool
@@ -474,6 +476,7 @@ const layer = Layer.effect(
           skill: Tool.init(skilltool),
           archive: Tool.init(archivetool),
           download: Tool.init(downloadtool),
+          pdf: Tool.init(pdftool),
           json: Tool.init(jsontool),
           background: Tool.init(backgroundtool),
           memory: Tool.init(memorytool),
@@ -541,6 +544,7 @@ const layer = Layer.effect(
             tool.skill,
             tool.archive,
             tool.download,
+            tool.pdf,
             tool.json,
             tool.background,
             tool.memory,
