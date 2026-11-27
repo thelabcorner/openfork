@@ -51,6 +51,7 @@ const entries = [
   { native: "todowrite", kind: "supervision", oxp: "openfork_session.todo", ofxp: eq("session.todo", "semantic", "supervision", ["sessionSupervision"]), note: "Todo state is Session-owned and mutates only an explicitly supervised Session." },
   { native: "skill", kind: "augmentation", oxp: "skill", ofxp: eq("skill", "capability", "augmentation", ["read"]), note: "Approved-root project skill discovery/loading." },
   { native: "archive", kind: "augmentation", oxp: "archive", ofxp: eq("archive", "capability", "augmentation", ["read", "write", "process"]), note: "Archive inspection/create/extract; stronger actions are gated at call time." },
+  { native: "download", kind: "augmentation", oxp: "download", ofxp: eq("download", "capability", "augmentation", ["integrations", "write"]), note: "Public HTTP(S) artifact acquisition into approved roots, with independently gated network and write and commit verification." },
   { native: "json", kind: "augmentation", oxp: "json", ofxp: eq("json", "capability", "augmentation", ["read", "write"]), note: "Bounded JSON-family analysis and guarded commit operations." },
   { native: "background", kind: "augmentation", oxp: "process", ofxp: eq("process", "alias", "augmentation", ["process"]), note: "Background jobs are process handles/lifecycle; delegated model work uses worker delegation." },
   { native: "memory", kind: "augmentation", oxp: "memory", ofxp: eq("memory", "capability", "augmentation", ["read", "write"]), note: "Explicit-root project/workspace memory with action-specific authority." },

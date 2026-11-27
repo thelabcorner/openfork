@@ -7,6 +7,7 @@
 export const BUILTIN_LAZY_TOOL_IDS = Object.freeze([
   "archive",
   "checkpoint",
+  "download",
   "dream",
   "github",
   "json",

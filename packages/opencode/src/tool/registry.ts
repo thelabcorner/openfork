@@ -19,6 +19,7 @@ import { WriteTool } from "./write"
 import { InvalidTool } from "./invalid"
 import { SkillTool } from "./skill"
 import { ArchiveTool } from "./archive"
+import { DownloadTool } from "./download"
 import { JsonTool } from "./json"
 import { BackgroundTool } from "./background"
 import { MemoryTool } from "./memory"
@@ -414,6 +415,7 @@ const layer = Layer.effect(
     const patchtool = yield* ApplyPatchTool
     const skilltool = yield* SkillTool
     const archivetool = yield* ArchiveTool
+    const downloadtool = yield* DownloadTool
     const jsontool = yield* JsonTool
     const backgroundtool = yield* BackgroundTool
     const memorytool = yield* MemoryTool
@@ -471,6 +473,7 @@ const layer = Layer.effect(
           todo: Tool.init(todo),
           skill: Tool.init(skilltool),
           archive: Tool.init(archivetool),
+          download: Tool.init(downloadtool),
           json: Tool.init(jsontool),
           background: Tool.init(backgroundtool),
           memory: Tool.init(memorytool),
@@ -537,6 +540,7 @@ const layer = Layer.effect(
             tool.todo,
             tool.skill,
             tool.archive,
+            tool.download,
             tool.json,
             tool.background,
             tool.memory,
