@@ -45,6 +45,19 @@ export interface Interface {
   readonly remove: (mcpName: string) => Effect.Effect<void>
   readonly updateTokens: (mcpName: string, tokens: Tokens, serverUrl?: string) => Effect.Effect<void>
   readonly updateClientInfo: (mcpName: string, clientInfo: ClientInfo, serverUrl?: string) => Effect.Effect<void>
+  /**
+   * OAuth transport callbacks can outlive a change to the configured server
+   * URL. These compare the current binding and write under the same file lock
+   * so obsolete clients cannot transplant tokens/client IDs across servers.
+   * Unbound legacy entries cannot be adopted by an old transport.
+   */
+  readonly updateTokensForUrl: (mcpName: string, tokens: Tokens, serverUrl: string) => Effect.Effect<boolean>
+  readonly updateClientInfoForUrl: (mcpName: string, clientInfo: ClientInfo, serverUrl: string) => Effect.Effect<boolean>
+  readonly invalidateForUrl: (
+    mcpName: string,
+    serverUrl: string,
+    type: "all" | "client" | "tokens",
+  ) => Effect.Effect<void>
   readonly updateCodeVerifier: (mcpName: string, codeVerifier: string) => Effect.Effect<void>
   readonly clearCodeVerifier: (mcpName: string) => Effect.Effect<void>
   readonly updateOAuthState: (mcpName: string, oauthState: string) => Effect.Effect<void>
@@ -131,6 +144,45 @@ const layer = Layer.effect(
 
     const updateTokens = updateField("tokens", "updateTokens")
     const updateClientInfo = updateField("clientInfo", "updateClientInfo")
+    const updateForUrl = <K extends "tokens" | "clientInfo">(field: K) =>
+      Effect.fn(`McpAuth.updateForUrl.${field}`)(function* (
+        mcpName: string,
+        value: NonNullable<Entry[K]>,
+        serverUrl: string,
+      ) {
+        // Validation, mutation and disk write are one operation under the
+        // same named file lock as every other credential update. Checking
+        // getForUrl() before a separate update would leave a TOCTOU gap.
+        return yield* Effect.gen(function* () {
+          const data = yield* read()
+          const entry = data[mcpName]
+          if (entry && entry.serverUrl !== serverUrl) return false
+          const next = { ...entry, [field]: value, serverUrl }
+          yield* fs.writeJson(filepath, { ...data, [mcpName]: next }, 0o600).pipe(Effect.orDie)
+          return true
+        }).pipe(flock.withLock(lockKey), Effect.orDie)
+      })
+    const updateTokensForUrl = updateForUrl("tokens")
+    const updateClientInfoForUrl = updateForUrl("clientInfo")
+    const invalidateForUrl = Effect.fn("McpAuth.invalidateForUrl")(function* (
+      mcpName: string,
+      serverUrl: string,
+      type: "all" | "client" | "tokens",
+    ) {
+      yield* mutate((data) => {
+        const entry = data[mcpName]
+        if (!entry || entry.serverUrl !== serverUrl) return undefined
+        if (type === "all") {
+          const next = { ...data }
+          delete next[mcpName]
+          return next
+        }
+        const next = { ...entry }
+        if (type === "tokens") delete next.tokens
+        if (type === "client") delete next.clientInfo
+        return { ...data, [mcpName]: next }
+      })
+    })
     const updateCodeVerifier = updateField("codeVerifier", "updateCodeVerifier")
     const updateOAuthState = updateField("oauthState", "updateOAuthState")
     const clearCodeVerifier = clearField("codeVerifier", "clearCodeVerifier")
@@ -149,6 +201,9 @@ const layer = Layer.effect(
       remove,
       updateTokens,
       updateClientInfo,
+      updateTokensForUrl,
+      updateClientInfoForUrl,
+      invalidateForUrl,
       updateCodeVerifier,
       clearCodeVerifier,
       updateOAuthState,

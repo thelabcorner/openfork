@@ -79,8 +79,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
   }
 
   async saveClientInformation(info: OAuthClientInformationFull): Promise<void> {
-    await Effect.runPromise(
-      this.auth.updateClientInfo(
+    const accepted = await Effect.runPromise(
+      this.auth.updateClientInfoForUrl(
         this.mcpName,
         {
           clientId: info.client_id,
@@ -91,6 +91,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
         this.serverUrl,
       ),
     )
+    if (!accepted) throw new Error("MCP authorization server URL changed before saving client registration")
   }
 
   async tokens(): Promise<OAuthTokens | undefined> {
@@ -110,8 +111,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
-    await Effect.runPromise(
-      this.auth.updateTokens(
+    const accepted = await Effect.runPromise(
+      this.auth.updateTokensForUrl(
         this.mcpName,
         {
           accessToken: tokens.access_token,
@@ -122,6 +123,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
         this.serverUrl,
       ),
     )
+    if (!accepted) throw new Error("MCP authorization server URL changed before saving OAuth tokens")
   }
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
@@ -166,21 +168,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
   }
 
   async invalidateCredentials(type: "all" | "client" | "tokens"): Promise<void> {
-    const entry = await Effect.runPromise(this.auth.get(this.mcpName))
-    if (!entry) return
-    switch (type) {
-      case "all":
-        await Effect.runPromise(this.auth.remove(this.mcpName))
-        break
-      case "client":
-        delete entry.clientInfo
-        await Effect.runPromise(this.auth.set(this.mcpName, entry))
-        break
-      case "tokens":
-        delete entry.tokens
-        await Effect.runPromise(this.auth.set(this.mcpName, entry))
-        break
-    }
+    await Effect.runPromise(this.auth.invalidateForUrl(this.mcpName, this.serverUrl, type))
   }
 }
 
