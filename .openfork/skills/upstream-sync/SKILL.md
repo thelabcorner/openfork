@@ -79,6 +79,30 @@ What remains is MANUAL and needs a human:
 
 ## After the merge commit
 
+For a fresh worktree, preflight must create its own cache directory. When
+resolving a conflict, use the chosen index stage explicitly: absence on that
+side can be an intentional deletion. Never stage a failed checkout as if
+resolution succeeded. Review non-conflicting additions too, especially
+upstream release, deployment, updater and cross-product migration paths.
+
+Inspect dependency changes after installation. Where upstream only changes
+workspace versions, seed regeneration from the reviewed fork lockfile to
+avoid incidental transitive upgrades. Verify the resulting install and
+record warnings rather than silently trusting lifecycle scripts.
+
+Keep the hosted compatibility stamp tied to the actual reconciled release.
+Check real catalog, routing, error, usage and streaming behavior; require
+successful anonymous and authorized authenticated free-model completion.
+An HTTP 429 free-usage limit or 401 credential requirement is useful
+negative evidence, not a passing inference test. Do not bypass service
+limits or use unapproved production credentials.
+
+Reconcile concurrent primary work only after its owners commit the intended
+baseline. A clean merge-tree dry run is not promotion readiness. Validate
+the reconciled result using isolated profiles and do not promote into a dirty
+or moving primary checkout. Preserve explicit validation failures and
+unverified desktop, installer, OXP and provider gates in the handoff.
+
 Write a merge message body that lists unions and deliberate stubs (see `a747d51764`).
 
 ```powershell

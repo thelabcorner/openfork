@@ -208,3 +208,12 @@ OpenFork consumes**:
 5. treat upstream source as a donor for fixes/features and current/V2 as a donor for
    semantics to backport into V1;
 6. preserve stronger OpenFork local behavior through future tag merges.
+
+## November 27, 2026 integration checkpoint
+
+The isolated v1.19.6 campaign retains genuine upstream tag ancestry and
+selectively adapts V2/dev fixes without switching the production runtime.
+See [the v1.19.6 handoff](../architecture/2026-11-27-upstream-v1.19.6-integration-handoff.md)
+for exact baselines, dispositions, evidence, and unresolved gates. This is
+not a main promotion or an installed-build certification. Release ancestry
+and static hosted identity do not establish successful hosted inference.
