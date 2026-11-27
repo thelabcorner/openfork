@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
+import { parseConsoleV2 } from "./opencode-console-v2"
 
 export const DEFAULT_SERVER = "https://opencode.ai/console"
 export const CLIENT_ID = "opencode-cli"
@@ -57,7 +58,13 @@ export const RemoteConfig = Schema.Struct({
 export type RemoteConfig = Schema.Schema.Type<typeof RemoteConfig>
 
 export type PollResult =
-  | { readonly _tag: "success"; readonly accessToken: string; readonly refreshToken: string; readonly expiresIn: number; readonly orgID?: string }
+  | {
+      readonly _tag: "success"
+      readonly accessToken: string
+      readonly refreshToken: string
+      readonly expiresIn: number
+      readonly orgID?: string
+    }
   | { readonly _tag: "pending"; readonly error: string }
   | { readonly _tag: "slow_down"; readonly error: string }
   | { readonly _tag: "expired"; readonly error: string }
@@ -71,7 +78,12 @@ export function resolveVerificationUrl(server: string, verificationUriComplete: 
 }
 
 export const startDeviceAuthorization = (http: HttpClient.HttpClient, server: string) =>
-  post(http, `${consoleServerUrl(server)}/auth/device/code`, { client_id: CLIENT_ID, supports_org_scope: true }, DeviceAuthorization)
+  post(
+    http,
+    `${consoleServerUrl(server)}/auth/device/code`,
+    { client_id: CLIENT_ID, supports_org_scope: true },
+    DeviceAuthorization,
+  )
 
 export const pollDeviceToken = (http: HttpClient.HttpClient, server: string, deviceCode: string) =>
   post(
@@ -100,29 +112,35 @@ export const getUser = (http: HttpClient.HttpClient, server: string, accessToken
 export const getOrganizations = (http: HttpClient.HttpClient, server: string, accessToken: string) =>
   get(http, `${consoleServerUrl(server)}/api/orgs`, accessToken, Schema.Array(Organization))
 
-export const getProviderConfig = (
-  http: HttpClient.HttpClient,
-  server: string,
-  accessToken: string,
-  orgID?: string,
-) =>
-  http
+export const getProviderConfig = (http: HttpClient.HttpClient, server: string, accessToken: string, orgID?: string) => {
+  const base = consoleServerUrl(server)
+  // /api/config is the legacy V1 wire, not an alias for /api/v2/config.
+  // The upstream-operated canonical Console moved to v2; retain the old
+  // request shape only for explicitly configured external legacy servers.
+  const modern = base === DEFAULT_SERVER
+  return http
     .execute(
-      HttpClientRequest.get(`${consoleServerUrl(server)}/api/config`).pipe(
+      HttpClientRequest.get(`${base}${modern ? "/api/v2/config" : "/api/config"}`).pipe(
         HttpClientRequest.acceptJson,
         HttpClientRequest.bearerToken(accessToken),
         HttpClientRequest.setHeaders(orgID ? { "x-org-id": orgID } : {}),
       ),
     )
     .pipe(
-      Effect.flatMap((response) => {
-        if (response.status === 404) return Effect.succeed<Record<string, unknown> | undefined>(undefined)
-        return HttpClientResponse.filterStatusOk(response).pipe(
-          Effect.flatMap(HttpClientResponse.schemaBodyJson(RemoteConfig)),
-          Effect.map((remote) => remote.config),
-        )
-      }),
+      Effect.flatMap((response) =>
+        Effect.gen(function* () {
+          if (response.status === 404) return undefined
+          const ok = yield* HttpClientResponse.filterStatusOk(response)
+          if (modern) {
+            const body = yield* HttpClientResponse.schemaBodyJson(Schema.Unknown)(ok)
+            return parseConsoleV2(body)
+          }
+          const legacy = yield* HttpClientResponse.schemaBodyJson(RemoteConfig)(ok)
+          return legacy.config
+        }),
+      ),
     )
+}
 
 function toPollResult(result: DeviceToken): PollResult {
   if ("access_token" in result) {

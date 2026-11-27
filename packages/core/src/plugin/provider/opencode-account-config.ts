@@ -3,6 +3,7 @@ import { HttpClient } from "effect/unstable/http"
 import type { Credential } from "../../credential"
 import { ConfigV1 } from "../../v1/config/config"
 import { DEFAULT_SERVER, getProviderConfig } from "./opencode-console"
+import { isConsoleV2Config, type ConsoleV2Config } from "./opencode-console-v2"
 
 export interface FetchInput {
   readonly server: string
@@ -10,11 +11,15 @@ export interface FetchInput {
   readonly orgID?: string
 }
 
-export type FetchRemoteConfig<E> = (input: FetchInput) => Effect.Effect<Record<string, unknown> | undefined, E>
+export type FetchRemoteConfig<E> = (
+  input: FetchInput,
+) => Effect.Effect<Record<string, unknown> | ConsoleV2Config | undefined, E>
 
 /** Production fetch adapter. P1 remains the sole owner of Console wire semantics. */
-export const consoleConfigFetcher = (http: HttpClient.HttpClient): FetchRemoteConfig<unknown> =>
-  ({ server, accessToken, orgID }) => getProviderConfig(http, server, accessToken, orgID)
+export const consoleConfigFetcher =
+  (http: HttpClient.HttpClient): FetchRemoteConfig<unknown> =>
+  ({ server, accessToken, orgID }) =>
+    getProviderConfig(http, server, accessToken, orgID)
 
 export interface ResolveInput {
   /** Authority/isolation realm. Never reuse this across mutually untrusted realms. */
@@ -36,6 +41,8 @@ export interface Snapshot {
   readonly expiresAt: number
   /** Decoded remote config; credential secret material is rejected before retention. */
   readonly config?: Schema.Schema.Type<typeof ConfigV1.Info>
+  /** Canonical modern Console account capabilities; never global V1 config. */
+  readonly modern?: ConsoleV2Config
 }
 
 export interface Options<E> {
@@ -53,6 +60,7 @@ interface Entry {
   readonly server: string
   readonly orgID?: string
   readonly config?: Schema.Schema.Type<typeof ConfigV1.Info>
+  readonly modern?: ConsoleV2Config
 }
 
 interface Slot {
@@ -110,9 +118,7 @@ export function makeAccountConfigCache<E>(options: Options<E>) {
 
   const prune = (keep: string) => {
     if (slots.size <= maxEntries) return
-    const victims = [...slots.entries()]
-      .filter(([key]) => key !== keep)
-      .sort((a, b) => a[1].lastUsed - b[1].lastUsed)
+    const victims = [...slots.entries()].filter(([key]) => key !== keep).sort((a, b) => a[1].lastUsed - b[1].lastUsed)
     while (slots.size > maxEntries && victims.length > 0) {
       const [key] = victims.shift()!
       slots.delete(key)
@@ -129,6 +135,7 @@ export function makeAccountConfigCache<E>(options: Options<E>) {
     fetchedAt: entry.fetchedAt,
     expiresAt: entry.expiresAt,
     ...(entry.config ? { config: entry.config } : {}),
+    ...(entry.modern ? { modern: entry.modern } : {}),
   })
 
   const resolve = (input: ResolveInput): Effect.Effect<Snapshot, E> => {
@@ -157,8 +164,9 @@ export function makeAccountConfigCache<E>(options: Options<E>) {
           return yield* Effect.die(new Error("OpenCode Console /api/config contained credential secret material"))
         }
 
+        const modern = isConsoleV2Config(remote) ? remote : undefined
         const config =
-          remote === undefined
+          remote === undefined || modern
             ? undefined
             : yield* Schema.decodeUnknownEffect(ConfigV1.Info)(remote).pipe(Effect.orDie)
         const fetchedAt = now()
@@ -170,6 +178,7 @@ export function makeAccountConfigCache<E>(options: Options<E>) {
           server,
           orgID,
           ...(config ? { config } : {}),
+          ...(modern ? { modern } : {}),
         }
         slot!.entry = entry
         slot!.lastUsed = fetchedAt

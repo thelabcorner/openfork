@@ -12,6 +12,8 @@ import { ConfigProviderV1 } from "../../v1/config/provider"
 import { ConfigProviderOptionsV1 } from "../../v1/config/provider-options"
 import { ConfigV1 } from "../../v1/config/config"
 import { DEFAULT_SERVER, getProviderConfig } from "./opencode-console"
+import { isConsoleV2Config } from "./opencode-console-v2"
+import { projectConsoleV2Providers, type AccountProviderCapability } from "./opencode-account-capability"
 import { integrationID, keyMethod, oauth } from "./opencode-auth"
 import { isHostedPublicModel, refreshHostedCatalog } from "./opencode-hosted"
 
@@ -26,6 +28,7 @@ export const OpencodePlugin = define<HttpClient.HttpClient | EventV2.Service | F
     let catalogHasKey = false
     let needsHostedWitness = true
     let providers: typeof ConfigV1.Info.Type.provider | undefined
+    let modernProviders: Readonly<Record<string, AccountProviderCapability>> | undefined
 
     const load = Effect.fn("OpencodePlugin.load")(function* () {
       const connection = yield* ctx.integration.connection.active("opencode")
@@ -33,13 +36,15 @@ export const OpencodePlugin = define<HttpClient.HttpClient | EventV2.Service | F
         ? yield* ctx.integration.connection.resolve(connection).pipe(Effect.catch(() => Effect.succeed(undefined)))
         : undefined
       connected = connection !== undefined
-      providers = credential
+      const loaded = credential
         ? yield* fetchProviders(http, credential).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("failed to load OpenCode provider config", { cause }).pipe(Effect.as(undefined)),
             ),
           )
         : undefined
+      providers = loaded?.providers
+      modernProviders = loaded?.modern
       if (!connection && !process.env.OPENCODE_API_KEY && !catalogHasKey) {
         yield* refreshHostedCatalog(http, fs)
       }
@@ -87,13 +92,23 @@ export const OpencodePlugin = define<HttpClient.HttpClient | EventV2.Service | F
             const packageName = config.provider?.npm ?? item.npm
             const lowerer = ConfigProviderOptionsV1.get(packageName)
             Object.assign(model.request.headers, config.headers)
-            Object.assign(model.request.body, lowerer.request(withoutCredentials(config.options)))
+            const modern = modernProviders?.[providerID]?.models[modelID]?.modern
+            Object.assign(
+              model.request.body,
+              modern ? withoutCredentials(modern.body) : lowerer.request(withoutCredentials(config.options)),
+            )
             if (config.variants !== undefined) {
-              model.variants = Object.entries(config.variants).map(([id, options]) => ({
-                id: ModelV2.VariantID.make(id),
-                headers: { ...(options.headers ?? {}) },
-                body: lowerer.request(withoutCredentials(options)),
-              }))
+              model.variants = modern?.variants
+                ? modern.variants.map((variant) => ({
+                    id: ModelV2.VariantID.make(variant.id),
+                    headers: { ...(variant.headers ?? {}) },
+                    body: withoutCredentials(variant.body),
+                  }))
+                : Object.entries(config.variants).map(([id, options]) => ({
+                    id: ModelV2.VariantID.make(id),
+                    headers: { ...(options.headers ?? {}) },
+                    body: lowerer.request(withoutCredentials(options)),
+                  }))
             }
             if (config.release_date !== undefined) {
               const released = Date.parse(config.release_date)
@@ -119,10 +134,7 @@ export const OpencodePlugin = define<HttpClient.HttpClient | EventV2.Service | F
       })
       if (hasKey) return
       for (const model of item.models.values()) {
-        if (
-          isTrustedPublicCost(model) &&
-          isHostedPublicModel({ id: model.id, apiID: model.api.id })
-        ) {
+        if (isTrustedPublicCost(model) && isHostedPublicModel({ id: model.id, apiID: model.api.id })) {
           continue
         }
         catalog.model.update(item.provider.id, model.id, (draft) => {
@@ -154,13 +166,52 @@ function fetchProviders(http: HttpClient.HttpClient, value: CredentialValue) {
   const server = typeof metadata?.server === "string" ? metadata.server : DEFAULT_SERVER
   const orgID = typeof metadata?.orgID === "string" ? metadata.orgID : undefined
   const token = value.type === "oauth" ? value.access : value.key
-  return getProviderConfig(http, server, token, orgID).pipe(
-    Effect.flatMap((config) =>
-      config === undefined
-        ? Effect.succeed(undefined)
-        : Schema.decodeUnknownEffect(ConfigV1.Info)(config).pipe(Effect.map((remote) => remote.provider)),
-    ),
-  )
+  return Effect.gen(function* () {
+    const config = yield* getProviderConfig(http, server, token, orgID)
+    if (config === undefined) return undefined
+    if (isConsoleV2Config(config)) {
+      const modern = projectConsoleV2Providers(config)
+      // This hybrid UI catalog is active-connection scoped, not a
+      // capability to choose credentials. The V1 route remains the
+      // only authorization authority; no implicit canonical-provider
+      // model access is inferred from an empty V2 model roster.
+      const legacy = {
+        provider: Object.fromEntries(
+          Object.entries(modern).map(([id, provider]) => [
+            id,
+            {
+              name: provider.name,
+              npm: provider.npm,
+              api: provider.api,
+              options: {
+                ...(provider.modern?.body ?? {}),
+                ...(provider.headers ? { headers: provider.headers } : {}),
+              },
+              models: Object.fromEntries(
+                Object.entries(provider.models).map(([modelID, item]) => [
+                  modelID,
+                  {
+                    ...item.config,
+                    options: item.modern?.body ?? {},
+                    variants: Object.fromEntries(
+                      (item.modern?.variants ?? []).map((variant) => [
+                        variant.id,
+                        { ...variant.body, ...(variant.headers ? { headers: variant.headers } : {}) },
+                      ]),
+                    ),
+                  },
+                ]),
+              ),
+            },
+          ]),
+        ),
+      }
+      const decoded = yield* Schema.decodeUnknownEffect(ConfigV1.Info)(legacy)
+      return { providers: decoded.provider, modern }
+    }
+    const decoded = yield* Schema.decodeUnknownEffect(ConfigV1.Info)(config)
+    return { providers: decoded.provider, modern: undefined }
+  })
 }
 
 function withoutCredentials(body: Readonly<Record<string, unknown>> | undefined) {
@@ -177,11 +228,7 @@ export function isTrustedPublicCost(model: Pick<ModelV2.Info, "cost">) {
   return (
     model.cost.length > 0 &&
     model.cost.every(
-      (entry) =>
-        entry.input === 0 &&
-        entry.output === 0 &&
-        entry.cache.read === 0 &&
-        entry.cache.write === 0,
+      (entry) => entry.input === 0 && entry.output === 0 && entry.cache.read === 0 && entry.cache.write === 0,
     )
   )
 }

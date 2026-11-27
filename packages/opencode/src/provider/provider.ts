@@ -2490,7 +2490,11 @@ export function consoleModel(
     options: consoleRecord(raw.options),
     headers: mergeDeep(capability.headers ?? {}, consoleRecord(raw.headers) as Record<string, string>),
     release_date: consoleString(raw.release_date) ?? base?.release_date ?? "",
-    variants: base?.variants ?? {},
+    // A V2 Console account's model roster is authoritative for variants as
+    // well as headers and options. Inheriting the ambient base model's
+    // variants can transplant secret-bearing settings from another account.
+    // Preserve the legacy V1 config merge only for older non-V2 snapshots.
+    variants: accountModel.modern ? {} : base?.variants ?? {},
   }
 
   const configuredVariants = consoleRecord(raw.variants)

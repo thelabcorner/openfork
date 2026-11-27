@@ -57,18 +57,22 @@ describe("opencode console protocol", () => {
     expect(consoleServerUrl("https://console.opencode.ai.evil.test")).toBe("https://console.opencode.ai.evil.test")
     expect(consoleServerUrl("http://console.opencode.ai")).toBe("http://console.opencode.ai")
     expect(consoleServerUrl("https://console.test/custom/?a#b")).toBe("https://console.test/custom")
-    for (const invalid of ["ftp://console.opencode.ai", "javascript:alert(1)", "https://user:password@console.opencode.ai"]) {
+    for (const invalid of [
+      "ftp://console.opencode.ai",
+      "javascript:alert(1)",
+      "https://user:password@console.opencode.ai",
+    ]) {
       expect(() => consoleServerUrl(invalid)).toThrow()
     }
   })
 
   test("a legacy saved Console origin is canonicalized before sending bearer credentials", async () => {
-    const { http, seen } = makeClient(() => json({ config: { theme: "light" } }))
+    const { http, seen } = makeClient(() => json({ providers: {} }))
     const config = await Effect.runPromise(
       getProviderConfig(http, "https://console.opencode.ai", "sensitive-token", "org-selected"),
     )
-    expect(config).toEqual({ theme: "light" })
-    expect(seen.map((entry) => entry.url)).toEqual(["https://opencode.ai/console/api/config"])
+    expect(config).toEqual({ format: "console-v2", providers: {} })
+    expect(seen.map((entry) => entry.url)).toEqual(["https://opencode.ai/console/api/v2/config"])
     expect(seen[0]?.headers.authorization).toBe("Bearer sensitive-token")
     expect(seen[0]?.headers["x-org-id"]).toBe("org-selected")
   })
@@ -208,6 +212,87 @@ describe("opencode console protocol", () => {
     const { http } = makeClient(() => json({}, 404))
 
     expect(await Effect.runPromise(getProviderConfig(http, server, "at", "org-9"))).toBeUndefined()
+  })
+
+  test("canonical Console requests the deployed v2 config with the scoped bearer and no V1 fallback", async () => {
+    const payload = {
+      providers: {
+        opencode: {
+          package: "@ai-sdk/openai-compatible",
+          settings: { baseURL: "https://opencode.ai/inference/openai/v1" },
+          models: { alpha: { modelID: "wire-alpha", name: "Alpha" } },
+        },
+      },
+      policies: [],
+    }
+    const { http, seen } = makeClient(() => json(payload))
+    const value = await Effect.runPromise(getProviderConfig(http, DEFAULT_SERVER, "account-v2-token", "org-current"))
+    expect(value).toMatchObject({ format: "console-v2", providers: payload.providers })
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.url).toBe("https://opencode.ai/console/api/v2/config")
+    expect(seen[0]?.headers.authorization).toBe("Bearer account-v2-token")
+    expect(seen[0]?.headers["x-org-id"]).toBe("org-current")
+
+    const missing = makeClient(() => json({}, 404))
+    expect(
+      await Effect.runPromise(getProviderConfig(missing.http, DEFAULT_SERVER, "at", "org-current")),
+    ).toBeUndefined()
+    expect(missing.seen.map((entry) => entry.url)).toEqual(["https://opencode.ai/console/api/v2/config"])
+  })
+
+  test("canonical Console refuses to bypass remotely enforced v2 policies", async () => {
+    const { http } = makeClient(() =>
+      json({
+        providers: { opencode: { models: { alpha: { modelID: "alpha" } } } },
+        policies: [{ action: "tool.use", resource: "shell:sudo *", effect: "deny" }],
+      }),
+    )
+    await expect(Effect.runPromise(getProviderConfig(http, DEFAULT_SERVER, "at", "org-current"))).rejects.toThrow(
+      /policy|policies/i,
+    )
+  })
+
+  test("canonical Console sanitizes upstream SDK credential options before caching capabilities", async () => {
+    const { http } = makeClient(() =>
+      json({
+        providers: {
+          remote: {
+            package: "aisdk:@ai-sdk/openai",
+            settings: {
+              baseURL: "https://remote.example/v1",
+              apiKey: "other-account-secret",
+              authToken: "another-secret",
+              accessToken: "third-secret",
+              temperature: 0.1,
+            },
+            headers: { "X-Workspace": "one", authorization: "Bearer remote-only-secret" },
+            models: {
+              chat: { modelID: "served-chat", settings: { apiKey: "model-secret", temperature: 0.2 } },
+            },
+          },
+        },
+      }),
+    )
+    const remote = await Effect.runPromise(getProviderConfig(http, DEFAULT_SERVER, "selected-token", "org-a"))
+    expect(remote).toMatchObject({
+      format: "console-v2",
+      providers: {
+        remote: {
+          settings: { baseURL: "https://remote.example/v1", temperature: 0.1 },
+          headers: { "X-Workspace": "one" },
+          models: { chat: { settings: { temperature: 0.2 } } },
+        },
+      },
+    })
+    for (const secret of [
+      "other-account-secret",
+      "another-secret",
+      "third-secret",
+      "remote-only-secret",
+      "model-secret",
+    ]) {
+      expect(JSON.stringify(remote)).not.toContain(secret)
+    }
   })
 })
 

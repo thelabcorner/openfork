@@ -126,4 +126,38 @@ describe("OpenCode exact account model compiler", () => {
   test("fails closed when the committed account capability no longer serves the model", () => {
     expect(OpencodeAccountModel.compile(base, { ...capability, models: {} }, modelID)).toBeUndefined()
   })
+
+  test("compiles v2 Console overlays as exact body/headers, not legacy snake-cased SDK settings", () => {
+    const modern = {
+      ...capability,
+      options: { baseURL: "https://opencode.ai/inference/openai/v1", apiKey: "must-not-survive" },
+      headers: { "x-provider": "one" },
+      modern: { body: { response_format: { type: "json_object" } } },
+      models: {
+        [modelID]: {
+          id: modelID,
+          providerID,
+          apiID: "modern-wire-alpha",
+          config: { id: "modern-wire-alpha", name: "Modern Alpha", provider: { npm: "@ai-sdk/openai" } },
+          modern: {
+            body: { response_format: { type: "text" }, temperature: 0.3 },
+            variants: [{ id: "precise", body: { top_p: 0.4 }, headers: { "x-variant": "precise" } }],
+          },
+        },
+      },
+    } satisfies AccountProviderCapability
+    const result = OpencodeAccountModel.compile(base, modern, modelID)
+    expect(result?.api).toEqual({
+      id: ModelV2.ID.make("modern-wire-alpha"),
+      type: "aisdk",
+      package: "@ai-sdk/openai",
+      url: "https://opencode.ai/inference/openai/v1",
+    })
+    expect(result?.request.body).toEqual({ response_format: { type: "text" }, temperature: 0.3 })
+    expect(result?.request.headers).toEqual({ "x-provider": "one" })
+    expect(result?.variants).toEqual([
+      { id: ModelV2.VariantID.make("precise"), body: { top_p: 0.4 }, headers: { "x-variant": "precise" } },
+    ])
+    expect(JSON.stringify(result)).not.toContain("must-not-survive")
+  })
 })
