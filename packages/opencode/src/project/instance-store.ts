@@ -10,6 +10,8 @@ import { Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Scope } from "
 import { type InstanceContext } from "./instance-context"
 import { InstanceBootstrap } from "./bootstrap-service"
 import * as Project from "./project"
+import { registerInstanceStoreSampler } from "./instance-store-residency"
+import { InstanceLease, type InstanceLeasePin } from "./instance-lease"
 
 export interface LoadInput {
   directory: string
@@ -37,6 +39,8 @@ export const use = serviceUse(Service)
 
 interface Entry {
   readonly deferred: Deferred.Deferred<InstanceContext>
+  /** Cached-instance lifetime pin; released when this entry is removed. */
+  pin?: InstanceLeasePin
 }
 
 // Effect beta.83 completes Deferreds by invoking parked resumes inline from
@@ -58,11 +62,19 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
     const bootstrap = yield* InstanceBootstrap.Service
     const scope = yield* Scope.Scope
     const cache = new Map<string, Entry>()
+    // Exact generation of each successfully pinned context. `provide` uses it to
+    // refuse to count a retired context as an owner of a newer instance.
+    const contextEpochs = new WeakMap<InstanceContext, number>()
     // Warmup fibers per directory. Disposal must interrupt these BEFORE
     // invalidating service caches: ScopedCache.invalidate closes the entry
     // scope, which joins any in-flight lookup fiber — without this interrupt,
     // disposing a still-warming instance stalls until its slowest init lands.
     const warmups = new Map<string, Fiber.Fiber<void>>()
+    const unregisterSampler = registerInstanceStoreSampler(() => ({
+      cachedProjects: cache.size,
+      retainedWarmupFibers: warmups.size,
+    }))
+    yield* Effect.addFinalizer(() => Effect.sync(unregisterSampler))
 
     const boot = (input: LoadInput & { directory: string }) =>
       Effect.gen(function* () {
@@ -88,17 +100,39 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       Effect.sync(() => {
         if (cache.get(directory) !== entry) return false
         cache.delete(directory)
+        if (entry.pin) {
+          InstanceLease.unpin(entry.pin)
+          entry.pin = undefined
+        }
         return true
       })
 
-    const startWarmup = (directory: string, ctx: InstanceContext) =>
+    const startWarmup = (directory: string, ctx: InstanceContext, entry: Entry) =>
       Effect.gen(function* () {
+        // Deferred resolution makes the instance visible before we reach this
+        // point. Disposal/reload may have replaced it in the meantime; never
+        // start a detached warmup for an instance already retired.
+        if (cache.get(directory) !== entry) return
         const fiber = yield* bootstrap.warmup.pipe(
           Effect.provideService(InstanceRef, ctx),
           Effect.catchCause((cause) => Effect.logWarning("instance warmup failed", { cause })),
           Effect.forkIn(scope),
         )
+        if (cache.get(directory) !== entry) {
+          yield* Fiber.interrupt(fiber)
+          return
+        }
         warmups.set(directory, fiber)
+        // The map is for cancellation of IN-FLIGHT initializations, not a
+        // historical registry of completed Fiber objects and their retained
+        // continuations. Observe completion after installing the map entry so
+        // even a synchronously-completed warmup cannot leave a stale handle.
+        yield* Fiber.await(fiber).pipe(
+          Effect.andThen(Effect.sync(() => {
+            if (warmups.get(directory) === fiber) warmups.delete(directory)
+          })),
+          Effect.forkIn(scope),
+        )
       })
 
     const stopWarmup = (directory: string) =>
@@ -110,22 +144,39 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       })
 
     const completeLoad = (directory: string, input: LoadInput, entry: Entry) =>
-      Effect.gen(function* () {
-        const exit = yield* Effect.exit(boot({ ...input, directory }))
-        if (Exit.isFailure(exit)) {
-          yield* removeEntry(directory, entry)
-          yield* Deferred.done(entry.deferred, exit).pipe(Effect.asVoid)
-          return
-        }
-        // Requests stop waiting here: eager service warmup keeps running on a
-        // detached fiber after the Deferred resolves, so first paint no longer
-        // queues behind it. Services also materialize lazily via
-        // InstanceState.get on first use, so nothing functional depends on
-        // warmup having run. Disposal interrupts the fiber (stopWarmup) before
-        // invalidating caches so teardown never waits out a slow init.
-        yield* Deferred.done(entry.deferred, exit).pipe(Effect.asVoid)
-        yield* startWarmup(directory, exit.value)
-      })
+      // The load lease belongs to the forked boot, not to the caller awaiting
+      // the deferred. An interrupted caller must never make a still-booting
+      // instance look idle, and disposal must observe the boot owner until this
+      // fiber settles (success, typed failure, defect or interruption).
+      Effect.sync(() => InstanceLease.acquire(directory, "load")).pipe(
+        Effect.flatMap((lease) =>
+          Effect.gen(function* () {
+            const exit = yield* Effect.exit(boot({ ...input, directory }))
+            if (Exit.isFailure(exit)) {
+              yield* removeEntry(directory, entry)
+              yield* Deferred.done(entry.deferred, exit).pipe(Effect.asVoid)
+              return
+            }
+            // Requests stop waiting here: eager service warmup keeps running on a
+            // detached fiber after the Deferred resolves, so first paint no longer
+            // queues behind it. Services also materialize lazily via
+            // InstanceState.get on first use, so nothing functional depends on
+            // warmup having run. Disposal interrupts the fiber (stopWarmup) before
+            // invalidating caches so teardown never waits out a slow init.
+            // Keep lease generation/balance state alive only while this loaded
+            // context remains cached. The pin is not an owner lease and does not
+            // block teardown; it is removed with this entry. If a reload/dispose
+            // replaced the entry while boot was in flight, do not pin the retired
+            // entry.
+            if (cache.get(directory) === entry) {
+              entry.pin = InstanceLease.pin(directory)
+              contextEpochs.set(exit.value, entry.pin.generation)
+            }
+            yield* Deferred.done(entry.deferred, exit).pipe(Effect.asVoid)
+            yield* startWarmup(directory, exit.value, entry)
+          }).pipe(Effect.ensuring(Effect.sync(() => void InstanceLease.release(lease)))),
+        ),
+      )
 
     const emitDisposed = (input: { directory: string; project?: string }) =>
       Effect.sync(() => {
@@ -147,8 +198,24 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
         GlobalBus.emit("event", event)
       })
 
+    // Fence the directory generation before any service invalidation. Owners
+    // from the retired generation are reported through the typed lease
+    // observable and can never be mistaken for owners of a newer instance.
+    // Fencing never waits for or blocks teardown.
+    const fenceInstance = Effect.fnUntraced(function* (directory: string) {
+      const report = InstanceLease.fence(directory)
+      if (report.activeLeases === 0) return
+      yield* Effect.logWarning("instance disposed while owner leases are active", {
+        directory: report.directory,
+        generation: report.generation,
+        activeLeases: report.activeLeases,
+        kinds: report.kinds,
+      })
+    })
+
     const disposeContext = Effect.fn("InstanceStore.disposeContext")(function* (ctx: InstanceContext) {
       yield* Effect.logInfo("disposing instance", { directory: ctx.directory })
+      yield* fenceInstance(ctx.directory)
       // Kill warmup first — ScopedCache.invalidate joins in-flight lookups, so
       // invalidating while warmup is still materializing would stall teardown
       // for as long as the slowest init takes.
@@ -162,11 +229,19 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       yield* disposeContext(ctx)
       if (cache.get(directory) !== entry) return false
       cache.delete(directory)
+      if (entry.pin) {
+        InstanceLease.unpin(entry.pin)
+        entry.pin = undefined
+      }
       return true
     })
 
     const load = (input: LoadInput): Effect.Effect<InstanceContext> => {
       const directory = FSUtil.resolve(input.directory)
+      // The load lease lives in completeLoad (the forked boot), not here: the
+      // caller's await can be interrupted while boot continues, and that boot
+      // must remain observable to teardown. A cache-hit load does no bootstrap
+      // and therefore acquires no lease; post-load use is owned by `provide`.
       return Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const existing = cache.get(directory)
@@ -200,6 +275,11 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
             yield* Effect.logInfo("reloading instance", { directory: directory })
           if (previous) {
             yield* awaitDeferred(previous.deferred).pipe(Effect.ignore)
+            yield* fenceInstance(directory)
+            if (previous.pin) {
+              InstanceLease.unpin(previous.pin)
+              previous.pin = undefined
+            }
             yield* stopWarmup(directory)
             yield* Effect.promise(() => runDisposers(directory))
             yield* emitDisposed({ directory, project: input.project?.id })
@@ -253,8 +333,35 @@ const layer: Layer.Layer<Service, never, Project.Service | InstanceBootstrap.Ser
       return yield* cachedDisposeAll
     })
 
-    const provide = <A, E, R>(input: LoadInput, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-      load(input).pipe(Effect.flatMap((ctx) => effect.pipe(Effect.provideService(InstanceRef, ctx))))
+    const provide = <A, E, R>(input: LoadInput, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => {
+      // The effect may run only with a lease bound to the exact generation of
+      // the context it receives. A reload/dispose between load and acquire is
+      // retried against a fresh load instead of counting a stale context as an
+      // owner of the newer instance. Each retry makes progress because a
+      // successful load pins a new generation; the loop is interruptible and
+      // never blocks teardown.
+      const attempt = (): Effect.Effect<A, E, R> =>
+        load(input).pipe(
+          Effect.flatMap((ctx) =>
+            Effect.sync(() => {
+              const epoch = contextEpochs.get(ctx)
+              if (epoch === undefined) return undefined
+              const lease = InstanceLease.acquireAt(ctx.directory, epoch, "provide")
+              return lease ? { ctx, lease } : undefined
+            }).pipe(
+              Effect.flatMap((acquired) =>
+                acquired
+                  ? effect.pipe(
+                      Effect.provideService(InstanceRef, acquired.ctx),
+                      Effect.ensuring(Effect.sync(() => void InstanceLease.release(acquired.lease))),
+                    )
+                  : Effect.yieldNow.pipe(Effect.andThen(Effect.suspend(attempt))),
+              ),
+            ),
+          ),
+        )
+      return attempt()
+    }
 
     yield* Effect.addFinalizer(() => disposeAll().pipe(Effect.ignore))
 
