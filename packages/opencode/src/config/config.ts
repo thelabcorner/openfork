@@ -42,6 +42,7 @@ import {
 import { ConfigPlugin } from "./plugin"
 import { ConfigVariable } from "./variable"
 import { ConfigV2Compat } from "./v2-compat"
+import * as AgentCatalogRevision from "@opencode-ai/core/agent/catalog-revision"
 import { Npm } from "@opencode-ai/core/npm"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { withTransientReadRetry } from "@/util/effect-http-client"
@@ -840,6 +841,8 @@ const layer = Layer.effect(
     })
 
     const invalidate = Effect.fn("Config.invalidate")(function* () {
+      // Version the Tier-2 resolved catalog before invalidating source caches.
+      AgentCatalogRevision.bump()
       yield* invalidateGlobal
       yield* invalidateGlobalReadOnly
       yield* ScopedCache.invalidateAll(locationConfigCache)
