@@ -3,6 +3,7 @@ import type { InstanceContext } from "@/project/instance-context"
 import { InstanceRef, WorkspaceRef } from "./instance-ref"
 import { registerDisposer } from "./instance-registry"
 import { WorkspaceContext } from "@/control-plane/workspace-context"
+import { registerInstanceStateSampler } from "@/project/instance-state-residency"
 
 const TypeId = "~opencode/InstanceState"
 
@@ -40,6 +41,11 @@ export const make = <A, E = never, R = never>(
 
     const off = registerDisposer((directory) => Effect.runPromise(ScopedCache.invalidate(cache, directory)))
     yield* Effect.addFinalizer(() => Effect.sync(off))
+    const offResidency = registerInstanceStateSampler(() => ({
+      activeCaches: 1,
+      residentDirectoryValues: Effect.runSync(ScopedCache.size(cache)),
+    }))
+    yield* Effect.addFinalizer(() => Effect.sync(offResidency))
     ownerScopes.set(cache, scope)
 
     return {
