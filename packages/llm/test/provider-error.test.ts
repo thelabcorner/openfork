@@ -14,6 +14,8 @@ describe("provider error classification", () => {
       "Too many tokens",
       "Token limit exceeded",
       "litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call. No models have context window large enough for this call.",
+      "Request body too large",
+      "multimodal data size is too large",
     ]
 
     expect(messages.every(isContextOverflow)).toBe(true)
