@@ -252,6 +252,65 @@ describe("opencode console protocol", () => {
     )
   })
 
+  test("canonical Console explains a scoped SSORequired 403 with a safe same-origin reauthentication URL", async () => {
+    const { http, seen } = makeClient(() =>
+      json({ _tag: "SsoRequired", orgId: "org-current", connectionId: "conn/with?question" }, 403),
+    )
+    const error = await Effect.runPromise(getProviderConfig(http, DEFAULT_SERVER, "private-token", "org-current")).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+    expect(error).toMatchObject({
+      name: "ConsoleSsoRequiredError",
+      message: "Sign in with SSO again to use your OpenCode Console organization.",
+      url: "https://opencode.ai/console/auth/sso/conn%2Fwith%3Fquestion/start?redirectTo=%2Fconsole%2F",
+    })
+    expect(seen.map((item) => item.url)).toEqual(["https://opencode.ai/console/api/v2/config"])
+    expect(JSON.stringify(error)).not.toContain("private-token")
+  })
+
+  test("revoked Console session and invalid refresh grant require a new sign-in", async () => {
+    const revoked = makeClient(() => json({ _tag: "Unauthorized" }, 401))
+    await expect(
+      Effect.runPromise(getProviderConfig(revoked.http, DEFAULT_SERVER, "old-token", "org-current")),
+    ).rejects.toMatchObject({ name: "ConsoleSignedOutError", message: "Reconnect OpenCode Console to continue." })
+    const expired = makeClient(() => json({ error: "invalid_grant", error_description: "used token" }, 400))
+    await expect(
+      Effect.runPromise(refreshToken(expired.http, DEFAULT_SERVER, "expired-refresh")),
+    ).rejects.toMatchObject({
+      name: "ConsoleSignedOutError",
+      message: "Reconnect OpenCode Console to continue.",
+    })
+  })
+
+  test("mismatched SSO scope and unrecognized HTTP auth failures do not impersonate known Console errors", async () => {
+    for (const body of [
+      { _tag: "SsoRequired", orgId: "org-other", connectionId: "connection-other" },
+      { _tag: "SsoRequired", orgId: "org-current", connectionId: "" },
+      { message: "Forbidden" },
+    ]) {
+      const { http } = makeClient(() => json(body, 403))
+      await expect(
+        Effect.runPromise(getProviderConfig(http, DEFAULT_SERVER, "token", "org-current")),
+      ).rejects.not.toMatchObject({ name: "ConsoleSsoRequiredError" })
+    }
+    const revoked = makeClient(() => json({ error: "upstream blocked" }, 401))
+    await expect(Effect.runPromise(getProviderConfig(revoked.http, DEFAULT_SERVER, "token"))).rejects.not.toMatchObject(
+      {
+        name: "ConsoleSignedOutError",
+      },
+    )
+  })
+
+  test("a Console config request that never answers is bounded instead of blocking startup forever", async () => {
+    const http = HttpClient.make(() => Effect.never)
+    const started = Date.now()
+    await expect(Effect.runPromise(getProviderConfig(http, DEFAULT_SERVER, "at", "org-current"))).rejects.toThrow()
+    const elapsed = Date.now() - started
+    expect(elapsed).toBeGreaterThanOrEqual(4_000)
+    expect(elapsed).toBeLessThan(13_000)
+  }, 15_000)
+
   test("canonical Console sanitizes upstream SDK credential options before caching capabilities", async () => {
     const { http } = makeClient(() =>
       json({

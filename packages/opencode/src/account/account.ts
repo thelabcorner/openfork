@@ -3,6 +3,8 @@ import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { Cache, Clock, Duration, Effect, Layer, Option, Schema, Context } from "effect"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import {
+  ConsoleSignedOutError,
+  ConsoleSsoRequiredError,
   getOrganizations,
   getProviderConfig,
   getUser,
@@ -98,6 +100,17 @@ const accountErrorFromCause = (cause: unknown, message: string): AccountError =>
     return cause
   }
 
+  // Upstream Console uses typed 401/403 auth status and an OAuth invalid_grant
+  // response. These require user action, not another retry; the sign-in link
+  // is derived only from the canonical Console URL and a safely encoded
+  // connection ID, never from a server-supplied redirect destination.
+  if (cause instanceof ConsoleSsoRequiredError) {
+    return new AccountServiceError({ message: `${cause.message} ${cause.url}`, cause })
+  }
+  if (cause instanceof ConsoleSignedOutError) {
+    return new AccountServiceError({ message: cause.message, cause })
+  }
+
   if (HttpClientError.isHttpClientError(cause)) {
     switch (cause.reason._tag) {
       case "TransportError": {
@@ -169,9 +182,7 @@ const layer: Layer.Layer<Service, never, AccountRepo.Service | HttpClient.HttpCl
       if (orgID !== undefined) {
         const allowed = yield* getOrganizations(httpRead, row.url, accessToken).pipe(mapSharedAccountError)
         if (!allowed.some((org) => org.id === orgID)) {
-          return yield* Effect.fail(
-            new AccountServiceError({ message: `OpenCode organization not found: ${orgID}` }),
-          )
+          return yield* Effect.fail(new AccountServiceError({ message: `OpenCode organization not found: ${orgID}` }))
         }
       }
 
@@ -329,9 +340,7 @@ const layer: Layer.Layer<Service, never, AccountRepo.Service | HttpClient.HttpCl
       // A scoped device grant selects one organization on the authorization
       // server. Never substitute the first returned organization when that
       // selection cannot be found: it may have a different billing/SSO policy.
-      const chosen = result.orgID !== undefined
-        ? remoteOrgs.find((item) => item.id === result.orgID)
-        : remoteOrgs[0]
+      const chosen = result.orgID !== undefined ? remoteOrgs.find((item) => item.id === result.orgID) : remoteOrgs[0]
       if (result.orgID !== undefined && !chosen) {
         return yield* Effect.fail(
           new AccountServiceError({ message: `OpenCode organization not found: ${result.orgID}` }),

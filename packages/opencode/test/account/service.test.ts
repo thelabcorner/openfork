@@ -79,8 +79,11 @@ it.live("login migrates an explicitly selected retired Console URL to the canoni
       Effect.sync(() => {
         seen.push(req.url)
         return json(req, {
-          device_code: "device", user_code: "code", verification_uri_complete: "/console/device?user_code=code",
-          expires_in: 600, interval: 5,
+          device_code: "device",
+          user_code: "code",
+          verification_uri_complete: "/console/device?user_code=code",
+          expires_in: 600,
+          interval: 5,
         })
       }),
     )
@@ -306,9 +309,13 @@ it.live("refresh persists the authorized selected org along with rotated tokens"
     const id = AccountID.make("refresh-user")
     yield* AccountRepo.Service.use((repo) =>
       repo.persistAccount({
-        id, email: "refresh@example.com", url: "https://one.example.com",
-        accessToken: AccessToken.make("at_old"), refreshToken: RefreshToken.make("rt_old"),
-        expiry: Date.now() - 1_000, orgID: Option.some(OrgID.make("org-1")),
+        id,
+        email: "refresh@example.com",
+        url: "https://one.example.com",
+        accessToken: AccessToken.make("at_old"),
+        refreshToken: RefreshToken.make("rt_old"),
+        expiry: Date.now() - 1_000,
+        orgID: Option.some(OrgID.make("org-1")),
       }),
     )
     const seen: string[] = []
@@ -337,9 +344,13 @@ it.live("refresh rejects an inaccessible scoped org without persisting a rotated
     const id = AccountID.make("refresh-unknown-user")
     yield* AccountRepo.Service.use((repo) =>
       repo.persistAccount({
-        id, email: "refresh@example.com", url: "https://one.example.com",
-        accessToken: AccessToken.make("at_old"), refreshToken: RefreshToken.make("rt_old"),
-        expiry: Date.now() - 1_000, orgID: Option.some(OrgID.make("org-1")),
+        id,
+        email: "refresh@example.com",
+        url: "https://one.example.com",
+        accessToken: AccessToken.make("at_old"),
+        refreshToken: RefreshToken.make("rt_old"),
+        expiry: Date.now() - 1_000,
+        orgID: Option.some(OrgID.make("org-1")),
       }),
     )
     const client = HttpClient.make((req) =>
@@ -363,11 +374,17 @@ it.live("refresh rejects an inaccessible scoped org without persisting a rotated
 
 it.live("refreshing an inactive account never switches the active account or organization", () =>
   Effect.gen(function* () {
-    for (const [id, orgID] of [["inactive", "org-old"], ["active", "org-primary"]] as const) {
+    for (const [id, orgID] of [
+      ["inactive", "org-old"],
+      ["active", "org-primary"],
+    ] as const) {
       yield* AccountRepo.Service.use((repo) =>
         repo.persistAccount({
-          id: AccountID.make(id), email: `${id}@example.com`, url: "https://one.example.com",
-          accessToken: AccessToken.make(`at_${id}`), refreshToken: RefreshToken.make(`rt_${id}`),
+          id: AccountID.make(id),
+          email: `${id}@example.com`,
+          url: "https://one.example.com",
+          accessToken: AccessToken.make(`at_${id}`),
+          refreshToken: RefreshToken.make(`rt_${id}`),
           expiry: id === "inactive" ? Date.now() - 1_000 : Date.now() + outsideEagerRefreshWindow,
           orgID: Option.some(OrgID.make(orgID)),
         }),
@@ -382,7 +399,11 @@ it.live("refreshing an inactive account never switches the active account or org
             : json(req, {}, 404),
       ),
     )
-    expect(String(Option.getOrThrow(yield* Account.use.token(AccountID.make("inactive")).pipe(Effect.provide(live(client)))))).toBe("at_new")
+    expect(
+      String(
+        Option.getOrThrow(yield* Account.use.token(AccountID.make("inactive")).pipe(Effect.provide(live(client)))),
+      ),
+    ).toBe("at_new")
     const active = Option.getOrThrow(yield* AccountRepo.use.active())
     expect(active.id).toBe(AccountID.make("active"))
     expect(active.active_org_id).toBe(OrgID.make("org-primary"))
@@ -430,6 +451,61 @@ it.live("token refreshes before expiry when inside the eager refresh window", ()
     const value = Option.getOrThrow(row)
     expect(value.access_token).toBe(AccessToken.make("at_new"))
     expect(value.refresh_token).toBe(RefreshToken.make("rt_new"))
+  }),
+)
+
+it.live("canonical Console SSO enforcement provides an actionable account error without switching credentials", () =>
+  Effect.gen(function* () {
+    const id = AccountID.make("console-sso")
+    yield* AccountRepo.Service.use((repo) =>
+      repo.persistAccount({
+        id,
+        email: "user@example.com",
+        url: "https://opencode.ai/console",
+        accessToken: AccessToken.make("selected-secret"),
+        refreshToken: RefreshToken.make("refresh-secret"),
+        expiry: Date.now() + outsideEagerRefreshWindow,
+        orgID: Option.some(OrgID.make("org-current")),
+      }),
+    )
+    const client = HttpClient.make((request) =>
+      Effect.succeed(json(request, { _tag: "SsoRequired", orgId: "org-current", connectionId: "sso-1" }, 403)),
+    )
+    const failure = yield* Effect.flip(
+      Account.use.config(id, OrgID.make("org-current")).pipe(Effect.provide(live(client))),
+    )
+    expect(failure).toBeInstanceOf(AccountServiceError)
+    expect(failure.message).toContain("Sign in with SSO again")
+    expect(failure.message).toContain("https://opencode.ai/console/auth/sso/sso-1/start?redirectTo=%2Fconsole%2F")
+    const stored = Option.getOrThrow(yield* AccountRepo.use.getRow(id))
+    expect(stored.access_token).toBe(AccessToken.make("selected-secret"))
+    expect(stored.refresh_token).toBe(RefreshToken.make("refresh-secret"))
+  }),
+)
+
+it.live("revoked Console refresh grant tells the user to reconnect without mutating persisted tokens", () =>
+  Effect.gen(function* () {
+    const id = AccountID.make("console-invalid-grant")
+    yield* AccountRepo.Service.use((repo) =>
+      repo.persistAccount({
+        id,
+        email: "user@example.com",
+        url: "https://opencode.ai/console",
+        accessToken: AccessToken.make("old-access"),
+        refreshToken: RefreshToken.make("old-refresh"),
+        expiry: Date.now() - 1000,
+        orgID: Option.some(OrgID.make("org-current")),
+      }),
+    )
+    const client = HttpClient.make((request) =>
+      Effect.succeed(json(request, { error: "invalid_grant", error_description: "revoked" }, 400)),
+    )
+    const failure = yield* Effect.flip(Account.use.token(id).pipe(Effect.provide(live(client))))
+    expect(failure).toBeInstanceOf(AccountServiceError)
+    expect(failure.message).toBe("Reconnect OpenCode Console to continue.")
+    const stored = Option.getOrThrow(yield* AccountRepo.use.getRow(id))
+    expect(stored.access_token).toBe(AccessToken.make("old-access"))
+    expect(stored.refresh_token).toBe(RefreshToken.make("old-refresh"))
   }),
 )
 
@@ -580,7 +656,9 @@ it.live("poll honors the organization selected by the Console device grant", () 
       Effect.succeed(
         req.url === "https://one.example.com/auth/device/token"
           ? json(req, {
-              access_token: "at_scoped", refresh_token: "rt_scoped", expires_in: 60,
+              access_token: "at_scoped",
+              refresh_token: "rt_scoped",
+              expires_in: 60,
               org_id: "org-b",
             })
           : req.url === "https://one.example.com/api/user"
@@ -603,7 +681,9 @@ it.live("poll rejects an unknown token-scoped organization without persisting an
       Effect.succeed(
         req.url === "https://one.example.com/auth/device/token"
           ? json(req, {
-              access_token: "at_scoped", refresh_token: "rt_scoped", expires_in: 60,
+              access_token: "at_scoped",
+              refresh_token: "rt_scoped",
+              expires_in: 60,
               org_id: "org-missing",
             })
           : req.url === "https://one.example.com/api/user"
