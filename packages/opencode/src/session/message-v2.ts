@@ -854,17 +854,19 @@ export function boundImages(messages: ModelMessage[]) {
 /** Visits inline images in send order and replaces the ones `remove` selects; unchanged messages keep their identity. */
 function replaceImages(messages: ModelMessage[], remove: (bytes: number) => boolean) {
   const isImage = (mime: string | undefined) => mime?.toLowerCase().startsWith("image/") ?? false
+  // Zero-byte references do not contribute to the budget or its eviction order.
+  const removeInline = (bytes: number) => bytes > 0 && remove(bytes)
   const placeholder = () => ({ type: "text" as const, text: IMAGE_REMOVED })
   return messages.map((message) => {
     if (typeof message.content === "string") return message
     const parts: Exclude<ModelMessage["content"], string>[number][] = message.content
     const content = parts.map((part) => {
-      if (part.type === "image") return remove(inlineBytes(part.image)) ? placeholder() : part
-      if (part.type === "file") return isImage(part.mediaType) && remove(inlineBytes(part.data)) ? placeholder() : part
+      if (part.type === "image") return removeInline(inlineBytes(part.image)) ? placeholder() : part
+      if (part.type === "file") return isImage(part.mediaType) && removeInline(inlineBytes(part.data)) ? placeholder() : part
       if (part.type !== "tool-result" || part.output.type !== "content") return part
       const output = part.output
       const value = output.value.map((item) =>
-        "data" in item && isImage(item.mediaType) && remove(item.data.length) ? placeholder() : item,
+        "data" in item && isImage(item.mediaType) && removeInline(item.data.length) ? placeholder() : item,
       )
       return value.every((item, i) => item === output.value[i]) ? part : { ...part, output: { ...output, value } }
     })
@@ -874,7 +876,7 @@ function replaceImages(messages: ModelMessage[], remove: (bytes: number) => bool
 
 // Base64 and data URLs are ASCII, so a string's length is its size. Remote URLs carry no inline payload.
 function inlineBytes(data: string | URL | Uint8Array | ArrayBuffer) {
-  if (data instanceof URL) return 0
+  if (data instanceof URL) return data.protocol === "data:" ? data.href.length : 0
   if (typeof data === "string") return /^https?:\/\//i.test(data) ? 0 : data.length
   return Math.ceil(data.byteLength / 3) * 4
 }

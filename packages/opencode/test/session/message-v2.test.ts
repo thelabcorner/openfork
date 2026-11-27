@@ -1506,6 +1506,30 @@ describe("session.message-v2.boundImages", () => {
     expect(removed(MessageV2.boundImages([...history, ...[9, 10, 11, 12].map((i) => image(3, `${i}.png`))]))).toBe(8)
   })
 
+  test("preserves remote image references when cutting the inline payload", () => {
+    const remote: ModelMessage = {
+      role: "user",
+      content: [{ type: "image", image: new URL("https://example.test/image.png") }],
+    }
+    const messages = [image(9, "first.png"), remote, image(9, "second.png"), image(9, "third.png")]
+    const result = MessageV2.boundImages(messages)
+    expect(result[1]).toBe(remote)
+    expect(result[0]?.content).toEqual([{ type: "text", text: expect.stringContaining("image was removed") }])
+    expect(result[2]?.content).toEqual([{ type: "text", text: expect.stringContaining("image was removed") }])
+    expect(result[3]).toBe(messages[3])
+  })
+
+  test("counts inline data URL objects toward the payload budget", () => {
+    const inline: ModelMessage = {
+      role: "user",
+      content: [{ type: "image", image: new URL(`data:image/png;base64,${"a".repeat(13 * 1024 * 1024)}`) }],
+    }
+    const last = image(13, "last.png")
+    const result = MessageV2.boundImages([inline, last])
+    expect(result[0]?.content).toEqual([{ type: "text", text: expect.stringContaining("image was removed") }])
+    expect(result[1]).toBe(last)
+  })
+
   test("replaces images nested in tool results", () => {
     const data = "a".repeat(13 * 1024 * 1024)
     const result = MessageV2.boundImages([
