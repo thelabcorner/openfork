@@ -8,6 +8,9 @@ export {
   type ExtendInput,
   type Info,
   type Interface,
+  executionSessionID,
+  type ListInput,
+  type ListPage,
   type StartInput,
   type Status,
   type WaitInput,
@@ -22,6 +25,7 @@ const layer = Layer.effect(
     const state = yield* InstanceState.make(() => CoreBackgroundJob.make)
     return CoreBackgroundJob.Service.of({
       list: () => InstanceState.useEffect(state, (jobs) => jobs.list()),
+      listPage: (input) => InstanceState.useEffect(state, (jobs) => jobs.listPage(input)),
       get: (id) => InstanceState.useEffect(state, (jobs) => jobs.get(id)),
       getMany: (ids) => InstanceState.useEffect(state, (jobs) => jobs.getMany(ids)),
       start: (input) => InstanceState.useEffect(state, (jobs) => jobs.start(input)),
