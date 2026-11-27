@@ -3,6 +3,7 @@ import { GlobalBus, type GlobalEvent as GlobalBusEvent } from "@/bus/global"
 import { registerLegacyTransport } from "@/event-v2-bridge"
 import { EffectBridge } from "@/effect/bridge"
 import { EventV2 } from "@opencode-ai/core/event"
+import { isEventPayloadRef, rehydrateStagedEventPayloads } from "@opencode-ai/core/event-payload"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Global } from "@opencode-ai/core/global"
 import { PRODUCT_RELEASES_URL } from "@opencode-ai/core/brand"
@@ -35,7 +36,11 @@ import { disposeAllInstancesAndEmitGlobalDisposed, emitGlobalDisposed } from "@/
 import { InstanceStore } from "@/project/instance-store"
 import { resetLocalData } from "@/storage/reset-local-data"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
-import { Database } from "@opencode-ai/core/database/database"
+import { Database, type DatabaseShape } from "@opencode-ai/core/database/database"
+import { decodedValueByteLength, isV5Frame, parseV5Header } from "@opencode-ai/core/database/json-codec"
+import { OxpHistoryPayloadTable, OxpInvocationTable } from "@opencode-ai/core/oxp-activity/sql"
+import { phaseEventID } from "@opencode-ai/core/oxp-activity/history-event-id"
+import { EventPayloadMetaTable, EventValueTable } from "@opencode-ai/core/event/sql"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm"
 import { Effect, Schema } from "effect"
@@ -614,6 +619,530 @@ function eventResponse(gate: GlobalReplayGate) {
     )
   })
 }
+
+const isCdbRefValue = (value: unknown): value is { readonly $cdbRef: string } => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return Object.keys(record).length === 1 && typeof record["$cdbRef"] === "string"
+}
+
+const asHistoryRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+
+const historyEventType = (definition: {
+  readonly type: string
+  readonly durable?: { readonly version: number }
+}) => {
+  if (!definition.durable) throw new Error(`OXP history event ${definition.type} is not durable`)
+  return EventV2.versionedType(definition.type, definition.durable.version)
+}
+
+const OXP_HISTORY_LOOKUP_MAX = 4096
+// Decoded-byte safety bound. Candidate keys are selected without decoding
+// `data`; inline rows are decoded in bounded pages and staged payloads are only
+// materialized after the cumulative estimate passes. Each staged chunk holds at
+// most 256Ki UTF-16 code units, i.e. at most 768KiB as UTF-8, so the chunk-count
+// sum is a true upper bound. The budget admits one exact 16MiB request plus
+// 16MiB outcome pair (~98MiB by that bound) while rejecting three or more jumbo
+// candidates and any oversized pointerless set.
+const OXP_HISTORY_LOOKUP_MAX_BYTES = 128 * 1024 * 1024
+const OXP_HISTORY_CHUNK_BYTES = 768 * 1024
+
+const historyRefs = (value: unknown) => {
+  const payloadCounts = new Map<string, number>()
+  const valueIDs = new Set<string>()
+  const stack = [value]
+  let visited = 0
+  while (stack.length > 0) {
+    if (visited >= 20_000) return { payloadCounts, valueIDs, truncated: true as const }
+    const item = stack.pop()
+    if (item === null || typeof item !== "object") continue
+    visited++
+    if (isEventPayloadRef(item)) {
+      const count = item.$eventPayload.count
+      if (count > (payloadCounts.get(item.$eventPayload.id) ?? 0)) {
+        payloadCounts.set(item.$eventPayload.id, count)
+      }
+      continue
+    }
+    if (isCdbRefValue(item)) {
+      valueIDs.add(item.$cdbRef)
+      continue
+    }
+    if (Array.isArray(item)) {
+      for (const entry of item) stack.push(entry)
+    } else {
+      for (const entry of Object.values(item)) stack.push(entry)
+    }
+  }
+  return { payloadCounts, valueIDs, truncated: false as const }
+}
+
+/**
+ * Exact OXP history reader, independently testable without a privileged HTTP
+ * route, a writable database, or a legacy transcript capture directory.
+ * Missing legacy phases over the candidate cap remain explicitly unknown.
+ */
+export const resolveOxpInvocationDetailRow = Effect.fn("GlobalHttpApi.resolveOxpInvocationDetailRow")(function* (
+  readDb: Pick<DatabaseShape, "select">,
+  invocationID: Parameters<OxpActivityInspection.Interface["invocationDetail"]>[0],
+  legacy?: OxpActivityInspection.InvocationDetail,
+) {
+  if (legacy) return legacy
+  const invocation = yield* readDb
+    .select({ id: OxpInvocationTable.id })
+    .from(OxpInvocationTable)
+    .where(eq(OxpInvocationTable.id, invocationID))
+    .get()
+    .pipe(Effect.orDie)
+  if (!invocation) return undefined
+  return {
+    invocation_id: invocation.id,
+    request: null,
+    outcome: null,
+  } satisfies OxpActivityInspection.InvocationDetail
+})
+
+export const projectInvocationDetail = (input: {
+  readonly row: OxpActivityInspection.InvocationDetail
+  readonly history?: { readonly request?: unknown; readonly outcome?: unknown }
+  readonly legacyRequest?: unknown
+  readonly legacyOutcome?: unknown
+}) => {
+  const capturedRequest =
+    asHistoryRecord(input.history?.request) ?? asHistoryRecord(input.legacyRequest) ?? asHistoryRecord(input.row.request) ?? undefined
+  const capturedOutcome =
+    asHistoryRecord(input.history?.outcome) ?? asHistoryRecord(input.legacyOutcome) ?? asHistoryRecord(input.row.outcome) ?? undefined
+  return {
+    invocationID: input.row.invocation_id,
+    ...(capturedRequest ? { request: capturedRequest as unknown as { readonly [x: string]: unknown } } : {}),
+    ...(capturedOutcome ? { outcome: capturedOutcome as unknown as { readonly [x: string]: unknown } } : {}),
+  }
+}
+
+const readHistoryPayloadIn = Effect.fn("GlobalHttpApi.readHistoryPayloadIn")(function* (
+  readDb: Pick<DatabaseShape, "select">,
+  invocationID: Parameters<OxpActivityInspection.Interface["invocationDetail"]>[0],
+) {
+  const { OxpInvocationTable } = yield* Effect.promise(() => import("@opencode-ai/core/oxp-activity/sql"))
+  const { EventTable } = yield* Effect.promise(() => import("@opencode-ai/core/event/sql"))
+  // Locate the activity aggregate for this invocation via oxp_invocation.
+  const invocations = yield* readDb
+    .select({ activityID: OxpInvocationTable.activity_id })
+    .from(OxpInvocationTable)
+    .where(eq(OxpInvocationTable.id, invocationID))
+    .get()
+    .pipe(Effect.orDie)
+  if (!invocations) return undefined
+  const aggregateID = String((invocations as unknown as { activityID: unknown }).activityID)
+  const admittedType = historyEventType(OxpActivitySchema.HistoryEvent.InvocationAdmitted)
+  const settledType = historyEventType(OxpActivitySchema.HistoryEvent.InvocationSettled)
+
+  // A producer that explicitly marks an outcome unavailable/corrupt is telling
+  // the reader not to resolve or expose it; the route then uses the safe/legacy
+  // projection. Exclude that field from ref traversal/budgeting so a dangling
+  // ref in an explicitly unavailable outcome cannot fail an otherwise valid read.
+  const refInspectionData = (type: string, data: Record<string, unknown>) => {
+    if (type !== settledType) return data
+    if (data.outcomePayloadState !== "unavailable" && data.outcomePayloadState !== "corrupt") return data
+    const rest = { ...data }
+    delete rest.outcome
+    return rest
+  }
+
+  // Prefer the projector-owned sequence pointers. These are a bounded
+  // (invocation primary key -> two indexed event seqs) lookup; they do not
+  // hydrate unrelated activity events or duplicate the exact payload.
+  const pointer = yield* readDb
+    .select({
+      activityID: OxpHistoryPayloadTable.activity_id,
+      admittedSeq: OxpHistoryPayloadTable.admitted_seq,
+      settledSeq: OxpHistoryPayloadTable.settled_seq,
+    })
+    .from(OxpHistoryPayloadTable)
+    .where(eq(OxpHistoryPayloadTable.invocation_id, invocationID))
+    .get()
+    .pipe(Effect.orDie)
+  // A verified pointer pair is authoritative: exactly those referenced durable
+  // events are read, so duplicate historical rows cannot make the result
+  // ambiguous. Only a pointerless fallback has to reject duplicates.
+  if (pointer && String(pointer.activityID) !== aggregateID) {
+    throw new Error("OXP history pointer belongs to a different activity")
+  }
+
+  const rows: Array<typeof EventTable.$inferSelect> = []
+  const pointerTypes = new Map<number, string>()
+  if (pointer?.admittedSeq !== null && pointer?.admittedSeq !== undefined) {
+    pointerTypes.set(pointer.admittedSeq, admittedType)
+  }
+  if (pointer?.settledSeq !== null && pointer?.settledSeq !== undefined) {
+    if (pointerTypes.has(pointer.settledSeq)) throw new Error("OXP history pointer reuses one event sequence")
+    pointerTypes.set(pointer.settledSeq, settledType)
+  }
+  const pointerSeqs = [pointer?.admittedSeq, pointer?.settledSeq].filter(
+    (seq): seq is number => seq !== null && seq !== undefined,
+  )
+  const missingTypes: string[] = []
+  if (pointer?.admittedSeq === null || pointer?.admittedSeq === undefined) missingTypes.push(admittedType)
+  if (pointer?.settledSeq === null || pointer?.settledSeq === undefined) missingTypes.push(settledType)
+  // Budget the decoded bytes, not just the row count. Inline event data is
+  // decoded by the driver during SELECT, so candidates are fetched through a
+  // cheap (seq) covering-key query and then decoded in bounded pages. Staged
+  // payloads use max(meta.chunk_count, ref.count) and external values use
+  // max(raw_len, stored blob length) so partial metadata cannot undercharge.
+  let estimatedBytes = 0
+  const payloadCounts = new Map<string, number>()
+  const chargedPayloadChunks = new Map<string, number>()
+  const payloadMetaChunks = new Map<string, number>()
+  const valueBytes = new Map<string, number>()
+  const chargedValueIDs = new Set<string>()
+
+  const accountRow = (row: typeof EventTable.$inferSelect) => {
+    estimatedBytes += estimateEventBytes(row.data)
+    const data = asHistoryRecord(row.data)
+    const refs = historyRefs(data ? refInspectionData(row.type, data) : row.data)
+    if (refs.truncated) throw new Error("OXP history payload exceeds the bounded reference traversal")
+    for (const [id, count] of refs.payloadCounts) {
+      const existing = payloadCounts.get(id)
+      if (existing !== undefined && existing !== count) {
+        throw new Error("OXP history payload has divergent reference counts")
+      }
+      payloadCounts.set(id, count)
+    }
+    for (const id of refs.valueIDs) {
+      if (!valueBytes.has(id)) valueBytes.set(id, 0)
+    }
+  }
+
+  const chargeNewRefs = Effect.gen(function* () {
+    const newPayloadIDs = [...payloadCounts.keys()].filter((id) => !payloadMetaChunks.has(id))
+    if (newPayloadIDs.length > 0) {
+      const metas = yield* readDb
+        .select({ id: EventPayloadMetaTable.payload_id, chunks: EventPayloadMetaTable.chunk_count })
+        .from(EventPayloadMetaTable)
+        .where(inArray(EventPayloadMetaTable.payload_id, newPayloadIDs))
+        .all()
+        .pipe(Effect.orDie)
+      for (const meta of metas) payloadMetaChunks.set(meta.id, meta.chunks)
+      for (const id of newPayloadIDs) if (!payloadMetaChunks.has(id)) payloadMetaChunks.set(id, 0)
+    }
+    // Re-evaluate every observed payload every page: a later row can reference
+    // the same payload ID with a larger (corrupt/mixed) count. The delta is
+    // charged instead of being ignored after the first-seen count.
+    for (const [id, count] of payloadCounts) {
+      const target = Math.max(count, payloadMetaChunks.get(id) ?? 0)
+      const charged = chargedPayloadChunks.get(id) ?? 0
+      if (target > charged) {
+        estimatedBytes += (target - charged) * OXP_HISTORY_CHUNK_BYTES
+        chargedPayloadChunks.set(id, target)
+      }
+    }
+    const directValueIDs = [...valueBytes.keys()].filter((id) => !chargedValueIDs.has(id))
+    const valueColumns = {
+      id: EventValueTable.value_id,
+      raw: EventValueTable.raw_len,
+      stored: sql<number>`length(${EventValueTable.bytes})`,
+      header: sql<Uint8Array>`substr(${EventValueTable.bytes}, 1, 1024)`,
+    }
+    const chargeValueRow = (value: {
+      readonly id: string
+      readonly raw: number
+      readonly stored: number
+      readonly header: Uint8Array
+    }) => {
+      // The canonical decoder reads only the frame header (or returns the
+      // stored length for a raw JSON BLOB) and enforces the per-value 128MiB
+      // pre-cap before any decompression. The history budget is cumulative, so
+      // charge this canonical decoded length for every unique ref.
+      const decoded = Math.max(value.stored, decodedValueByteLength(value.header))
+      if (value.raw !== decoded) {
+        throw new Error("OXP history $cdbRef metadata does not match the stored representation")
+      }
+      if (chargedValueIDs.has(value.id)) return
+      valueBytes.set(value.id, decoded)
+      estimatedBytes += decoded
+      chargedValueIDs.add(value.id)
+    }
+    const chargeBase = (valueID: string, path: ReadonlySet<string>): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (path.has(valueID)) throw new Error("OXP history $cdbRef delta cycle")
+        if (chargedValueIDs.has(valueID)) return
+        const value = yield* readDb
+          .select(valueColumns)
+          .from(EventValueTable)
+          .where(and(eq(EventValueTable.aggregate_id, aggregateID), eq(EventValueTable.value_id, valueID)))
+          .get()
+          .pipe(Effect.orDie)
+        if (!value) {
+          throw new Error("OXP history $cdbRef delta base value is missing")
+        }
+        chargeValueRow(value)
+        if (!isV5Frame(value.header)) return
+        const header = parseV5Header(value.header)
+        if (path.size > 32) throw new Error("OXP history $cdbRef delta chain is too deep")
+        yield* chargeBase(header.baseValueId, new Set([...path, valueID]))
+      })
+    if (directValueIDs.length > 0) {
+      const values = yield* readDb
+        .select(valueColumns)
+        .from(EventValueTable)
+        .where(and(eq(EventValueTable.aggregate_id, aggregateID), inArray(EventValueTable.value_id, directValueIDs)))
+        .all()
+        .pipe(Effect.orDie)
+      const found = new Set<string>()
+      for (const value of values) {
+        found.add(value.id)
+        chargeValueRow(value)
+        // A v5 delta_ref decodes both the child and its base row. The base is
+        // not present in the event JSON, so charge it recursively before any
+        // resolveCdbRef allocation. Cycle/depth guards fail closed.
+        if (isV5Frame(value.header)) {
+          const header = parseV5Header(value.header)
+          yield* chargeBase(header.baseValueId, new Set([value.id]))
+        }
+      }
+      for (const id of directValueIDs) {
+        if (!found.has(id)) throw new Error("OXP history $cdbRef value is missing")
+      }
+    }
+  })
+
+  const checkBudget = () => {
+    if (estimatedBytes > OXP_HISTORY_LOOKUP_MAX_BYTES) {
+      throw new Error("OXP history lookup exceeded the bounded byte budget")
+    }
+  }
+
+  if (pointerSeqs.length > 0) {
+    const bySeq = yield* readDb
+      .select()
+      .from(EventTable)
+      .where(and(eq(EventTable.aggregate_id, aggregateID), inArray(EventTable.seq, pointerSeqs)))
+      .all()
+      .pipe(Effect.orDie)
+    if (bySeq.length !== new Set(pointerSeqs).size) {
+      throw new Error("OXP history pointer references a missing durable event")
+    }
+    rows.push(...bySeq)
+    for (const row of bySeq) accountRow(row)
+    yield* chargeNewRefs
+    checkBudget()
+  }
+
+  // Partial pointers are authoritative for the phase they actually name.
+  // A missing opposite phase can have a canonical event ID even if its
+  // projector was not active. Resolve that indexed global ID first, without
+  // hydrating unrelated events or relying on the historical candidate cap.
+  // Do not use this shortcut for wholly pointerless legacy history: that path
+  // still needs its ambiguity/duplicate checks and refuses oversized sets.
+  const canonicalTypes = new Set<string>()
+  if (pointerSeqs.length > 0) {
+    for (const [phase, type] of [
+      ["admitted", admittedType],
+      ["settled", settledType],
+    ] as const) {
+      if (!missingTypes.includes(type)) continue
+      const row = yield* readDb
+        .select()
+        .from(EventTable)
+        .where(eq(EventTable.id, phaseEventID(String(invocationID), phase)))
+        .get()
+        .pipe(Effect.orDie)
+      if (!row) continue
+      if (row.aggregate_id !== aggregateID || row.type !== type ||
+        pointerTypes.has(row.seq)) {
+        throw new Error("OXP canonical history phase has a conflicting owner, type or sequence")
+      }
+      // The same identity/type tests used for projector pointers apply after
+      // rehydration. Never trust a stable ID without verifying its payload.
+      pointerTypes.set(row.seq, type)
+      rows.push(row)
+      canonicalTypes.add(type)
+      accountRow(row)
+    }
+    yield* chargeNewRefs
+    checkBudget()
+  }
+
+  const legacyMissingTypes = missingTypes.filter((type) => !canonicalTypes.has(type))
+  if (legacyMissingTypes.length > 0) {
+    // The covering (aggregate_id, type, seq) index keeps this key query on the
+    // durable types only; no `data` column is selected or decoded here.
+    const keys = yield* readDb
+      .select({ seq: EventTable.seq })
+      .from(EventTable)
+      .where(and(eq(EventTable.aggregate_id, aggregateID), inArray(EventTable.type, legacyMissingTypes)))
+      .limit(OXP_HISTORY_LOOKUP_MAX + 1)
+      .all()
+      .pipe(Effect.orDie)
+    if (keys.length > OXP_HISTORY_LOOKUP_MAX && pointerSeqs.length === 0) {
+      throw new Error("OXP history lookup exceeded the bounded candidate set")
+    }
+    // When a verified pointer exists, a huge unrelated legacy phase corpus
+    // cannot erase the known request/outcome. The unindexed missing legacy
+    // phase remains UNKNOWN and is omitted; only the pointer phase is returned.
+    // Pointerless history still fails closed above its bounded candidate cap.
+    const candidateSeqs = (keys.length > OXP_HISTORY_LOOKUP_MAX ? [] : keys)
+      .map((key) => key.seq)
+      .filter((seq) => !pointerSeqs.includes(seq))
+      .sort((a, b) => a - b)
+    // Decode at most one bounded page beyond the cumulative budget. A page of
+    // 64 rows cannot exceed ~48MiB because inline event data is capped at 256Ki
+    // UTF-16 code units by EventV2 staging.
+    const pageSize = 64
+    for (let index = 0; index < candidateSeqs.length; index += pageSize) {
+      const pageSeqs = candidateSeqs.slice(index, index + pageSize)
+      const page = yield* readDb
+        .select()
+        .from(EventTable)
+        .where(and(eq(EventTable.aggregate_id, aggregateID), inArray(EventTable.seq, pageSeqs)))
+        .all()
+        .pipe(Effect.orDie)
+      const bySeq = new Map(page.map((row) => [row.seq, row]))
+      for (const seq of pageSeqs) {
+        const row = bySeq.get(seq)
+        if (!row) throw new Error("OXP history candidate disappeared during lookup")
+        rows.push(row)
+        accountRow(row)
+      }
+      yield* chargeNewRefs
+      checkBudget()
+    }
+  }
+  if (rows.length === 0) return undefined
+  rows.sort((a, b) => a.seq - b.seq)
+
+  // Materialize staged payloads under the already-charged chunk budget, then
+  // charge any $cdbRef they contain before rehydrateEvents can resolve it. A
+  // staged payload whose decoded data is itself a $cdbRef (or a matched event's
+  // nested ref) must never bypass the cumulative budget.
+  const staged = yield* rehydrateStagedEventPayloads(readDb, rows)
+  for (const event of staged) {
+    const data = asHistoryRecord(event.data)
+    if (!data) continue
+    if (isCdbRefValue(data)) {
+      if (!valueBytes.has(data.$cdbRef)) valueBytes.set(data.$cdbRef, 0)
+      // A whole-data cdb ref has no identity fields of its own; it is charged
+      // here and resolved by rehydrateEvents before the effective-data pass.
+      continue
+    }
+    if (data.activityID !== aggregateID || data.invocationID !== invocationID) continue
+    const refs = historyRefs(refInspectionData(event.type, data))
+    if (refs.truncated) throw new Error("OXP history payload exceeds the bounded reference traversal")
+    for (const id of refs.valueIDs) {
+      if (!valueBytes.has(id)) valueBytes.set(id, 0)
+    }
+  }
+  yield* chargeNewRefs
+  checkBudget()
+
+  // rehydrateEvents resolves staged $eventPayload refs (already materialized
+  // above) and top-level $cdbRef when dedup is enabled. A corrupt/missing
+  // durable reference must remain a hard failure; only the genuinely absent
+  // durable-event case may use legacy.
+  const hydrated = yield* EventV2.rehydrateEvents(readDb, aggregateID, staged)
+  // Resolve whole-data $cdbRef values before identity matching. Their canonical
+  // decoded length was charged above, so resolution cannot exceed the budget.
+  const resolveCdbValue = (input: { readonly $cdbRef: string }) =>
+    EventV2.resolveCdbRef(readDb as never, aggregateID, input.$cdbRef)
+
+  const effective: Array<{ seq: number; type: string; data: Record<string, unknown> }> = []
+  for (const event of hydrated) {
+    const pointerType = pointerTypes.get(event.seq)
+    if (pointerType !== undefined && pointerType !== event.type) {
+      throw new Error("OXP history pointer type mismatch")
+    }
+    let data = asHistoryRecord(event.data)
+    if (!data) continue
+    if (isCdbRefValue(data)) {
+      data = asHistoryRecord(yield* resolveCdbValue(data))
+      if (!data) throw new Error("OXP history $cdbRef did not resolve to an object")
+    }
+    effective.push({ seq: event.seq, type: event.type, data })
+  }
+
+  // Staged payloads are opaque to the pre-rehydration scan: their decoded
+  // contents can carry nested $cdbRef values that resolveCdbRef would otherwise
+  // materialize outside the budget. Account only for the requested invocation;
+  // other invocations' nested values are never exposed or resolved.
+  for (const entry of effective) {
+    if (entry.data.activityID !== aggregateID || entry.data.invocationID !== invocationID) continue
+    const refs = historyRefs(refInspectionData(entry.type, entry.data))
+    if (refs.truncated) throw new Error("OXP history payload exceeds the bounded reference traversal")
+    for (const id of refs.valueIDs) {
+      if (!valueBytes.has(id)) valueBytes.set(id, 0)
+    }
+  }
+  yield* chargeNewRefs
+  checkBudget()
+
+  let request: unknown
+  let outcome: unknown
+  let matched = false
+  let admittedMatches = 0
+  let settledMatches = 0
+  for (const event of effective) {
+    const data = event.data
+    if (data.activityID !== aggregateID || data.invocationID !== invocationID) {
+      if (pointerTypes.has(event.seq)) throw new Error("OXP history pointer identity mismatch")
+      continue
+    }
+    matched = true
+    if (event.type === admittedType) {
+      admittedMatches++
+      if (admittedMatches > 1) throw new Error("OXP history has ambiguous admitted events for one invocation")
+      if (data.request !== undefined) {
+        const req = data.request
+        request = isCdbRefValue(req) ? yield* resolveCdbValue(req) : req
+      }
+    }
+    if (event.type === settledType) {
+      settledMatches++
+      if (settledMatches > 1) throw new Error("OXP history has ambiguous settled events for one invocation")
+      if (data.outcome !== undefined) {
+        if (data.outcomePayloadState === "unavailable" || data.outcomePayloadState === "corrupt") continue
+        const out = data.outcome
+        outcome = isCdbRefValue(out) ? yield* resolveCdbValue(out) : out
+      }
+    }
+  }
+  // Every chosen authoritative phase, whether from the projector pointer or
+  // the indexed canonical ID, must have yielded exactly one valid identity.
+  // An opaque, missing, or unrehydratable event is never a partial success.
+  const verifiedSeqs = new Set(
+    effective
+      .filter((event) => event.data.activityID === aggregateID && event.data.invocationID === invocationID)
+      .map((event) => event.seq),
+  )
+  for (const seq of pointerTypes.keys()) {
+    if (!verifiedSeqs.has(seq)) throw new Error("OXP history authoritative phase identity is unavailable")
+  }
+  if (!matched) {
+    if (pointerSeqs.length > 0) throw new Error("OXP history pointer did not match the requested invocation")
+    return undefined
+  }
+  if (request === undefined && outcome === undefined) return undefined
+  return { request, outcome }
+})
+
+export const readHistoryPayload = Effect.fn("GlobalHttpApi.readHistoryPayload")(function* (
+  invocationID: Parameters<OxpActivityInspection.Interface["invocationDetail"]>[0],
+) {
+  const db = yield* Database.Service
+  // One deferred read transaction gives budgeting, staged rehydration, identity
+  // checks, and value resolution the same committed SQLite snapshot. Prefer the
+  // leased scan reader for jumbo rehydration so the interactive readDb permit is
+  // not held for a 16MiB+ page; injected fixtures without the optional API fall
+  // back to readDb. The read does not hold a writer lock.
+  const readTransaction = (connection: DatabaseShape) =>
+    connection.transaction((tx) => readHistoryPayloadIn(tx, invocationID), { behavior: "deferred" })
+  const run = db.withScanDb
+    ? db.withScanDb((connection) => readTransaction(connection))
+    : readTransaction(db.readDb)
+  return yield* run.pipe(Effect.orDie)
+})
 
 export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handlers) =>
   Effect.gen(function* () {
