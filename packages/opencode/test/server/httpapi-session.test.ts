@@ -2401,6 +2401,74 @@ describe("session HttpApi", () => {
   )
 
   it.instance(
+    "successful user prompt_async unarchives V1 sessions while rejected and internal work leaves archived state intact",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const svc = yield* Session.Service
+        const session = yield* createSession({ title: "human reactivation" })
+        yield* svc.setArchived({ sessionID: session.id, time: Date.now() })
+        const archived = () => svc.get(session.id).pipe(Effect.map((current) => current.time.archived !== undefined))
+        expect(yield* archived()).toBe(true)
+        const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+        const path = pathFor(SessionPaths.promptAsync, { sessionID: session.id })
+
+        const rejected = yield* request(path, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            noReply: true,
+            agent: "missing-agent",
+            parts: [{ type: "text", text: "must not reopen on failure" }],
+          }),
+        })
+        expect(rejected.status).toBe(400)
+        expect(yield* archived()).toBe(true)
+
+        const admitted = yield* request(path, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ noReply: true, parts: [{ type: "text", text: "human follow-up" }] }),
+        })
+        expect(admitted.status).toBe(204)
+        expect(yield* archived()).toBe(false)
+        expect((yield* svc.messages({ sessionID: session.id })).some(
+          (message) => message.info.role === "user" &&
+            message.parts.some((part) => part.type === "text" && part.text === "human follow-up"),
+        )).toBe(true)
+
+        const synchronous = yield* createSession({ title: "synchronous human reactivation" })
+        yield* svc.setArchived({ sessionID: synchronous.id, time: Date.now() })
+        const response = yield* request(pathFor(SessionPaths.prompt, { sessionID: synchronous.id }), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ noReply: true, parts: [{ type: "text", text: "human synchronous prompt" }] }),
+        })
+        expect(response.status).toBe(200)
+        expect((yield* svc.get(synchronous.id)).time.archived).toBeUndefined()
+        yield* svc.setArchived({ sessionID: synchronous.id, time: Date.now() })
+        expect((yield* svc.get(synchronous.id)).time.archived).toBeDefined()
+
+        const badCommand = yield* request(pathFor(SessionPaths.command, { sessionID: synchronous.id }), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ command: "not-a-command", arguments: "" }),
+        })
+        // A missing command currently surfaces a server error in the V1
+        // command handler; it still must not reactivate an archived row.
+        expect(badCommand.status).toBeGreaterThanOrEqual(400)
+        expect((yield* svc.get(synchronous.id)).time.archived).toBeDefined()
+
+        const internal = yield* createSession({ title: "internal activity" })
+        yield* svc.setArchived({ sessionID: internal.id, time: Date.now() })
+        yield* createTextMessage(internal.id, "internal mutation is not interactive route admission")
+        expect((yield* svc.get(internal.id)).time.archived).toBeDefined()
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+    { timeout: 30000 },
+  )
+
+  it.instance(
     "legacy persisted auto-routing worker remains human-promptable, stoppable, pausable and resumable",
     () =>
       Effect.gen(function* () {
@@ -2425,6 +2493,8 @@ describe("session HttpApi", () => {
           model: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("test-model") },
           metadata,
         })
+        yield* svc.setArchived({ sessionID: chat.id, time: Date.now() })
+        expect((yield* svc.get(chat.id)).time.archived).toBeDefined()
         const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
         const prompted = yield* request(pathFor(SessionPaths.promptAsync, { sessionID: chat.id }), {
           method: "POST",
@@ -2432,6 +2502,7 @@ describe("session HttpApi", () => {
           body: JSON.stringify({ parts: [{ type: "text", text: "human poke" }], noReply: true }),
         })
         expect(prompted.status).toBe(204)
+        expect((yield* svc.get(chat.id)).time.archived).toBeUndefined()
         const messages = yield* svc.messages({ sessionID: chat.id })
         expect(messages.some((message) => message.info.role === "user" &&
           message.parts.some((part) => part.type === "text" && part.text === "human poke"))).toBe(true)
