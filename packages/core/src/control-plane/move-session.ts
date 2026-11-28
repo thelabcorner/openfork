@@ -23,6 +23,7 @@ import { SessionStore } from "../session/store"
 import { SessionTable } from "../session/sql"
 import { AbsolutePath, RelativePath } from "../schema"
 import path from "path"
+import fs from "fs/promises"
 
 export const Destination = Schema.Struct({
   directory: AbsolutePath,
@@ -67,6 +68,10 @@ export class ResetSourceChangesError extends Schema.TaggedErrorClass<ResetSource
 export type Error =
   | SessionV2.NotFoundError
   | DestinationProjectMismatchError
+  | DestinationNotFoundError
+  | DestinationNotDirectoryError
+  | DestinationAccessError
+  | DestinationInvalidPathError
   | CaptureChangesError
   | ApplyChangesError
   | ResetSourceChangesError
@@ -76,6 +81,28 @@ export interface Interface {
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ControlPlaneMoveSession") {}
+
+/** Upstream V2 move destination invariant, adapted to an already-resolved
+ * AbsolutePath: do not publish a move to a nonexistent filesystem location. */
+export class DestinationNotFoundError extends Schema.TaggedErrorClass<DestinationNotFoundError>()(
+  "MoveSession.DestinationNotFoundError",
+  { directory: AbsolutePath },
+) {}
+
+export class DestinationNotDirectoryError extends Schema.TaggedErrorClass<DestinationNotDirectoryError>()(
+  "MoveSession.DestinationNotDirectoryError",
+  { directory: AbsolutePath },
+) {}
+
+export class DestinationAccessError extends Schema.TaggedErrorClass<DestinationAccessError>()(
+  "MoveSession.DestinationAccessError",
+  { directory: AbsolutePath },
+) {}
+
+export class DestinationInvalidPathError extends Schema.TaggedErrorClass<DestinationInvalidPathError>()(
+  "MoveSession.DestinationInvalidPathError",
+  { directory: AbsolutePath },
+) {}
 
 const layer = Layer.effect(
   Service,
@@ -92,6 +119,31 @@ const layer = Layer.effect(
       if (!current) return yield* new SessionV2.NotFoundError({ sessionID: input.sessionID })
       const requestedDirectory = AbsolutePath.make(input.destination.directory)
       if (current.location.directory === requestedDirectory) return
+
+      // AbsolutePath is a TypeScript brand over Schema.String; a remote
+      // caller can still submit a relative string. Never let fs.stat
+      // accidentally interpret it relative to the server process cwd.
+      if (!path.isAbsolute(requestedDirectory)) {
+        return yield* new DestinationInvalidPathError({ directory: requestedDirectory })
+      }
+
+      // V2 donor 7b8a065e29 validates that a move's destination exists and
+      // is a directory before assigning it to a Session. The OpenFork
+      // control-plane accepts a *resolved absolute* path, not a user path
+      // token: expansion of ~ or relative components belongs upstream of
+      // this typed service, not inside the durable event writer.
+      const target = yield* Effect.tryPromise({
+        try: () => fs.stat(requestedDirectory),
+        catch: (cause) => {
+          const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined
+          if (code === "ENOENT") return new DestinationNotFoundError({ directory: requestedDirectory })
+          if (code === "ENOTDIR") return new DestinationNotDirectoryError({ directory: requestedDirectory })
+          return new DestinationAccessError({ directory: requestedDirectory })
+        },
+      })
+      if (!target.isDirectory()) {
+        return yield* new DestinationNotDirectoryError({ directory: requestedDirectory })
+      }
 
       const source = yield* project.resolve(current.location.directory)
       const destination = yield* project.resolve(requestedDirectory)

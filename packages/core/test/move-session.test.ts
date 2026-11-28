@@ -394,6 +394,49 @@ describe("MoveSession", () => {
     }),
   )
 
+  it.live("rejects missing and non-directory targets before mutating the V1-backed session location", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => initRepo(root.path))
+      const source = abs(yield* Effect.promise(() => fs.realpath(root.path)))
+      const file = abs(path.join(source, "tracked.txt"))
+      const missing = abs(path.join(source, "does-not-exist"))
+      const relative = abs("tracked.txt")
+      const projectID = (yield* Project.Service.use((service) => service.resolve(source))).id
+      const sessionID = SessionV2.ID.make("ses_move_invalid_target")
+      const { db } = yield* Database.Service
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: projectID, worktree: source, sandboxes: [], time_created: 1, time_updated: 1 })
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: sessionID, project_id: projectID, slug: "invalid-target", directory: source,
+          title: "invalid target", version: "test", time_created: 1, time_updated: 1,
+        })
+        .run()
+        .pipe(Effect.orDie)
+
+      for (const [directory, kind] of [
+        [missing, "MoveSession.DestinationNotFoundError"],
+        [file, "MoveSession.DestinationNotDirectoryError"],
+        [relative, "MoveSession.DestinationInvalidPathError"],
+      ] as const) {
+        const failure = yield* MoveSession.Service.use((svc) =>
+          svc.moveSession({ sessionID, destination: { directory } }),
+        ).pipe(Effect.flip)
+        expect(failure).toMatchObject({ _tag: kind })
+        expect(yield* db.select({ directory: SessionTable.directory, projectID: SessionTable.project_id })
+          .from(SessionTable).where(eq(SessionTable.id, sessionID)).get()).toEqual({ directory: source, projectID })
+      }
+    }),
+  )
+
   it.live("rejects transferring changes across projects", () =>
     Effect.gen(function* () {
       const sourceRoot = yield* Effect.acquireRelease(
