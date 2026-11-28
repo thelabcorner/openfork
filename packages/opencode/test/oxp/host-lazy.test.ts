@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { OXP_STATIC_TRANSPORT } from "../../src/oxp/transport-manifest"
 
 const own = new Set<string>()
 afterAll(async () => {
@@ -54,7 +55,7 @@ describe("production OXP host deferred-execution listener", () => {
     const ready = JSON.parse(recorded("OXP_READY")!)
     const listed = JSON.parse(recorded("OXP_LIST")!)
     expect(ready.heapMiB).toBeLessThan(80)
-    expect(listed.count).toBe(14)
+    expect(listed.count).toBe(OXP_STATIC_TRANSPORT.tools.length)
     if (!catalogFirst) expect(listed.heapMiB).toBeLessThan(80)
     if (catalogFirst) expect(JSON.parse(recorded("OXP_CATALOG")!).listed).toBe(true)
     if (mode === "race") {

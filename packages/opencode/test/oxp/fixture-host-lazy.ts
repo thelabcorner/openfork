@@ -1,6 +1,7 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client"
+import { OXP_STATIC_TRANSPORT } from "../../src/oxp/transport-manifest"
 
 const xdg = await import("xdg-basedir")
 const expectedConfig = process.env.XDG_CONFIG_HOME
@@ -53,7 +54,7 @@ let verified = false
 try {
   await client.connect(new StreamableHTTPClientTransport(new URL(enabled.endpoint.url)))
   const listed = await client.listTools()
-  if (listed.tools.length !== 14) throw new Error("Static transport manifest missing tools")
+  if (listed.tools.length !== OXP_STATIC_TRANSPORT.tools.length) throw new Error("Static transport manifest missing tools")
   console.log("OXP_LIST", JSON.stringify({
     ms: Math.round(performance.now() - started),
     heapMiB: Math.round(process.memoryUsage().heapUsed / 1048576),

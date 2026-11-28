@@ -1205,6 +1205,161 @@ describe("OxpServer", () => {
   )
 
   it.live(
+    "executes an authorized mixed read/find batch through the actual MCP listener as one parent call",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const roots = yield* OxpRoot.Service
+      const server = yield* OxpServer.Service
+      const rootDir = path.join(suite, "batch-mcp-workspace")
+      yield* Effect.promise(() => fs.mkdir(rootDir))
+      yield* Effect.promise(() => fs.writeFile(path.join(rootDir, "a.txt"), "batch-mcp-alpha\\n"))
+      yield* Effect.promise(() => fs.writeFile(path.join(rootDir, "b.txt"), "batch-mcp-beta\\n"))
+      yield* Effect.promise(() => fs.writeFile(path.join(suite, "outside.txt"), "outside workspace secret\\n"))
+      const root = yield* roots.approve(rootDir)
+      yield* config.setEnabled(true)
+      yield* config.setGrant({ read: true })
+      const endpoint = yield* server.start()
+      const client = new ModernClient(
+        { name: "oxp-batch-mcp-test", version: "1.0.0" },
+        { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+      )
+      const legacy = new LegacyClient({ name: "oxp-batch-legacy-test", version: "1.0.0" })
+      try {
+        yield* Effect.promise(() => client.connect(new ModernStreamableHTTPClientTransport(new URL(endpoint.url))))
+        yield* Effect.promise(() => legacy.connect(new LegacyStreamableHTTPClientTransport(new URL(endpoint.url))))
+        const listed = yield* Effect.promise(() => client.listTools())
+        const legacyListed = yield* Effect.promise(() => legacy.listTools())
+        expect(legacyListed.tools.find((item) => item.name === "openfork_batch")?.inputSchema).toBeDefined()
+        const batch = listed.tools.find((item) => item.name === "openfork_batch")
+        expect(batch?.annotations).toMatchObject({
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        })
+        expect(batch?.description).toContain("No Code Mode")
+        // Agent UX: no generic args: object black box. Discoverable read/find
+        // branches enumerate required path, glob/grep, limits and root grammar.
+        const entrySchema = batch?.inputSchema as {
+          properties?: {
+            calls?: { items?: { anyOf?: Array<{
+              properties?: { tool?: { enum?: string[] }; args?: {
+                type?: string
+                properties?: Record<string, unknown>
+                required?: string[]
+                additionalProperties?: boolean
+              } }
+            }> } }
+          }
+        } | undefined
+        const branches = entrySchema?.properties?.calls?.items?.anyOf ?? []
+        expect(branches).toHaveLength(2)
+        const directRead = branches.find((branch) => branch.properties?.tool?.enum?.includes("read"))
+        const directFind = branches.find((branch) => branch.properties?.tool?.enum?.includes("find"))
+        expect(directRead?.properties?.args?.required).toContain("path")
+        expect(directRead?.properties?.args?.properties).toHaveProperty("offset")
+        expect(directRead?.properties?.args?.additionalProperties).toBe(false)
+        expect(directFind?.properties?.args?.properties).toHaveProperty("glob")
+        expect(directFind?.properties?.args?.properties).toHaveProperty("grep")
+        expect(directFind?.properties?.args?.additionalProperties).toBe(false)
+        const before = server.metrics()
+        const result = yield* Effect.promise(() => client.callTool({
+          name: "openfork_batch",
+          arguments: {
+            rootID: root.id,
+            calls: [
+              { id: "alpha", tool: "read", args: { path: "a.txt", offset: 1, limit: 10 } },
+              { id: "files", tool: "find", args: { glob: "*.txt", limit: 10 } },
+              { id: "missing", tool: "read", args: { path: "not-there.txt" } },
+            ],
+          },
+        }))
+        expect(result.isError).not.toBe(true)
+        const data = (result.structuredContent as { data?: {
+          status: string
+          results: Array<{ id: string; status: string; output?: string; error?: { code: string } }>
+          summary: { succeeded: number; failed: number }
+        } })?.data
+        expect(data?.status).toBe("partial")
+        expect(data?.results.map((item) => item.id)).toEqual(["alpha", "files", "missing"])
+        expect(data?.results.map((item) => item.status)).toEqual(["success", "success", "error"])
+        expect(data?.results[0]?.output).toContain("batch-mcp-alpha")
+        expect(data?.results[2]?.error?.code).toBe("OXP_NOT_FOUND")
+        expect(data?.summary).toMatchObject({ succeeded: 2, failed: 1 })
+        const after = server.metrics()
+        expect(after.calls).toBe(before.calls + 1)
+        expect(after.batchRequests).toBe(before.batchRequests + 1)
+        expect(after.batchLeafExecutions).toBe(before.batchLeafExecutions + 3)
+        expect(after.batchChildErrors).toBe(before.batchChildErrors + 1)
+        expect(JSON.stringify(result)).not.toContain(rootDir)
+
+        const unauthorized = yield* Effect.promise(() => client.callTool({
+          name: "openfork_batch",
+          arguments: {
+            rootID: randomUUID(),
+            calls: [{ id: "wrong", tool: "read", args: { path: "a.txt" } }],
+          },
+        }))
+        expect(unauthorized.isError).toBe(true)
+        expect(JSON.stringify(unauthorized)).not.toContain("batch-mcp-alpha")
+        const escaped = yield* Effect.promise(() => client.callTool({
+          name: "openfork_batch",
+          arguments: {
+            rootID: root.id,
+            calls: [
+              { id: "approved", tool: "read", args: { path: "a.txt" } },
+              { id: "escape", tool: "read", args: { path: "../outside.txt" } },
+            ],
+          },
+        }))
+        const escapeData = (escaped.structuredContent as { data?: {
+          results: Array<{ id: string; status: string; error?: { code: string } }>
+        } })?.data
+        expect(escaped.isError).not.toBe(true)
+        expect(escapeData?.results.map((item) => item.id)).toEqual(["approved", "escape"])
+        expect(escapeData?.results.map((item) => item.status)).toEqual(["success", "error"])
+        expect(escapeData?.results[1]?.error?.code).toBeDefined()
+        expect(JSON.stringify(escaped)).not.toContain("outside workspace secret")
+        const legacyBatch = yield* Effect.promise(() => legacy.callTool({
+          name: "openfork_batch",
+          arguments: {
+            rootID: root.id,
+            calls: [
+              { id: "old_alpha", tool: "read", args: { path: "a.txt", offset: 1, limit: 10 } },
+              { id: "old_search", tool: "find", args: { glob: "*.txt", limit: 10 } },
+            ],
+          },
+        }))
+        expect(legacyBatch.isError).not.toBe(true)
+        expect(JSON.stringify(legacyBatch)).toContain("old_alpha")
+        expect(JSON.stringify(legacyBatch)).toContain("old_search")
+
+        // Read permission must remain leaf-owned and fail closed after the
+        // connector grant changes; advertising a read-only batch grants nothing.
+        yield* config.setGrant({ read: false })
+        const denied = yield* Effect.promise(() => client.callTool({
+          name: "openfork_batch",
+          arguments: {
+            rootID: root.id,
+            calls: [
+              { id: "deny_a", tool: "read", args: { path: "a.txt" } },
+              { id: "deny_b", tool: "find", args: { glob: "*.txt" } },
+            ],
+          },
+        }))
+        expect(denied.isError).toBe(true)
+        expect(JSON.stringify(denied)).not.toContain("batch-mcp-alpha")
+        yield* config.setGrant({ read: true })
+      } finally {
+        yield* Effect.promise(() => client.close().catch(() => undefined))
+        yield* Effect.promise(() => legacy.close().catch(() => undefined))
+        yield* Effect.promise(() => endpoint.stop({ forceAfterMs: 1_000 }))
+      }
+    }),
+    { timeout: 30_000 },
+  )
+
+  it.live(
     "preserves request isolation and bounded latency counters under 100 overlapping real MCP calls",
     Effect.gen(function* () {
       const config = yield* OxpConfig.Service

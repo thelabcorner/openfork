@@ -16,6 +16,7 @@ export const AX_IMPLEMENTATION = Object.freeze({
   timingDiagnostics: "lifetime-quantized-phase-latency-v1",
   transportBoundary: "generated-manifest-protocol-pagination-owner-v1",
   lazyHost: "single-owner-lean-listener-first-executable-activation-v1",
+  autonomousBatching: "direct-read-find-bounded-global-six-v1",
 })
 
 export * as OxpAxRevisions from "./ax-revisions"

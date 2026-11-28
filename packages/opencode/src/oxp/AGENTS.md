@@ -15,3 +15,8 @@ Read the root/package `AGENTS.md`,
   redaction/bounds. Never fabricate `Tool.Context` or borrow native secrets.
 - Keep `oxp-native-tool-parity.md` and the OXP verifier current, but do not
   claim these OXP checks certify OFXP/ACP/MCP.
+- OXP's direct `openfork_batch` is limited to independent, validated read/find
+  operations; for file windows prefer concurrent `read.reads`. Do not route
+  ordinary batching through Code Mode or delegated AI workers. Each child
+  must retain leaf authority, cancellation, bounds and egress revalidation;
+  one batch is one parent OXP activity, not a fabricated Session.

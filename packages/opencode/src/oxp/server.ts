@@ -7,6 +7,7 @@ import type { CallToolResult } from "@modelcontextprotocol/server"
 import { OxpAuthority } from "./authority"
 import { OxpAttribution } from "./attribution"
 import { OxpCapability } from "./capability"
+import { OxpBatch } from "./batch"
 import { OxpConfig } from "./config"
 import { OxpError } from "./error"
 import { OxpFileExchange } from "./file-exchange"
@@ -51,6 +52,9 @@ export interface Metrics {
   readonly augmentationCalls: number
   readonly supervisionCalls: number
   readonly delegationCalls: number
+  readonly batchRequests: number
+  readonly batchLeafExecutions: number
+  readonly batchChildErrors: number
   readonly parentEpochs: number
   readonly callsStartedAfterPriorBaseline: number
   readonly successfulCallsStartedAfterPriorBaseline: number
@@ -406,12 +410,18 @@ const layer = Layer.effect(
       augmentationCalls: number
       supervisionCalls: number
       delegationCalls: number
+      batchRequests: number
+      batchLeafExecutions: number
+      batchChildErrors: number
     } = {
       calls: 0,
       failures: 0,
       augmentationCalls: 0,
       supervisionCalls: 0,
       delegationCalls: 0,
+      batchRequests: 0,
+      batchLeafExecutions: 0,
+      batchChildErrors: 0,
     }
     const metrics = (): Metrics => Object.freeze({
       ...metricState,
@@ -488,6 +498,23 @@ const layer = Layer.effect(
         name === "process"
       ) {
         return yield* capability.call(name, args, signal, context)
+      }
+
+      if (name === "openfork_batch") {
+        const input = yield* Schema.decodeUnknownEffect(OxpBatch.Parameters)(args, {
+          onExcessProperty: "error",
+        }).pipe(Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid read-only OXP batch arguments" })))
+        metricState.batchRequests++
+        return yield* OxpBatch.execute(
+          input,
+          (tool, params, childSignal) => capability.call(tool, params, childSignal, context),
+          authority,
+          signal,
+          {
+            onLeafStart: () => { metricState.batchLeafExecutions++ },
+            onReceipt: (status) => { if (status === "error") metricState.batchChildErrors++ },
+          },
+        )
       }
 
       if (name === "capability") {

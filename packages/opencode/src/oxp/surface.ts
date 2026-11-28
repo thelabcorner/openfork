@@ -3,6 +3,7 @@ import { canonicalTransportJson } from "./transport-canonical"
 import { Schema } from "effect"
 import type { Tool } from "@modelcontextprotocol/server"
 import { OxpCapability } from "./capability"
+import { OxpBatch } from "./batch"
 
 import { OxpEdit } from "./edit"
 import { OxpFind } from "./find"
@@ -31,8 +32,9 @@ export const SERVER_INSTRUCTIONS = [
   "Delegated worker wait/result may return blocked with native request IDs. Resolve each blocker via openfork_request using blockedBy[].sessionID, then wait again. externalDirectory=true is reject-only. Without request supervision, preserve/report the block; never auto-answer or restart it.",
   "Do not infer worker staleness from quiet messages, unchanged updatedAt, or elapsed time; native permission/question Deferreds can pause workers. Use wait/result before replacing or cancelling.",
   "Upstream may reject model-authored authentication before OXP receives it. For OpenAI Files call openai_files directly; OXP owns the OpenAI connection. Never read secrets or build auth in process.",
-  "Code Mode is brokered: capability describe code, then capability call code with action search/describe/run. Every generated leaf retains its own authority.",
-  "Parent 25m; delegate. capability.list lazy; openfork_info capabilities complete. OXP_INTERNAL errors include incident IDs; query openfork_diagnostics by incidentID if openfork_info fails.",
+  "For 2 or more independent, ready-to-run read/find operations with known arguments, autonomously prefer openfork_batch. For known multi-file plain reads, read.reads is a specialized alternative. Single calls and work needing earlier results stay direct; never batch dependent or mutating operations. Code Mode is for explicit user-requested programming, not ordinary batching.",
+  "Code Mode is brokered: ONLY when the user explicitly requests it, capability describe code, then capability call code with action search/describe/run. Every generated leaf retains its own authority. Ordinary batching uses openfork_batch, never Code Mode.",
+  "Parent MCP availability is host-controlled; no fixed 25m deadline is verified. Delegate long-running work to durable workers. capability.list lazy; openfork_info capabilities complete. OXP_INTERNAL errors include incident IDs; query openfork_diagnostics by incidentID if openfork_info fails.",
 ].join("\n")
 
 export const CapabilityParameters = OxpCapability.Parameters
@@ -76,6 +78,18 @@ type ChatGptTool = Tool & {
 }
 
 export const DEFINITIONS: readonly Definition[] = Object.freeze([
+  {
+    name: "openfork_batch",
+    title: "Execute independent reads/searches concurrently",
+    description: OxpProse.directToolDescription("openfork_batch"),
+    schema: OxpBatch.Parameters,
+    readOnly: true,
+    destructive: false,
+    idempotent: true,
+    openWorld: false,
+    invoking: "Inspecting independent sources in parallel…",
+    invoked: "Parallel inspection complete",
+  },
   {
     name: "read",
     title: "Read workspace files",

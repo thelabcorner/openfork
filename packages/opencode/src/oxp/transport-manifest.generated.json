@@ -1,13 +1,366 @@
 {
   "generator": "oxp-transport-manifest-v1",
   "majorVersion": 0,
-  "fingerprint": "8ca6d5c5bedcf783c55728097f5402ef5dcf6c82610ba72a8649a4514c67bf92",
-  "instructions": "OXP serves the current ChatGPT/OpenAI agent; no backing OpenFork Session; no implicit ChatGPT workspace. Roots bound authority.\nFirst call openfork_info(action=status, sessionTitle=this conversation's title). Prefer direct tools for work; for brokered tools use capability.list to discover, capability.describe to obtain the exact schema/contract, then capability.call with that contract. Discovery never grants authority. Never blindly retry a write with an unknown commit outcome.\nDelegation uses explicit valid caller selections, otherwise user-configured OXP defaults; missing required defaults fail closed. Defaults are preferences, not allowlists.\nDefault model/agent changes require explicit user request; never change them autonomously.\nFile mutations: write creates/replaces whole files; edit handles surgical changes; compatible create/missing-file shapes self-heal through atomic write semantics; patch handles verified multi-file changes. process remains general-purpose.\nUse openfork_worker model_catalog for provider/model/variant discovery and agent_catalog for agents. If the direct worker schema is stale, capability describe/call the live contract.\nOn the first openfork_info action=status, pass sessionTitle set to this conversation's own title (not the repo or root). Status re-checks it on later calls; a different value updates the session title.\nDelegated worker wait/result may return blocked with native request IDs. Resolve each blocker via openfork_request using blockedBy[].sessionID, then wait again. externalDirectory=true is reject-only. Without request supervision, preserve/report the block; never auto-answer or restart it.\nDo not infer worker staleness from quiet messages, unchanged updatedAt, or elapsed time; native permission/question Deferreds can pause workers. Use wait/result before replacing or cancelling.\nUpstream may reject model-authored authentication before OXP receives it. For OpenAI Files call openai_files directly; OXP owns the OpenAI connection. Never read secrets or build auth in process.\nCode Mode is brokered: capability describe code, then capability call code with action search/describe/run. Every generated leaf retains its own authority.\nParent 25m; delegate. capability.list lazy; openfork_info capabilities complete. OXP_INTERNAL errors include incident IDs; query openfork_diagnostics by incidentID if openfork_info fails.",
+  "fingerprint": "554c0c905690732ada622e77358e50d9196f12714f7d874771cb94f98e761ce1",
+  "instructions": "OXP serves the current ChatGPT/OpenAI agent; no backing OpenFork Session; no implicit ChatGPT workspace. Roots bound authority.\nFirst call openfork_info(action=status, sessionTitle=this conversation's title). Prefer direct tools for work; for brokered tools use capability.list to discover, capability.describe to obtain the exact schema/contract, then capability.call with that contract. Discovery never grants authority. Never blindly retry a write with an unknown commit outcome.\nDelegation uses explicit valid caller selections, otherwise user-configured OXP defaults; missing required defaults fail closed. Defaults are preferences, not allowlists.\nDefault model/agent changes require explicit user request; never change them autonomously.\nFile mutations: write creates/replaces whole files; edit handles surgical changes; compatible create/missing-file shapes self-heal through atomic write semantics; patch handles verified multi-file changes. process remains general-purpose.\nUse openfork_worker model_catalog for provider/model/variant discovery and agent_catalog for agents. If the direct worker schema is stale, capability describe/call the live contract.\nOn the first openfork_info action=status, pass sessionTitle set to this conversation's own title (not the repo or root). Status re-checks it on later calls; a different value updates the session title.\nDelegated worker wait/result may return blocked with native request IDs. Resolve each blocker via openfork_request using blockedBy[].sessionID, then wait again. externalDirectory=true is reject-only. Without request supervision, preserve/report the block; never auto-answer or restart it.\nDo not infer worker staleness from quiet messages, unchanged updatedAt, or elapsed time; native permission/question Deferreds can pause workers. Use wait/result before replacing or cancelling.\nUpstream may reject model-authored authentication before OXP receives it. For OpenAI Files call openai_files directly; OXP owns the OpenAI connection. Never read secrets or build auth in process.\nFor 2 or more independent, ready-to-run read/find operations with known arguments, autonomously prefer openfork_batch. For known multi-file plain reads, read.reads is a specialized alternative. Single calls and work needing earlier results stay direct; never batch dependent or mutating operations. Code Mode is for explicit user-requested programming, not ordinary batching.\nCode Mode is brokered: ONLY when the user explicitly requests it, capability describe code, then capability call code with action search/describe/run. Every generated leaf retains its own authority. Ordinary batching uses openfork_batch, never Code Mode.\nParent MCP availability is host-controlled; no fixed 25m deadline is verified. Delegate long-running work to durable workers. capability.list lazy; openfork_info capabilities complete. OXP_INTERNAL errors include incident IDs; query openfork_diagnostics by incidentID if openfork_info fails.",
   "tools": [
+    {
+      "name": "openfork_batch",
+      "title": "Execute independent reads/searches concurrently",
+      "description": "Prefer one batch for 2–8 independent read/find calls with known paths/queries. Supply rootID and per-call id/tool/args. No writes, processes or workers. No Code Mode needed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rootID": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "maxLength": 36
+          },
+          "calls": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 40,
+                      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,39}$"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "enum": [
+                        "read"
+                      ]
+                    },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "rootID": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                              "maxLength": 36
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "action": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "enum": [
+                                "read"
+                              ]
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "offset": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 10000000
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "limit": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 10000
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "path"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "tool",
+                    "args"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 40,
+                      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,39}$"
+                    },
+                    "tool": {
+                      "type": "string",
+                      "enum": [
+                        "find"
+                      ]
+                    },
+                    "args": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "rootID": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                              "maxLength": 36
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "glob": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "grep": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "include": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "syntax": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "enum": [
+                                "literal",
+                                "regex"
+                              ]
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "offset": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 100000
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "limit": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 1000
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "tool",
+                    "args"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 8
+          },
+          "maxConcurrency": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "failurePolicy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "continue",
+                  "fail_fast"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "rootID",
+          "calls"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "output": {
+            "type": "string"
+          },
+          "data": {},
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "mutation": {
+            "type": "object",
+            "properties": {
+              "attempted": {
+                "type": "boolean"
+              },
+              "committed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "attempted",
+              "committed"
+            ],
+            "additionalProperties": false
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "metadata": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          },
+          "oxp": {
+            "type": "object",
+            "properties": {
+              "continuity": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "continuity"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "output"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "securitySchemes": [
+        {
+          "type": "noauth"
+        }
+      ],
+      "_meta": {
+        "securitySchemes": [
+          {
+            "type": "noauth"
+          }
+        ],
+        "openai/toolInvocation/invoking": "Inspecting independent sources in parallel…",
+        "openai/toolInvocation/invoked": "Parallel inspection complete"
+      }
+    },
     {
       "name": "read",
       "title": "Read workspace files",
-      "description": "Read files and text windows in approved roots. Single media reads return image/audio or sampled video; batch media returns handles. No implicit edit grounding.",
+      "description": "Read one file or 2–8 plain windows via reads[] (concurrent). Mixed read/find: use openfork_batch. Media returns content or handles; no implicit edit grounding.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1626,7 +1979,7 @@
     {
       "name": "find",
       "title": "Find workspace content",
-      "description": "Find files by glob or bounded text search inside approved roots. Literal by default; use offset/limit metadata for resumable pages or opt into regex.",
+      "description": "Find files by glob or bounded text inside approved roots; literal by default, regex opt-in. For 2+ independent known reads/searches, use openfork_batch. Resumable pages.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2261,7 +2614,7 @@
     {
       "name": "capability",
       "title": "Use OpenFork capability",
-      "description": "Discover/call OpenFork/MCP tools. On describe, focusAction selects one operation; guidanceMode=full restores all parameter help. Code Mode: describe code, then call code. Use direct tools for authenticated work.",
+      "description": "Discover/call brokered tools: describe with focusAction or guidanceMode=full, then call with contract. Prefer direct tools. Code Mode: describe code, then call code only for requested programming, never batching.",
       "inputSchema": {
         "type": "object",
         "properties": {

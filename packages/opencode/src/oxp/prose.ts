@@ -15,7 +15,7 @@ export const CAPABILITY_DESCRIPTIONS = Object.freeze({
   code: OxpCode.DESCRIPTION,
   "file.transfer":
     "Save a ChatGPT-provided native file into an approved root. This path does not perform OpenAI API auth; authenticated OpenAI Files use direct openai_files.",
-  read: "Read files and text windows in approved roots. Single media reads return image/audio or sampled video; batch media returns handles. No implicit edit grounding.",
+  read: "Read one file or 2–8 plain windows via reads[] (concurrent). Mixed read/find: use openfork_batch. Media returns content or handles; no implicit edit grounding.",
   edit: "Surgically edit text. For create/full-replace, pass content here or prefer write; missing-file empty-oldString, prepend, and append shapes self-heal through atomic write.",
   git: "Typed Git inspection plus guarded stage/restore/commit. For a parent approved root, pass workdir to select the nested repository. Prefer over raw shell Git.",
   json: "Analyze JSON/JSONC/JSONL/BSON by validate, query, search, schema, diff, or stats. Format/patch stays dry-run unless write authority permits commit.",
@@ -37,7 +37,7 @@ export const CAPABILITY_DESCRIPTIONS = Object.freeze({
     "Create/manage durable workers with workdir support. list/get report ownership only; use result/wait for live state/blockers. model_catalog lists models; agent_catalog lists agents.",
   patch:
     "Plan/apply verified multi-file patches. Default if-clean preserves safe/already-satisfied files and reports conflicts for targeted retry; apply:true stays atomic.",
-  find: "Find files by glob or bounded text search inside approved roots. Literal by default; use offset/limit metadata for resumable pages or opt into regex.",
+  find: "Find files by glob or bounded text inside approved roots; literal by default, regex opt-in. For 2+ independent known reads/searches, use openfork_batch. Resumable pages.",
   process:
     "Run commands; process remains unrestricted. Start via argv/command; use opaque handle (never PID) for lifecycle. Upstream may reject model-authored authentication before OXP.",
   "runtime.refresh":
@@ -69,6 +69,7 @@ export const CAPABILITY_DESCRIPTIONS = Object.freeze({
 } as const)
 
 export const DIRECT_TOOL_DESCRIPTIONS = Object.freeze({
+  openfork_batch: "Prefer one batch for 2–8 independent read/find calls with known paths/queries. Supply rootID and per-call id/tool/args. No writes, processes or workers. No Code Mode needed.",
   read: CAPABILITY_DESCRIPTIONS.read,
   edit: CAPABILITY_DESCRIPTIONS.edit,
   git: CAPABILITY_DESCRIPTIONS.git,
@@ -79,7 +80,7 @@ export const DIRECT_TOOL_DESCRIPTIONS = Object.freeze({
   openai_files:
     "List/get/upload/download OpenAI Files through OXP's trusted OpenAI connection and approved-root paths.",
   capability:
-    "Discover/call OpenFork/MCP tools. On describe, focusAction selects one operation; guidanceMode=full restores all parameter help. Code Mode: describe code, then call code. Use direct tools for authenticated work.",
+    "Discover/call brokered tools: describe with focusAction or guidanceMode=full, then call with contract. Prefer direct tools. Code Mode: describe code, then call code only for requested programming, never batching.",
   openfork_info:
     "Call status first with sessionTitle (this conversation's own title); it identifies the logical session. Status: roots, grants, schema fingerprint, recent incidents. Read-only.",
   openfork_diagnostics:
