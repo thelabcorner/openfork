@@ -222,6 +222,76 @@ describe("OfficialUsageCache (L1 remote gate)", () => {
     expect(empty.snapshot).toBeUndefined()
   })
 
+  test("HTTP 200 without a valid official window is not proof of a successful allowance read", async () => {
+    let calls = 0
+    const payloads = [
+      { usage: {} },
+      { usage: { rolling: { percent: 25, resetsAt: "not-a-date" } } },
+      { usage: { rolling: { percent: "25", resetsAt: "2026-08-12T12:00:00.000Z" } } },
+      { usage: { rolling: { percent: null, resetsAt: "2026-08-12T12:00:00.000Z" } } },
+    ]
+    const cache = createOfficialUsageCache({
+      fetch: async () => fakeResponse(payloads[calls++]),
+    })
+    for (let i = 0; i < payloads.length; i++) {
+      const result = await Effect.runPromise(cache.get("alias", `key-${i}`))
+      expect(result.status).toBe("error")
+      expect(result.snapshot).toBeUndefined()
+    }
+    expect(calls).toBe(payloads.length)
+  })
+
+  test("malformed successful provider response preserves the last good account snapshot as stale", async () => {
+    let now = 10_000_000
+    let calls = 0
+    const cache = createOfficialUsageCache({
+      now: () => now,
+      fetch: async () => fakeResponse(calls++ === 0 ? OK_PAYLOAD : { usage: { rolling: {} } }),
+    })
+    const first = await Effect.runPromise(cache.get("account", "secret", "wrk_1"))
+    expect(first.status).toBe("ok")
+    now += 5 * 60 * 1000 + 1
+    const stale = await Effect.runPromise(cache.get("account", "secret", "wrk_1"))
+    expect(stale.status).toBe("stale")
+    expect(stale.snapshot).toEqual(first.snapshot)
+    expect(stale.fetchedAt).toBe(first.fetchedAt)
+    expect(calls).toBe(2)
+  })
+
+  test("partially valid official windows survive invalid peers without inventing quota", async () => {
+    const cache = createOfficialUsageCache({
+      fetch: async () => fakeResponse({
+        usage: {
+          rolling: { percent: 5, resetsAt: "bad-date" },
+          weekly: { percent: 20, resetsAt: "2026-08-16T12:00:00.000Z" },
+          monthly: { percent: "30", resetsAt: "2026-08-31T12:00:00.000Z" },
+        },
+      }),
+    })
+    const result = await Effect.runPromise(cache.get("account", "secret"))
+    expect(result.status).toBe("ok")
+    expect(result.snapshot?.["5h"]).toBeUndefined()
+    expect(result.snapshot?.week?.percent).toBe(20)
+    expect(result.snapshot?.month).toBeUndefined()
+  })
+
+  test("official percentages are finite and bounded before entering allowance projections", async () => {
+    const cache = createOfficialUsageCache({
+      fetch: async () => fakeResponse({
+        usage: {
+          rolling: { percent: 146, resetsAt: "2026-08-12T12:00:00.000Z" },
+          weekly: { percent: -15, resetsAt: "2026-08-16T12:00:00.000Z" },
+          monthly: { percent: 33.5, resetsAt: "2026-08-31T12:00:00.000Z" },
+        },
+      }),
+    })
+    const result = await Effect.runPromise(cache.get("cred", "key"))
+    expect(result.status).toBe("ok")
+    expect(result.snapshot?.["5h"]?.percent).toBe(100)
+    expect(result.snapshot?.week?.percent).toBe(0)
+    expect(result.snapshot?.month?.percent).toBe(33.5)
+  })
+
   test("credential switch serves that credential's own gated snapshot; does not force a remote call", async () => {
     let now = 5_000_000
     let calls = 0

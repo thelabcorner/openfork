@@ -342,20 +342,27 @@ function emptyWindow(bound: WindowBounds): LocalWindow {
 
 function decodeOfficialUsage(input: unknown): OfficialUsage | undefined {
   if (!isRecord(input) || !isRecord(input.usage)) return undefined
-  return {
+  const decoded: OfficialUsage = {
     "5h": decodeOfficialWindow(input.usage.rolling),
     week: decodeOfficialWindow(input.usage.weekly),
     month: decodeOfficialWindow(input.usage.monthly),
   }
+  // HTTP 200 is not evidence of an authoritative quota snapshot. A successful
+  // but empty/malformed body must leave the last good read intact (stale)
+  // instead of replacing it with a truthy map containing no valid windows.
+  if (!decoded["5h"] && !decoded.week && !decoded.month) return undefined
+  return decoded
 }
 
 function decodeOfficialWindow(input: unknown): OfficialWindow | undefined {
   if (!isRecord(input)) return undefined
-  if (typeof input.percent !== "number" || typeof input.resetsAt !== "string") return undefined
+  if (typeof input.percent !== "number" || !Number.isFinite(input.percent) || typeof input.resetsAt !== "string") return undefined
   const resetsAt = Date.parse(input.resetsAt)
   if (!Number.isFinite(resetsAt)) return undefined
   return {
-    percent: input.percent,
+    // Upstream Go may report over-limit usage. Surface a valid percentage
+    // rather than poisoning downstream remaining/consumption calculations.
+    percent: Math.max(0, Math.min(100, input.percent)),
     resetsAt,
     status: typeof input.status === "string" ? input.status : undefined,
   }
