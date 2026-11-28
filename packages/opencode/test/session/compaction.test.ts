@@ -1615,7 +1615,9 @@ describe("session.compaction.process", () => {
       })).toBe("continue")
       const afterSecond = yield* ssn.messages({ sessionID: root.id })
       const fresh = afterSecond.filter((message) => message.info.role === "assistant" && message.info.summary).at(-1)
-      expect(fresh?.parts.some((part) => part.metadata?.compaction_subagents === true)).toBe(false)
+      expect(fresh?.parts.some(
+        (part) => part.type === "text" && part.metadata?.compaction_subagents === true,
+      )).toBe(false)
       const current = MessageV2.filterCompacted([...afterSecond].reverse())
       expect(current.some((message) => message.parts.some(
         (part) => part.type === "text" && part.metadata?.compaction_subagents === true && part.text.includes(child.id),
