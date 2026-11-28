@@ -419,6 +419,18 @@ ${timelineNeedle}`)
         element.style.removeProperty("height")
         element.style.removeProperty("max-height")
         element.style.removeProperty("flex")
+        // A deliberate user scroll pauses the product's logical follow state.
+        // Moving scrollTop back to the physical bottom cannot re-arm it. The
+        // 6-stream fixture has already verified stable user-scroll anchoring;
+        // now invoke the real resume action before expecting automatic follow.
+        await frame()
+        if (!read().shouldAnchorBottom) {
+          const jump = document.querySelector<HTMLButtonElement>('button[aria-label="Jump to latest"]')
+          if (!jump) throw new Error("user-scrolled timeline has no Jump to latest control")
+          jump.click()
+          await frame()
+          if (!read().shouldAnchorBottom) throw new Error("Jump to latest did not restore timeline follow")
+        }
         // Removing the diagnostic viewport and synchronously assigning the
         // old virtual size can land short of the true bottom while row
         // measurements are still settling. Keep following the current total
@@ -895,7 +907,7 @@ test("production desktop application keeps cold Home and background sessions on 
     plugins: [...(options.plugins ?? []), {
       name: "full-app-gate-instance-owner-trace",
       setup(build) {
-        build.onLoad({ filter: /instance-store/ }, async ({ path }) => {
+        build.onLoad({ filter: /instance-store\\.ts$/ }, async ({ path }) => {
           const source = await Bun.file(path).text()
           const needle = 'yield* Effect.logInfo("creating instance", {'
           if (!source.includes(needle)) throw new Error("InstanceStore authoritative creation seam moved; update the full-app gate")
