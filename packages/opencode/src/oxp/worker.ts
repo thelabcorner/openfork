@@ -9,6 +9,7 @@ import { OxpAuthority } from "./authority"
 import { OxpAgentCatalog } from "./agent-catalog"
 import { OxpConfig } from "./config"
 import { OxpError } from "./error"
+import { meaningfulDelegationTitle } from "@opencode-ai/core/oxp-activity/delegation-group"
 import { OxpModelCatalog } from "./model-catalog"
 import { OxpModelSelection } from "./model-selection"
 import { OxpResult } from "./result"
@@ -31,7 +32,7 @@ const Name = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))
 const Workdir = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096))
 
 const WorkerStart = Schema.Struct({
-  title: Schema.optional(Name).annotate({ description: "Optional durable worker title, distinct from the instruction prompt." }),
+  title: Schema.optional(Name).annotate({ description: "Required for batch_start: concise model-supplied task title, distinct from the prompt. Generic OXP labels are rejected." }),
   prompt: Text.annotate({ description: "Complete objective and acceptance criteria for this worker, maximum 64 KiB." }),
   agent: Schema.optional(Name).annotate({ description: "Agent identifier from agent_catalog; otherwise use configured delegation policy." }),
   model: Schema.optional(OxpSchema.ModelSelection).annotate({ description: "Model selection from model_catalog, including provider and reasoning variant when applicable." }),
@@ -75,7 +76,7 @@ export const Parameters = Schema.Struct({
   modelID: Schema.optional(Name).annotate({ description: "Model ID filter/selection where supported; prefer model_catalog rather than guessing." }),
   workerID: Schema.optional(ID).annotate({ description: "Durable worker ID for get, wait, result, continue, cancel or set_selection." }),
   batchID: Schema.optional(ID).annotate({ description: "Durable batch ID returned by batch_start; use with batch_get, batch_wait and batch_cancel." }),
-  title: Schema.optional(Name).annotate({ description: "Optional durable title for a newly created worker." }),
+  title: Schema.optional(Name).annotate({ description: "Required for start and batch_start: concise model-supplied worker or batch title. Generic OXP labels are rejected." }),
   prompt: Schema.optional(Text).annotate({ description: "Instruction text for start/continue, including concrete acceptance criteria." }),
   agent: Schema.optional(Name).annotate({ description: "Agent ID from agent_catalog; an explicit selection overrides the configured preference." }),
   model: Schema.optional(OxpSchema.ModelSelection).annotate({ description: "Explicit provider/model/variant selection, validated by the host." }),
@@ -805,6 +806,12 @@ const layer = Layer.effect(
             detail: "worker.start requires rootID and prompt",
           })
         }
+        const title = meaningfulDelegationTitle(input.title)
+        if (!title) {
+          return yield* new OxpError.InvalidArgument({
+            detail: "worker.start requires a model-supplied task title; generic OXP labels are not valid titles",
+          })
+        }
         const admission = yield* authority.authorize({
           plane: "delegation",
           operation,
@@ -841,7 +848,7 @@ const layer = Layer.effect(
           .start(
             rootRuntimeTarget(admission, nested, workdir.path),
             {
-              title: input.title ?? "OXP delegated worker",
+              title,
               parentSession,
               prompt: input.prompt,
               agent: selected.agent,
@@ -1143,6 +1150,12 @@ const layer = Layer.effect(
             detail: "worker.batch_start requires rootID and non-empty workers",
           })
         }
+        const batchTitle = meaningfulDelegationTitle(input.title)
+        if (!batchTitle || input.workers.some((worker) => !meaningfulDelegationTitle(worker.title))) {
+          return yield* new OxpError.InvalidArgument({
+            detail: "worker.batch_start requires a model-supplied batch title and a meaningful title for every worker; generic OXP labels are not valid titles",
+          })
+        }
         const admission = yield* authority.authorize({
           plane: "delegation",
           operation,
@@ -1193,14 +1206,14 @@ const layer = Layer.effect(
           .batchStart(
             rootRuntimeTarget(admission, nested, workdir.path),
             {
-              name: input.title ?? "OXP delegated batch",
+              name: batchTitle,
               ownerRef: batchOwnerRef,
               identity: {
                 producer: "oxp",
                 principalRef: identity.principalRef,
               },
               workers: selected.map(({ worker, selection, nestedDelegation }) => ({
-                title: worker.title ?? "OXP delegated worker",
+                title: meaningfulDelegationTitle(worker.title)!,
                 prompt: worker.prompt,
                 agent: selection.agent,
                 model: selection.model,

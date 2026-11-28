@@ -105,35 +105,40 @@ const start: OxpWorkerControl.Interface["start"] = (target, input) =>
         const sessionGroup = delegatedWorkerGroup({
           principalRef: input.origin.principalRef,
           rootRef: input.origin.rootRef,
+          workerTitle: input.title,
           parentSession: input.parentSession,
         })
-        const group = yield* groups.resolveOrCreate({
-          id: runtime.SessionGroup.ID.make(sessionGroup.id),
-          name: sessionGroup.name,
-          kind: "delegation",
-          ownerRef: sessionGroup.ownerRef,
-          updateName: sessionGroup.authoritativeTitle,
-          policy: {
-            autoAddDescendants: false,
-            lockAdded: true,
-            autoDeleteWhenEmpty: true,
-          },
-        })
+        const group = sessionGroup
+          ? yield* groups.resolveOrCreate({
+              id: runtime.SessionGroup.ID.make(sessionGroup.id),
+              name: sessionGroup.name,
+              kind: "delegation",
+              ownerRef: sessionGroup.ownerRef,
+              updateName: sessionGroup.authoritativeTitle,
+              policy: {
+                autoAddDescendants: false,
+                lockAdded: true,
+                autoDeleteWhenEmpty: true,
+              },
+            })
+          : undefined
         const addMember = (sessionID: string) =>
-          groups.addSession({
-            groupId: group.id,
-            sessionId: sessionID,
-            locked: true,
-            origin: "delegation",
-            originRef: input.origin.invocationRef,
-          })
+          group
+            ? groups.addSession({
+                groupId: group.id,
+                sessionId: sessionID,
+                locked: true,
+                origin: "delegation",
+                originRef: input.origin.invocationRef,
+              })
+            : Effect.void
         const session = yield* worker.start({
           title: input.title,
           prompt: input.prompt,
           agent: input.agent,
           model: input.model,
           origin: input.origin,
-          groupID: String(group.id),
+          ...(group ? { groupID: String(group.id) } : {}),
           beforeCommit: guard(target),
         })
           .pipe(
