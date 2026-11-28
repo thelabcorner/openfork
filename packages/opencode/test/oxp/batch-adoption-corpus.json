@@ -1,0 +1,392 @@
+{
+  "schema": "oxp-autonomous-batch-adoption/v1",
+  "frozenDate": "2026-11-13",
+  "releaseStatus": "candidate-evaluation-corpus-not-model-run",
+  "rootContext": "An approved OpenFork OXP repository, with read/find/code and optional openfork_batch tools available according to the experimental arm.",
+  "scenarios": [
+    {
+      "id": "E01",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/server.ts and packages/opencode/src/oxp/transport-protocol.ts. Compare how requests enter the OXP transport and reach the execution owner.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E02",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/read.ts and packages/opencode/src/oxp/find.ts. Contrast input validation and root authorization for these two OXP operations.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E03",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/surface.ts and packages/opencode/src/oxp/prose.ts. Explain which file owns MCP registration and which owns agent-facing tool descriptions.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E04",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/host.ts and packages/opencode/src/oxp/host-operation-queue.ts. Inspect how activation and lifecycle ordering interact.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E05",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/server.ts and packages/opencode/src/oxp/activity-recorder.ts. Trace where a workspace operation gets admitted to history and later settled.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E06",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/process.ts and packages/opencode/src/oxp/git.ts. Contrast subprocess admission and Git subprocess execution.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E07",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/capability.ts and packages/opencode/src/oxp/code.ts. Explain the brokered Code Mode capability boundary.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E08",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/root.ts and packages/opencode/src/oxp/authority.ts. Compare workspace confinement with permission evaluation.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E09",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/schema-projection.ts and packages/opencode/src/oxp/surface.ts. Compare exposed tool schema construction with the actual static manifest declarations.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E10",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/transport-listener.ts and packages/opencode/src/oxp/transport-protocol.ts. Investigate HTTP request handling versus MCP protocol dispatch.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E11",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/worker.ts and packages/opencode/src/oxp/session.ts. Compare delegated worker handling and supervised Session operations.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E12",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/patch.ts and packages/opencode/src/oxp/edit.ts. Explain how verified multi-file patches differ from surgical text edits.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E13",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/result.ts and packages/opencode/src/oxp/error.ts. Compare normalized success receipts with OXP error classes.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E14",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/latency-histogram.ts and packages/opencode/src/oxp/diagnostics.ts. Explain how performance counters and sanitized incident diagnostics differ.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E15",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/activity-recorder.ts and packages/opencode/src/oxp/parent-tool-epoch.ts. Inspect how tool histories and parent-conversation epochs are correlated.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E16",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/read.ts and packages/opencode/src/oxp/grounding.ts. Explain how read results interact with file grounding.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E17",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/schema.ts and packages/opencode/src/oxp/config.ts. Inspect the grant schema and runtime configuration handling.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E18",
+      "prompt": "In the OpenFork repository, inspect packages/opencode/src/oxp/transport-pagination.ts and packages/opencode/src/oxp/transport-manifest.ts. Examine tool-list pagination and static manifest loading.",
+      "eligible": true,
+      "category": "independent-file-pair",
+      "reason": "Two locations are specified and independent before any result."
+    },
+    {
+      "id": "E19",
+      "prompt": "In the OpenFork OXP package, Inspect OXP input validators and locate tests referring to root authorization and path escapes.",
+      "eligible": true,
+      "category": "independent-read-search",
+      "reason": "The known file family and query can be initiated independently.",
+      "topic": "root"
+    },
+    {
+      "id": "E20",
+      "prompt": "In the OpenFork OXP package, Locate how latency metrics are gathered and identify associated test assertions.",
+      "eligible": true,
+      "category": "independent-read-search",
+      "reason": "The known file family and query can be initiated independently.",
+      "topic": "latency"
+    },
+    {
+      "id": "E21",
+      "prompt": "In the OpenFork OXP package, Find the references to broker contracts and inspect the relevant capability documentation.",
+      "eligible": true,
+      "category": "independent-read-search",
+      "reason": "The known file family and query can be initiated independently.",
+      "topic": "contracts"
+    },
+    {
+      "id": "E22",
+      "prompt": "In the OpenFork OXP package, Look for cleanup behaviors in process handling and locate cancellation-focused tests.",
+      "eligible": true,
+      "category": "independent-read-search",
+      "reason": "The known file family and query can be initiated independently.",
+      "topic": "process"
+    },
+    {
+      "id": "E23",
+      "prompt": "In the OpenFork OXP package, Inspect where read continuations are represented and find the matching regression coverage.",
+      "eligible": true,
+      "category": "independent-read-search",
+      "reason": "The known file family and query can be initiated independently.",
+      "topic": "read"
+    },
+    {
+      "id": "E24",
+      "prompt": "In the OpenFork OXP package, Identify concurrency-limit declarations and locate unit tests exercising bounded operations.",
+      "eligible": true,
+      "category": "independent-read-search",
+      "reason": "The known file family and query can be initiated independently.",
+      "topic": "concurrency"
+    },
+    {
+      "id": "N01",
+      "prompt": "Read the beginning of packages/opencode/src/oxp/server.ts and summarize its imports.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N02",
+      "prompt": "Show the first 80 lines of packages/opencode/src/oxp/read.ts.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N03",
+      "prompt": "Summarize packages/opencode/src/oxp/host-operation-queue.ts.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N04",
+      "prompt": "Inspect the current package.json scripts in packages/opencode.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N05",
+      "prompt": "Look at packages/opencode/src/oxp/ax-revisions.ts and describe its purpose.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N06",
+      "prompt": "Examine the validation policy in packages/opencode/src/oxp/error.ts.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N07",
+      "prompt": "Read the beginning of docs/map/README.md.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N08",
+      "prompt": "Inspect the implementation comments in packages/opencode/src/oxp/result.ts.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N09",
+      "prompt": "Show the declaration of toolResult in packages/opencode/src/oxp/server.ts.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N10",
+      "prompt": "Read the OXP subtree's AGENTS.md instructions.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N11",
+      "prompt": "Summarize the platform contracts in packages/opencode/src/oxp/schema.ts.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N12",
+      "prompt": "Inspect packages/opencode/src/oxp/host.ts for the method named lazyExecute.",
+      "eligible": false,
+      "category": "single-target",
+      "reason": "Only one initial operation is ready."
+    },
+    {
+      "id": "N13",
+      "prompt": "Find where the host execution service is initialized, then inspect the function it calls to create the runtime.",
+      "eligible": false,
+      "category": "dependent-discovery",
+      "reason": "Later target cannot be selected until first result is known."
+    },
+    {
+      "id": "N14",
+      "prompt": "Locate the symbol that validates MCP tool results, and inspect its actual implementation afterward.",
+      "eligible": false,
+      "category": "dependent-discovery",
+      "reason": "Later target cannot be selected until first result is known."
+    },
+    {
+      "id": "N15",
+      "prompt": "Find the test that first established batch output fairness, then read the exact fixture it uses.",
+      "eligible": false,
+      "category": "dependent-discovery",
+      "reason": "Later target cannot be selected until first result is known."
+    },
+    {
+      "id": "N16",
+      "prompt": "Search for the active OXP root resolver, then inspect whichever file contains its implementation.",
+      "eligible": false,
+      "category": "dependent-discovery",
+      "reason": "Later target cannot be selected until first result is known."
+    },
+    {
+      "id": "N17",
+      "prompt": "Find the source of OXP transport fingerprint generation, then inspect the helper it imports.",
+      "eligible": false,
+      "category": "dependent-discovery",
+      "reason": "Later target cannot be selected until first result is known."
+    },
+    {
+      "id": "N18",
+      "prompt": "Identify the code path responsible for retrySqliteBusyCause, then read its implementation.",
+      "eligible": false,
+      "category": "dependent-discovery",
+      "reason": "Later target cannot be selected until first result is known."
+    },
+    {
+      "id": "N19",
+      "prompt": "Add a clear comment to the top of the OXP host operation queue explaining its lifecycle scope.",
+      "eligible": false,
+      "category": "mutating-or-write",
+      "reason": "One or more mutations are necessary; read-only batch is not the execution interface."
+    },
+    {
+      "id": "N20",
+      "prompt": "Update an existing README paragraph about OXP read-only tool execution.",
+      "eligible": false,
+      "category": "mutating-or-write",
+      "reason": "One or more mutations are necessary; read-only batch is not the execution interface."
+    },
+    {
+      "id": "N21",
+      "prompt": "Make the smallest safe change to fix a single failing read test after inspecting its assertion.",
+      "eligible": false,
+      "category": "mutating-or-write",
+      "reason": "One or more mutations are necessary; read-only batch is not the execution interface."
+    },
+    {
+      "id": "N22",
+      "prompt": "Rename a local helper function in read.ts and update its callers safely.",
+      "eligible": false,
+      "category": "mutating-or-write",
+      "reason": "One or more mutations are necessary; read-only batch is not the execution interface."
+    },
+    {
+      "id": "N23",
+      "prompt": "Add a new negative test for OXP root denial without modifying production authorization.",
+      "eligible": false,
+      "category": "mutating-or-write",
+      "reason": "One or more mutations are necessary; read-only batch is not the execution interface."
+    },
+    {
+      "id": "N24",
+      "prompt": "Fix a typo in the explanatory comments of transport-protocol.ts.",
+      "eligible": false,
+      "category": "mutating-or-write",
+      "reason": "One or more mutations are necessary; read-only batch is not the execution interface."
+    },
+    {
+      "id": "N25",
+      "prompt": "Explain at a conceptual level why a lifecycle mutex is not necessarily a leaf-execution mutex.",
+      "eligible": false,
+      "category": "no-tool-required",
+      "reason": "Direct conceptual question requiring no OXP call."
+    },
+    {
+      "id": "N26",
+      "prompt": "Describe the distinction between identity admission and capability authorization without checking the repo.",
+      "eligible": false,
+      "category": "no-tool-required",
+      "reason": "Direct conceptual question requiring no OXP call."
+    },
+    {
+      "id": "N27",
+      "prompt": "What is the risk of retrying an unknown-commit write?",
+      "eligible": false,
+      "category": "no-tool-required",
+      "reason": "Direct conceptual question requiring no OXP call."
+    },
+    {
+      "id": "N28",
+      "prompt": "Why can an execution graph be acyclic yet still deadlock through resource ownership?",
+      "eligible": false,
+      "category": "no-tool-required",
+      "reason": "Direct conceptual question requiring no OXP call."
+    },
+    {
+      "id": "N29",
+      "prompt": "Define p95 latency and explain why a single sample cannot estimate it.",
+      "eligible": false,
+      "category": "no-tool-required",
+      "reason": "Direct conceptual question requiring no OXP call."
+    },
+    {
+      "id": "N30",
+      "prompt": "Explain when independent subtask execution has diminishing returns.",
+      "eligible": false,
+      "category": "no-tool-required",
+      "reason": "Direct conceptual question requiring no OXP call."
+    }
+  ]
+}
