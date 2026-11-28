@@ -257,10 +257,37 @@ replacing its V1-backed search service. Refer to source/test commits
 `2737826b5d`, `d6cac8f134`, `cd7bc167a9`, `f872970ae9`, and
 `da5e8fd0d3`.
 
-The HTTP-session **whole-file** suite has unresolved five-second fixture
-timeouts even for an individually selected read-route test; the new targeted
-human-prompt regressions pass. V1 typechecking retains seven historical
-`MessageV2.historyPage` errors, but the new compaction-test narrowing error
-was fixed and did not add a permanent new diagnostic. Neither the V2 donor
-audit nor these focused tests certify a merge, installed app, successful
-hosted OAuth/inference, or a production release.
+### Continuation: destination, account and catalog semantics
+
+Three subsequent source-level corrections belong to three **different fork
+owners**, not one upstream architectural transplant:
+
+- `638ae14e50`: before moving a V1-backed Session, the Core control plane
+  verifies an **existing absolute directory**; typed branded strings alone
+  are not filesystem proof. Invalid relative/missing/file targets are refused
+  before any durable relocation. A real isolated authenticated V1 HTTP
+  regression passed 400/unchanged owner for three invalid paths and 204 for
+  an existing destination. User `~\\` expansion is not silently added to
+  this lower-level typed API.
+- `a940e5d9c1`: a human follow-up on a delegated worker that **repeats**
+  its assigned provider/model without specifying an account retains its
+  protected account and hard route **on that one user-owned turn**.
+  Explicitly chosen different model, account or route remains a per-turn
+  override, not a worker-aggregate mutation. HTTP concurrent 1/3/6 worker
+  and local provider-route regressions passed.
+- `796f5d9d7a`: adapt V2 Code Mode exact-search indexing to the fork's
+  separate confined interpreter, preserving path/expression collisions,
+  namespace filters, and original first-match precedence. A deterministic
+  2,048-tool test failed with 4,097 path reads before the fix, then passed;
+  all 292 Code Mode tests and its typecheck pass.
+
+HTTP fixture timeouts were narrowed: `bun --timeout` does not override
+the nested five-second Effect test harness default. With the harness's
+`OPENCODE_EFFECT_TEST_TIMEOUT_MS=30000`, the isolated read-route test
+passed, but the larger HTTP and prompt suites still have independent
+failing assertions (including offline Goal Auditor and malformed delegated
+worker test cases). `365619da4b` reconciles stale Stop tests **without**
+weakening live generation ownership or producer-session metadata fences.
+V1 typechecking retains the seven historical `MessageV2.historyPage`
+errors. None of these test passes certifies a merge, installed app,
+successful hosted OAuth/inference, or a production release.
