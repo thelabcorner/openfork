@@ -935,6 +935,108 @@ delegatedRouteIt.instance(
 )
 
 delegatedRouteIt.instance(
+  "a repeated composer model without account preserves the delegated worker's hard-pinned route on that turn",
+  () =>
+    Effect.gen(function* () {
+      delegatedRouteInputs.length = 0
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const metadata = SessionMetadataOwnership.delegatedWorker({
+        producer: "oxp",
+        principalRef: "oxp:omitted-account",
+        invocationRef: "oxp-inv:omitted-account",
+        rootRef: "root-omitted-account",
+        agent: "build",
+        model: {
+          providerID: String(ref.providerID),
+          modelID: String(ref.modelID),
+          accountID: "account-pinned",
+        },
+        nestedDelegation: false,
+      })
+      const chat = yield* sessions.create({
+        title: "Account-pinned delegated worker",
+        agent: "build",
+        model: { providerID: ref.providerID, id: ref.modelID, accountID: "account-pinned" },
+        metadata,
+      })
+      const admitted = yield* prompt.interactivePrompt({
+        sessionID: chat.id,
+        noReply: true,
+        model: { providerID: ref.providerID, modelID: ref.modelID },
+        variant: "max",
+        parts: [{ type: "text", text: "human repeats the delegated worker model" }],
+      })
+      if (admitted.info.role !== "user") throw new Error("expected user-authored turn")
+      expect(admitted.info.model).toMatchObject({
+        providerID: ref.providerID,
+        modelID: ref.modelID,
+        accountID: "account-pinned",
+        routeIntent: { kind: "account", accountID: "account-pinned", pin: "hard" },
+        variant: "max",
+      })
+      yield* prompt.loop({ sessionID: chat.id })
+      expect(delegatedRouteInputs).toHaveLength(1)
+      expect(delegatedRouteInputs[0]).toMatchObject({
+        accountID: "account-pinned",
+        routeIntent: { kind: "account", accountID: "account-pinned", pin: "hard" },
+      })
+      const unchanged = yield* sessions.get(chat.id)
+      expect(unchanged.model).toEqual(chat.model)
+      expect(unchanged.metadata).toEqual(metadata)
+    }),
+  { config: cfg },
+  { timeout: 15000 },
+)
+
+delegatedRouteIt.instance(
+  "an explicit different account on the assigned model remains a human per-turn override",
+  () =>
+    Effect.gen(function* () {
+      delegatedRouteInputs.length = 0
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const metadata = SessionMetadataOwnership.delegatedWorker({
+        producer: "oxp",
+        principalRef: "oxp:explicit-account",
+        invocationRef: "oxp-inv:explicit-account",
+        rootRef: "root-explicit-account",
+        agent: "build",
+        model: {
+          providerID: String(ref.providerID),
+          modelID: String(ref.modelID),
+          accountID: "account-pinned",
+        },
+        nestedDelegation: false,
+      })
+      const chat = yield* sessions.create({
+        title: "Account-override delegated worker",
+        agent: "build",
+        model: { providerID: ref.providerID, id: ref.modelID, accountID: "account-pinned" },
+        metadata,
+      })
+      const admitted = yield* prompt.interactivePrompt({
+        sessionID: chat.id,
+        noReply: true,
+        model: { providerID: ref.providerID, modelID: ref.modelID, accountID: "account-human" },
+        parts: [{ type: "text", text: "explicitly select the other account" }],
+      })
+      if (admitted.info.role !== "user") throw new Error("expected user-authored turn")
+      expect(admitted.info.model.accountID).toBe("account-human")
+      expect(admitted.info.model.routeIntent).toBeUndefined()
+      yield* prompt.loop({ sessionID: chat.id })
+      expect(delegatedRouteInputs).toHaveLength(1)
+      expect(delegatedRouteInputs[0]?.accountID).toBe("account-human")
+      expect(delegatedRouteInputs[0]?.routeIntent).toBeUndefined()
+      const unchanged = yield* sessions.get(chat.id)
+      expect(unchanged.model).toEqual(chat.model)
+      expect(unchanged.metadata).toEqual(metadata)
+    }),
+  { config: cfg },
+  { timeout: 15000 },
+)
+
+delegatedRouteIt.instance(
   "a human model selection overrides the delegated worker model for that turn without inheriting its route",
   () =>
     Effect.gen(function* () {
