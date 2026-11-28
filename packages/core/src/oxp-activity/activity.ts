@@ -1,9 +1,10 @@
 export * as OxpActivity from "./activity"
 
 import { and, desc, eq, inArray, notInArray, sql } from "drizzle-orm"
-import { Context, Effect, Layer } from "effect"
+import { Cause, Context, Deferred, Effect, Layer, Scope, Semaphore } from "effect"
 import { OxpActivity as OxpActivityContract } from "@opencode-ai/schema/oxp-activity"
 import { Database } from "../database/database"
+import { retrySqliteBusyCause } from "../database/sqlite-busy"
 import { makeGlobalNode } from "../effect/app-node"
 import { EventV2 } from "../event"
 import { EventTable } from "../event/sql"
@@ -29,7 +30,7 @@ const MAX_LINK_REF_BYTES = 512
 const MAX_LINK_LABEL_BYTES = 512
 const MAX_RELATION_BYTES = 128
 const MAX_KNOWN_EPOCH_SEGMENTS = 4096
-
+const MAX_PENDING_BEGIN_NOTIFICATIONS = 64
 function bounded(value: string | undefined, max: number, label: string) {
   if (value === undefined) return
   if (!value || Buffer.byteLength(value, "utf8") > max) throw new Error(`Invalid OXP activity ${label}`)
@@ -151,7 +152,6 @@ export interface RegisterSessionResult {
 
 export interface Interface {
   readonly begin: (input: BeginInput) => Effect.Effect<BeginResult>
-  /** Keep uncorrelated OXP calls owned by the physical host run, not a fabricated Session. */
   readonly beginUnattributed: (input: BeginUnattributedInput) => Effect.Effect<BeginResult>
   /** Feature-detectable optimization for callers that require atomic link admission. */
   readonly beginWithLinks: (input: BeginInput & { readonly initialLinks: readonly Omit<LinkInput, "invocationID">[] }) => Effect.Effect<BeginResult>
@@ -192,6 +192,17 @@ const layer = Layer.effect(
     const db = database.activityDb ? yield* database.activityDb() : database.db
     const { filename } = database
     const events = yield* EventV2.Service
+    // The underlying SqlClient transaction acquirer owns one native activity
+    // connection and acquires it inside an uninterruptible Effect region. A
+    // caller queued behind another activity transaction therefore cannot be
+    // interrupted or timed out, even though OXP activity is optional
+    // observability with a bounded 650ms admission deadline. Serialize the
+    // activity writer on this interruptible FIFO gate first; once admitted, the
+    // native connection permit is free, so the optional deadline and caller
+    // cancellation can actually preempt queue wait instead of being stranded
+    // behind N x BEGIN retries.
+    const writeAdmission = yield* Semaphore.make(1)
+    const admittedWrite = <A, E, R>(effect: Effect.Effect<A, E, R>) => writeAdmission.withPermits(1)(effect)
     yield* Effect.forkScoped(runHistoricalContextBackfillLoop(filename))
     yield* Effect.forkScoped(runInvocationDetailRetentionLoop(filename))
     // Positive-only, bounded acceleration for the common case where many calls
@@ -226,6 +237,160 @@ const layer = Layer.effect(
         ),
       )
 
+    // Begin must return its committed handle without awaiting transient
+    // subscribers. Reserve inside the writer FIFO so ordinary writer waiters
+    // consume no notification capacity; one worker retains at most 64 pending
+    // batches and one active batch, each with at most three ID-only events.
+    const notificationScope = yield* Effect.scope
+    type BeginNotificationBatch = {
+      readonly result: BeginResult
+      readonly hasInitialLinks: boolean
+      readonly context: Context.Context<never>
+    }
+    type BeginNotificationReservation = {
+      readonly ready: Deferred.Deferred<BeginNotificationBatch | undefined>
+      handedOff: boolean
+      retired: boolean
+    }
+    const pendingBeginNotifications: BeginNotificationReservation[] = []
+    let activeBeginNotification: BeginNotificationReservation | undefined
+    let beginNotificationWake = Deferred.makeUnsafe<void>()
+    let beginNotificationsClosed = false
+
+    const retireBeginNotification = (reservation: BeginNotificationReservation) => {
+      if (reservation.retired) return
+      reservation.retired = true
+      const index = pendingBeginNotifications.indexOf(reservation)
+      if (index >= 0) pendingBeginNotifications.splice(index, 1)
+      // A failed producer may already be the active readiness wait. Wake it
+      // without inventing a committed result or retaining a cancelled slot.
+      Deferred.doneUnsafe(reservation.ready, Effect.succeed(undefined))
+    }
+    const closeBeginNotifications = () => {
+      if (beginNotificationsClosed) return
+      beginNotificationsClosed = true
+      for (const reservation of pendingBeginNotifications.splice(0)) retireBeginNotification(reservation)
+      if (activeBeginNotification) retireBeginNotification(activeBeginNotification)
+      Deferred.doneUnsafe(beginNotificationWake, Effect.void)
+    }
+    const emitBegin = (label: string, publish: () => Effect.Effect<unknown>) =>
+      Effect.suspend(() => beginNotificationsClosed ? Effect.void : publish()).pipe(
+        Effect.asVoid,
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterrupts(cause),
+          (cause) => Effect.logWarning("OXP activity live projection publish failed", { label, cause }),
+        ),
+      )
+    const publishBegin = (batch: BeginNotificationBatch) => Effect.gen(function* () {
+      const { result } = batch
+      yield* emitBegin(result.activityCreated ? "created" : "updated", () => events.publish(
+        result.activityCreated ? OxpActivityContract.Event.Created : OxpActivityContract.Event.Updated,
+        { activityID: result.activityID },
+      ))
+      yield* emitBegin("invocation.started", () => events.publish(OxpActivityContract.Event.InvocationStarted, {
+        activityID: result.activityID,
+        invocationID: result.invocationID,
+      }))
+      if (batch.hasInitialLinks) {
+        yield* emitBegin("link.added", () => events.publish(OxpActivityContract.Event.LinkAdded, {
+          activityID: result.activityID,
+          invocationID: result.invocationID,
+        }))
+      }
+    }).pipe(Effect.provideContext(batch.context))
+
+    const notifyBegins = Effect.gen(function* () {
+      while (true) {
+        const next = yield* Effect.sync(() => {
+          if (beginNotificationsClosed) return undefined
+          const reservation = pendingBeginNotifications.shift()
+          if (reservation) {
+            activeBeginNotification = reservation
+            return { kind: "active" as const, reservation }
+          }
+          // Reset and empty-check are atomic. A producer can complete this
+          // signal before await registers without losing its wakeup.
+          beginNotificationWake = Deferred.makeUnsafe<void>()
+          return { kind: "waiting" as const, wake: beginNotificationWake }
+        })
+        if (!next) return
+        if (next.kind === "waiting") {
+          yield* Deferred.await(next.wake)
+          continue
+        }
+        const { reservation } = next
+        yield* Effect.gen(function* () {
+          const batch = yield* Deferred.await(reservation.ready)
+          if (batch && !beginNotificationsClosed) yield* publishBegin(batch)
+        }).pipe(Effect.onExit(() => Effect.sync(() => {
+          if (activeBeginNotification === reservation) activeBeginNotification = undefined
+          retireBeginNotification(reservation)
+        })))
+      }
+    }).pipe(Effect.onExit((exit) => Effect.gen(function* () {
+      const unexpected = !beginNotificationsClosed
+      closeBeginNotifications()
+      if (unexpected) {
+        yield* Effect.logError(
+          "OXP activity begin notifier terminated unexpectedly",
+          exit._tag === "Failure" ? { cause: exit.cause } : { exit: exit._tag },
+        )
+      }
+    })))
+    // Deferred completion resumes this one interruptible worker until its next
+    // suspension. Healthy synchronous delivery needs no per-call fiber/yield.
+    yield* Effect.forkScoped(notifyBegins, { startImmediately: true })
+    // Layer.effect owns a sequential service scope. Register after the fork so
+    // closure precedes worker interruption, including late native COMMIT ACKs.
+    yield* Effect.addFinalizer(() => Effect.sync(closeBeginNotifications))
+
+    const admittedBegin = (
+      transaction: Effect.Effect<BeginResult>,
+      input: Pick<BeginInput, "hostRunID" | "observedEpoch">,
+      hasInitialLinks: boolean,
+    ) => admittedWrite(Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
+      // Preserve routing references without acquiring any Location runtime.
+      // Replace request Scope before retaining the context for the worker.
+      const context = Context.add(yield* Effect.context(), Scope.Scope, notificationScope)
+      const reservation = yield* Effect.sync(() => {
+        if (beginNotificationsClosed) throw new Error("OXP activity begin notifier is closed")
+        if (pendingBeginNotifications.length >= MAX_PENDING_BEGIN_NOTIFICATIONS) {
+          throw new Error("OXP activity begin notification capacity exhausted")
+        }
+        const reserved: BeginNotificationReservation = {
+          ready: Deferred.makeUnsafe<BeginNotificationBatch | undefined>(),
+          handedOff: false,
+          retired: false,
+        }
+        pendingBeginNotifications.push(reserved)
+        Deferred.doneUnsafe(beginNotificationWake, Effect.void)
+        return reserved
+      })
+      return yield* restore(Effect.suspend(() => {
+        if (beginNotificationsClosed || reservation.retired) {
+          return Effect.die(new Error("OXP activity begin notifier is closed"))
+        }
+        return transaction
+      })).pipe(Effect.onExit((exit) => Effect.sync(() => {
+        try {
+          if (exit._tag !== "Success") return
+          const result = exit.value
+          // Keep attribution bookkeeping ahead of any post-commit observer.
+          OxpAttributionRevision.advance(result.activityID)
+          if (input.observedEpoch !== undefined) {
+            rememberEpochSegment(epochSegmentKey(result.activityID, input.hostRunID, input.observedEpoch))
+          }
+          if (beginNotificationsClosed || reservation.retired) return
+          // Transfer ownership before synchronous wakeup can publish or fail.
+          // A worker failure must not erase this known successful DB result.
+          reservation.handedOff = true
+          Deferred.doneUnsafe(reservation.ready, Effect.succeed({ result, hasInitialLinks, context }))
+        } finally {
+          if (!reservation.handedOff) retireBeginNotification(reservation)
+        }
+      })))
+    })))
+
     const begin = Effect.fn("OxpActivity.begin")(function* (input: BeginInput) {
       const now = input.startedAt ?? Date.now()
       const tool = bounded(input.tool, MAX_TOOL_BYTES, "tool")!
@@ -247,8 +412,9 @@ const layer = Layer.effect(
       bounded(input.correlation.digest, 256, "correlation digest")
       bounded(input.hostRunID, 128, "host run ID")
 
-      const result = yield* db
-        .transaction(
+      const result = yield* admittedBegin(
+        db
+          .transaction(
           (tx) =>
             Effect.gen(function* () {
               // Existing-parent hot path: correlation identity is immutable after
@@ -401,41 +567,10 @@ const layer = Layer.effect(
             }),
           { behavior: "immediate" },
         )
-        .pipe(Effect.orDie)
-      // Every inserted invocation changes attribution call counts/clustering,
-      // even when the boundary measurement is unavailable.
-      OxpAttributionRevision.advance(result.activityID)
-      if (input.observedEpoch !== undefined) {
-        rememberEpochSegment(epochSegmentKey(result.activityID, input.hostRunID, input.observedEpoch))
-      }
-      if (result.activityCreated) {
-        yield* emit(
-          "created",
-          events.publish(OxpActivityContract.Event.Created, {
-            activityID: result.activityID,
-          }),
-        )
-      } else {
-        yield* emit(
-          "updated",
-          events.publish(OxpActivityContract.Event.Updated, {
-            activityID: result.activityID,
-          }),
-        )
-      }
-      yield* emit(
-        "invocation.started",
-        events.publish(OxpActivityContract.Event.InvocationStarted, {
-          activityID: result.activityID,
-          invocationID: result.invocationID,
-        }),
+        .pipe(Effect.orDie),
+        input,
+        initialLinks.length > 0,
       )
-      if (initialLinks.length > 0) {
-        yield* emit("link.added", events.publish(OxpActivityContract.Event.LinkAdded, {
-          activityID: result.activityID,
-          invocationID: result.invocationID,
-        }))
-      }
       return result
     })
 
@@ -445,8 +580,9 @@ const layer = Layer.effect(
       const detail = invocationDetail(input.detail, "outcome detail")
       const contextResult = contextMeasurement(input.contextResult, "result context")
       bounded(input.errorCode, 128, "error code")
-      const settled = yield* db
-        .transaction(
+      const settled = yield* admittedWrite(
+        db
+          .transaction(
           (tx) =>
             Effect.gen(function* () {
               // Exactly-once settlement is one conditional indexed write. The
@@ -509,7 +645,8 @@ const layer = Layer.effect(
             }),
           { behavior: "immediate" },
         )
-        .pipe(Effect.orDie)
+        .pipe(Effect.orDie),
+      )
       if (!settled) return false
       // Settlement always changes status/completion geometry read by the
       // attribution projection, regardless of whether result text was measured.
@@ -531,26 +668,36 @@ const layer = Layer.effect(
     })
 
     const link = Effect.fn("OxpActivity.link")(function* (input: LinkInput) {
-      const inserted = yield* db
-        .insert(OxpInvocationLinkTable)
-        .values({
-          invocation_id: input.invocationID,
-          kind: input.kind,
-          ref: bounded(input.ref, MAX_LINK_REF_BYTES, "link ref")!,
-          relation: bounded(input.relation, MAX_RELATION_BYTES, "link relation")!,
-          label: bounded(input.label, MAX_LINK_LABEL_BYTES, "link label"),
-        })
-        .onConflictDoNothing()
-        .returning({ invocationID: OxpInvocationLinkTable.invocation_id })
-        .get()
-        .pipe(Effect.orDie)
-      if (!inserted) return
-      const row = yield* db
-        .select({ activityID: OxpInvocationTable.activity_id })
-        .from(OxpInvocationTable)
-        .where(eq(OxpInvocationTable.id, input.invocationID))
-        .get()
-        .pipe(Effect.orDie)
+      const row = yield* admittedWrite(
+        Effect.gen(function* () {
+          // A single INSERT ... ON CONFLICT DO NOTHING is independently
+          // idempotent; retrying only this statement is safe even after a lost
+          // acknowledgment. Never wrap a multi-statement transaction this way.
+          const inserted = yield* retrySqliteBusyCause(
+            () => db
+              .insert(OxpInvocationLinkTable)
+              .values({
+                invocation_id: input.invocationID,
+                kind: input.kind,
+                ref: bounded(input.ref, MAX_LINK_REF_BYTES, "link ref")!,
+                relation: bounded(input.relation, MAX_RELATION_BYTES, "link relation")!,
+                label: bounded(input.label, MAX_LINK_LABEL_BYTES, "link label"),
+              })
+              .onConflictDoNothing()
+              .returning({ invocationID: OxpInvocationLinkTable.invocation_id })
+              .get()
+              .pipe(Effect.orDie),
+            { maxElapsedMs: 450, delayMs: 20, maxDelayMs: 75 },
+          )
+          if (!inserted) return undefined
+          return yield* db
+            .select({ activityID: OxpInvocationTable.activity_id })
+            .from(OxpInvocationTable)
+            .where(eq(OxpInvocationTable.id, input.invocationID))
+            .get()
+            .pipe(Effect.orDie)
+        }),
+      )
       if (row) {
         yield* emit(
           "link.added",
@@ -574,12 +721,24 @@ const layer = Layer.effect(
       }))
       // A single multi-row INSERT avoids one writer acquisition per causal
       // link. ON CONFLICT preserves idempotency across replayed invocations.
-      const inserted = yield* db.insert(OxpInvocationLinkTable)
-        .values(values)
-        .onConflictDoNothing()
-        .returning({ invocationID: OxpInvocationLinkTable.invocation_id })
-        .all()
-        .pipe(Effect.orDie)
+      // The interruptible admission gate keeps a queued caller from becoming
+      // uninterruptible behind the single activity connection.
+      const inserted = yield* admittedWrite(
+        Effect.gen(function* () {
+          // The multi-row ON CONFLICT DO NOTHING insert is one idempotent
+          // statement, so retrying only this statement preserves exactly-once
+          // lineage without replaying a transaction body or COMMIT.
+          return yield* retrySqliteBusyCause(
+            () => db.insert(OxpInvocationLinkTable)
+              .values(values)
+              .onConflictDoNothing()
+              .returning({ invocationID: OxpInvocationLinkTable.invocation_id })
+              .all()
+              .pipe(Effect.orDie),
+            { maxElapsedMs: 450, delayMs: 20, maxDelayMs: 75 },
+          )
+        }),
+      )
       if (inserted.length === 0) return
       // Invalidate after the whole batch is durable, once per invocation.
       for (const invocationID of new Set(inserted.map((row) => row.invocationID))) {
@@ -611,8 +770,9 @@ const layer = Layer.effect(
       completedAt = Date.now(),
     ) {
       bounded(hostRunID, 128, "host run ID")
-      const interrupted = yield* db
-        .transaction(
+      const interrupted = yield* admittedWrite(
+        db
+          .transaction(
           (tx) =>
             Effect.gen(function* () {
               const rows = yield* tx
@@ -654,7 +814,8 @@ const layer = Layer.effect(
             }),
           { behavior: "immediate" },
         )
-        .pipe(Effect.orDie)
+        .pipe(Effect.orDie),
+      )
       if (interrupted.length > 0) OxpAttributionRevision.advance([...new Set(interrupted.map((row) => row.activityID))])
 
       const activities = new Set<OxpActivitySchema.ActivityID>()
@@ -679,8 +840,9 @@ const layer = Layer.effect(
       title: string | undefined,
     ) {
       const next = title === undefined ? null : (bounded(title.trim(), 256, "title") ?? null)
-      const changed = yield* db
-        .transaction(
+      const changed = yield* admittedWrite(
+        db
+          .transaction(
           (tx) =>
             Effect.gen(function* () {
               const row = yield* tx
@@ -705,7 +867,8 @@ const layer = Layer.effect(
             }),
           { behavior: "immediate" },
         )
-        .pipe(Effect.orDie)
+        .pipe(Effect.orDie),
+      )
       if (changed) {
         yield* emit("renamed", events.publish(OxpActivityContract.Event.Updated, { activityID: id }))
       }
@@ -741,8 +904,9 @@ const layer = Layer.effect(
         .pipe(Effect.orDie)
       const title = generateOxpActivityTitle(rows)
       if (!title) return false
-      const changed = yield* db
-        .transaction(
+      const changed = yield* admittedWrite(
+        db
+          .transaction(
           (tx) =>
             Effect.gen(function* () {
               const current = yield* tx
@@ -766,7 +930,8 @@ const layer = Layer.effect(
             }),
           { behavior: "immediate" },
         )
-        .pipe(Effect.orDie)
+        .pipe(Effect.orDie),
+      )
       if (changed) {
         yield* emit("title.regenerated", events.publish(OxpActivityContract.Event.Updated, { activityID: id }))
       }
@@ -796,8 +961,9 @@ const layer = Layer.effect(
       bounded(input.correlation.scheme, 128, "correlation scheme")
       bounded(input.correlation.digest, 256, "correlation digest")
       const title = input.title === undefined ? undefined : (bounded(input.title.trim(), 256, "title") ?? undefined)
-      const changed = yield* db
-        .transaction(
+      const changed = yield* admittedWrite(
+        db
+          .transaction(
           (tx) =>
             Effect.gen(function* () {
               const existing = yield* tx
@@ -878,7 +1044,8 @@ const layer = Layer.effect(
             }),
           { behavior: "immediate" },
         )
-        .pipe(Effect.orDie)
+        .pipe(Effect.orDie),
+      )
       OxpAttributionRevision.advance(changed.activityID)
       if (changed.created) {
         yield* emit(
@@ -899,8 +1066,9 @@ const layer = Layer.effect(
     })
 
     const archive = Effect.fn("OxpActivity.archive")(function* (id: OxpActivitySchema.ActivityID, archived: boolean) {
-      const changed = yield* db
-        .transaction(
+      const changed = yield* admittedWrite(
+        db
+          .transaction(
           (tx) =>
             Effect.gen(function* () {
               const row = yield* tx
@@ -920,7 +1088,8 @@ const layer = Layer.effect(
             }),
           { behavior: "immediate" },
         )
-        .pipe(Effect.orDie)
+        .pipe(Effect.orDie),
+      )
       if (changed) {
         yield* emit("archived", events.publish(OxpActivityContract.Event.Updated, { activityID: id }))
       }
@@ -946,7 +1115,8 @@ const layer = Layer.effect(
       })) ?? []
       bounded(input.hostRunID, 128, "host run ID")
       const activityID = OxpActivitySchema.ActivityID.make(`oxpa_unattributed_${input.hostRunID}`)
-      const result = yield* db
+      const result = yield* admittedBegin(
+        db
           .transaction(
           (tx) =>
             Effect.gen(function* () {
@@ -1068,28 +1238,10 @@ const layer = Layer.effect(
             }),
           { behavior: "immediate" },
         )
-        .pipe(Effect.orDie)
-      // The OXP caller owns the real host-run identity. Do not synthesize a
-      // conversation correlation or a native Session for unattributed calls.
-      OxpAttributionRevision.advance(result.activityID)
-      if (input.observedEpoch !== undefined) {
-        rememberEpochSegment(epochSegmentKey(result.activityID, input.hostRunID, input.observedEpoch))
-      }
-      if (result.activityCreated) {
-        yield* emit("created", events.publish(OxpActivityContract.Event.Created, { activityID: result.activityID }))
-      } else {
-        yield* emit("updated", events.publish(OxpActivityContract.Event.Updated, { activityID: result.activityID }))
-      }
-      yield* emit("invocation.started", events.publish(OxpActivityContract.Event.InvocationStarted, {
-        activityID: result.activityID,
-        invocationID: result.invocationID,
-      }))
-      if (initialLinks.length > 0) {
-        yield* emit("link.added", events.publish(OxpActivityContract.Event.LinkAdded, {
-          activityID: result.activityID,
-          invocationID: result.invocationID,
-        }))
-      }
+        .pipe(Effect.orDie),
+        input,
+        initialLinks.length > 0,
+      )
       return result
     })
 
@@ -1097,7 +1249,8 @@ const layer = Layer.effect(
       // The parent and durable history share one SQLite file but normally
       // use different writer connections. Join both mutations through the
       // EventV2-owned BEGIN IMMEDIATE writer, never two independent commits.
-      const deleted = yield* events.removeWithDomain(id, (tx) =>
+      const deleted = yield* admittedWrite(
+        events.removeWithDomain(id, (tx) =>
           Effect.gen(function* () {
             const row = yield* tx
               .select({ id: OxpParentActivityTable.id })
@@ -1140,7 +1293,8 @@ const layer = Layer.effect(
                 return !foreign
               }),
           },
-        )
+        ),
+      )
       if (deleted) {
         OxpAttributionRevision.advance(id)
         yield* emit("removed", events.publish(OxpActivityContract.Event.Removed, { activityID: id }))
