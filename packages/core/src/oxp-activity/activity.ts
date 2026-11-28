@@ -93,6 +93,21 @@ export interface BeginInput {
   readonly initialLinks?: readonly Omit<LinkInput, "invocationID">[]
 }
 
+export interface BeginUnattributedInput {
+  readonly hostRunID: string
+  readonly observedEpoch?: number
+  readonly plane: OxpActivitySchema.Plane
+  readonly tool: string
+  readonly action?: string
+  readonly rootID?: string
+  readonly rootAlias?: string
+  readonly summary?: OxpActivitySchema.SafeSummary
+  readonly detail?: OxpActivitySchema.InvocationDetail
+  readonly contextRequest?: ContextMeasurement
+  readonly startedAt?: number
+  readonly initialLinks?: readonly Omit<LinkInput, "invocationID">[]
+}
+
 export interface BeginResult {
   readonly activityID: OxpActivitySchema.ActivityID
   readonly invocationID: OxpActivitySchema.InvocationID
@@ -136,6 +151,8 @@ export interface RegisterSessionResult {
 
 export interface Interface {
   readonly begin: (input: BeginInput) => Effect.Effect<BeginResult>
+  /** Keep uncorrelated OXP calls owned by the physical host run, not a fabricated Session. */
+  readonly beginUnattributed: (input: BeginUnattributedInput) => Effect.Effect<BeginResult>
   /** Feature-detectable optimization for callers that require atomic link admission. */
   readonly beginWithLinks: (input: BeginInput & { readonly initialLinks: readonly Omit<LinkInput, "invocationID">[] }) => Effect.Effect<BeginResult>
   /** Only the real atomic Core implementation advertises this capability. */
@@ -910,6 +927,172 @@ const layer = Layer.effect(
       return changed
     })
 
+    const beginUnattributed = Effect.fn("OxpActivity.beginUnattributed")(function* (input: BeginUnattributedInput) {
+      const now = input.startedAt ?? Date.now()
+      const tool = bounded(input.tool, MAX_TOOL_BYTES, "tool")!
+      const action = bounded(input.action, MAX_ACTION_BYTES, "action")
+      const rootAlias = bounded(input.rootAlias, MAX_ROOT_ALIAS_BYTES, "root alias")
+      const summary = safeSummary(input.summary)
+      const detail = invocationDetail(input.detail, "request detail")
+      const contextRequest = contextMeasurement(input.contextRequest, "request context")
+      if ((input.initialLinks?.length ?? 0) > 64) {
+        throw new Error("OXP initial activity link batch exceeds 64 links")
+      }
+      const initialLinks = input.initialLinks?.map((link) => ({
+        kind: link.kind,
+        ref: bounded(link.ref, MAX_LINK_REF_BYTES, "link ref")!,
+        relation: bounded(link.relation, MAX_RELATION_BYTES, "link relation")!,
+        label: bounded(link.label, MAX_LINK_LABEL_BYTES, "link label"),
+      })) ?? []
+      bounded(input.hostRunID, 128, "host run ID")
+      const activityID = OxpActivitySchema.ActivityID.make(`oxpa_unattributed_${input.hostRunID}`)
+      const result = yield* db
+          .transaction(
+          (tx) =>
+            Effect.gen(function* () {
+              const existing = yield* tx
+                .select({ id: OxpParentActivityTable.id })
+                .from(OxpParentActivityTable)
+                .where(eq(OxpParentActivityTable.id, activityID))
+                .get()
+                .pipe(Effect.orDie)
+              const activityCreated = existing === undefined
+              if (!existing) {
+                yield* tx
+                  .insert(OxpParentActivityTable)
+                  .values({
+                    id: activityID,
+                    first_seen_at: now,
+                    last_seen_at: now,
+                  })
+                  .run()
+                  .pipe(Effect.orDie)
+              }
+              const segmentKey =
+                input.observedEpoch === undefined
+                  ? undefined
+                  : epochSegmentKey(activityID, input.hostRunID, input.observedEpoch)
+              const observedEpochIsNew =
+                segmentKey === undefined
+                  ? false
+                  : activityCreated
+                    ? true
+                    : knownEpochSegments.has(segmentKey)
+                      ? false
+                      : (yield* tx
+                          .select({ id: OxpInvocationTable.id })
+                          .from(OxpInvocationTable)
+                          .where(
+                            and(
+                              eq(OxpInvocationTable.activity_id, activityID),
+                              eq(OxpInvocationTable.host_run_id, input.hostRunID),
+                              eq(OxpInvocationTable.observed_epoch, input.observedEpoch!),
+                            ),
+                          )
+                          .limit(1)
+                          .get()
+                          .pipe(Effect.orDie)) === undefined
+              const invocationID = OxpActivitySchema.nextInvocationID()
+              yield* tx
+                .insert(OxpInvocationTable)
+                .values({
+                  id: invocationID,
+                  activity_id: activityID,
+                  host_run_id: input.hostRunID,
+                  observed_epoch: input.observedEpoch,
+                  plane: input.plane,
+                  tool,
+                  action,
+                  root_id: input.rootID,
+                  root_alias: rootAlias,
+                  safe_summary: summary,
+                  ...(contextRequest === undefined
+                    ? {}
+                    : {
+                        context_request_chars: contextRequest.chars,
+                        context_request_source: contextRequest.source,
+                        context_request_schema: contextRequest.schema,
+                      }),
+                  time_started: now,
+                })
+                .run()
+                .pipe(Effect.orDie)
+              if (detail !== undefined) {
+                yield* tx
+                  .insert(OxpInvocationDetailTable)
+                  .values({
+                    invocation_id: invocationID,
+                    request: detail,
+                  })
+                  .run()
+                  .pipe(Effect.orDie)
+              }
+              if (initialLinks.length > 0) {
+                yield* tx.insert(OxpInvocationLinkTable)
+                  .values(initialLinks.map((link) => ({ invocation_id: invocationID, ...link })))
+                  .onConflictDoNothing()
+                  .run()
+                  .pipe(Effect.orDie)
+              }
+              yield* tx
+                .update(OxpParentActivityTable)
+                .set({
+                  last_seen_at: now,
+                  last_tool: tool,
+                  last_root_alias: rootAlias,
+                  call_count: sql`${OxpParentActivityTable.call_count} + 1`,
+                  augmentation_calls:
+                    input.plane === "augmentation"
+                      ? sql`${OxpParentActivityTable.augmentation_calls} + 1`
+                      : OxpParentActivityTable.augmentation_calls,
+                  supervision_calls:
+                    input.plane === "supervision"
+                      ? sql`${OxpParentActivityTable.supervision_calls} + 1`
+                      : OxpParentActivityTable.supervision_calls,
+                  delegation_calls:
+                    input.plane === "delegation"
+                      ? sql`${OxpParentActivityTable.delegation_calls} + 1`
+                      : OxpParentActivityTable.delegation_calls,
+                  observed_epoch_count: observedEpochIsNew
+                    ? sql`${OxpParentActivityTable.observed_epoch_count} + 1`
+                    : OxpParentActivityTable.observed_epoch_count,
+                })
+                .where(eq(OxpParentActivityTable.id, activityID))
+                .run()
+                .pipe(Effect.orDie)
+              return {
+                activityID,
+                invocationID,
+                activityCreated,
+              } satisfies BeginResult
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
+      // The OXP caller owns the real host-run identity. Do not synthesize a
+      // conversation correlation or a native Session for unattributed calls.
+      OxpAttributionRevision.advance(result.activityID)
+      if (input.observedEpoch !== undefined) {
+        rememberEpochSegment(epochSegmentKey(result.activityID, input.hostRunID, input.observedEpoch))
+      }
+      if (result.activityCreated) {
+        yield* emit("created", events.publish(OxpActivityContract.Event.Created, { activityID: result.activityID }))
+      } else {
+        yield* emit("updated", events.publish(OxpActivityContract.Event.Updated, { activityID: result.activityID }))
+      }
+      yield* emit("invocation.started", events.publish(OxpActivityContract.Event.InvocationStarted, {
+        activityID: result.activityID,
+        invocationID: result.invocationID,
+      }))
+      if (initialLinks.length > 0) {
+        yield* emit("link.added", events.publish(OxpActivityContract.Event.LinkAdded, {
+          activityID: result.activityID,
+          invocationID: result.invocationID,
+        }))
+      }
+      return result
+    })
+
     const deleteHistory = Effect.fn("OxpActivity.deleteHistory")(function* (id: OxpActivitySchema.ActivityID) {
       // The parent and durable history share one SQLite file but normally
       // use different writer connections. Join both mutations through the
@@ -967,6 +1150,7 @@ const layer = Layer.effect(
 
     return Service.of({
       begin,
+      beginUnattributed,
       beginWithLinks: begin,
       atomicInitialLinks: true,
       settle,

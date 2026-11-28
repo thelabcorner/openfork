@@ -1,12 +1,12 @@
 import { describe, expect } from "bun:test"
-import { sql } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2 } from "@opencode-ai/core/event"
 import { OxpActivity } from "@opencode-ai/core/oxp-activity/activity"
 import { OxpActivityInspection } from "@opencode-ai/core/oxp-activity/inspection"
-import { OxpInvocationLinkTable, OxpInvocationTable } from "@opencode-ai/core/oxp-activity/sql"
+import { OxpCorrelationRefTable, OxpInvocationLinkTable, OxpInvocationTable } from "@opencode-ai/core/oxp-activity/sql"
 import { OxpActivity as OxpActivityContract } from "@opencode-ai/schema/oxp-activity"
 import { Effect, Layer } from "effect"
 import { testEffect } from "./lib/effect"
@@ -917,3 +917,113 @@ describe("OxpActivity", () => {
   )
 })
 
+
+describe("OxpActivity unattributed path (no fabricated Sessions)", () => {
+  it.live(
+    "beginUnattributed groups under oxpa_unattributed_<hostRunID> WITHOUT OxpCorrelationRef row and WITHOUT Session row",
+    Effect.gen(function* () {
+      const activity = yield* OxpActivity.Service
+      const { db } = yield* Database.Service
+      const started = yield* activity.beginUnattributed({
+        hostRunID: "runtime-owner:host-unattributed",
+        plane: "augmentation",
+        tool: "read",
+        startedAt: 42,
+      })
+      expect(String(started.activityID)).toBe("oxpa_unattributed_runtime-owner:host-unattributed")
+      expect(started.activityCreated).toBe(true)
+      const correlations = yield* db.select().from(OxpCorrelationRefTable).all().pipe(Effect.orDie)
+      expect(correlations).toHaveLength(0)
+      const sessions = yield* db.all<{ id: string }>(sql`SELECT id FROM session WHERE id = ${String(started.activityID)}`).pipe(Effect.orDie)
+      expect(sessions).toHaveLength(0)
+    }),
+  )
+
+  it.live(
+    "keeps one host-run parent for repeated tool calls without inventing a correlation",
+    Effect.gen(function* () {
+      const activity = yield* OxpActivity.Service
+      const inspection = yield* OxpActivityInspection.Service
+      const { db } = yield* Database.Service
+      const hostRunID = "runtime-owner:bounded-unattributed"
+      const first = yield* activity.beginUnattributed({
+        hostRunID, observedEpoch: 7, plane: "augmentation", tool: "read", startedAt: 100,
+      })
+      const second = yield* activity.beginUnattributed({
+        hostRunID, observedEpoch: 7, plane: "augmentation", tool: "process", startedAt: 101,
+      })
+      const third = yield* activity.beginUnattributed({
+        hostRunID, observedEpoch: 8, plane: "delegation", tool: "worker", startedAt: 102,
+      })
+      expect(first.activityCreated).toBe(true)
+      expect(second.activityCreated).toBe(false)
+      expect(third.activityCreated).toBe(false)
+      expect(second.activityID).toBe(first.activityID)
+      expect(third.activityID).toBe(first.activityID)
+      expect(first.invocationID).not.toBe(second.invocationID)
+      expect(second.invocationID).not.toBe(third.invocationID)
+      const parent = yield* inspection.get(first.activityID)
+      expect(parent?.call_count).toBe(3)
+      expect(parent?.augmentation_calls).toBe(2)
+      expect(parent?.delegation_calls).toBe(1)
+      expect(parent?.observed_epoch_count).toBe(2)
+      const invocations = yield* inspection.invocations({ activityID: first.activityID, limit: 10 })
+      expect(invocations.items).toHaveLength(3)
+      expect(yield* db.select().from(OxpCorrelationRefTable).all().pipe(Effect.orDie)).toHaveLength(0)
+      const another = yield* activity.beginUnattributed({
+        hostRunID: "runtime-owner:different-host", plane: "augmentation", tool: "read",
+      })
+      expect(another.activityID).not.toBe(first.activityID)
+    }),
+  )
+})
+
+describe("OxpActivity permanent history deletion cascade", () => {
+  it.live(
+    "deleteHistory removes event_sequence, oxp rows, and preserves archive semantics",
+    Effect.gen(function* () {
+      const activity = yield* OxpActivity.Service
+      const inspection = yield* OxpActivityInspection.Service
+      const { db } = yield* Database.Service
+      const { EventTable, EventSequenceTable } = yield* Effect.promise(() => import("../src/event/sql"))
+      const { OxpHistoryRecorder } = yield* Effect.promise(() => import("../src/oxp-activity/history-recorder"))
+      const events = yield* EventV2.Service
+      const started = yield* activity.begin({
+        correlation: { scheme: "mcp-session-id", digest: "cascade-parent", scope: "unknown" as const },
+        hostRunID: "host-cascade",
+        plane: "augmentation",
+        tool: "read",
+        detail: { args: { path: "src/index.ts" } },
+      })
+      yield* OxpHistoryRecorder.admit(events, {
+        activityID: started.activityID,
+        invocationID: started.invocationID,
+        hostRunID: "host-cascade",
+        plane: "augmentation",
+        tool: "read",
+        request: { path: "src/index.ts" },
+        turnKind: "attributed",
+      })
+      yield* OxpHistoryRecorder.settle(events, {
+        activityID: started.activityID,
+        invocationID: started.invocationID,
+        status: "success",
+        outcome: { output: "ok" },
+      })
+      yield* activity.settle({ invocationID: started.invocationID, status: "success" })
+      const eventsBefore = yield* db.select().from(EventTable).where(eq(EventTable.aggregate_id, String(started.activityID))).all().pipe(Effect.orDie)
+      expect(eventsBefore.length).toBeGreaterThan(0)
+      // Archive preserves history: flag only.
+      expect(yield* activity.archive(started.activityID, true)).toBe(true)
+      expect(yield* inspection.get(started.activityID)).toBeDefined()
+      expect(yield* activity.archive(started.activityID, false)).toBe(true)
+      expect(yield* activity.deleteHistory(started.activityID)).toBe(true)
+      const eventsAfter = yield* db.select().from(EventTable).where(eq(EventTable.aggregate_id, String(started.activityID))).all().pipe(Effect.orDie)
+      expect(eventsAfter).toHaveLength(0)
+      const sequencesAfter = yield* db.select().from(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, String(started.activityID))).all().pipe(Effect.orDie)
+      expect(sequencesAfter).toHaveLength(0)
+      expect(yield* inspection.get(started.activityID)).toBeUndefined()
+      expect(yield* inspection.invocationDetail(started.invocationID)).toBeUndefined()
+    }),
+  )
+})
