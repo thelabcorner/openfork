@@ -1,4 +1,7 @@
 import { describe, expect } from "bun:test"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { Effect } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -6,10 +9,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2 } from "@opencode-ai/core/event"
 import { OxpActivity } from "@opencode-ai/core/oxp-activity/activity"
 import { OxpActivityInspection } from "@opencode-ai/core/oxp-activity/inspection"
-import { pruneInvocationDetails } from "@opencode-ai/core/oxp-activity/retention"
-import { OxpInvocationTable } from "@opencode-ai/core/oxp-activity/sql"
-import { eq } from "drizzle-orm"
-import type { OxpActivity as OxpActivityContract } from "@opencode-ai/schema/oxp-activity"
+import { pruneInvocationDetails, runInvocationDetailRetentionLoop } from "@opencode-ai/core/oxp-activity/retention"
 import { testEffect } from "./lib/effect"
 
 const layer = AppNodeBuilder.build(
@@ -19,6 +19,21 @@ const layer = AppNodeBuilder.build(
 const it = testEffect(layer)
 
 describe("OxpActivity rich-detail retention", () => {
+  it.live(
+    "never opens a database or starts an automatic purge loop",
+    Effect.gen(function* () {
+      const folder = mkdtempSync(join(tmpdir(), "openfork-oxp-no-retention-"))
+      try {
+        const filename = join(folder, "must-remain-absent.sqlite")
+        expect(existsSync(filename)).toBe(false)
+        yield* runInvocationDetailRetentionLoop(filename)
+        expect(existsSync(filename)).toBe(false)
+      } finally {
+        rmSync(folder, { recursive: true, force: true })
+      }
+    }),
+  )
+
   it.live(
     "rejects one request/outcome detail object above the 4 KiB persistence budget",
     Effect.gen(function* () {
@@ -44,12 +59,11 @@ describe("OxpActivity rich-detail retention", () => {
   )
 
   it.live(
-    "prunes oldest rich detail while preserving invocation rows and parent counters",
+    "never prunes detail rows: permanent history retains every invocation detail",
     Effect.gen(function* () {
       const activity = yield* OxpActivity.Service
       const inspection = yield* OxpActivityInspection.Service
       const { db } = yield* Database.Service
-      const invocationIDs: OxpActivityContract.InvocationID[] = []
 
       for (let index = 0; index < 12; index++) {
         const started = yield* activity.begin({
@@ -64,7 +78,6 @@ describe("OxpActivity rich-detail retention", () => {
           startedAt: 1_000 + index,
           detail: { args: { ordinal: index } },
         })
-        invocationIDs.push(started.invocationID)
         yield* activity.settle({
           invocationID: started.invocationID,
           status: "success",
@@ -82,30 +95,10 @@ describe("OxpActivity rich-detail retention", () => {
 
       expect(result).toEqual({
         before: 12,
-        after: 5,
-        removed: 7,
+        after: 12,
+        removed: 0,
         hitPassLimit: false,
       })
-      expect(yield* inspection.invocationDetail(invocationIDs[0]!)).toBeUndefined()
-      const projected = yield* db
-        .select({
-          chars: OxpInvocationTable.context_request_chars,
-          source: OxpInvocationTable.context_request_source,
-          schema: OxpInvocationTable.context_request_schema,
-        })
-        .from(OxpInvocationTable)
-        .where(eq(OxpInvocationTable.id, invocationIDs[0]!))
-        .get()
-        .pipe(Effect.orDie)
-      expect(projected).toMatchObject({
-        source: "historical_detail",
-        schema: "oxp-primary-args-output-error/v1",
-      })
-      expect(projected?.chars).toBeGreaterThan(0)
-      expect(yield* inspection.invocationDetail(invocationIDs[11]!)).toMatchObject({
-        request: { args: { ordinal: 11 } },
-      })
-
       const parents = yield* inspection.list()
       expect(parents).toHaveLength(1)
       expect(parents[0]?.call_count).toBe(12)
@@ -114,17 +107,15 @@ describe("OxpActivity rich-detail retention", () => {
         limit: 20,
       })
       expect(page.items).toHaveLength(12)
-      const prunedOldest = page.items.find((row) => row.id === invocationIDs[0])
-      expect(prunedOldest).toMatchObject({
-        context_request_source: "historical_detail",
-        context_request_schema: "oxp-primary-args-output-error/v1",
-      })
-      expect(prunedOldest?.context_request_chars).toBeGreaterThan(0)
+      for (const row of page.items) {
+        const detail = yield* inspection.invocationDetail(row.id)
+        expect(detail).toBeDefined()
+      }
     }),
   )
 
   it.live(
-    "bounds each maintenance pass instead of creating insert-prune churn on the hot path",
+    "still removes 0 rows under extreme old-age and over-limit options",
     Effect.gen(function* () {
       const activity = yield* OxpActivity.Service
       const { db } = yield* Database.Service
@@ -153,9 +144,9 @@ describe("OxpActivity rich-detail retention", () => {
       })
       expect(first).toEqual({
         before: 20,
-        after: 16,
-        removed: 4,
-        hitPassLimit: true,
+        after: 20,
+        removed: 0,
+        hitPassLimit: false,
       })
     }),
   )
