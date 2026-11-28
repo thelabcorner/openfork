@@ -310,5 +310,33 @@ The current implementation and tests must retain those fail-closed
 contracts through any future V2 donor integration. See the verified
 case breakdown in
 [the V1.19.6 integration handoff](../architecture/2026-11-27-upstream-v1.19.6-integration-handoff.md).
-The full HTTP suite, hosted acceptance, seven existing `historyPage`
-type errors and installed desktop remain **independent release gates**.
+The complete HTTP-session file was subsequently verified green in
+normal file order: **63 passed, zero failed, 2,132 assertions**.
+The historical HTTP-suite blocker above is now closed. Hosted free
+inference, the seven existing `historyPage` type errors, and installed
+desktop/distribution remain **independent release gates**.
+
+### OpenChamber Console Go quota compatibility (selective V1 backport)
+
+`08855630d6` fixes a Go quota cache corruption: HTTP 200 with no valid
+rolling/weekly/monthly meter no longer replaces a last-good allowance.
+`e242ce6f29` selectively adapts OpenChamber's
+`/console/api/go/status` and `access.meters.fiveHour/week/month` to
+OpenFork's account and quota services without importing its wrapper.
+
+A selected canonical Console OAuth account must pass
+`Account.activeOrg()` membership verification and a second
+post-token-refresh account/org selection check before a status request.
+Bearer tokens are not sent to custom Console servers or to the legacy
+Go API-key endpoint; redirects, invalid entitlements and corrupt meters
+are refused. Console and Go API-key snapshots remain separate by
+source, bearer and organization under the existing five-minute gate.
+BigInt microcent math preserves large integer meter precision. Direct
+Go keys, the pool and vault retain their existing priority, and provider
+listing does not perform remote membership requests.
+
+**Acceptance:** 65 unit tests (287 assertions) and five quota HTTP
+tests (23 assertions), all passed. No live Console OAuth/entitlement
+or hosted free request was attempted. The separate
+`forkUsageSnapshot` reset agenda is not yet certified to attribute
+selected Console OAuth organization allowances; do not assume parity.
