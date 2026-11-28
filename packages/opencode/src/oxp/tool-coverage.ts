@@ -62,6 +62,20 @@ export const ACTION_SCOPES = Object.freeze({
     reason:
       "Native/OXP grep shares bounded read/search; outline and around reuse shared Symbols AST/cache, with around snippets never granting edit grounding.",
   }),
+  ofxp: Object.freeze({
+    exposed: ["status", "peers", "roots", "list", "describe", "call", "receipt"],
+    unavailable: [],
+    externalOnly: [],
+    reason:
+      "OFXP is the peer broker and remains use-only; host setup is a separate OXP-only capability with independent authority.",
+  }),
+  ofxp_setup: Object.freeze({
+    exposed: ["enable", "discover", "pair", "pairings", "cancel_pairing"],
+    unavailable: [],
+    externalOnly: ["enable", "discover", "pair", "pairings", "cancel_pairing"],
+    reason:
+      "OXP setup manages only this installed host and initiates pairing with a currently discovered peer. Confirmation, roots and peer grants remain operator-owned; remote installation and remote host control are unsupported.",
+  }),
   usage: Object.freeze({
     exposed: ["context", "totals", "breakdown", "timeline", "maintenance", "profile", "workload", "summary", "oxpContext"],
     unavailable: [],
@@ -72,7 +86,7 @@ export const ACTION_SCOPES = Object.freeze({
 
 export function markdownActionScopes() {
   return [
-    "| Native tool | OXP actions | Native-only actions or aliases | OXP-only actions | Boundary |",
+    "| Native tool or OXP-only capability | OXP actions | Native-only actions or aliases | OXP-only actions | Boundary |",
     "| --- | --- | --- | --- | --- |",
     ...Object.entries(ACTION_SCOPES)
       .sort(([a], [b]) => a.localeCompare(b))
@@ -80,7 +94,7 @@ export function markdownActionScopes() {
         ([native, scope]) =>
           `| \`@${native}\` | ${scope.exposed.map((action) => `\`${action}\``).join(", ")} | ${scope.unavailable.length ? scope.unavailable.map((action) => `\`${action}\``).join(", ") : "—"} | ${scope.externalOnly.length ? scope.externalOnly.map((action) => `\`${action}\``).join(", ") : "—"} | ${scope.reason} |`,
       ),
-  ].join("\n")
+  ].join("\n").replace("| `@ofxp_setup` |", "| OXP-only `ofxp_setup` |")
 }
 
 /**

@@ -489,9 +489,11 @@ credential/Session lifetime semantics. The following intentionally narrower
 adapters are checked against both native and OXP parameter schemas.
 
 <!-- OXP-NATIVE-ACTION-SCOPES:START -->
-| Native tool | OXP actions | Native-only actions or aliases | OXP-only actions | Boundary |
+| Native tool or OXP-only capability | OXP actions | Native-only actions or aliases | OXP-only actions | Boundary |
 | --- | --- | --- | --- | --- |
 | `@code` | `search`, `describe`, `run` | `save`, `call` | — | Native saved-run publication and invocation require the real Session capability inventory. |
+| `@ofxp` | `status`, `peers`, `roots`, `list`, `describe`, `call`, `receipt` | — | — | OFXP is the peer broker and remains use-only; host setup is a separate OXP-only capability with independent authority. |
+| OXP-only `ofxp_setup` | `enable`, `discover`, `pair`, `pairings`, `cancel_pairing` | — | `enable`, `discover`, `pair`, `pairings`, `cancel_pairing` | OXP setup manages only this installed host and initiates pairing with a currently discovered peer. Confirmation, roots and peer grants remain operator-owned; remote installation and remote host control are unsupported. |
 | `@project` | `snapshot`, `summary`, `structure`, `recent`, `toolchain` | — | `structure` | Native/OXP snapshot supports summary, structure and full tiers through shared metadata inspection; OXP additionally requires process authority for toolchain. |
 | `@read` | `read`, `tail`, `grep`, `outline`, `around` | — | — | Native/OXP grep shares bounded read/search; outline and around reuse shared Symbols AST/cache, with around snippets never granting edit grounding. |
 | `@usage` | `context`, `totals`, `breakdown`, `timeline`, `maintenance`, `profile`, `workload`, `summary`, `oxpContext` | — | `workload`, `summary`, `oxpContext` | Native and OXP share durable usage inspection. Global/cross-project actions require the independent default-off globalUsageAnalytics grant; workload, summary and oxpContext are OXP-specific accounting projections, not native Session permissions. |

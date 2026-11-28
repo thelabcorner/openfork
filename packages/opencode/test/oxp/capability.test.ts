@@ -9,6 +9,9 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Global } from "@opencode-ai/core/global"
 import { Ofxp } from "@opencode-ai/schema/ofxp"
+import { OfxpIdentity } from "@opencode-ai/core/ofxp-peer/identity"
+import { OfxpPairing } from "@opencode-ai/core/ofxp-peer/pairing"
+import { OfxpDiscovery } from "@/ofxp/discovery"
 import { OfxpRuntime } from "@/ofxp/runtime"
 import { OxpCapability } from "@/oxp/capability"
 import { SWARM_FOCUSED_ACTIONS } from "@/oxp/swarm-focus"
@@ -151,23 +154,66 @@ const noSessionControl = Layer.succeed(
 )
 let ofxpInvocations: OfxpRuntime.CapabilityInvocation[] = []
 let ofxpReceipts: Array<{ peerID: Ofxp.PeerID; invocationID: Ofxp.InvocationID }> = []
+let ofxpEnableCalls = 0
+let ofxpActive = false
+let ofxpCandidates: OfxpDiscovery.Candidate[] = []
+let ofxpPairCalls: Ofxp.PeerID[] = []
+let ofxpPreviews: OfxpPairing.Preview[] = []
+let ofxpCancelCalls: Ofxp.PairingID[] = []
+const ofxpSetupKey = OfxpIdentity.generateKeyPair()
+const ofxpSetupIdentity = {
+  id: ofxpSetupKey.peerID,
+  realmID: "ofxp-setup-fixture",
+  label: "Setup fixture peer",
+  publicKeySpki: ofxpSetupKey.publicKeySpki,
+  fingerprint: ofxpSetupKey.fingerprint,
+} satisfies Ofxp.PeerIdentity
+const ofxpSetupPreview = {
+  pairingID: Ofxp.PairingID.create(),
+  peer: ofxpSetupIdentity,
+  sas: "ABCD-EFGH",
+  expiresAt: Date.now() + 90_000,
+} satisfies OfxpPairing.Preview
 const fakeOfxpRuntime = Layer.succeed(
   OfxpRuntime.Service,
   OfxpRuntime.Service.of({
     start: () => Effect.die("capability test must not start OFXP"),
     stop: () => Effect.void,
-    setEnabled: () => Effect.die("capability test must not change OFXP lifecycle"),
+    setEnabled: (enabled) =>
+      Effect.sync(() => {
+        if (!enabled) throw new Error("OXP setup does not disable OFXP")
+        ofxpEnableCalls++
+        ofxpActive = true
+        return {
+          active: true,
+          peerID: Ofxp.PeerID.make(`ofxp_${"b".repeat(43)}`),
+          label: "Fixture",
+          port: 43123,
+          discovery: "active" as const,
+        }
+      }),
     rotateIdentity: () => Effect.die("capability test must not rotate OFXP identity"),
     finalizeIdentityRotation: () => Effect.die("capability test must not finalize OFXP identity rotation"),
-    status: () => Effect.succeed({ active: false, discovery: "disabled" as const }),
+    status: () =>
+      Effect.succeed({ active: ofxpActive, discovery: ofxpActive ? ("active" as const) : ("disabled" as const) }),
     bootstrap: () => Effect.succeed({ enabled: false } as const),
     replaceServerSeeds: (seeds) => Effect.succeed(seeds.length),
-    candidates: () => Effect.succeed([]),
+    candidates: () => Effect.succeed(ofxpCandidates),
     connectionStatuses: () => Effect.succeed([]),
-    pairingPreviews: () => Effect.succeed([]),
-    initiatePairing: () => Effect.die("capability test must not pair OFXP peers"),
+    pairingPreviews: () => Effect.succeed(ofxpPreviews),
+    initiatePairing: (peerID) =>
+      Effect.sync(() => {
+        ofxpPairCalls.push(peerID)
+        ofxpPreviews = [ofxpSetupPreview]
+        return ofxpSetupPreview
+      }),
     confirmPairing: () => Effect.die("capability test must not pair OFXP peers"),
-    cancelPairing: () => Effect.die("capability test must not pair OFXP peers"),
+    cancelPairing: (pairingID) =>
+      Effect.sync(() => {
+        ofxpCancelCalls.push(pairingID)
+        ofxpPreviews = ofxpPreviews.filter((preview) => preview.pairingID !== pairingID)
+        return true
+      }),
     trustedPeers: () => Effect.succeed([]),
     remoteRoots: () => Effect.die("capability test must not list remote OFXP roots"),
     remoteCapabilities: () => Effect.die("capability test must not list remote OFXP capabilities"),
@@ -224,6 +270,12 @@ beforeEach(async () => {
   workerStartTarget = undefined
   ofxpInvocations = []
   ofxpReceipts = []
+  ofxpEnableCalls = 0
+  ofxpActive = false
+  ofxpCandidates = []
+  ofxpPairCalls = []
+  ofxpPreviews = []
+  ofxpCancelCalls = []
 })
 afterAll(async () => fs.rm(suite, { recursive: true, force: true }))
 
@@ -440,6 +492,7 @@ describe("OxpCapability", () => {
         "memory",
         "models",
         "ofxp",
+        "ofxp_setup",
         "openfork_session.checkpoint",
         "openfork_swarm",
         "openfork_worker",
@@ -481,6 +534,9 @@ describe("OxpCapability", () => {
         exposure: "brokered",
         workspaceTier: 0,
         mutation: "write",
+      })
+      expect(rows.find((row) => row.id === "ofxp_setup")).toMatchObject({
+        authority: "ofxpManagement", exposure: "brokered", load: "lazy", workspaceTier: 0, mutation: "write",
       })
       expect(rows.find((row) => row.id === "openfork_swarm")).toMatchObject({
         authority: "delegation",
@@ -630,6 +686,7 @@ describe("OxpCapability", () => {
         "mcp.manage",
         "memory",
         "ofxp",
+        "ofxp_setup",
         "openfork_session.checkpoint",
         "openfork_swarm",
         "openfork_worker",
@@ -720,6 +777,7 @@ describe("OxpCapability", () => {
         "download",
         "json",
         "models",
+        "ofxp_setup",
         "openfork_session.checkpoint",
         "openfork_swarm",
         "pdf",
@@ -733,6 +791,7 @@ describe("OxpCapability", () => {
 
       const defaultRows = yield* capability.list(undefined, "default")
       expect(defaultRows.map((row) => row.id)).not.toContain("archive")
+      expect(defaultRows.map((row) => row.id)).not.toContain("ofxp_setup")
       expect(defaultRows.map((row) => row.id)).toContain("system-one")
 
       expect(defaultRows.map((row) => row.id)).not.toContain("json")
@@ -748,6 +807,7 @@ describe("OxpCapability", () => {
         "download",
         "json",
         "models",
+        "ofxp_setup",
         "openfork_session.checkpoint",
         "openfork_swarm",
         "pdf",
@@ -1305,6 +1365,152 @@ describe("OxpCapability", () => {
       expect(result.title).toBe("OFXP status")
       expect(result.metadata).toEqual({ action: "status" })
       expect(result.structured).toBeDefined()
+    }),
+  )
+
+  it.live(
+    "dispatches the OXP-only OFXP setup capability only with its separate grant",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const capability = yield* OxpCapability.Service
+      yield* config.setEnabled(true)
+      yield* config.setGrant({ integrations: true })
+      const descriptor = yield* capability.describe("ofxp_setup")
+      const denied = yield* capability
+        .execute({
+          action: "call",
+          capability: "ofxp_setup",
+          contract: descriptor.contract,
+          args: { action: "enable" },
+        })
+        .pipe(Effect.flip)
+      expect(denied._tag).toBe("OXP_AUTH_DENIED")
+      expect(ofxpEnableCalls).toBe(0)
+
+      yield* config.setGrant({ ofxpManagement: true })
+      const missingPeer = yield* capability
+        .execute({
+          action: "call",
+          capability: "ofxp_setup",
+          contract: descriptor.contract,
+          args: { action: "pair" },
+        })
+        .pipe(Effect.flip)
+      expect(missingPeer._tag).toBe("OXP_INVALID_ARGUMENT")
+      expect(ofxpEnableCalls).toBe(0)
+
+      const enabled = yield* capability.execute({
+        action: "call",
+        capability: "ofxp_setup",
+        contract: descriptor.contract,
+        args: { action: "enable" },
+      })
+      expect(enabled.title).toBe("OFXP enabled on this machine")
+      expect(enabled.structured).toMatchObject({ active: true, port: 43123 })
+      expect(ofxpEnableCalls).toBe(1)
+
+      const candidateID = ofxpSetupIdentity.id
+      ofxpCandidates = [
+        {
+          peerID: candidateID,
+          realmID: "nearby-realm",
+          openforkVersion: "1.2.3",
+          protocolVersion: 1,
+          pairing: true,
+          instances: [
+            {
+              source: "mdns",
+              id: "workstation.local",
+              fqdn: "workstation.local",
+              endpoint: { host: "workstation.local", port: 43123, addresses: ["192.168.1.20"] },
+            },
+          ],
+          lastSeenAt: Date.now(),
+        },
+        {
+          peerID: Ofxp.PeerID.make(`ofxp_${"d".repeat(43)}`),
+          realmID: "nearby-realm-2",
+          openforkVersion: "1.2.3",
+          protocolVersion: 1,
+          pairing: true,
+          instances: [],
+          lastSeenAt: Date.now(),
+        },
+      ]
+      const discovered = yield* capability.execute({
+        action: "call",
+        capability: "ofxp_setup",
+        contract: descriptor.contract,
+        args: { action: "discover", limit: 1 },
+      })
+      expect(discovered.structured).toMatchObject({ totalCandidates: 2, offset: 0, limit: 1, nextOffset: 1 })
+      const projectedCandidate = (
+        discovered.structured as {
+          candidates: Array<{
+            peerID: string
+            realmID: string
+            openforkVersion: string
+            protocolVersion: number
+            pairing: boolean
+            instances: Array<Record<string, unknown>>
+          }>
+        }
+      ).candidates[0]
+      expect(projectedCandidate?.peerID).toBe(candidateID)
+      expect(projectedCandidate?.realmID).toBe("nearby-realm")
+      expect(projectedCandidate?.instances).toEqual([{ source: "mdns", host: "workstation.local", port: 43123 }])
+      expect(projectedCandidate?.instances[0]).not.toHaveProperty("addresses")
+
+      const paired = yield* capability.execute({
+        action: "call",
+        capability: "ofxp_setup",
+        contract: descriptor.contract,
+        args: { action: "pair", peerID: candidateID },
+      })
+      expect(paired.title).toBe("OFXP pairing needs operator confirmation: Setup fixture peer")
+      expect(paired.structured).toMatchObject({
+        pairingID: ofxpSetupPreview.pairingID,
+        peerID: ofxpSetupIdentity.id,
+        sas: ofxpSetupPreview.sas,
+      })
+      expect(ofxpPairCalls).toEqual([candidateID])
+      const replayedPair = yield* capability.execute({
+        action: "call",
+        capability: "ofxp_setup",
+        contract: descriptor.contract,
+        args: { action: "pair", peerID: candidateID },
+      })
+      expect(replayedPair.structured).toMatchObject({ pairingID: ofxpSetupPreview.pairingID, reusedExisting: true })
+      expect(ofxpPairCalls).toEqual([candidateID])
+
+      const pending = yield* capability.execute({
+        action: "call",
+        capability: "ofxp_setup",
+        contract: descriptor.contract,
+        args: { action: "pairings" },
+      })
+      expect(pending.structured).toMatchObject({
+        pairings: [{ pairingID: ofxpSetupPreview.pairingID, sas: ofxpSetupPreview.sas }],
+      })
+      const cancelled = yield* capability.execute({
+        action: "call",
+        capability: "ofxp_setup",
+        contract: descriptor.contract,
+        args: { action: "cancel_pairing", pairingID: ofxpSetupPreview.pairingID },
+      })
+      expect(cancelled.structured).toMatchObject({ pairingID: ofxpSetupPreview.pairingID, cancelled: true })
+      expect(ofxpCancelCalls).toEqual([ofxpSetupPreview.pairingID])
+
+      const disabled = yield* capability
+        .execute({
+          action: "call",
+          capability: "ofxp_setup",
+          contract: descriptor.contract,
+          args: { action: "enable", enabled: false },
+        })
+        .pipe(Effect.flip)
+      expect(disabled._tag).toBe("OXP_INVALID_ARGUMENT")
+      expect(ofxpEnableCalls).toBe(1)
     }),
   )
 

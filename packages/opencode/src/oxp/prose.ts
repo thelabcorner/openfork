@@ -32,7 +32,9 @@ export const CAPABILITY_DESCRIPTIONS = Object.freeze({
     "Inspect, query, mutate, explain, or export SQLite data inside one approved root. Primary, attached, and output files are independently authority-checked.",
   sympy:
     "Run bounded symbolic mathematics through SymPy in an approved root. Python executes through OXP-owned exact-argv processes with secret-stripped environment and timeout cleanup.",
-  ofxp: "Use trusted remote OpenFork peers through the local OFXP runtime. OXP calls carry an explicit external principal instead of fabricating a Session identity.",
+  ofxp: "Use OFXP to reach trusted peers for granted workspace, Session, and request supervision. Calls preserve this OXP connector's external identity.",
+  ofxp_setup:
+    "Set up OFXP on this host: enable its listener, find nearby peers, and start SAS pairing. Operators confirm trust and grant peer access in Settings. No remote install or control.",
   openfork_swarm:
     "Coordinate durable OpenFork Swarms in an approved root without inventing a Session. Worker-only settlement requires an explicitly supervised real Session.",
   "openfork_session.checkpoint":

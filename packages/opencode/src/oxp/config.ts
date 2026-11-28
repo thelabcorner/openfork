@@ -46,6 +46,7 @@ function freezeConfig(config: OxpSchema.Config): OxpSchema.Config {
       automation: config.grant.automation ?? false,
       code: config.grant.code ?? false,
       globalUsageAnalytics: config.grant.globalUsageAnalytics ?? false,
+      ofxpManagement: config.grant.ofxpManagement ?? false,
     },
     // models/agents are retained only for on-disk compatibility with the old
     // selection-authorization design. Defaults remain active preferences.

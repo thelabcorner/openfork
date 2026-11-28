@@ -14,6 +14,7 @@ import { Parameters as NativeRead } from "@/tool/read"
 import { Parameters as ExternalRead } from "@/oxp/read"
 import { Parameters as NativeBrowser } from "@/tool/browser"
 import { Parameters as ExternalBrowser } from "@/oxp/browser"
+import { Parameters as ExternalOfxpSetup } from "@/oxp/ofxp-setup"
 import type { Schema } from "effect"
 
 function schemaActions(schema: Schema.Top) {
@@ -57,6 +58,13 @@ describe("OXP native parity architecture contract", () => {
     expect(finish).toBeGreaterThan(start)
     expect(doc.slice(start + begin.length, finish).trim()).toBe(OxpToolCoverage.markdownActionScopes())
     expect(doc.indexOf(begin, start + begin.length)).toBe(-1)
+  })
+
+  test("documents OFXP setup as an OXP-only executable capability", () => {
+    const scope = OxpToolCoverage.ACTION_SCOPES.ofxp_setup
+    const actions = schemaActions(ExternalOfxpSetup)
+    expect(actions).toEqual([...scope.exposed].sort())
+    expect(scope.externalOnly).toEqual(scope.exposed)
   })
 
   test("fails if native/OXP action enums drift from any explicitly documented difference", () => {

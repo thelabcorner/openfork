@@ -37,6 +37,7 @@ import { OxpLsp } from "./lsp"
 import { OxpSqlite } from "./sqlite"
 import { OxpSympy } from "./sympy"
 import { OxpOfxp } from "./ofxp"
+import { OxpOfxpSetup } from "./ofxp-setup"
 import { OxpSystemOne } from "./system-one"
 import { OxpSwarm } from "./swarm"
 import { SWARM_FOCUSED_ACTIONS, swarmArgumentDiagnostic } from "./swarm-focus"
@@ -84,6 +85,8 @@ export interface CatalogRow {
 
 interface Definition extends Omit<CatalogRow, "load"> {
   readonly nativeToolID?: string
+  /** Explicit load policy for OXP-only capabilities with no native tool ID. */
+  readonly load?: LoadPolicy
   readonly schema: Schema.Top
   readonly schemaConstraints?: Readonly<Record<string, unknown>>
   readonly focusActions?: OxpSchemaProjection.Definition["focusActions"]
@@ -154,6 +157,7 @@ function catalogRow(item: Definition): CatalogRow {
     focusActions: _focusActions,
     execute: _execute,
     nativeToolID,
+    load: _load,
     ...row
   } = item
   // list() now reuses these rows for the lifetime of one authorized runtime.
@@ -162,7 +166,7 @@ function catalogRow(item: Definition): CatalogRow {
   return Object.freeze({
     ...row,
     ...(row.authorities ? { authorities: Object.freeze([...row.authorities]) } : {}),
-    load: ToolExposure.loadPolicy(nativeToolID ?? item.id),
+    load: item.load ?? ToolExposure.loadPolicy(nativeToolID ?? item.id),
   })
 }
 
@@ -333,6 +337,7 @@ const layer = Layer.effect(
     const sqlite = yield* OxpSqlite.Service
     const sympy = yield* OxpSympy.Service
     const ofxp = yield* OxpOfxp.Service
+    const ofxpSetup = yield* OxpOfxpSetup.Service
     const systemOne = yield* OxpSystemOne.Service
     const swarm = yield* OxpSwarm.Service
     const session = yield* OxpSession.Service
@@ -624,6 +629,25 @@ const layer = Layer.effect(
             Schema.decodeUnknownEffect(OxpOfxp.Parameters)(input, { onExcessProperty: "error" }).pipe(
               Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OXP OFXP arguments" })),
               Effect.flatMap((params) => ofxp.execute(params, signal)),
+            ),
+        },
+      ],
+      [
+        "ofxp_setup",
+        {
+          id: "ofxp_setup",
+          namespace: "openfork",
+          description: OxpProse.capabilityDescription("ofxp_setup"),
+          authority: "ofxpManagement",
+          exposure: "brokered",
+          load: "lazy",
+          workspaceTier: 0,
+          mutation: "write",
+          schema: OxpOfxpSetup.Parameters,
+          execute: (input, signal) =>
+            Schema.decodeUnknownEffect(OxpOfxpSetup.Parameters)(input, { onExcessProperty: "error" }).pipe(
+              Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OXP OFXP setup arguments" })),
+              Effect.flatMap((params) => ofxpSetup.execute(params, signal)),
             ),
         },
       ],
@@ -1237,8 +1261,8 @@ const layer = Layer.effect(
     // passes both authorization and discoverability checks.
     const definitionsByLoad = Object.freeze({
       all: Object.freeze([...definitions.values()]),
-      default: Object.freeze([...definitions.values()].filter((item) => ToolExposure.loadPolicy(item.nativeToolID ?? item.id) === "default")),
-      lazy: Object.freeze([...definitions.values()].filter((item) => ToolExposure.loadPolicy(item.nativeToolID ?? item.id) === "lazy")),
+      default: Object.freeze([...definitions.values()].filter((item) => (item.load ?? ToolExposure.loadPolicy(item.nativeToolID ?? item.id)) === "default")),
+      lazy: Object.freeze([...definitions.values()].filter((item) => (item.load ?? ToolExposure.loadPolicy(item.nativeToolID ?? item.id)) === "lazy")),
     })
     const rowsByID = new Map(definitionsByLoad.all.map((item) => [item.id, catalogRow(item)] as const))
     const unfiltered = Object.freeze({
@@ -1490,6 +1514,7 @@ export const node = makeGlobalNode({
     OxpSqlite.node,
     OxpSympy.node,
     OxpOfxp.node,
+    OxpOfxpSetup.node,
     OxpSystemOne.node,
     OxpSwarm.node,
     OxpSession.node,

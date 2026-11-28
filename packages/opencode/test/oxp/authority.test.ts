@@ -42,6 +42,29 @@ afterAll(async () => {
 })
 
 describe("OxpAuthority", () => {
+  it.live("keeps local OFXP setup independently default-off and rootless", Effect.gen(function* () {
+    const authority = yield* OxpAuthority.Service
+    const config = yield* OxpConfig.Service
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ integrations: true })
+    const denied = yield* attempt(authority.authorize({ plane: "augmentation", operation: "ofxp.manage.enable", phase: "network" }))
+    expect(denied._tag).toBe("Left")
+    if (denied._tag === "Left") expect(denied.left._tag).toBe("OXP_AUTH_DENIED")
+
+    yield* config.setGrant({ ofxpManagement: true })
+    const admission = yield* authority.authorize({ plane: "augmentation", operation: "ofxp.manage.pair", phase: "network" })
+    expect(admission.authority).toBe("ofxpManagement")
+    expect(admission.root).toBeUndefined()
+    const noConfirmation = yield* attempt(authority.authorize({ plane: "augmentation", operation: "ofxp.manage.confirmPairing", phase: "network" }))
+    expect(noConfirmation._tag).toBe("Left")
+    if (noConfirmation._tag === "Left") expect(noConfirmation.left._tag).toBe("OXP_INVALID_ARGUMENT")
+
+    yield* config.setGrant({ ofxpManagement: false })
+    const revoked = yield* attempt(authority.revalidate(admission, "egress"))
+    expect(revoked._tag).toBe("Left")
+    if (revoked._tag === "Left") expect(revoked.left._tag).toBe("OXP_AUTH_REVOKED")
+  }))
+
   it.live("keeps global usage analytics default-off and independently revocable", Effect.gen(function* () {
     const authority = yield* OxpAuthority.Service
     const config = yield* OxpConfig.Service

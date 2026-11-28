@@ -48,6 +48,14 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/OxpAuthority") {}
 export const use = serviceUse(Service)
 
+const OFXP_MANAGEMENT_OPERATIONS = new Set([
+  "ofxp.manage.enable",
+  "ofxp.manage.discover",
+  "ofxp.manage.pair",
+  "ofxp.manage.pairings",
+  "ofxp.manage.cancel_pairing",
+])
+
 export function classify(plane: OxpSchema.Plane, operation: string): OxpSchema.AuthorityClass | undefined {
   if (plane === "supervision") {
     if (operation === "request.list" || operation.startsWith("request.reply") || operation.startsWith("request.answer") || operation.startsWith("request.reject")) {
@@ -87,6 +95,7 @@ export function classify(plane: OxpSchema.Plane, operation: string): OxpSchema.A
   }
   if (operation === "capability.list" || operation === "capability.describe") return "catalog"
   if (operation === "usage.global") return "globalUsageAnalytics"
+  if (OFXP_MANAGEMENT_OPERATIONS.has(operation)) return "ofxpManagement"
   if (operation === "code" || operation.startsWith("code.")) return "code"
   if (operation === "write" || operation === "edit" || operation === "patch" || operation === "memory.write" || operation === "sqlite.write" || operation === "refactor.write" || operation === "json.write" || operation === "archive.write" || operation === "download.write") return "write"
   if (operation === "git" || operation.startsWith("git.")) return "git"
@@ -117,6 +126,8 @@ function grantAllows(grant: OxpSchema.Grant, authority: OxpSchema.AuthorityClass
     case "integrations":
     case "browser":
       return grant[authority]
+    case "ofxpManagement":
+      return grant.ofxpManagement === true
     case "code":
       return grant.code ?? false
     case "automation":
@@ -147,7 +158,7 @@ function requiresRoot(plane: OxpSchema.Plane, operation: string, authority: OxpS
     // selection preference, not connector-level authority.
     return true
   }
-  if (authority === "integrations" || authority === "browser" || authority === "code") return false
+  if (authority === "integrations" || authority === "ofxpManagement" || authority === "browser" || authority === "code") return false
   if (operation === "capability.list" || operation === "capability.describe" || operation.startsWith("info.")) return false
   if (operation === "usage.global") return false
   if (operation === "runtime" || operation.startsWith("runtime.")) return false
