@@ -5,6 +5,15 @@ import { Message, ToolCallPart, ToolOutput, ToolResultPart, ToolResultValue, typ
 import { ProviderFailureClassification } from "./errors"
 
 /**
+ * Provider-reported USD cost is authoritative only when it is a finite,
+ * nonnegative number. In particular, zero means the endpoint charged nothing;
+ * it must not fall through to a catalog-based estimate. A malformed value
+ * cannot turn a usage event into a provider/stream failure.
+ */
+export const reportedCost = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+
+/**
  * Token usage reported by an LLM provider.
  *
  * **Inclusive totals** (match AI SDK / OpenAI / LangChain convention — a
@@ -56,6 +65,8 @@ export class Usage extends Schema.Class<Usage>("LLM.Usage")({
   cacheWriteInputTokens: Schema.optional(Schema.Number),
   reasoningTokens: Schema.optional(Schema.Number),
   totalTokens: Schema.optional(Schema.Number),
+  /** USD actually billed by the endpoint; zero is authoritative. */
+  cost: Schema.optional(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
   providerMetadata: Schema.optional(ProviderMetadata),
 }) {
   /**

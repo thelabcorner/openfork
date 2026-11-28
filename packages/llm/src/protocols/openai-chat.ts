@@ -142,6 +142,9 @@ export type OpenAIChatBody = Schema.Schema.Type<typeof OpenAIChatBody>
 // byte stream into strings, then `Protocol.jsonEvent` decodes each string into
 // this provider-native event shape.
 const OpenAIChatUsage = Schema.Struct({
+  // Preserve the raw hosted price even for providers returning a malformed
+  // value: the common mapper validates it without rejecting the full stream.
+  cost: Schema.optional(Schema.Unknown),
   prompt_tokens: Schema.optional(Schema.Number),
   completion_tokens: Schema.optional(Schema.Number),
   total_tokens: Schema.optional(Schema.Number),
@@ -473,8 +476,8 @@ const fromRequest = Effect.fn("OpenAIChat.fromRequest")(function* (request: LLMR
 // because OpenAI streams JSON arguments across multiple deltas.
 const mapFinishReason = (reason: string | null | undefined): FinishReason => {
   if (reason === "stop") return "stop"
-  if (reason === "length") return "length"
-  if (reason === "content_filter") return "content-filter"
+  if (reason === "length" || reason === "model_context_window_exceeded") return "length"
+  if (reason === "content_filter" || reason === "sensitive") return "content-filter"
   if (reason === "function_call" || reason === "tool_calls") return "tool-calls"
   return "unknown"
 }
@@ -491,6 +494,7 @@ const mapUsage = (usage: OpenAIChatEvent["usage"]): Usage | undefined => {
   const reasoning = usage.completion_tokens_details?.reasoning_tokens
   const nonCached = ProviderShared.subtractTokens(usage.prompt_tokens, ProviderShared.sumTokens(cached, written))
   return new Usage({
+    ...ProviderShared.reportedBilling(usage),
     inputTokens: usage.prompt_tokens,
     outputTokens: usage.completion_tokens,
     nonCachedInputTokens: nonCached,

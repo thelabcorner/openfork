@@ -99,35 +99,40 @@ const ok = () =>
  * `type: "decision"` is the production signal for the system-one primitive, and
  * zero cost keeps it a trusted zero-cost catalog row.
  */
+// The provider's frozen candidate snapshot is initialized from getCached(),
+// not get(). A fixture where get() advertises Jev but getCached() is empty
+// cannot establish either Public eligibility or a trusted compat model.
+// Keep both test methods consistent with the same source catalog row.
+const modelsDevCatalog = {
+  [HOSTED_PROVIDER]: {
+    id: HOSTED_PROVIDER,
+    name: "OpenCode Zen",
+    env: ["OPENCODE_API_KEY"],
+    models: {
+      [SYSTEM_ONE_MODEL]: {
+        id: SYSTEM_ONE_MODEL,
+        type: "decision" as const,
+        name: "Jev 1.13 Free",
+        family: "jev",
+        release_date: "2025-01-01",
+        attachment: false,
+        reasoning: false,
+        temperature: false,
+        tool_call: false,
+        cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+        limit: { context: 0, output: 0 },
+        provider: { api: HOSTED_BASE_URL, npm: "@ai-sdk/openai-compatible" },
+      },
+    },
+  },
+} satisfies Record<string, ModelsDev.Provider>
+
 const modelsDevStub = Layer.succeed(
   ModelsDev.Service,
   ModelsDev.Service.of({
-    getCached: () => Effect.succeed({}),
+    getCached: () => Effect.succeed(modelsDevCatalog),
     getForSelectedProvider: () => Effect.succeed({}),
-    get: () =>
-      Effect.succeed({
-        [HOSTED_PROVIDER]: {
-          id: HOSTED_PROVIDER,
-          name: "OpenCode Zen",
-          env: ["OPENCODE_API_KEY"],
-          models: {
-            [SYSTEM_ONE_MODEL]: {
-              id: SYSTEM_ONE_MODEL,
-              type: "decision" as const,
-              name: "Jev 1.13 Free",
-              family: "jev",
-              release_date: "2025-01-01",
-              attachment: false,
-              reasoning: false,
-              temperature: false,
-              tool_call: false,
-              cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
-              limit: { context: 0, output: 0 },
-              provider: { api: HOSTED_BASE_URL, npm: "@ai-sdk/openai-compatible" },
-            },
-          },
-        },
-      } satisfies Record<string, ModelsDev.Provider>),
+    get: () => Effect.succeed(modelsDevCatalog),
     getDecisionModels: () => Effect.succeed({}),
     refresh: () => Effect.void,
   }),
@@ -280,6 +285,7 @@ it.instance(
     expect(request.headers["x-opencode-session"]).toMatch(/^ses_sem_[0-9a-f]{32}$/)
     expect(request.headers["x-opencode-request"]).toMatch(/^msg_/)
     expect(request.headers["x-opencode-project"]).toBeTruthy()
+    expect(request.headers["typesafe-danger-zone-images"]).toBe("true")
 
     // The wire model is the committed catalog model, not a reselection.
     expect(request.body).toEqual({ model: SYSTEM_ONE_MODEL, state: "candidate", questions })
@@ -326,6 +332,7 @@ it.instance(
     expect(request.headers["x-opencode-session"]).toMatch(/^ses_sem_[0-9a-f]{32}$/)
     expect(request.headers["x-opencode-request"]).toMatch(/^msg_/)
     expect(request.body).toEqual({ model: SYSTEM_ONE_MODEL, state: "candidate", questions })
+    expect(request.headers["typesafe-danger-zone-images"]).toBe("true")
     expect(result.model).toBe(SYSTEM_ONE_MODEL)
 
     // The stable account identity and route internals never leave the wire.

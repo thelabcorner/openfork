@@ -5,7 +5,7 @@ import { Effect, Exit, Layer } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/unstable/http"
 import { Agent } from "../../src/agent/agent"
 import { Truncate } from "@/tool/truncate"
-import { WebFetchTool } from "../../src/tool/webfetch"
+import { WebFetchTool, webfetchAlwaysPatterns } from "../../src/tool/webfetch"
 import { classifyGitHubFetch, githubFetchGuidance } from "../../src/tool/github-fetch-guidance"
 import { classify as classifyGithub } from "../../src/tool/github"
 import { SessionID, MessageID } from "../../src/session/schema"
@@ -46,6 +46,46 @@ const exec = Effect.fn("WebFetchToolTest.exec")(function* (args: Tool.InferParam
 })
 
 describe("tool.webfetch", () => {
+  test("never saves blanket allow on a webfetch approval", () => {
+    expect(webfetchAlwaysPatterns("https://opencode.ai/docs/x?y#z")).toEqual([
+      "https://opencode.ai",
+      "https://opencode.ai/*",
+    ])
+    expect(webfetchAlwaysPatterns("HTTPS://OpenCode.ai:8443")).toEqual([
+      "HTTPS://OpenCode.ai:8443",
+      "HTTPS://OpenCode.ai:8443/*",
+    ])
+    expect(webfetchAlwaysPatterns("https://evil.com\\@opencode.ai/x")).toEqual([
+      "https://evil.com",
+      "https://evil.com/*",
+    ])
+    for (const url of ["https://opencode.ai@evil.com/x", "https://opencode.ai\t.evil.com/", "ftp://opencode.ai/x"]) {
+      expect(webfetchAlwaysPatterns(url)).toEqual([url])
+    }
+    for (const url of ["https://*/x", "https://*.com/x", "https://opencode.ai@evil.com/x?y"]) {
+      expect(webfetchAlwaysPatterns(url)).toEqual([])
+    }
+  })
+
+  it.instance("scopes a successful webfetch's persistent approval to its origin", () =>
+    withFetch(
+      () => new Response("ok", { headers: { "content-type": "text/plain" } }),
+      (url) =>
+        Effect.gen(function* () {
+          const info = yield* WebFetchTool
+          const tool = yield* info.init()
+          const asks: Array<{ patterns: string[]; always: string[] }> = []
+          const requested = new URL("/doc?format=raw", url).toString()
+          const result = yield* tool.execute(
+            { url: requested, format: "text" },
+            { ...ctx, ask: (input) => Effect.sync(() => { asks.push({ patterns: [...input.patterns], always: [...input.always] }) }) },
+          )
+          expect(result.output).toBe("ok")
+          expect(asks).toEqual([{ patterns: [requested], always: [url.origin, `${url.origin}/*`] }])
+        }),
+    ),
+  )
+
   it.instance("returns image responses as file attachments", () =>
     Effect.gen(function* () {
       const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])

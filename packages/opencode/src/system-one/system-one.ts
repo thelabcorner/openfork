@@ -134,6 +134,13 @@ export const layer = Layer.effect(
       }
 
       if (Provider.isHostedZenProvider(model.providerID)) {
+        // Upstream OpenCode's System One provider opts into TypeSafe image
+        // support. Attach that upstream-operated default only to routed
+        // OpenCode inference, never to a custom third-party System One host.
+        // Respect an explicit configured header value (case-insensitively).
+        if (!Object.keys(headers).some((name) => name.toLowerCase() === "typesafe-danger-zone-images")) {
+          headers["TypeSafe-Danger-Zone-Images"] = "true"
+        }
         const client = Flag.OPENCODE_CLIENT
         const instance = yield* InstanceRef
         headers["User-Agent"] = OpenCodeHostedUserAgent()

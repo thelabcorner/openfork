@@ -2,6 +2,46 @@ import { describe, expect, test } from "bun:test"
 import { Effect, Schema } from "effect"
 import { CodeMode, Tool } from "../src/index.js"
 import { inputTypeScript, jsonSchemaToTypeScript, outputTypeScript } from "../src/tool-schema.js"
+import type { JsonSchema } from "../src/tool.js"
+
+describe("shared schema reference validation", () => {
+  const diamond = (leaf: JsonSchema, depth = 14): JsonSchema => ({
+    allOf: [{ $ref: "#/$defs/D0" }],
+    $defs: {
+      ...Object.fromEntries(Array.from({ length: depth }, (_, i) => [
+        `D${i}`, { allOf: [{ $ref: `#/$defs/D${i + 1}` }, { $ref: `#/$defs/D${i + 1}` }] },
+      ])),
+      [`D${depth}`]: leaf,
+    },
+  })
+
+  test("does not repeatedly traverse a shared acyclic leaf", () => {
+    let visits = 0
+    const leaf: JsonSchema = { type: "object", get properties() { visits++; return {} } }
+    jsonSchemaToTypeScript(diamond(leaf))
+    expect(visits).toBeGreaterThan(0)
+    // Nested rendering may launch separate checks up to its depth ceiling.
+    // Each check must avoid the exponential path count through the diamond.
+    expect(visits).toBeLessThan(1024)
+  })
+
+  test("does not hide missing or cyclic references behind memoized branches", () => {
+    expect(jsonSchemaToTypeScript(diamond({ properties: { id: { $ref: "#/$defs/Missing" } } }, 30))).toBe("unknown")
+    expect(jsonSchemaToTypeScript(diamond({ properties: { next: { $ref: "#/$defs/D0" } } }, 30))).toBe("unknown")
+    expect(jsonSchemaToTypeScript({
+      allOf: [{ $ref: "#/$defs/A" }, { $ref: "#/$defs/B" }],
+      $defs: {
+        A: { properties: { shared: { $ref: "#/$defs/Shared" } } },
+        B: { properties: { shared: { $ref: "#/$defs/Shared" } } },
+        Shared: { properties: { a: { $ref: "#/$defs/A" } } },
+      },
+    })).toBe("unknown")
+    expect(jsonSchemaToTypeScript({
+      allOf: [{ $ref: "#/$defs/Shared" }, { properties: { again: { $ref: "#/$defs/Shared" } } }],
+      $defs: { Shared: { type: "object", properties: { count: { type: "number" } } } },
+    })).toBe("{ count?: number } & { again?: { count?: number } }")
+  })
+})
 
 // A raw JSON Schema tool in the shape an MCP adapter produces: render-only input schema
 // whose property descriptions and constraints must surface as JSDoc in pretty signatures.

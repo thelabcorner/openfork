@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Cause, Effect, Schema } from "effect"
 import { CodeMode, Tool, toolError } from "../src/index.js"
+import { ToolRuntime } from "../src/tool-runtime.js"
 
 const run = (tool: Tool.Definition<never>) =>
   Effect.runPromise(CodeMode.make({ tools: { host: { call: tool } } }).execute("return await tools.host.call({})"))
@@ -1088,6 +1089,62 @@ describe("CodeMode public contract", () => {
     }
   })
 
+  test("repeated exact tool lookup does not traverse a large catalog after indexing it", async () => {
+    let reads = 0
+    const index: ToolRuntime.SearchEntry[] = Array.from({ length: 2_048 }, (_, i) => ({
+      description: {
+        get path() {
+          reads++
+          return `many.item${i}`
+        },
+        description: `numbered tool ${i}`,
+        signature: `tools.many.item${i}(input: {}): Promise<string>`,
+      },
+      namespace: "many",
+      searchText: `many.item${i}`,
+    }))
+    const runtime = ToolRuntime.make<never>({}, undefined, index)
+    const query = async () =>
+      (await Effect.runPromise(runtime.invoke(["$codemode", "search"], [{ query: "many.item2047" }]))) as {
+        items: Array<{ path: string }>
+      }
+    expect((await query()).items.map((item) => item.path)).toEqual(["tools.many.item2047"])
+    const before = reads
+    expect((await query()).items.map((item) => item.path)).toEqual(["tools.many.item2047"])
+    // Before the V2 donor backport this second query inspects all 2,048 paths.
+    // A cached exact index may access only the one selected description.
+    expect(reads - before).toBeLessThan(5)
+  })
+
+  test("exact path vs JavaScript expression collisions preserve first-in-scope search semantics", async () => {
+    const entry = (path: string, description: string): ToolRuntime.SearchEntry => ({
+      description: { path, description, signature: "test" },
+      namespace: path,
+      searchText: path,
+    })
+    const first = entry("a-b", "DASHED")
+    const second = entry('tools["a-b"]', "LITERAL")
+    const query = async (items: ToolRuntime.SearchEntry[], namespace?: string) => {
+      const runtime = ToolRuntime.make<never>({}, undefined, items)
+      const result = (await Effect.runPromise(
+        runtime.invoke(
+          ["$codemode", "search"],
+          [
+            {
+              query: 'tools["a-b"]',
+              ...(namespace ? { namespace } : {}),
+            },
+          ],
+        ),
+      )) as { items: Array<{ description: string }> }
+      return result.items.map((item) => item.description)
+    }
+    expect(await query([first, second])).toEqual(["DASHED"])
+    expect(await query([second, first])).toEqual(["LITERAL"])
+    expect(await query([first, second], 'tools["a-b"]')).toEqual(["LITERAL"])
+    expect(await query([second, first], "a-b")).toEqual(["DASHED"])
+  })
+
   test("scopes search to one namespace and browses it alphabetically", async () => {
     const simple = (description: string) =>
       Tool.make({
@@ -1376,12 +1433,10 @@ describe("CodeMode public contract", () => {
     )
     expect(() => CodeMode.execute({ code: "return 1", limits: { maxToolCalls: -1 } })).toThrow(RangeError)
     expect(() => CodeMode.execute({ code: "return 1", limits: { maxOutputBytes: -1 } })).toThrow(RangeError)
-    expect(() =>
-      CodeMode.execute({ code: "return 1", limits: { maxIntermediateLeafBytes: 10 } }),
-    ).toThrow(RangeError)
-    expect(() =>
-      CodeMode.execute({ code: "return 1", limits: { maxIntermediateAggregateBytes: 10 } }),
-    ).toThrow(RangeError)
+    expect(() => CodeMode.execute({ code: "return 1", limits: { maxIntermediateLeafBytes: 10 } })).toThrow(RangeError)
+    expect(() => CodeMode.execute({ code: "return 1", limits: { maxIntermediateAggregateBytes: 10 } })).toThrow(
+      RangeError,
+    )
     expect(() =>
       CodeMode.execute({
         code: "return 1",

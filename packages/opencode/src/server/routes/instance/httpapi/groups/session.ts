@@ -308,7 +308,8 @@ export const SessionApi = HttpApi.make("session")
           OpenApi.annotations({
             identifier: "session.prompt",
             summary: "Send message",
-            description: "Create and send a new message to a session, streaming the AI response.",
+            description:
+              "Create and send a new message to a session, streaming the AI response. Successful user prompt admission unarchives the session.",
           }),
         ),
         HttpApiEndpoint.post("switchModel", SessionPaths.switchModel, {
@@ -335,7 +336,7 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.prompt_async",
             summary: "Send async message",
             description:
-              "Create and send a new message to a session asynchronously, starting the session if needed and returning immediately.",
+              "Create and send a new message to a session asynchronously, starting the session if needed and returning immediately. Successful user prompt admission unarchives the session.",
           }),
         ),
         HttpApiEndpoint.post("command", SessionPaths.command, {
@@ -348,7 +349,7 @@ export const SessionApi = HttpApi.make("session")
           OpenApi.annotations({
             identifier: "session.command",
             summary: "Send command",
-            description: "Send a new command to a session for execution by the AI assistant.",
+            description: "Send a new command to a session for execution by the AI assistant. Successful command execution unarchives the session.",
           }),
         ),
         HttpApiEndpoint.post("shell", SessionPaths.shell, {
@@ -361,7 +362,8 @@ export const SessionApi = HttpApi.make("session")
           OpenApi.annotations({
             identifier: "session.shell",
             summary: "Run shell command",
-            description: "Execute a shell command within the session context and return the AI's response.",
+            description:
+              "Execute a shell command within the session context and return the AI's response. A successful shell execution unarchives the session.",
           }),
         ),
         HttpApiEndpoint.post("revert", SessionPaths.revert, {

@@ -106,6 +106,7 @@ describe("SystemOne direct provider path", () => {
       // A non-hosted provider never gains hosted wire identity.
       expect(captured?.headers["x-opencode-client"]).toBeUndefined()
       expect(captured?.headers["x-opencode-session"]).toBeUndefined()
+      expect(captured?.headers["typesafe-danger-zone-images"]).toBeUndefined()
       expect(result.cost).toEqual({ input: 0, output: 0, total: 0 })
     }),
   )

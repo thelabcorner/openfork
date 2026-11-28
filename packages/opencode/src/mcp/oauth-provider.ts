@@ -1,4 +1,5 @@
 import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js"
+import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js"
 import type {
   OAuthClientMetadata,
   OAuthTokens,
@@ -24,6 +25,14 @@ export interface McpOAuthCallbacks {
 }
 
 export class McpOAuthProvider implements OAuthClientProvider {
+  /** Last credential generation read by this live transport from the exact
+   * bound URL. A token refresh or invalidation cannot replace a newer saved
+   * generation, even when the configured server URL has not changed.
+   */
+  private observedAccessToken?: string
+  private observedRefreshToken?: string
+  private observedClientId?: string
+  private observedClientSecret?: string
   constructor(
     protected mcpName: string,
     protected serverUrl: string,
@@ -52,6 +61,32 @@ export class McpOAuthProvider implements OAuthClientProvider {
     }
   }
 
+  /**
+   * RFC 8707 resource binding follows the server's compatible published
+   * protected resource, not necessarily a transport URL's query parameters.
+   * Adapt upstream current's selection policy to the V1 SDK while validating
+   * the published resource against the configured account's origin and path.
+   */
+  async validateResourceURL(_serverUrl: string | URL, resource?: string): Promise<URL> {
+    const identity = resourceUrlFromServerUrl(this.serverUrl)
+    if (!resource) return identity
+    if (!checkResourceAllowed({ requestedResource: identity, configuredResource: resource })) {
+      throw new Error(`Protected resource ${resource} does not cover the configured MCP server`)
+    }
+    const canonical = resourceUrlFromServerUrl(resource)
+    // Upstream transports may add a connection-only ?codemode=false. Remove
+    // only that injected parameter, not other published resource query values.
+    if (
+      canonical.origin === identity.origin &&
+      canonical.pathname === identity.pathname &&
+      canonical.searchParams.has("codemode") &&
+      !identity.searchParams.has("codemode")
+    ) {
+      canonical.searchParams.delete("codemode")
+    }
+    return canonical
+  }
+
   async clientInformation(): Promise<OAuthClientInformation | undefined> {
     if (this.config.clientId) {
       return {
@@ -63,6 +98,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
     // Check stored client info (from dynamic registration)
     // Use getForUrl to validate credentials are for the current server URL
     const entry = await Effect.runPromise(this.auth.getForUrl(this.mcpName, this.serverUrl))
+    this.observedClientId = entry?.clientInfo?.clientId
+    this.observedClientSecret = entry?.clientInfo?.clientSecret
     if (entry?.clientInfo) {
       // Check if client secret has expired
       if (entry.clientInfo.clientSecretExpiresAt && entry.clientInfo.clientSecretExpiresAt < Date.now() / 1000) {
@@ -79,8 +116,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
   }
 
   async saveClientInformation(info: OAuthClientInformationFull): Promise<void> {
-    await Effect.runPromise(
-      this.auth.updateClientInfo(
+    const result = await Effect.runPromise(
+      this.auth.updateClientInfoForUrl(
         this.mcpName,
         {
           clientId: info.client_id,
@@ -89,13 +126,22 @@ export class McpOAuthProvider implements OAuthClientProvider {
           clientSecretExpiresAt: info.client_secret_expires_at,
         },
         this.serverUrl,
+        { clientId: this.observedClientId, clientSecret: this.observedClientSecret },
       ),
     )
+    if (result === "url_changed")
+      throw new Error("MCP authorization server URL changed before saving client registration")
+    if (result === "stale") throw new Error("MCP OAuth client registration changed before saving another registration")
+    // Do not advance the observed generation on a save: an older concurrent
+    // SDK auth() call using this same provider may still finish afterwards.
+    // The next clientInformation() read establishes a new observation.
   }
 
   async tokens(): Promise<OAuthTokens | undefined> {
     // Use getForUrl to validate tokens are for the current server URL
     const entry = await Effect.runPromise(this.auth.getForUrl(this.mcpName, this.serverUrl))
+    this.observedAccessToken = entry?.tokens?.accessToken
+    this.observedRefreshToken = entry?.tokens?.refreshToken
     if (!entry?.tokens) return undefined
 
     return {
@@ -110,8 +156,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
-    await Effect.runPromise(
-      this.auth.updateTokens(
+    const result = await Effect.runPromise(
+      this.auth.updateTokensForUrl(
         this.mcpName,
         {
           accessToken: tokens.access_token,
@@ -120,8 +166,16 @@ export class McpOAuthProvider implements OAuthClientProvider {
           scope: tokens.scope,
         },
         this.serverUrl,
+        { accessToken: this.observedAccessToken, refreshToken: this.observedRefreshToken },
       ),
     )
+    if (result === "url_changed") throw new Error("MCP authorization server URL changed before saving OAuth tokens")
+    if (result === "stale") throw new Error("MCP OAuth token changed before this refresh could be saved")
+    // Preserve the observation until the next tokens() read: two completed
+    // refreshes from one previously observed SDK generation may not both
+    // become durable. The SDK does not provide a per-request refresh identity,
+    // so a newer read interleaved with an older in-flight refresh remains a
+    // separate coordination concern rather than a guaranteed full mutex.
   }
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
@@ -166,20 +220,21 @@ export class McpOAuthProvider implements OAuthClientProvider {
   }
 
   async invalidateCredentials(type: "all" | "client" | "tokens"): Promise<void> {
-    const entry = await Effect.runPromise(this.auth.get(this.mcpName))
-    if (!entry) return
-    switch (type) {
-      case "all":
-        await Effect.runPromise(this.auth.remove(this.mcpName))
-        break
-      case "client":
-        delete entry.clientInfo
-        await Effect.runPromise(this.auth.set(this.mcpName, entry))
-        break
-      case "tokens":
-        delete entry.tokens
-        await Effect.runPromise(this.auth.set(this.mcpName, entry))
-        break
+    await Effect.runPromise(
+      this.auth.invalidateForUrl(this.mcpName, this.serverUrl, type, {
+        accessToken: this.observedAccessToken,
+        refreshToken: this.observedRefreshToken,
+        clientId: this.observedClientId,
+        clientSecret: this.observedClientSecret,
+      }),
+    )
+    if (type === "all" || type === "tokens") {
+      this.observedAccessToken = undefined
+      this.observedRefreshToken = undefined
+    }
+    if (type === "all" || type === "client") {
+      this.observedClientId = undefined
+      this.observedClientSecret = undefined
     }
   }
 }

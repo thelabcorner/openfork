@@ -5,6 +5,8 @@ const patterns = [
   /prompt is too long/i,
   /request_too_large/i,
   /input is too long for requested model/i,
+  // OpenCode Go passes through Tencent TokenHub's 400003 input limit.
+  /input tokens exceeds? the model'?s? context limit/i,
   /exceeds the context window/i,
   /exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))/i,
   /input token count.*exceeds the maximum/i,
@@ -23,6 +25,8 @@ const patterns = [
   /exceeded model token limit/i,
   /context[_ ]length[_ ]exceeded/i,
   /request entity too large/i,
+  /request body too large/i,
+  /multimodal data size is too large/i,
   /context length is only \d+ tokens/i,
   /input length.*exceeds.*context length/i,
   /prompt too long; exceeded (?:max )?context length/i,

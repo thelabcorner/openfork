@@ -1,6 +1,7 @@
 import type { ServerConnection } from "@/context/server"
 import type { useLanguage } from "@/context/language"
 import type { HomeSearchHit, HomeSessionSearchController } from "@/pages/home/home-session-search-controller"
+import { isArchivedSearchSession } from "@/pages/home/home-session-search-response"
 import type { HomeSessionRecord, OpenSessionOptions } from "@/pages/home/home-session-types"
 import {
   HomeSessionLeadingController,
@@ -288,6 +289,7 @@ function ChatsSearchRow(
       id={`chats-session-search-option-${key()}`}
       data-key={key()}
       data-component="chats-session-search-row"
+      data-archived={isArchivedSearchSession(props.hit.session) ? "true" : undefined}
       role="option"
       aria-selected={props.selected}
       class={`
@@ -317,7 +319,10 @@ function ChatsSearchRow(
         }}
         revealProjectOnHover={!!projectName()}
       />
-      <div class="flex min-w-0 flex-1 items-center gap-1.5">
+      <div
+        class="flex min-w-0 flex-1 items-center gap-1.5"
+        classList={{ "opacity-70": isArchivedSearchSession(props.hit.session) }}
+      >
         <HomeSessionTitle title={title()} showProjectName={!!projectName()} search />
         <Show when={projectName()}>
           <HomeSessionProjectName name={props.hit.projectName} search />

@@ -9,6 +9,7 @@ import {
   buildLocalWindows,
   localUsageCache,
   officialUsageCache,
+  type OfficialUsageCache,
   type LocalWindow,
   type OfficialUsage,
 } from "@/fork/usage-cache"
@@ -42,7 +43,10 @@ export type ForkUsageSnapshot = {
 function authBearer(info: Auth.Info | undefined): string | undefined {
   if (!info) return
   if (info.type === "api") return info.key || undefined
-  if (info.type === "oauth") return info.access || undefined
+  // Console OAuth requires organization-scoped /console/api/go/status,
+  // never the API-key-only /zen/go/v1/usage endpoint. The independent
+  // Console quota adapter verifies org membership before using OAuth.
+  // Do not infer the selected Go workspace from the OAuth accountId.
   if (info.type === "wellknown") return info.token || undefined
 }
 
@@ -58,7 +62,10 @@ export const forkUsageSnapshot = Effect.fn("ForkUsage.snapshot")(function* (inpu
   readonly credentials: ForkCredentials.Interface
   readonly usage: SessionUsage.Interface
   readonly auth: Auth.Interface
+  /** Injected only for scoped, no-network contract tests. */
+  readonly officialCache?: OfficialUsageCache
 }) {
+  const cache = input.officialCache ?? officialUsageCache
   const local = yield* localUsageCache.get(() =>
     Effect.gen(function* () {
       const bounds = yield* input.usage.windows()
@@ -80,6 +87,11 @@ export const forkUsageSnapshot = Effect.fn("ForkUsage.snapshot")(function* (inpu
   const poolDefault = poolAccounts.find((entry) => entry.isDefault) ?? poolAccounts[0]
   const directAuth = yield* input.auth.get("opencode-go").pipe(Effect.catchCause(() => Effect.succeed(undefined)))
   const directKey = authBearer(directAuth)
+  // A direct Go credential may carry the selected Console workspace. If it
+  // aliases the same physical secret as a vault/pool entry, that entry must
+  // project the selected workspace's official allowance, not an unscoped one.
+  const directWorkspaceID = directAuth?.type === "api" ? directAuth.metadata?.orgID : undefined
+  const workspaceForKey = (key: string) => key === directKey ? directWorkspaceID : undefined
   const directAccountID = directKey ? stableZenIdentity(directKey) : undefined
   const directLabel =
     directAuth?.type === "api" && directAuth.metadata?.label ? directAuth.metadata.label : "OpenCode Go"
@@ -131,7 +143,7 @@ export const forkUsageSnapshot = Effect.fn("ForkUsage.snapshot")(function* (inpu
   const officialByCredential = yield* Effect.forEach(
     [...vaultByAccount.entries()],
     ([accountID, credential]): Effect.Effect<ForkUsageAccount> =>
-      Effect.map(officialUsageCache.get(accountID, credential.key), (official) => ({
+      Effect.map(cache.get(accountID, credential.key, workspaceForKey(credential.key)), (official) => ({
         credentialID: credential.id,
         accountID,
         windows: mergeOfficial(byCredential.get(credential.id) ?? [], official.snapshot ?? {}),
@@ -149,7 +161,7 @@ export const forkUsageSnapshot = Effect.fn("ForkUsage.snapshot")(function* (inpu
   const missingPoolRows = yield* Effect.forEach(
     poolAccounts.filter((account) => !officialByCredential.some((entry) => entry.accountID === account.accountId)),
     (account): Effect.Effect<ForkUsageAccount> =>
-      Effect.map(officialUsageCache.get(account.accountId, account.apiKey), (official) => ({
+      Effect.map(cache.get(account.accountId, account.apiKey, workspaceForKey(account.apiKey)), (official) => ({
         credentialID: account.accountId,
         accountID: account.accountId,
         windows: mergeOfficial(buildLocalWindows(bounds, []), official.snapshot ?? {}),
@@ -164,7 +176,7 @@ export const forkUsageSnapshot = Effect.fn("ForkUsage.snapshot")(function* (inpu
   officialByCredential.push(...missingPoolRows)
 
   if (directKey && directAccountID && !officialByCredential.some((entry) => entry.accountID === directAccountID)) {
-    const official = yield* officialUsageCache.get(directAccountID, directKey)
+    const official = yield* cache.get(directAccountID, directKey, directWorkspaceID)
     officialByCredential.push({
       credentialID: `auth:opencode-go:${directAccountID}`,
       accountID: directAccountID,

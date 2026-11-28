@@ -2,11 +2,11 @@ import { describe, expect, test } from "bun:test"
 import { fromConfigProvider } from "../../src/provider/provider"
 import { projectHostedNeutralModels } from "../../src/provider/hosted-neutral-model"
 
-const fixture = (providerID: string = "opencode-go") =>
+const fixture = (providerID: string = "opencode-go", baseURL?: string) =>
   fromConfigProvider(
     providerID,
     {
-      api: providerID === "opencode-go" ? "https://opencode.ai/zen/go/v1" : "https://opencode.ai/zen/v1",
+      api: baseURL ?? (providerID === "opencode-go" ? "https://opencode.ai/zen/go/v1" : "https://opencode.ai/zen/v1"),
       models: {
         "integration-probe@zen-account-a": { id: "integration-probe", name: "Account A" },
         "integration-probe@zen-account-b": { id: "integration-probe", name: "Account B" },
@@ -17,6 +17,45 @@ const fixture = (providerID: string = "opencode-go") =>
   )
 
 describe("hosted qualified-only catalog normalization", () => {
+  test("projects only documented current OpenCode-owned canonical inference routes", () => {
+    for (const [providerID, route] of [
+      ["opencode", "https://opencode.ai/inference/openai/v1"],
+      ["opencode", "https://opencode.ai/inference/anthropic/v1"],
+      ["opencode", "https://opencode.ai/inference/systemone/v1"],
+      ["opencode-go", "https://opencode.ai/inference/go/openai/v1"],
+    ] as const) {
+      const source = fixture(providerID, route)
+      if (route.endsWith("/systemone/v1")) {
+        for (const model of Object.values(source.models)) model.primitive = "system-one"
+      }
+      const projected = projectHostedNeutralModels(source)
+      expect(projected.models["integration-probe"]).toMatchObject({
+        id: "integration-probe",
+        providerID,
+        api: { id: "integration-probe", url: route },
+      })
+      expect(projected.models["integration-probe@zen-account-a"]).toBe(source.models["integration-probe@zen-account-a"])
+    }
+  })
+
+  test("never projects a canonical-looking URL from a foreign host or another hosted provider", () => {
+    for (const [providerID, route] of [
+      ["opencode-go", "https://opencode.ai/inference/openai/v1"],
+      ["opencode", "https://opencode.ai/inference/go/openai/v1"],
+      ["opencode", "https://opencode.ai.evil.test/inference/openai/v1"],
+      ["opencode", "https://opencode.ai/inference/openai/v1/extra"],
+      ["opencode", "https://opencode.ai@evil.test/inference/openai/v1"],
+      ["opencode", "https://opencode.ai/inference/systemone/v1"],
+    ] as const) {
+      const original = fixture(providerID, route)
+      expect(projectHostedNeutralModels(original)).toBe(original)
+      expect(original.models["integration-probe"]).toBeUndefined()
+    }
+    const mixed = fixture("opencode", "https://opencode.ai/inference/openai/v1")
+    mixed.models["integration-probe@zen-account-b"]!.api.url = "https://opencode.ai/zen/v1"
+    expect(projectHostedNeutralModels(mixed)).toBe(mixed)
+  })
+
   test("projects an account-neutral model from matching explicit API identities without changing aliases", () => {
     for (const id of ["opencode", "opencode-go"]) {
       const original = fixture(id)

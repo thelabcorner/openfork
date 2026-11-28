@@ -143,4 +143,149 @@ describe("OpenCode account capability projection", () => {
     expect(result.providers).toEqual({})
     expect(result.servesModel("opencode", "anything")).toBe(false)
   })
+
+  test("projects v2 scoped providers and model overlays without retaining auth-bearing settings", () => {
+    const result = projectAccountCapabilities(
+      snapshot(
+        {},
+        {
+          config: undefined,
+          modern: {
+            format: "console-v2",
+            providers: {
+              opencode: {
+                name: "Workspace models",
+                package: "@ai-sdk/openai-compatible",
+                settings: { baseURL: "https://opencode.ai/inference/openai/v1", apiKey: "untrusted-api-key" },
+                headers: { "x-workspace": "one", authorization: "stale-credential" },
+                body: { response_format: { type: "json_object" } },
+                models: {
+                  alpha: {
+                    modelID: "wire-alpha",
+                    name: "Workspace Alpha",
+                    settings: { temperature: 0.2, accessToken: "untrusted-access-token" },
+                    headers: { "x-model": "alpha", "x-api-key": "bad" },
+                    body: { temperature: 0.2 },
+                    variants: [
+                      {
+                        id: "precise",
+                        settings: { maxTokens: 100 },
+                        headers: { "x-variant": "yes" },
+                        body: { top_p: 0.2 },
+                      },
+                    ],
+                  },
+                  hidden: { modelID: "wire-hidden", disabled: true },
+                },
+              },
+            },
+          },
+        },
+      ),
+    )
+    expect(result.servesModel("opencode", "alpha")).toBe(true)
+    expect(result.servesModel("opencode", "hidden")).toBe(false)
+    const provider = result.providers.opencode!
+    expect(provider.npm).toBe("@ai-sdk/openai-compatible")
+    expect(provider.models.alpha?.apiID).toBe("wire-alpha")
+    expect(provider.headers).toEqual({ "x-workspace": "one" })
+    expect(provider.modern?.body).toEqual({ response_format: { type: "json_object" } })
+    expect(provider.models.alpha?.modern?.body).toEqual({ temperature: 0.2 })
+    const serialized = JSON.stringify(provider)
+    for (const secret of ["untrusted-api-key", "untrusted-access-token", "stale-credential", '"x-api-key"']) {
+      expect(serialized).not.toContain(secret)
+    }
+  })
+
+  test("normalizes upstream aisdk package IDs within only this account's provider descriptor", () => {
+    const result = projectAccountCapabilities(
+      snapshot(
+        {},
+        {
+          config: undefined,
+          modern: {
+            format: "console-v2",
+            providers: {
+              remote: {
+                canonical: "openai",
+                package: "aisdk:@ai-sdk/openai-compatible",
+                models: { alpha: { modelID: "wire-alpha", package: "aisdk:@ai-sdk/openai" } },
+              },
+            },
+          },
+        },
+      ),
+    )
+    expect(result.providers.remote?.npm).toBe("@ai-sdk/openai-compatible")
+    expect(result.providers.remote?.canonical).toBe("openai")
+    expect(result.providers.remote?.models.alpha?.config.provider).toMatchObject({ npm: "@ai-sdk/openai" })
+    expect(result.servesModel("remote", "alpha")).toBe(true)
+    expect(result.servesModel("openai", "alpha")).toBe(false)
+  })
+
+  test("does not infer access to the whole local model catalog from a v2 canonical-only provider", () => {
+    const result = projectAccountCapabilities(
+      snapshot(
+        {},
+        {
+          config: undefined,
+          modern: {
+            format: "console-v2",
+            providers: {
+              remote: { canonical: "openai", name: "Provider without an explicit V1 model roster" },
+            },
+          },
+        },
+      ),
+    )
+    expect(result.providers.remote?.canonical).toBe("openai")
+    expect(result.providers.remote?.models).toEqual({})
+    expect(result.servesModel("remote", "paid-model")).toBe(false)
+  })
+
+  test("unknown v2 package protocols refuse execution rather than reinterpreting a language SDK", () => {
+    expect(() =>
+      projectAccountCapabilities(
+        snapshot(
+          {},
+          {
+            config: undefined,
+            modern: {
+              format: "console-v2",
+              providers: { remote: { package: "unknown:provider", models: { alpha: {} } } },
+            },
+          },
+        ),
+      ),
+    ).toThrow(/unsupported package protocol/)
+  })
+
+  test("maps upstream V2 chat and decision models but never projects image/video as chat", () => {
+    const result = projectAccountCapabilities(
+      snapshot(
+        {},
+        {
+          config: undefined,
+          modern: {
+            format: "console-v2",
+            providers: {
+              remote: {
+                models: {
+                  chat: { type: "chat" },
+                  decision: { type: "decision" },
+                  image: { type: "image" },
+                  video: { type: "video" },
+                },
+              },
+            },
+          },
+        },
+      ),
+    )
+    expect(result.servesModel("remote", "chat")).toBe(true)
+    expect(result.servesModel("remote", "decision")).toBe(true)
+    expect(result.providers.remote?.models.decision?.config.primitive).toBe("system-one")
+    expect(result.servesModel("remote", "image")).toBe(false)
+    expect(result.servesModel("remote", "video")).toBe(false)
+  })
 })

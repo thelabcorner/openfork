@@ -141,6 +141,15 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       },
     )
 
+    // V2 donor f8fc24ea5c: only a successfully admitted human input reopens
+    // an archived session. Internal agents, automations and synthetic
+    // continuations call SessionPrompt directly and must not do so.
+    const unarchiveOnUserInput = Effect.fn("SessionHttpApi.unarchiveOnUserInput")(function* (sessionID: SessionID) {
+      const current = yield* requireSession(sessionID)
+      if (current.time.archived === undefined) return
+      yield* session.setArchived({ sessionID, time: null })
+    })
+
     const diff = Effect.fn("SessionHttpApi.diff")(function* (ctx: {
       params: { sessionID: SessionID }
       query: typeof DiffQuery.Type
@@ -502,6 +511,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
           sessionID: ctx.params.sessionID,
         })
         .pipe(mapPromptAdmissionError(ctx.params.sessionID))
+      yield* unarchiveOnUserInput(ctx.params.sessionID)
       return HttpServerResponse.stream(Stream.make(JSON.stringify(message)).pipe(Stream.encodeText), {
         contentType: "application/json",
       })
@@ -596,6 +606,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       yield* promptSvc
         .interactivePrompt({ ...payload, sessionID: ctx.params.sessionID, noReply: true })
         .pipe(mapPromptAdmissionError(ctx.params.sessionID))
+      yield* unarchiveOnUserInput(ctx.params.sessionID)
       if (ctx.payload.noReply !== true) {
         yield* promptSvc.loop({ sessionID: ctx.params.sessionID }).pipe(
           Effect.catchCause((cause) =>
@@ -645,7 +656,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     }) {
       yield* requirePromptableSession(ctx.params.sessionID)
       const selected = ctx.payload.model ? canonicalT3CodeModelSlug(ctx.payload.model) : undefined
-      return yield* promptSvc
+      const result = yield* promptSvc
         .command({
           ...ctx.payload,
           ...(selected
@@ -657,6 +668,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
           sessionID: ctx.params.sessionID,
         })
         .pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
+      yield* unarchiveOnUserInput(ctx.params.sessionID)
+      return result
     })
 
     const shell = Effect.fn("SessionHttpApi.shell")(function* (ctx: {
@@ -664,7 +677,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       payload: typeof ShellPayload.Type
     }) {
       yield* requirePromptableSession(ctx.params.sessionID)
-      return yield* promptSvc.shell({ ...ctx.payload, sessionID: ctx.params.sessionID }).pipe(
+      const result = yield* promptSvc.shell({ ...ctx.payload, sessionID: ctx.params.sessionID }).pipe(
         Effect.catchTag("SessionPrompt.HostOwnedSessionError", () => Effect.fail(new HttpApiError.BadRequest({}))),
         Effect.catchTag("SessionBusyError", (error) =>
           Effect.fail(
@@ -675,6 +688,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
           ),
         ),
       )
+      yield* unarchiveOnUserInput(ctx.params.sessionID)
+      return result
     })
 
     const revert = Effect.fn("SessionHttpApi.revert")(function* (ctx: {

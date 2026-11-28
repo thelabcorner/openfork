@@ -4,6 +4,7 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Effect, Layer } from "effect"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { McpAuth } from "../../src/mcp/auth"
+import { McpOAuthProvider } from "../../src/mcp/oauth-provider"
 
 function authFile() {
   let raw = ""
@@ -51,6 +52,276 @@ function authService(fsLayer: Layer.Layer<FSUtil.Service>) {
     Effect.provide(AppNodeBuilder.build(McpAuth.node, [[FSUtil.node, fsLayer]])),
   )
 }
+
+test("an obsolete MCP OAuth provider cannot invalidate a different URL's current credentials", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "reconfigured-mcp"
+  const previousURL = "https://old.example/mcp"
+  const currentURL = "https://new.example/mcp"
+  const stale = new McpOAuthProvider(name, previousURL, {}, { onRedirect: async () => {} }, auth)
+
+  for (const kind of ["all", "tokens", "client"] as const) {
+    await Effect.runPromise(
+      auth.set(
+        name,
+        {
+          tokens: { accessToken: "new-only", refreshToken: "new-refresh" },
+          clientInfo: { clientId: "new-client" },
+          oauthState: "new-state",
+        },
+        currentURL,
+      ),
+    )
+    await stale.invalidateCredentials(kind)
+    expect(await Effect.runPromise(auth.get(name))).toEqual({
+      tokens: { accessToken: "new-only", refreshToken: "new-refresh" },
+      clientInfo: { clientId: "new-client" },
+      oauthState: "new-state",
+      serverUrl: currentURL,
+    })
+  }
+})
+
+test("a stale same-URL OAuth refresh cannot overwrite or invalidate a newer token generation", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "same-url-rotating"
+  const url = "https://auth.example/mcp?tenant=one"
+  await Effect.runPromise(
+    auth.set(
+      name,
+      {
+        tokens: { accessToken: "at-old", refreshToken: "rt-old" },
+        clientInfo: { clientId: "registered" },
+      },
+      url,
+    ),
+  )
+  const first = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  const second = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  expect((await first.tokens())?.access_token).toBe("at-old")
+  expect((await second.tokens())?.access_token).toBe("at-old")
+  await first.saveTokens({ access_token: "at-new", refresh_token: "rt-new", token_type: "Bearer" })
+  await expect(
+    second.saveTokens({ access_token: "at-stale", refresh_token: "rt-stale", token_type: "Bearer" }),
+  ).rejects.toThrow(/MCP.*token changed/)
+  await second.invalidateCredentials("tokens")
+  await second.invalidateCredentials("all")
+  const entry = await Effect.runPromise(auth.get(name))
+  expect(entry?.tokens).toMatchObject({ accessToken: "at-new", refreshToken: "rt-new" })
+  expect(entry?.clientInfo?.clientId).toBe("registered")
+  expect(entry?.serverUrl).toBe(url)
+})
+
+test("a stale same-URL dynamic client registration cannot replace or invalidate a newer registration", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "same-url-dynamic"
+  const url = "https://auth.example/mcp"
+  await Effect.runPromise(auth.set(name, { clientInfo: { clientId: "client-old" } }, url))
+  const first = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  const second = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  expect((await first.clientInformation())?.client_id).toBe("client-old")
+  expect((await second.clientInformation())?.client_id).toBe("client-old")
+  await first.saveClientInformation({ client_id: "client-new", redirect_uris: [] })
+  await expect(second.saveClientInformation({ client_id: "client-stale", redirect_uris: [] })).rejects.toThrow(
+    /MCP.*registration changed/,
+  )
+  await second.invalidateCredentials("client")
+  expect((await Effect.runPromise(auth.get(name)))?.clientInfo?.clientId).toBe("client-new")
+})
+
+test("two same-transport refresh completions from one observed credential cannot each overwrite the token", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "overlapping-transport"
+  const url = "https://auth.example/mcp"
+  await Effect.runPromise(auth.set(name, { tokens: { accessToken: "old-at", refreshToken: "old-rt" } }, url))
+  const provider = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  await provider.tokens()
+  await provider.tokens()
+  await provider.saveTokens({ access_token: "new-at", refresh_token: "new-rt", token_type: "Bearer" })
+  await expect(
+    provider.saveTokens({
+      access_token: "late-stale-at",
+      refresh_token: "late-stale-rt",
+      token_type: "Bearer",
+    }),
+  ).rejects.toThrow(/MCP.*token changed/)
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.accessToken).toBe("new-at")
+})
+
+test("same access token with a rotated refresh secret is still a different MCP OAuth generation", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "rotated-refresh-only"
+  const url = "https://auth.example/mcp"
+  await Effect.runPromise(auth.set(name, { tokens: { accessToken: "same-at", refreshToken: "rt-old" } }, url))
+  const old = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  const current = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  await old.tokens()
+  await current.tokens()
+  await current.saveTokens({ access_token: "same-at", refresh_token: "rt-new", token_type: "Bearer" })
+  await expect(
+    old.saveTokens({ access_token: "same-at", refresh_token: "rt-stale", token_type: "Bearer" }),
+  ).rejects.toThrow(/MCP.*token changed/)
+  await old.invalidateCredentials("tokens")
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.refreshToken).toBe("rt-new")
+})
+
+test("same client ID with a rotated client secret is a different MCP registration generation", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "rotated-client-secret"
+  const url = "https://auth.example/mcp"
+  await Effect.runPromise(auth.set(name, { clientInfo: { clientId: "same-id", clientSecret: "cs-old" } }, url))
+  const old = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  const current = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  await old.clientInformation()
+  await current.clientInformation()
+  await current.saveClientInformation({ client_id: "same-id", client_secret: "cs-new", redirect_uris: [] })
+  await expect(
+    old.saveClientInformation({ client_id: "same-id", client_secret: "cs-stale", redirect_uris: [] }),
+  ).rejects.toThrow(/MCP.*registration changed/)
+  await old.invalidateCredentials("client")
+  expect((await Effect.runPromise(auth.get(name)))?.clientInfo?.clientSecret).toBe("cs-new")
+})
+
+test("two file-locked MCP auth service instances cannot both commit refreshes from the same generation", async () => {
+  const file = authFile()
+  const first = await Effect.runPromise(authService(file.fsLayer))
+  const second = await Effect.runPromise(authService(file.fsLayer))
+  const name = "cross-instance-rotation"
+  const url = "https://mcp.example/mcp?selected=one"
+  const expected = { accessToken: "before", refreshToken: "r-before" }
+  await Effect.runPromise(first.set(name, { tokens: { ...expected } }, url))
+  const [a, b] = await Promise.all([
+    Effect.runPromise(first.updateTokensForUrl(name, { accessToken: "a", refreshToken: "r-a" }, url, expected)),
+    Effect.runPromise(second.updateTokensForUrl(name, { accessToken: "b", refreshToken: "r-b" }, url, expected)),
+  ])
+  expect([a, b].sort()).toEqual(["saved", "stale"])
+  const result = await Effect.runPromise(first.get(name))
+  expect(result?.tokens).toEqual(
+    a === "saved" ? { accessToken: "a", refreshToken: "r-a" } : { accessToken: "b", refreshToken: "r-b" },
+  )
+  expect(() => JSON.parse(file.raw())).not.toThrow()
+})
+
+test("an unobserved live MCP provider cannot seize existing credentials but may bootstrap an empty slot", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "unobserved-provider"
+  const url = "https://mcp.example/mcp"
+  const provider = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  await Effect.runPromise(
+    auth.set(
+      name,
+      {
+        tokens: { accessToken: "prior-access", refreshToken: "prior-refresh" },
+        clientInfo: { clientId: "prior-client" },
+      },
+      url,
+    ),
+  )
+  await expect(provider.saveTokens({ access_token: "stale", token_type: "Bearer" })).rejects.toThrow(
+    /MCP.*token changed/,
+  )
+  await expect(provider.saveClientInformation({ client_id: "stale-client", redirect_uris: [] })).rejects.toThrow(
+    /MCP.*registration changed/,
+  )
+  await provider.invalidateCredentials("all")
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.accessToken).toBe("prior-access")
+  await Effect.runPromise(auth.remove(name))
+  await provider.saveTokens({ access_token: "fresh", token_type: "Bearer" })
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.accessToken).toBe("fresh")
+})
+
+test("a stale MCP OAuth transport cannot overwrite a newly rebound server's token or client registration", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "rebound-mcp"
+  const previousURL = "https://old.example/mcp"
+  const currentURL = "https://new.example/mcp"
+  await Effect.runPromise(
+    auth.set(
+      name,
+      {
+        tokens: { accessToken: "new-only", refreshToken: "new-refresh" },
+        clientInfo: { clientId: "new-client" },
+      },
+      currentURL,
+    ),
+  )
+  const stale = new McpOAuthProvider(name, previousURL, {}, { onRedirect: async () => {} }, auth)
+  await expect(stale.saveTokens({ access_token: "old-only", token_type: "Bearer" })).rejects.toThrow(
+    /MCP.*server URL changed/,
+  )
+  await expect(stale.saveClientInformation({ client_id: "old-client", redirect_uris: [] })).rejects.toThrow(
+    /MCP.*server URL changed/,
+  )
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.accessToken).toBe("new-only")
+  expect((await Effect.runPromise(auth.get(name)))?.clientInfo?.clientId).toBe("new-client")
+  expect((await Effect.runPromise(auth.get(name)))?.serverUrl).toBe(currentURL)
+
+  const current = new McpOAuthProvider(name, currentURL, {}, { onRedirect: async () => {} }, auth)
+  expect((await current.tokens())?.access_token).toBe("new-only")
+  expect((await current.clientInformation())?.client_id).toBe("new-client")
+  await current.saveTokens({ access_token: "rotated-token", token_type: "Bearer", refresh_token: "rotated-refresh" })
+  await current.saveClientInformation({ client_id: "rotated-client", redirect_uris: [] })
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.accessToken).toBe("rotated-token")
+  expect((await Effect.runPromise(auth.get(name)))?.clientInfo?.clientId).toBe("rotated-client")
+})
+
+test("MCP OAuth invalidation keeps other credential fields and is limited to its bound URL", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "connected-mcp"
+  const url = "https://mcp.example/mcp?account=one"
+  const provider = new McpOAuthProvider(name, url, {}, { onRedirect: async () => {} }, auth)
+  const initial = () => ({
+    tokens: { accessToken: "valid-token" },
+    clientInfo: { clientId: "valid-client" },
+    oauthState: "valid-state",
+  })
+
+  await Effect.runPromise(auth.set(name, initial(), url))
+  await provider.tokens()
+  await provider.clientInformation()
+  await provider.invalidateCredentials("tokens")
+  expect(await Effect.runPromise(auth.get(name))).toEqual({
+    clientInfo: { clientId: "valid-client" },
+    oauthState: "valid-state",
+    serverUrl: url,
+  })
+
+  await Effect.runPromise(auth.set(name, initial(), url))
+  await provider.tokens()
+  await provider.clientInformation()
+  await provider.invalidateCredentials("client")
+  expect(await Effect.runPromise(auth.get(name))).toEqual({
+    tokens: { accessToken: "valid-token" },
+    oauthState: "valid-state",
+    serverUrl: url,
+  })
+
+  await Effect.runPromise(auth.set(name, initial(), url))
+  await provider.tokens()
+  await provider.clientInformation()
+  await provider.invalidateCredentials("all")
+  expect(await Effect.runPromise(auth.get(name))).toBeUndefined()
+
+  await Effect.runPromise(auth.set(name, initial(), url))
+  const differentQuery = new McpOAuthProvider(
+    name,
+    "https://mcp.example/mcp?account=two",
+    {},
+    { onRedirect: async () => {} },
+    auth,
+  )
+  await differentQuery.invalidateCredentials("all")
+  expect((await Effect.runPromise(auth.get(name)))?.serverUrl).toBe(url)
+})
 
 test("serializes concurrent auth file updates across service instances", async () => {
   const file = authFile()

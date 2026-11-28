@@ -21,8 +21,8 @@
  * Rules source: keep-manifest.json (pruneFromMain) + FORK.md. If they
  * disagree, believe the newer of the two and update the other.
  */
-import { readdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { OPEN_CODE_HOSTED_COMPATIBILITY_FALLBACK } from "../packages/core/src/installation/upstream-compat"
 
 type PkgJson = Record<string, any>
@@ -95,7 +95,8 @@ function git(...args: string[]): { ok: boolean; out: string; errout: string } {
 
 function unmergedFiles(): string[] {
   const r = git("diff", "--name-only", "--diff-filter=U")
-  if (!r.ok || !r.out) return []
+  if (!r.ok) throw new Error(`Unable to inspect unmerged paths: ${r.errout}`)
+  if (!r.out) return []
   return r.out.split("\n").map((s) => s.trim()).filter(Boolean)
 }
 
@@ -108,6 +109,17 @@ function trackedFiles(...paths: string[]): string[] {
 function showFile(rev: string, path: string): string | undefined {
   const r = git("show", `${rev}:${path}`)
   return r.ok ? r.out : undefined
+}
+
+/** Resolve a chosen merge side, including an intentional deletion on that side. */
+export function resolveConflictSide(file: string, side: "ours" | "theirs", run: typeof git = git): boolean {
+  const entries = run("ls-files", "--unmerged", "--", file)
+  if (!entries.ok || !entries.out) return false
+  const stages = entries.out.split("\n").map((line) => /^\d+ [0-9a-f]+ ([123])\t/.exec(line)?.[1])
+  if (stages.some((stage) => !stage)) return false
+  const stage = side === "ours" ? "2" : "3"
+  if (!stages.includes(stage)) return run("rm", "--quiet", "-f", "--", file).ok
+  return run("checkout", `--${side}`, "--", file).ok && run("add", "--", file).ok
 }
 
 // ---------------------------------------------------------------------------
@@ -512,6 +524,7 @@ function cmdPreflight(tag: string): number {
       console.error(`preflight: could not parse ${file} on one side — will need manual review`)
     }
   }
+  mkdirSync(dirname(snapshotPath(tag)), { recursive: true })
   writeFileSync(snapshotPath(tag), JSON.stringify({ tag, snaps }, null, 2))
   console.log(`preflight: ${tag} verified, tree clean, snapshot of ${snaps.length} manifests -> .openfork/cache/fork-sync-${tag}.json`)
   console.log(git("diff", "--stat", `main...${tag}`, "--", "packages/app", "packages/desktop", "packages/opencode", "packages/core",
@@ -582,22 +595,29 @@ function cmdResolve(): number {
         // Deleted-by-us or re-added under a DROP tree: always remove.
         if (!git("rm", "--quiet", "-f", "--", file).ok) {
           // Already absent from the worktree (index-only entry): unstage it.
-          git("rm", "--cached", "--quiet", "--", file)
+          if (!git("rm", "--cached", "--quiet", "--", file).ok) {
+            manual.push({ file, cls })
+            break
+          }
         }
         auto.push(`prune ${file}`)
         break
       }
       case "lock":
       case "generated": {
-        git("checkout", "--theirs", "--", file)
-        git("add", "--", file)
+        if (!resolveConflictSide(file, "theirs")) {
+          manual.push({ file, cls })
+          break
+        }
         auto.push(`${cls} ${file} (theirs${cls === "lock" ? "; run bun install after" : "; regenerate after"})`)
         break
       }
       case "fork-ours":
       case "meta-ours": {
-        git("checkout", "--ours", "--", file)
-        git("add", "--", file)
+        if (!resolveConflictSide(file, "ours")) {
+          manual.push({ file, cls })
+          break
+        }
         auto.push(`${cls} ${file} (ours)`)
         break
       }
@@ -620,7 +640,10 @@ function cmdResolve(): number {
             isDropWorkspace: (entry) => isDropPath(entry, manifest.pruneFromMain),
           })
           writeFileSync(join(REPO_ROOT, file), JSON.stringify(merged, null, 2) + "\n")
-          git("add", "--", file)
+          if (!git("add", "--", file).ok) {
+            manual.push({ file, cls })
+            break
+          }
           reports.push(report)
           auto.push(`pkg-union ${file}`)
         } catch (e) {

@@ -1,4 +1,5 @@
-import { Effect } from "effect"
+import { Effect, Exit } from "effect"
+import { DEFAULT_SERVER } from "@opencode-ai/core/plugin/provider/opencode-console"
 import type { Auth } from "@/auth"
 import type { ForkCredentials } from "@/fork/credentials"
 import { officialUsageCache, OFFICIAL_TTL_MS, type OfficialSnapshot, type OfficialUsageCache } from "@/fork/usage-cache"
@@ -25,10 +26,29 @@ import { authKey } from "./key"
 const ALIASES = ["opencode-go", "opencode"]
 const NAME = "OpenCode Go"
 
+/** A selected, membership-verified Console account, not an auth.json alias.
+ * The Go adapter only consumes this explicit authority; obtaining/refreshing
+ * tokens and verifying the selected organization remain owned by Account.
+ */
+export interface ConsoleGoAccountSource {
+  readonly configured: () => Effect.Effect<boolean, unknown>
+  readonly current: () => Effect.Effect<
+    | {
+        readonly accountID: string
+        readonly orgID: string
+        readonly accessToken: string
+        readonly server: string
+      }
+    | undefined,
+    unknown
+  >
+}
+
 export const opencodeGo = (
   auth: Auth.Interface,
   credentials: ForkCredentials.Interface,
   usageCache: OfficialUsageCache = officialUsageCache,
+  console?: ConsoleGoAccountSource,
 ): Adapter => ({
   id: "opencode-go",
   name: NAME,
@@ -38,13 +58,16 @@ export const opencodeGo = (
       if (zenQuotaAccounts().length > 0) return true
       const active = yield* credentials.active()
       if (active) return true
-      return (yield* authKey(auth, ALIASES)) !== undefined
+      if ((yield* authKey(auth, ALIASES, { excludeOAuth: true })) !== undefined) return true
+      if (!console) return false
+      const availability = yield* Effect.exit(console.configured())
+      return Exit.isSuccess(availability) && availability.value
     }),
   fetch: () =>
     Effect.gen(function* () {
-      const directGo = yield* authKey(auth, ["opencode-go"])
+      const directGo = yield* authKey(auth, ["opencode-go"], { excludeOAuth: true })
       if (directGo) {
-        return snapshotToResult(yield* usageCache.get(stableZenIdentity(directGo.key), directGo.key))
+        return snapshotToResult(yield* usageCache.get(stableZenIdentity(directGo.key), directGo.key, directGo.workspaceID))
       }
       const poolAccounts = zenQuotaAccounts()
       const poolDefault = poolAccounts.find((account) => account.isDefault) ?? poolAccounts[0]
@@ -53,11 +76,40 @@ export const opencodeGo = (
       }
       const active = yield* credentials.active()
       if (active) return snapshotToResult(yield* usageCache.get(stableZenIdentity(active.key), active.key))
-      const resolved = yield* authKey(auth, ["opencode"])
+      // Console OAuth tokens must never be submitted to /zen/go/v1/usage.
+      // Preserve fork Go-key/vault precedence, then read the exact selected
+      // Console account and org through its own verified source.
+      if (console) {
+        const available = yield* Effect.exit(console.configured())
+        if (Exit.isFailure(available)) {
+          return buildResult({
+            providerId: "opencode-go", providerName: NAME, ok: false, configured: true,
+            error: "Could not verify the selected OpenCode Console account",
+          })
+        }
+        if (available.value) {
+          const selected = yield* Effect.exit(console.current())
+          if (Exit.isFailure(selected) || !selected.value) {
+            return buildResult({
+              providerId: "opencode-go", providerName: NAME, ok: false, configured: true,
+              error: "A verified active Console organization is required for Go usage",
+            })
+          }
+          if (selected.value.server !== DEFAULT_SERVER) {
+            return buildResult({
+              providerId: "opencode-go", providerName: NAME, ok: false, configured: true,
+              error: "This OpenCode Console server cannot provide official Go usage",
+            })
+          }
+          const { accountID, accessToken, orgID } = selected.value
+          return snapshotToResult(yield* usageCache.getConsole(accountID, accessToken, orgID))
+        }
+      }
+      const resolved = yield* authKey(auth, ["opencode"], { excludeOAuth: true })
       if (!resolved) {
         return buildResult({ providerId: "opencode-go", providerName: NAME, ok: false, configured: false, error: "Not configured" })
       }
-      return snapshotToResult(yield* usageCache.get(stableZenIdentity(resolved.key), resolved.key))
+      return snapshotToResult(yield* usageCache.get(stableZenIdentity(resolved.key), resolved.key, resolved.workspaceID))
     }),
 })
 

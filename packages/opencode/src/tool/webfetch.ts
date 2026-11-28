@@ -12,6 +12,21 @@ const MAX_RESPONSE_SIZE = 5 * 1024 * 1024 // 5MB
 const DEFAULT_TIMEOUT = 30 * 1000 // 30 seconds
 const MAX_TIMEOUT = 120 * 1000 // 2 minutes
 
+/**
+ * A persistent webfetch approval covers only the requested URL's site,
+ * never the entire web. Keep the literal site spelling because V1 permission
+ * patterns match the supplied URL string, not a normalized URL object.
+ *
+ * Reject wildcard metacharacters in any fallback rule and decline to persist
+ * a broad site rule for credentialed or ambiguous URLs. A single approval
+ * remains possible even when no safe persistent pattern exists.
+ */
+export function webfetchAlwaysPatterns(url: string): string[] {
+  const origin = /^https?:\/\/[^/\\?#@\s*]+(?=[/\\?#]|$)/i.exec(url)?.[0]
+  if (origin) return [origin, `${origin}/*`]
+  return /[*?]/.test(url) ? [] : [url]
+}
+
 export const Parameters = Schema.Struct({
   url: Schema.String.annotate({ description: "The URL to fetch content from" }),
   format: Schema.Literals(["text", "markdown", "html"])
@@ -117,7 +132,7 @@ export const WebFetchTool = Tool.define(
           yield* ctx.ask({
             permission: "webfetch",
             patterns: [params.url],
-            always: ["*"],
+            always: webfetchAlwaysPatterns(params.url),
             metadata: {
               url: params.url,
               format: params.format,

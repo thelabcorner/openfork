@@ -17,6 +17,7 @@ import { SessionV2 } from "@opencode-ai/core/session"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionStore } from "@opencode-ai/core/session/store"
+import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { tmpdir } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
@@ -124,6 +125,7 @@ describe("MoveSession", () => {
 
       const projectID = (yield* Project.Service.use((service) => service.resolve(source))).id
       const sessionID = SessionV2.ID.make("ses_move_nested")
+      const childID = SessionV2.ID.make("ses_move_nested_child")
       const { db } = yield* Database.Service
       yield* db
         .insert(ProjectTable)
@@ -145,6 +147,20 @@ describe("MoveSession", () => {
         .run()
         .pipe(Effect.orDie)
 
+      // The parent owns the working-tree patch. The child must follow the
+      // destination without replaying/discarding the same patch a second time.
+      yield* db.insert(SessionTable).values({
+        id: childID,
+        parent_id: sessionID,
+        project_id: projectID,
+        slug: "move-nested-child",
+        directory: source,
+        title: "move nested child",
+        version: "test",
+        time_created: 1,
+        time_updated: 1,
+      }).run().pipe(Effect.orDie)
+
       yield* MoveSession.Service.use((service) =>
         service.moveSession({ sessionID, destination: { directory: destination }, moveChanges: true }),
       )
@@ -158,6 +174,10 @@ describe("MoveSession", () => {
           .where(eq(SessionTable.id, sessionID))
           .get(),
       ).toEqual({ directory: destination, path: "packages" })
+      expect(yield* db.select({ directory: SessionTable.directory, path: SessionTable.path })
+        .from(SessionTable).where(eq(SessionTable.id, childID)).get()).toEqual({
+        directory: destination, path: "packages",
+      })
     }),
   )
 
@@ -247,7 +267,13 @@ describe("MoveSession", () => {
       yield* Effect.promise(() => initRepo(destinationRoot.path))
       const source = abs(yield* Effect.promise(() => fs.realpath(sourceRoot.path)))
       const destination = abs(yield* Effect.promise(() => fs.realpath(destinationRoot.path)))
-      // Separately initialized repositories resolve to distinct project IDs.
+      // Identical root trees committed within one second can share one
+      // Project ID. Make the destination a distinct local Git identity.
+      yield* Effect.promise(() =>
+        $`git remote add origin https://example.com/openfork-existing-move-destination.git`
+          .cwd(destination)
+          .quiet(),
+      )
       const sourceProjectID = (yield* Project.Service.use((service) => service.resolve(source))).id
       const destinationProjectID = (yield* Project.Service.use((service) => service.resolve(destination))).id
       expect(sourceProjectID).not.toBe(destinationProjectID)
@@ -296,6 +322,121 @@ describe("MoveSession", () => {
     }),
   )
 
+  it.live("moves direct children and grandchildren with a cross-project parent, not independently relocated sessions", () =>
+    Effect.gen(function* () {
+      const sourceRoot = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const destinationRoot = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => initRepo(sourceRoot.path))
+      yield* Effect.promise(() => initRepo(destinationRoot.path))
+      const source = abs(yield* Effect.promise(() => fs.realpath(sourceRoot.path)))
+      const destination = abs(yield* Effect.promise(() => fs.realpath(destinationRoot.path)))
+      const elsewhere = abs(path.join(source, "elsewhere"))
+      // Two repositories with identical initial trees and commit timestamps
+      // can otherwise share a root commit and hence the same Project ID.
+      // This is a local-only Git remote identity, with no network access.
+      yield* Effect.promise(() =>
+        $`git remote add origin https://example.com/openfork-move-destination.git`
+          .cwd(destination)
+          .quiet(),
+      )
+      yield* Effect.promise(() => fs.mkdir(elsewhere))
+      const projectID = (yield* Project.Service.use((service) => service.resolve(source))).id
+      const movedProject = (yield* Project.Service.use((service) => service.resolve(destination))).id
+      expect(projectID).not.toBe(movedProject)
+      const parentID = SessionV2.ID.make("ses_move_tree_parent")
+      const childID = SessionV2.ID.make("ses_move_tree_child")
+      const grandchildID = SessionV2.ID.make("ses_move_tree_grandchild")
+      const otherDirID = SessionV2.ID.make("ses_move_tree_other_directory")
+      const otherWorkspaceID = SessionV2.ID.make("ses_move_tree_other_workspace")
+      const unrelatedID = SessionV2.ID.make("ses_move_tree_unrelated")
+      const { db } = yield* Database.Service
+      yield* db.insert(ProjectTable).values({
+        id: projectID, worktree: source, sandboxes: [], time_created: 1, time_updated: 1,
+      }).run().pipe(Effect.orDie)
+      yield* db.insert(SessionTable).values([
+        { id: parentID, project_id: projectID, slug: "parent", directory: source,
+          title: "parent", version: "test", time_created: 1, time_updated: 1 },
+        { id: childID, parent_id: parentID, project_id: projectID, slug: "child", directory: source,
+          title: "child", version: "test", time_created: 1, time_updated: 1 },
+        { id: grandchildID, parent_id: childID, project_id: projectID, slug: "grandchild", directory: source,
+          title: "grandchild", version: "test", time_created: 1, time_updated: 1 },
+        { id: otherDirID, parent_id: parentID, project_id: projectID, slug: "other-directory",
+          directory: elsewhere, title: "other directory", version: "test", time_created: 1, time_updated: 1 },
+        { id: otherWorkspaceID, parent_id: parentID, project_id: projectID, slug: "other-workspace",
+          directory: source, workspace_id: WorkspaceV2.ID.make("wrk_unrelated"), title: "other workspace",
+          version: "test", time_created: 1, time_updated: 1 },
+        { id: unrelatedID, project_id: projectID, slug: "unrelated", directory: source,
+          title: "unrelated", version: "test", time_created: 1, time_updated: 1 },
+      ]).run().pipe(Effect.orDie)
+
+      yield* MoveSession.Service.use((service) =>
+        service.moveSession({ sessionID: parentID, destination: { directory: destination } }),
+      )
+
+      const rows = yield* db.select({
+        id: SessionTable.id,
+        directory: SessionTable.directory,
+        projectID: SessionTable.project_id,
+      }).from(SessionTable).all().pipe(Effect.orDie)
+      const byID = new Map(rows.map((row) => [row.id, row]))
+      for (const id of [parentID, childID, grandchildID]) {
+        expect(byID.get(id)).toMatchObject({ id, directory: destination, projectID: movedProject })
+      }
+      expect(byID.get(otherDirID)).toMatchObject({ directory: elsewhere, projectID })
+      expect(byID.get(otherWorkspaceID)).toMatchObject({ directory: source, projectID })
+      expect(byID.get(unrelatedID)).toMatchObject({ directory: source, projectID })
+    }),
+  )
+
+  it.live("rejects missing and non-directory targets before mutating the V1-backed session location", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => initRepo(root.path))
+      const source = abs(yield* Effect.promise(() => fs.realpath(root.path)))
+      const file = abs(path.join(source, "tracked.txt"))
+      const missing = abs(path.join(source, "does-not-exist"))
+      const relative = abs("tracked.txt")
+      const projectID = (yield* Project.Service.use((service) => service.resolve(source))).id
+      const sessionID = SessionV2.ID.make("ses_move_invalid_target")
+      const { db } = yield* Database.Service
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: projectID, worktree: source, sandboxes: [], time_created: 1, time_updated: 1 })
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: sessionID, project_id: projectID, slug: "invalid-target", directory: source,
+          title: "invalid target", version: "test", time_created: 1, time_updated: 1,
+        })
+        .run()
+        .pipe(Effect.orDie)
+
+      for (const [directory, kind] of [
+        [missing, "MoveSession.DestinationNotFoundError"],
+        [file, "MoveSession.DestinationNotDirectoryError"],
+        [relative, "MoveSession.DestinationInvalidPathError"],
+      ] as const) {
+        const failure = yield* MoveSession.Service.use((svc) =>
+          svc.moveSession({ sessionID, destination: { directory } }),
+        ).pipe(Effect.flip)
+        expect(failure).toMatchObject({ _tag: kind })
+        expect(yield* db.select({ directory: SessionTable.directory, projectID: SessionTable.project_id })
+          .from(SessionTable).where(eq(SessionTable.id, sessionID)).get()).toEqual({ directory: source, projectID })
+      }
+    }),
+  )
+
   it.live("rejects transferring changes across projects", () =>
     Effect.gen(function* () {
       const sourceRoot = yield* Effect.acquireRelease(
@@ -313,6 +454,12 @@ describe("MoveSession", () => {
 
       const sourceProjectID = (yield* Project.Service.use((service) => service.resolve(source))).id
       const sessionID = SessionV2.ID.make("ses_move_cross_project_changes")
+      // Deterministic cross-project identity, without network access.
+      yield* Effect.promise(() =>
+        $`git remote add origin https://example.com/openfork-rejected-move-destination.git`
+          .cwd(destination)
+          .quiet(),
+      )
       const { db } = yield* Database.Service
       yield* db
         .insert(ProjectTable)

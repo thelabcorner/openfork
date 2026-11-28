@@ -34,6 +34,18 @@ export type Entry = Schema.Schema.Type<typeof Entry>
 const decodeAuthData = Schema.decodeUnknownOption(Schema.Record(Schema.String, Entry))
 type AuthData = Record<string, Entry>
 
+/** Distinguish a changed server binding from a newer same-server credential
+ * generation. Neither case authorizes a callback to overwrite the stored row.
+ */
+export type ScopedUpdateResult = "saved" | "url_changed" | "stale"
+
+export interface CredentialSnapshot {
+  readonly accessToken?: string
+  readonly refreshToken?: string
+  readonly clientId?: string
+  readonly clientSecret?: string
+}
+
 const filepath = path.join(Global.Path.data, "mcp-auth.json")
 const lockKey = `mcp-auth:${filepath}`
 
@@ -45,6 +57,30 @@ export interface Interface {
   readonly remove: (mcpName: string) => Effect.Effect<void>
   readonly updateTokens: (mcpName: string, tokens: Tokens, serverUrl?: string) => Effect.Effect<void>
   readonly updateClientInfo: (mcpName: string, clientInfo: ClientInfo, serverUrl?: string) => Effect.Effect<void>
+  /**
+   * OAuth transport callbacks can outlive a change to the configured server
+   * URL. These compare the current binding and write under the same file lock
+   * so obsolete clients cannot transplant tokens/client IDs across servers.
+   * Unbound legacy entries cannot be adopted by an old transport.
+   */
+  readonly updateTokensForUrl: (
+    mcpName: string,
+    tokens: Tokens,
+    serverUrl: string,
+    expected?: CredentialSnapshot,
+  ) => Effect.Effect<ScopedUpdateResult>
+  readonly updateClientInfoForUrl: (
+    mcpName: string,
+    clientInfo: ClientInfo,
+    serverUrl: string,
+    expected?: CredentialSnapshot,
+  ) => Effect.Effect<ScopedUpdateResult>
+  readonly invalidateForUrl: (
+    mcpName: string,
+    serverUrl: string,
+    type: "all" | "client" | "tokens",
+    expected?: CredentialSnapshot,
+  ) => Effect.Effect<void>
   readonly updateCodeVerifier: (mcpName: string, codeVerifier: string) => Effect.Effect<void>
   readonly clearCodeVerifier: (mcpName: string) => Effect.Effect<void>
   readonly updateOAuthState: (mcpName: string, oauthState: string) => Effect.Effect<void>
@@ -131,6 +167,70 @@ const layer = Layer.effect(
 
     const updateTokens = updateField("tokens", "updateTokens")
     const updateClientInfo = updateField("clientInfo", "updateClientInfo")
+    const updateForUrl = <K extends "tokens" | "clientInfo">(field: K) =>
+      Effect.fn(`McpAuth.updateForUrl.${field}`)(function* (
+        mcpName: string,
+        value: NonNullable<Entry[K]>,
+        serverUrl: string,
+        expected?: CredentialSnapshot,
+      ) {
+        // Validation, mutation and disk write are one operation under the
+        // same named file lock as every other credential update. Checking
+        // getForUrl() before a separate update would leave a TOCTOU gap.
+        return yield* Effect.gen(function* () {
+          const data = yield* read()
+          const entry = data[mcpName]
+          if (entry && entry.serverUrl !== serverUrl) return "url_changed" as const
+          // SDK auth() can refresh the same one-time token concurrently from
+          // multiple clients. The current credential must still be the one
+          // returned by provider.tokens()/clientInformation() before exchange.
+          // Compare under the file lock; no read-then-write race is allowed.
+          const stale =
+            field === "tokens"
+              ? entry?.tokens?.accessToken !== expected?.accessToken ||
+                entry?.tokens?.refreshToken !== expected?.refreshToken
+              : entry?.clientInfo?.clientId !== expected?.clientId ||
+                entry?.clientInfo?.clientSecret !== expected?.clientSecret
+          if (stale) return "stale" as const
+          const next = { ...entry, [field]: value, serverUrl }
+          yield* fs.writeJson(filepath, { ...data, [mcpName]: next }, 0o600).pipe(Effect.orDie)
+          return "saved" as const
+        }).pipe(flock.withLock(lockKey), Effect.orDie)
+      })
+    const updateTokensForUrl = updateForUrl("tokens")
+    const updateClientInfoForUrl = updateForUrl("clientInfo")
+    const invalidateForUrl = Effect.fn("McpAuth.invalidateForUrl")(function* (
+      mcpName: string,
+      serverUrl: string,
+      type: "all" | "client" | "tokens",
+      expected?: CredentialSnapshot,
+    ) {
+      yield* mutate((data) => {
+        const entry = data[mcpName]
+        if (!entry || entry.serverUrl !== serverUrl) return undefined
+        // Invalidation must also compare the generation which the failing
+        // transport actually observed. Otherwise an older 401/refresh error
+        // would erase a successful refresh by another process/connection.
+        if (
+          ((type === "tokens" || type === "all") &&
+            (entry.tokens?.accessToken !== expected?.accessToken ||
+              entry.tokens?.refreshToken !== expected?.refreshToken)) ||
+          ((type === "client" || type === "all") &&
+            (entry.clientInfo?.clientId !== expected?.clientId ||
+              entry.clientInfo?.clientSecret !== expected?.clientSecret))
+        )
+          return undefined
+        if (type === "all") {
+          const next = { ...data }
+          delete next[mcpName]
+          return next
+        }
+        const next = { ...entry }
+        if (type === "tokens") delete next.tokens
+        if (type === "client") delete next.clientInfo
+        return { ...data, [mcpName]: next }
+      })
+    })
     const updateCodeVerifier = updateField("codeVerifier", "updateCodeVerifier")
     const updateOAuthState = updateField("oauthState", "updateOAuthState")
     const clearCodeVerifier = clearField("codeVerifier", "clearCodeVerifier")
@@ -149,6 +249,9 @@ const layer = Layer.effect(
       remove,
       updateTokens,
       updateClientInfo,
+      updateTokensForUrl,
+      updateClientInfoForUrl,
+      invalidateForUrl,
       updateCodeVerifier,
       clearCodeVerifier,
       updateOAuthState,

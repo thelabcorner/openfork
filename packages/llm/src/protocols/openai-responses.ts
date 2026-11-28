@@ -172,6 +172,7 @@ type OpenAIResponsesWebSocketMessage = Schema.Schema.Type<typeof OpenAIResponses
 const encodeWebSocketMessage = Schema.encodeSync(Schema.fromJsonString(OpenAIResponsesWebSocketMessage))
 
 const OpenAIResponsesUsage = Schema.Struct({
+  cost: Schema.optional(Schema.Unknown),
   input_tokens: Schema.optional(Schema.Number),
   input_tokens_details: optionalNull(
     Schema.Struct({
@@ -570,6 +571,7 @@ const mapUsage = (usage: OpenAIResponsesUsage | null | undefined) => {
   const reasoning = usage.output_tokens_details?.reasoning_tokens
   const nonCached = ProviderShared.subtractTokens(usage.input_tokens, ProviderShared.sumTokens(cached, written))
   return new Usage({
+    ...ProviderShared.reportedBilling(usage),
     inputTokens: usage.input_tokens,
     outputTokens: usage.output_tokens,
     nonCachedInputTokens: nonCached,

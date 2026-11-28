@@ -2263,22 +2263,35 @@ const layer = Layer.effect(
 
       yield* assertDelegatedWorkerSelection(session.id, delegation)
 
+      // A composer can repeat the delegated worker's provider/model without
+      // naming its account (legacy model pickers omit accountID). Repeating
+      // the *same* model is not a request to discard a protected account pin:
+      // preserve its route in this single human turn, while retaining the
+      // explicit account/route and different-model override paths below.
+      const selected = input.model
+      const reusesAssignedSelection =
+        selected === undefined ||
+        (selected.providerID === delegation.model.providerID &&
+          selected.modelID === delegation.model.modelID &&
+          selected.accountID === undefined &&
+          selected.routeIntent === undefined)
+
       return {
         delegation,
         input: {
           ...input,
           agent: input.agent ?? delegation.agent,
-          model: input.model ?? {
+          model: reusesAssignedSelection ? {
             providerID: ProviderV2.ID.make(delegation.model.providerID),
             modelID: ModelV2.ID.make(delegation.model.modelID),
             ...(delegation.model.accountID ? { accountID: delegation.model.accountID } : {}),
             // An interactive human turn in a delegated Session uses the
-            // producer's protected route when no model was explicitly chosen.
-            // Bind that route onto THIS trusted turn before V1 lowering: the
-            // resolver correctly trusts user-turn selection over metadata.
-            // Explicit composer model choices must NOT inherit the route.
+            // producer's protected route when no different model/account
+            // or explicit routing intent was chosen. Bind that route onto
+            // THIS trusted turn before V1 lowering: the resolver trusts
+            // user-turn selection over producer metadata.
             ...(delegation.model.routeIntent ? { routeIntent: delegation.model.routeIntent } : {}),
-          },
+          } : selected,
           variant: input.model ? input.variant : (input.variant ?? protectedVariant),
           tools: undefined,
           subProvider: input.subProvider,

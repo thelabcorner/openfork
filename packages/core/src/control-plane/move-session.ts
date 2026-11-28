@@ -23,6 +23,7 @@ import { SessionStore } from "../session/store"
 import { SessionTable } from "../session/sql"
 import { AbsolutePath, RelativePath } from "../schema"
 import path from "path"
+import fs from "fs/promises"
 
 export const Destination = Schema.Struct({
   directory: AbsolutePath,
@@ -67,6 +68,10 @@ export class ResetSourceChangesError extends Schema.TaggedErrorClass<ResetSource
 export type Error =
   | SessionV2.NotFoundError
   | DestinationProjectMismatchError
+  | DestinationNotFoundError
+  | DestinationNotDirectoryError
+  | DestinationAccessError
+  | DestinationInvalidPathError
   | CaptureChangesError
   | ApplyChangesError
   | ResetSourceChangesError
@@ -76,6 +81,28 @@ export interface Interface {
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ControlPlaneMoveSession") {}
+
+/** Upstream V2 move destination invariant, adapted to an already-resolved
+ * AbsolutePath: do not publish a move to a nonexistent filesystem location. */
+export class DestinationNotFoundError extends Schema.TaggedErrorClass<DestinationNotFoundError>()(
+  "MoveSession.DestinationNotFoundError",
+  { directory: AbsolutePath },
+) {}
+
+export class DestinationNotDirectoryError extends Schema.TaggedErrorClass<DestinationNotDirectoryError>()(
+  "MoveSession.DestinationNotDirectoryError",
+  { directory: AbsolutePath },
+) {}
+
+export class DestinationAccessError extends Schema.TaggedErrorClass<DestinationAccessError>()(
+  "MoveSession.DestinationAccessError",
+  { directory: AbsolutePath },
+) {}
+
+export class DestinationInvalidPathError extends Schema.TaggedErrorClass<DestinationInvalidPathError>()(
+  "MoveSession.DestinationInvalidPathError",
+  { directory: AbsolutePath },
+) {}
 
 const layer = Layer.effect(
   Service,
@@ -87,11 +114,36 @@ const layer = Layer.effect(
     const database = yield* Database.Service
     const db = database.db
 
-    const moveSession = Effect.fn("MoveSession.moveSession")(function* (input: Input) {
+    const moveSession: Interface["moveSession"] = Effect.fn("MoveSession.moveSession")(function* (input: Input) {
       const current = yield* sessions.get(input.sessionID)
       if (!current) return yield* new SessionV2.NotFoundError({ sessionID: input.sessionID })
       const requestedDirectory = AbsolutePath.make(input.destination.directory)
       if (current.location.directory === requestedDirectory) return
+
+      // AbsolutePath is a TypeScript brand over Schema.String; a remote
+      // caller can still submit a relative string. Never let fs.stat
+      // accidentally interpret it relative to the server process cwd.
+      if (!path.isAbsolute(requestedDirectory)) {
+        return yield* new DestinationInvalidPathError({ directory: requestedDirectory })
+      }
+
+      // V2 donor 7b8a065e29 validates that a move's destination exists and
+      // is a directory before assigning it to a Session. The OpenFork
+      // control-plane accepts a *resolved absolute* path, not a user path
+      // token: expansion of ~ or relative components belongs upstream of
+      // this typed service, not inside the durable event writer.
+      const target = yield* Effect.tryPromise({
+        try: () => fs.stat(requestedDirectory),
+        catch: (cause) => {
+          const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined
+          if (code === "ENOENT") return new DestinationNotFoundError({ directory: requestedDirectory })
+          if (code === "ENOTDIR") return new DestinationNotDirectoryError({ directory: requestedDirectory })
+          return new DestinationAccessError({ directory: requestedDirectory })
+        },
+      })
+      if (!target.isDirectory()) {
+        return yield* new DestinationNotDirectoryError({ directory: requestedDirectory })
+      }
 
       const source = yield* project.resolve(current.location.directory)
       const destination = yield* project.resolve(requestedDirectory)
@@ -102,6 +154,27 @@ const layer = Layer.effect(
         // without transferring changes instead.
         return yield* new DestinationProjectMismatchError({ expected: current.projectID, actual: destination.id })
       }
+
+      // V2 donor 05a8196c1e: a parent move must also carry direct child
+      // sessions, recursively. Do not scoop up a separately rehomed child
+      // merely because it still names this parent, and do not transfer a
+      // different workspace's or project's independent execution.
+      const linkedChildren = (yield* db
+        .select({
+          id: SessionTable.id,
+          directory: SessionTable.directory,
+          workspaceID: SessionTable.workspace_id,
+          projectID: SessionTable.project_id,
+        })
+        .from(SessionTable)
+        .where(eq(SessionTable.parent_id, input.sessionID))
+        .all()
+        .pipe(Effect.orDie)).filter(
+        (child) =>
+          child.directory === current.location.directory &&
+          (child.workspaceID ?? undefined) === current.location.workspaceID &&
+          child.projectID === current.projectID,
+      )
 
       // The Chat project root is a routing/catalog identity, not a conversation
       // working directory. Moving a session to Chat gets the same isolated
@@ -194,6 +267,33 @@ const layer = Layer.effect(
         Effect.ensuring(cleanupAllocatedDestination),
       )
 
+      // Only after the parent move becomes durable may its descendants move.
+      // Recheck each child immediately before recursing so an independently
+      // rehomed child is never overwritten from a stale list snapshot.
+      // Moving a child never carries the parent's captured Git changes a
+      // second time; a failed child is logged, not silently reported as moved.
+      for (const child of linkedChildren) {
+        const id = SessionSchema.ID.make(child.id)
+        const live = yield* sessions.get(id)
+        if (
+          !live ||
+          live.parentID !== input.sessionID ||
+          live.projectID !== current.projectID ||
+          live.location.directory !== current.location.directory ||
+          live.location.workspaceID !== current.location.workspaceID
+        )
+          continue
+        yield* moveSession({ sessionID: id, destination: { directory }, moveChanges: false }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("parent session moved, but child could not be relocated", {
+              parentSessionID: input.sessionID,
+              childSessionID: id,
+              error,
+            }),
+          ),
+        )
+      }
+
       // A session leaving Chat can make its old scratch directory unreachable.
       // Reclaim it only after the moved event has synchronously updated the
       // projection, and only when no fork/child/other session still references
@@ -212,7 +312,9 @@ const layer = Layer.effect(
                 .get()
                 .pipe(Effect.orDie)
               if (referenced) return
-              yield* Effect.promise(() => removeChatSessionDirectory(current.location.directory, source.directory)).pipe(
+              yield* Effect.promise(() =>
+                removeChatSessionDirectory(current.location.directory, source.directory),
+              ).pipe(
                 Effect.catchCause((cause) =>
                   Effect.logWarning("failed to reclaim moved Chat session directory", {
                     directory: current.location.directory,

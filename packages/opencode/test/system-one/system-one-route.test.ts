@@ -198,6 +198,7 @@ describe("System One routed transient authority", () => {
       const request = captured[0]!
       expect(request.url).toBe("https://opencode.ai/zen/v1/systemone")
       expect(request.authorization).toBe("Bearer public")
+      expect(request.headers["typesafe-danger-zone-images"]).toBe("true")
       // Populated legacy pool and configured provider key are not authorities.
       expect(request.authorization).not.toContain(POOL_DEFAULT)
       expect(request.authorization).not.toContain(AMBIENT_CONFIG_KEY)
@@ -209,6 +210,23 @@ describe("System One routed transient authority", () => {
       expect(request.body).toEqual({ model: "jev-1.13-free", state: "candidate", questions })
       expect(result.cost).toEqual({ input: 0, output: 0, total: 0 })
       expect(directLookups).toEqual([])
+    }),
+  )
+
+  it.effect("preserves an explicit opt-out from the hosted TypeSafe image capability", () =>
+    Effect.gen(function* () {
+      const route = routedModel(publicRoute, "public")
+      plan = () => Effect.succeed({
+        ...route,
+        transport: {
+          ...route.transport,
+          headers: { ...route.transport.headers, "typesafe-danger-zone-images": "false" },
+        },
+      })
+      yield* infer({ routeIntent: { kind: "public" } })
+      expect(captured).toHaveLength(1)
+      expect(captured[0]?.headers["typesafe-danger-zone-images"]).toBe("false")
+      expect(captured[0]?.authorization).toBe("Bearer public")
     }),
   )
 
