@@ -13,6 +13,7 @@ import { OxpError } from "./error"
 import { OxpGrounding } from "./grounding"
 import { OxpLocation } from "./location"
 import { OxpResult } from "./result"
+import { OxpReadFanout } from "./read-fanout"
 import { OxpRoot } from "./root"
 import { OxpSchema } from "./schema"
 
@@ -295,7 +296,7 @@ const layer = Layer.effect(
         }
         // Independent, root-authorized leaves overlap; results remain in caller
         // order so fairness projection and pagination receipts never drift.
-        const outcomes = yield* Effect.forEach(
+        const outcomes = yield* OxpReadFanout.readWindows(
           input.reads,
           (item) =>
             one({ ...item, rootID: item.rootID ?? input.rootID }, "read", signal).pipe(
@@ -304,7 +305,6 @@ const layer = Layer.effect(
                 onSuccess: (result) => ({ ok: true as const, result }),
               }),
             ),
-          { concurrency: 3 },
         )
         for (const [index, outcome] of outcomes.entries()) {
           if (outcome.ok) {

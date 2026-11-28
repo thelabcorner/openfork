@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { OxpBatch } from "../../src/oxp/batch"
+import { OxpReadFanout } from "../../src/oxp/read-fanout"
 import { OxpAuthority } from "../../src/oxp/authority"
 import { OxpError } from "../../src/oxp/error"
 import { OxpResult } from "../../src/oxp/result"
@@ -130,6 +131,39 @@ describe("OXP first-class batch — concurrency and results", () => {
     peak = 0
     await run(requests(5, 2), leaf).result
     expect(peak).toBe(2)
+  })
+
+  test("shares the six-leaf process budget with concurrent specialized multi-reads", async () => {
+    let active = 0
+    let peak = 0
+    const leaf = () =>
+      Effect.promise(async () => {
+        active++
+        peak = Math.max(peak, active)
+        try {
+          await delay(25)
+          return read()
+        } finally {
+          active--
+        }
+      })
+
+    const specialized = () =>
+      Effect.runPromise(
+        OxpReadFanout.readWindows(Array.from({ length: 8 }, (_, index) => index), () => leaf()),
+      )
+    const [first, second, directA, directB] = await Promise.all([
+      run(requests(8, 8), leaf).result,
+      run(requests(8, 8), leaf).result,
+      specialized(),
+      specialized(),
+    ])
+    expect(first.structured).toMatchObject({ summary: { succeeded: 8 } })
+    expect(second.structured).toMatchObject({ summary: { succeeded: 8 } })
+    expect(directA).toHaveLength(8)
+    expect(directB).toHaveLength(8)
+    expect(peak).toBeGreaterThan(3)
+    expect(peak).toBeLessThanOrEqual(OxpReadFanout.GLOBAL_CONCURRENCY)
   })
 
   test("independent failures preserve other siblings and stable child IDs", async () => {

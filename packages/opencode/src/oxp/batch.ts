@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto"
-import { Effect, Schema, Semaphore } from "effect"
+import { Effect, Schema } from "effect"
 import { ToolOutputProjection } from "@opencode-ai/core/tool-output-projection"
 import { AppProcess } from "@opencode-ai/core/process"
 import { OxpAuthority } from "./authority"
 import { OxpError } from "./error"
 import { OxpFind } from "./find"
 import { OxpRead } from "./read"
+import { OxpReadFanout } from "./read-fanout"
 import { OxpResult } from "./result"
 import { OxpSchema } from "./schema"
 
@@ -20,8 +21,6 @@ const CHILD_OUTPUT_BYTES = 24 * 1024
 const CHILD_OUTPUT_LINES = 160
 const PARENT_OUTPUT_BYTES = 112 * 1024
 const PARENT_ENVELOPE_BYTES = 160 * 1024
-const GLOBAL_CONCURRENCY = 6
-const limiter = Semaphore.makeUnsafe(GLOBAL_CONCURRENCY)
 
 const CallID = Schema.String.check(
   Schema.isMinLength(1),
@@ -209,7 +208,7 @@ export function execute(
     const receipts = yield* Effect.forEach(
       items,
       (item): Effect.Effect<Receipt, never> => {
-        const run = limiter.withPermit(
+        const run = OxpReadFanout.withPermit(
           Effect.gen(function* () {
             if (stop || controller.signal.aborted) {
               return {
@@ -332,7 +331,7 @@ export function execute(
       summary,
       elapsedMs: Math.round(performance.now() - startedAt),
       peakActiveLeaves: highWater,
-      globalConcurrencyCap: GLOBAL_CONCURRENCY,
+      globalConcurrencyCap: OxpReadFanout.GLOBAL_CONCURRENCY,
     }
     // Keep structured JSON intact. If the envelope is still too large, omit
     // completed child payloads with conservative re-read instructions.
