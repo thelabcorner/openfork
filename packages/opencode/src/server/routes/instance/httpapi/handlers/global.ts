@@ -40,6 +40,7 @@ import { Database, type DatabaseShape } from "@opencode-ai/core/database/databas
 import { decodedValueByteLength, isV5Frame, parseV5Header } from "@opencode-ai/core/database/json-codec"
 import { OxpHistoryPayloadTable, OxpInvocationTable } from "@opencode-ai/core/oxp-activity/sql"
 import { phaseEventID } from "@opencode-ai/core/oxp-activity/history-event-id"
+import { OxpActivity as OxpActivitySchema } from "@opencode-ai/schema/oxp-activity"
 import { EventPayloadMetaTable, EventValueTable } from "@opencode-ai/core/event/sql"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm"
