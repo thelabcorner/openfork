@@ -43,7 +43,10 @@ export type ForkUsageSnapshot = {
 function authBearer(info: Auth.Info | undefined): string | undefined {
   if (!info) return
   if (info.type === "api") return info.key || undefined
-  if (info.type === "oauth") return info.access || undefined
+  // Console OAuth requires organization-scoped /console/api/go/status,
+  // never the API-key-only /zen/go/v1/usage endpoint. The independent
+  // Console quota adapter verifies org membership before using OAuth.
+  // Do not infer the selected Go workspace from the OAuth accountId.
   if (info.type === "wellknown") return info.token || undefined
 }
 

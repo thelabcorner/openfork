@@ -50,6 +50,42 @@ function harness(options: { vault: boolean; orgID?: string }) {
 }
 
 describe("OpenCode Go selected-workspace display projection", () => {
+  test("a legacy OAuth alias cannot be sent to the Go API-key usage endpoint", async () => {
+    const input = harness({ vault: false })
+    const auth = {
+      get: (providerID: string) => Effect.succeed(providerID === "opencode-go"
+        ? { type: "oauth", access: "console-only-access", refresh: "opaque-refresh", expires: Date.now() + 60_000 }
+        : undefined),
+    } as unknown as Auth.Interface
+    const result = await Effect.runPromise(forkUsageSnapshot({ ...input, auth }))
+    expect(input.scopes).toEqual([])
+    expect(result.result.byCredential).toHaveLength(0)
+    expect(result.result.routedAccountID).toBeUndefined()
+  })
+
+  test("an OAuth alias cannot override an independent vault Go key or scope", async () => {
+    const input = harness({ vault: true })
+    const observed: Array<{ bearer: string | null; org: string | null }> = []
+    const officialCache = createOfficialUsageCache({
+      fetch: async (_url, init) => {
+        const h = new Headers(init?.headers)
+        observed.push({ bearer: h.get("authorization"), org: h.get("x-opencode-org-id") })
+        return Response.json({
+          usage: { rolling: { percent: 11, resetsAt: "2026-12-01T00:00:00.000Z" } },
+        })
+      },
+    })
+    const auth = {
+      get: (id: string) => Effect.succeed(id === "opencode-go"
+        ? { type: "oauth", access: "console-only-access", refresh: "opaque", expires: Date.now() + 60_000 }
+        : undefined),
+    } as unknown as Auth.Interface
+    const result = await Effect.runPromise(forkUsageSnapshot({ ...input, auth, officialCache }))
+    expect(observed).toEqual([{ bearer: "Bearer shared-go-key", org: null }])
+    expect(result.result.byCredential[0]?.windows[0]?.officialPercent).toBe(11)
+    expect(result.result.routedAccountID).toBeUndefined()
+  })
+
   test("a vault alias of the direct key uses the selected workspace once", async () => {
     const input = harness({ vault: true, orgID: "wrk_selected" })
     const result = await Effect.runPromise(forkUsageSnapshot(input))
