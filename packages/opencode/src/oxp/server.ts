@@ -52,6 +52,11 @@ export interface Metrics {
   readonly supervisionCalls: number
   readonly delegationCalls: number
   readonly parentEpochs: number
+  readonly callsStartedAfterPriorBaseline: number
+  readonly successfulCallsStartedAfterPriorBaseline: number
+  readonly maxSuccessfulCallStartAgeMs: number
+  readonly longestSuccessfulCallStartSpanMs: number
+  readonly successfulCallStartMilestones: OxpParentToolEpoch.Stats["successfulCallStartMilestones"]
   readonly parentEpochReminders: number
   readonly conversationCorrelatedCalls: number
   readonly unattributedParentCalls: number
@@ -144,9 +149,9 @@ export function diagnosticsReport(input: {
 
 const CONTINUATION_ACTIONS = new Set(["start", "continue", "batch_start", "batch_continue"])
 const CONTINUITY_NOTICE =
-  "OXP continuity notice: this parent session has reached the 20-minute handoff point in its non-renewing 25-minute tool epoch. If substantial work remains, start a durable openfork_worker now with a self-contained handoff of the objective, current state, constraints, and remaining work. Preserve the worker handle and do not spend the remaining parent window polling wait."
+  "OXP continuity notice: at least 20 minutes have elapsed since the first observed tool call in this tracking span. ChatGPT's current MCP deadline is unknown and may exceed the previous 25-minute baseline. If substantial work remains, consider starting a durable openfork_worker with the objective, verified state, constraints, and remaining work; keep its handle and avoid excessive wait polling."
 const CONTINUITY_ESTABLISHED_NOTICE =
-  "OXP continuity notice: this parent session has reached the 20-minute handoff point in its non-renewing 25-minute tool epoch. Durable OpenFork worker continuation is already established in this epoch; let it continue and avoid spending the remaining parent window polling wait."
+  "OXP continuity notice: at least 20 minutes have elapsed since the first observed tool call in this tracking span. ChatGPT's current MCP deadline is unknown. Durable OpenFork worker continuation is already established; let it continue rather than creating duplicate workers or repeatedly polling wait."
 
 function establishesDurableContinuation(name: string, args: unknown) {
   if (name !== "openfork_worker" || !args || typeof args !== "object" || Array.isArray(args)) return false
@@ -360,7 +365,9 @@ function withContinuity(
           epoch: observation.epoch,
           observedAgeMs: observation.observedAgeMs,
           state: observation.state,
-          deadlineModel: "non-renewing-25m-observed-epoch",
+          deadlineModel: "unverified-host-limit-observed-span",
+          priorBaselineMs: OxpParentToolEpoch.PRIOR_BASELINE_MS,
+          observedBeyondPriorBaseline: observation.observedBeyondPriorBaseline,
           recommendedAction: durableContinuationEstablished ? "allow-worker-to-continue" : "openfork_worker.start",
           durableContinuationEstablished,
         },
@@ -698,7 +705,7 @@ const layer = Layer.effect(
       const continuity = parentEpochs.observe(parentCorrelation)
       const activityInput = {
         parentCorrelation,
-        ...(continuity.state === "unattributed" ? {} : { observedEpoch: continuity.epoch }),
+        ...(continuity.state === "unattributed" ? {} : { observedEpoch: continuity.spanID }),
         ...(continuity.state !== "unattributed" && continuity.shouldRemind
           ? { continuityMarker: "handoff_advisory" as const }
           : {}),
@@ -750,7 +757,7 @@ const layer = Layer.effect(
                   Effect.gen(function* () {
                     metricState.failures += 1
                     if (durableContinuationObserved(name, args, error)) {
-                      parentEpochs.markDurableContinuation(parentCorrelation)
+                      parentEpochs.markDurableContinuation(parentCorrelation, continuity)
                     }
                     const finalResult = withContinuity(
                       toolError(error),
@@ -771,8 +778,9 @@ const layer = Layer.effect(
                 onSuccess: (result) =>
                   Effect.gen(function* () {
                     yield* fileActivity(name, args, result)
+                    parentEpochs.markSuccessfulCall(parentCorrelation, continuity)
                     if (durableContinuationObserved(name, args)) {
-                      parentEpochs.markDurableContinuation(parentCorrelation)
+                      parentEpochs.markDurableContinuation(parentCorrelation, continuity)
                     }
                     const finalResult = withContinuity(
                       toolResult(result),

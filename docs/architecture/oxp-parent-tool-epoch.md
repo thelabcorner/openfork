@@ -1,24 +1,22 @@
-# OXP parent tool epoch and durable continuation
+# OXP parent tool observation spans and durable continuation
 
 ## Purpose
 
-OXP supports an already-running ChatGPT-side agent through OpenAI's MCP tool
-surface. That external tool surface has a host-imposed liveness constraint that
-OpenFork cannot remove:
+OXP exposes tools to an already-running ChatGPT agent through OpenAI's MCP
+interface. Tool availability is controlled by the host, not by OpenFork.
+Historically an approximately 25-minute window was observed. Longer
+September–October 2026 ChatGPT runs do **not** prove a universal new MCP tool
+window or a continuous single-turn lease.
 
-> **A ChatGPT parent session receives a finite, non-renewing OXP tool window.**
+**OXP cannot observe ChatGPT's actual expiry, turn boundary, lease issuance or
+host-side renewals.** A successful OXP call beyond 25 minutes is evidence of
+availability at that invocation, not of guaranteed future access or uninterrupted
+access since the first call. The `openai/session` identifier spans potentially
+multiple user turns.
 
-For the current ChatGPT/OXP integration, the observed host window is **25
-minutes**. OXP calls made inside that window do **not** extend its deadline.
-Once the window closes, the ChatGPT parent can no longer call OXP until the user
-sends another message to that parent session and ChatGPT exposes OXP again.
-
-This is not a tunnel-health failure. The OpenAI tunnel, the OpenFork sidecar, the
-OXP MCP endpoint, grants, workers, and local runtimes may all remain healthy while
-the ChatGPT parent temporarily loses the ability to issue another OXP call.
-
-The architectural response is therefore **durable continuation**, not tunnel
-keepalive behavior.
+Tunnel, sidecar, endpoint, grants and workers can all remain healthy while
+ChatGPT loses external tool access. Durable native workers are therefore the
+continuity solution, rather than synthetic keepalives.
 
 ## Core invariant
 
@@ -84,242 +82,101 @@ truthfully blocked rather than losing or fabricating the decision. A later epoch
 can rediscover the worker, inspect the pending request, resolve it if authorized,
 and allow the existing execution to continue.
 
-## Parent-session scope
+## Correlation scope and trust
 
-Tool epochs are tracked **per ChatGPT parent session**.
+The only accepted parent key is the documented tool-call metadata
+`_meta["openai/session"]`: an anonymized **conversation** identifier.
+It is not a host-issued turn identifier or tool-access lease. Calls tied
+to the same conversation may span distinct user turns. Consequently, even
+a 90-minute correlated span cannot prove a 90-minute *single-turn* MCP window.
 
-OpenAI now documents the canonical correlation primitive directly on tool calls:
+`_meta["openai/subject"]` is user identity, not conversation identity.
+MCP transport session headers (`Mcp-Session-Id`), TCP connections, tunnels,
+requests, OXP connector IDs and native OpenFork Session IDs are also invalid
+correlation fallbacks. Unattributed requests remain unattributed.
 
-```text
-_meta["openai/session"]
-  = anonymized conversation id
-  = correlate tool calls within the same ChatGPT session
-```
+The canonical ingress is MCP `2026-07-28`; the compatibility stateless
+2025 adapter does not grant any additional parent identity. Conversation
+values remain at ingress, hashed for ephemeral tracking and separately
+pseudonymized for Core activity. Do not persist prompts, arguments, secrets,
+paths or raw identifiers for observation telemetry.
 
-That field is the preferred epoch key and is modeled as
-`scheme="openai/session", scope="conversation"`. The raw value exists only at
-the OXP boundary and is pseudonymized before durable Core activity state sees it.
+## Authoritative model: observed spans, not host epochs
 
-`_meta["openai/subject"]` is deliberately **not** a fallback. OpenAI documents
-it as anonymized user identity for rate limiting/identification, so using it here
-would merge distinct ChatGPT conversations owned by the same user.
+The tracker stores up to 256 process-local, request-driven conversation
+**observation spans** with a monotonic first-call anchor
+(`epochObservedAt`), `lastCallAt`, call count, an advisory flag and a
+durable-continuation hint. Historical names `epoch` and `parentEpochs`
+are retained for compatibility but count **tracking segments**, not confirmed
+ChatGPT turn/lease renewals. Each new span receives a distinct process-local
+ordinal, including after eviction, so durable activity counts cannot conflate
+separate spans with the same conversation key.
 
-`Mcp-Session-Id` is not ChatGPT conversation identity and is not accepted as
-an OXP correlation fallback. OXP's canonical ingress contract is MCP
-`2026-07-28`; the temporary stateless 2025 transport adapter exists only so
-the currently deployed ChatGPT connector can reach that contract. It does not
-turn the old transport session header into parent identity.
+There is no fixed 25-, 60-, or 90-minute timeout. A call at 25+ minutes
+keeps the same first-call anchor. Entries are evicted after two hours
+without activity, on bounded-capacity pressure or on sidecar exit. Subsequent
+calls after eviction begin *new observation spans*, not authenticated new
+host epochs. A monotonic clock does not survive process restart.
 
-The epoch key must not be substituted with:
+Successful leaf dispatches are measured by **call start**, not completion.
+Supported milestone thresholds: 25, 30, 45, 60 and 90 minutes after first
+observed call in a retained correlated span. No milestone is counted twice
+per span. A call starting at 10 minutes and completing at 50 minutes is
+**not** evidence of a new successful tool invocation at minute 50.
+Late/out-of-order completions use a `spanID` fence so they cannot affect
+a replaced or evicted entry.
 
-- TCP connection identity;
-- tunnel process identity;
-- MCP transport object identity;
-- request ID;
-- OXP connector ID;
-- native OpenFork SessionID.
+Aggregate-only metrics are:
+- `callsStartedAfterPriorBaseline`: starts beyond the old 25-minute point,
+  regardless of result.
+- `successfulCallsStartedAfterPriorBaseline`: successfully dispatched
+  calls whose invocation started beyond 25 minutes.
+- `maxSuccessfulCallStartAgeMs`: maximum age at successful invocation start.
+- `longestSuccessfulCallStartSpanMs`: longest interval between first and last
+  successful call **starts** within one retained correlated span.
+- `successfulCallStartMilestones`: number of spans with at least one
+  successful invocation starting at/after each of 25/30/45/60/90 minutes.
 
-Those objects have different lifetimes or cardinalities and would merge or split
-epochs incorrectly.
+The aggregate-only counters are visible on explicit
+`openfork_info action=diagnostics` and `openfork_diagnostics` requests,
+not inserted into the ordinary status or every tool result. Their projection
+is safe even when the normal configuration-backed diagnostic route is
+unavailable.
 
-If documented `openai/session` metadata is absent, the call is unattributed.
-Do not guess an identity from network/process state.
+These are **conversation-correlated observation measurements**, not
+single-turn timing samples. A second user message can occur between
+successful calls with the same `openai/session`. Without host-authenticated
+turn metadata, OXP cannot separate those cases. Conversely, a failed tool
+dispatch does not prove the MCP host window closed; a quiet interval does
+not imply worker failure or lease expiry.
 
-## Observed epoch state
+## Continuity advisory
 
-The tracker is small, process-local transport state:
+The first correlated request starting at or after 20 minutes of observed span
+age is scheduled for one bounded response advisory. The tracker marks this
+attempt at ingress; transport delivery is not independently acknowledged.
+Its threshold is intentionally conservative but **does not** claim a known deadline or fixed time remaining. The notice encourages
+a self-contained `openfork_worker start` handoff only when work may outlive
+the host tool surface. If a durable worker has already been established,
+prefer letting it continue to launching a duplicate; avoid repeated
+`openfork_worker wait` polling.
 
-```ts
-interface OxpParentToolEpoch {
-  parentSessionRef: string
-  epoch: number
+This decoration occurs only in the common OXP server response boundary,
+for both success and error, without changing mutation truth. File/Git,
+process, Session, request and worker domain owners need no knowledge of
+ChatGPT timing. The tracker uses no periodic timer and creates no worker
+without an explicit authorized action.
 
-  // First OXP call observed for this non-renewing epoch.
-  epochObservedAt: number
+Structured advisory metadata uses
+`deadlineModel="unverified-host-limit-observed-span"`, the historical
+`epoch` field, `observedAgeMs`, `priorBaselineMs=1500000`,
+`observedBeyondPriorBaseline`, the recommended action and any
+durable-continuation hint. These observations never confer authority.
 
-  // Activity only; never used to renew the deadline.
-  lastCallAt: number
-  callCount: number
-
-  // Prevent unbounded repeated prose.
-  handoffReminderDelivered: boolean
-
-  // Optional evidence that durable continuation already exists.
-  workerIDs: Set<string>
-}
-```
-
-This state is:
-
-- **Tier 0 / process-local**;
-- not a source of authorization;
-- not durable correctness state;
-- safe to lose on sidecar restart;
-- evaluated on requests, not by a periodic polling timer.
-
-A restart may make the next timing estimate conservative or incomplete, but must
-never revoke authority, invent authority, stop a durable worker, or fabricate a
-ChatGPT backing Session.
-
-## Canonical state machine
-
-The canonical v1 behavior is:
-
-```text
-first observed OXP call for parent session
-        |
-        v
-epochObservedAt = now
-epoch += 1
-        |
-        | calls may happen arbitrarily often
-        | lastCallAt/callCount update
-        | epochObservedAt DOES NOT MOVE
-        |
-        v
-epochObservedAt + 20m
-        |
-        | next arbitrary OXP call occurs
-        v
-append continuity reminder to the normal call response:
-
-  "This OXP tool window is nearing expiry.
-   If substantial work remains, delegate it now to a
-   durable OpenFork worker so execution can continue
-   after the parent loses OXP access."
-
-        |
-        | calls still DO NOT renew the epoch
-        v
-epochObservedAt + 25m
-        |
-        v
-old observed epoch is no longer usable
-
-next successful OXP call for the same parent session
-        |
-        | a successful post-deadline call is evidence
-        | that the user/host reopened OXP
-        v
-begin a new observed epoch
-epochObservedAt = now
-epoch += 1
-handoffReminderDelivered = false
-```
-
-The implementation rule is correspondingly simple:
-
-```ts
-if (!epochFor(parentSessionRef)) {
-  beginEpoch(parentSessionRef, now)
-} else if (now >= epoch.epochObservedAt + 25 * MINUTE) {
-  beginEpoch(parentSessionRef, now)
-} else {
-  epoch.lastCallAt = now
-  epoch.callCount += 1
-  // Never move epochObservedAt here.
-}
-```
-
-## The 20-minute handoff reminder
-
-The **first normal OXP response observed at or after 20 minutes** in an epoch must
-carry a continuity advisory. The reminder may adapt its wording when durable
-continuation is already established, but the threshold itself does not depend on
-guessing whether the parent is "really" finished.
-
-This is response decoration at the common OXP server boundary. Individual
-filesystem, Git, process, Session, MCP, and worker owners must not learn about the
-25-minute ChatGPT host constraint.
-
-The preferred flow is:
-
-```text
-ChatGPT parent
-    |
-    v
-OxpServer / parent-epoch tracker
-    |
-    v
-normal dispatch to authoritative owner
-    |
-    v
-OxpResult
-    |
-    v
-epoch-aware response decoration
-    |
-    v
-MCP response to ChatGPT
-```
-
-The advisory should be operational, not merely informational. It should tell the
-parent to:
-
-1. stop beginning long serial direct-operation loops;
-2. call `openfork_worker start` if substantial work remains;
-3. give that worker a self-contained handoff containing objective, current state,
-   constraints, and remaining work;
-4. preserve the returned durable worker handle;
-5. **not** spend the remaining parent window repeatedly polling `wait`.
-
-If durable continuation is already established, the reminder should say so and
-prefer letting the worker continue instead of spawning redundant workers.
-
-To avoid context spam, the full reminder is emitted once per observed epoch. A
-later call may carry a short bounded reminder if necessary, but repeated calls
-must never create unbounded reminder text.
-
-Structured response metadata may additionally expose:
-
-```json
-{
-  "oxp": {
-    "continuity": {
-      "epoch": 3,
-      "observedAgeMs": 1234567,
-      "state": "handoff-recommended",
-      "deadlineModel": "non-renewing-25m-observed-epoch",
-      "recommendedAction": "openfork_worker.start"
-    }
-  }
-}
-```
-
-This metadata is advisory and must not be interpreted as authority.
-
-## Why the timer is conservative
-
-`epochObservedAt` means **first observed OXP call**, not necessarily the exact
-moment ChatGPT opened the external tool window.
-
-For example:
-
-```text
-user sends parent message      first OXP call
-T+0 --------------------------- T+3m
-```
-
-The real host deadline could therefore occur before
-`epochObservedAt + 25m`. The 20-minute handoff threshold intentionally leaves a
-safety margin.
-
-If future installed-runtime evidence proves that an earlier MCP event such as
-`initialize` or `tools/list` is reliably emitted at window creation and can be
-correlated to the same stable parent session, that earlier event may replace the
-first tool call as the epoch anchor. Do not make that assumption without evidence.
-
-## A successful post-25-minute call starts a new epoch
-
-OXP does not need an explicit "new lease" message.
-
-If the same parent session successfully calls OXP after the previous observed
-epoch has reached its 25-minute maximum lifetime, that call cannot belong to the
-old observed epoch under the current host behavior. The successful call itself is
-the evidence that the user/host reopened OXP.
-
-The tracker therefore resets the observed epoch on that call. It must not carry
-the prior epoch's reminder flags or deadline forward.
+An earlier host event could replace the first tool-call anchor only if
+its authenticity, correlation and semantics were independently validated;
+do not synthesize turn identifiers from socket/transport state or elapsed
+time.
 
 ## Delegation is the continuity boundary
 
@@ -376,17 +233,17 @@ separate OXP authorization policy.
 
 ## Metrics and privacy
 
-Useful per-epoch metrics are bounded and non-content-bearing:
+Useful observation metrics are bounded and non-content-bearing:
 
-- epoch count;
-- `epochObservedAt`;
-- `lastCallAt`;
-- call count;
-- reminder emitted/not emitted;
-- number of durable continuation workers established;
+- `parentEpochs`: number of process-local observation spans created;
+- `parentEpochReminders`: one-shot continuity advisories prepared for a
+  response (not a guarantee that the host received the response);
+- `trackedParents`: currently retained correlated conversation entries;
 - `conversationCorrelatedCalls`: calls attributed through documented
   `openai/session`;
-- `unattributedParentCalls`: calls for which no admissible correlation exists.
+- `unattributedParentCalls`: calls for which no admissible correlation exists;
+- successful invocation-start age, interval and milestone aggregate counters
+  described above (never a claimed host tool-window duration).
 
 Do not retain prompt text, tool arguments, file paths, credentials, or native
 Session transcripts merely to implement epoch tracking. The correlation-source
@@ -405,10 +262,11 @@ Architecture and packaged-runtime certification must cover:
 4. worker start before expiry survives complete loss of parent OXP access;
 5. absent an explicit native Permission/Question decision point, no parent call is
    required for the worker to finish;
-6. a successful call after 25 minutes creates a new epoch and resets reminder
-   state;
+6. a successful call after 25 minutes stays in the same retained span and
+   does not assert a host epoch renewal or reset the advisory state;
 7. reopened parent can recover the worker by durable handle or list discovery;
-8. multiple parent sessions maintain independent epochs;
+8. distinct parent conversations retain independent tracking state and
+   globally distinct process-local segment ordinals;
 9. tunnel reconnect or sidecar lifecycle events do not masquerade as parent epoch
    renewal;
 10. tracker loss/restart does not affect authority or worker correctness;
@@ -440,6 +298,13 @@ Architecture and packaged-runtime certification must cover:
     `running`;
 25. an `external_directory` blocker exposes only a reject-only marker and safe
     request reference; its native path remains redacted.
+
+26. successful calls beginning at 25/30/45/60/90 minutes are counted once
+    per observation span, never represented as proof of a host turn lease;
+27. a slow call crossing a milestone only at settlement does not count;
+    late asynchronous settlements after eviction are fenced;
+28. aggregate counters exclude parent identifiers, prompts, arguments, paths
+    and secrets; no periodic timing poll or automatic worker creation occurs.
 
 This behavior is a Gate N replacement/soak requirement. OXP should not be called a
 complete standalone LocalMCP replacement until long-running work survives the
