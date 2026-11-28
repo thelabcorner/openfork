@@ -31,6 +31,7 @@ export const OFFICIAL_TIMEOUT_MS = 5_000
 export const LOCAL_TTL_MS = 15_000
 export const FIVE_HOURS_MS = 5 * 60 * 60 * 1000
 export const GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
+export const CONSOLE_GO_STATUS_URL = "https://opencode.ai/console/api/go/status"
 
 // Generation counter ----------------------------------------------------------
 // Bumped by ForkCredentials.recordUsage (per assistant step) and by credential
@@ -61,6 +62,8 @@ export type FetchFn = (input: string | URL | Request, init?: RequestInit) => Pro
 export interface OfficialUsageCache {
   /** Workspace is explicit; never derive it from a credential alias. */
   readonly get: (credentialID: string, key: string, workspaceID?: string) => Effect.Effect<OfficialSnapshot>
+  /** A Console OAuth bearer is not a Go API key; it needs a verified selected organization. */
+  readonly getConsole: (credentialID: string, accessToken: string, orgID: string) => Effect.Effect<OfficialSnapshot>
 }
 
 export function createOfficialUsageCache(options: {
@@ -94,25 +97,34 @@ export function createOfficialUsageCache(options: {
   // endpoint inside one 5-minute window for the same workspace. Distinct
   // workspaces MUST NOT share cached allowances or stale fallback snapshots.
   // Hash the tuple to avoid retaining bearer secrets in the bucket map.
-  const gateIdentity = (key: string, workspaceID?: string) =>
-    createHash("sha256").update(JSON.stringify([key, workspaceID ?? null])).digest("hex")
+  type Source = "api-key" | "console"
+  const gateIdentity = (source: Source, key: string, workspaceID?: string) =>
+    createHash("sha256").update(JSON.stringify([source, key, workspaceID ?? null])).digest("hex")
   const validWorkspace = (workspaceID: string) =>
-    workspaceID.length > 0 && workspaceID.length <= 256 && !/[\x00-\x1f\x7f]/.test(workspaceID)
+    workspaceID.length > 0 && workspaceID.length <= 256 &&
+    workspaceID.trim() === workspaceID && !/[\x00-\x1f\x7f]/.test(workspaceID)
 
-  const runFetch = (key: string, workspaceID?: string): Promise<OfficialUsage | undefined> =>
-    fetchImpl(GO_USAGE_URL, {
+  const runFetch = (source: Source, key: string, workspaceID?: string): Promise<OfficialUsage | undefined> =>
+    fetchImpl(source === "console" ? CONSOLE_GO_STATUS_URL : GO_USAGE_URL, {
       headers: {
         authorization: `Bearer ${key}`,
-        ...(workspaceID === undefined ? {} : { "x-opencode-org-id": workspaceID }),
+        ...(workspaceID === undefined
+          ? {}
+          : source === "console"
+            ? { "x-org-id": workspaceID }
+            : { "x-opencode-org-id": workspaceID }),
       },
+      // A Console bearer must never follow a redirect to another authority.
+      ...(source === "console" ? { redirect: "error" as const } : {}),
       // A hung official endpoint must not stall the usage request indefinitely.
       signal: AbortSignal.timeout(timeoutMs),
     })
       .then((response) => (response.ok ? response.json() : undefined))
-      .then(decodeOfficialUsage)
+      .then(source === "console" ? decodeConsoleGoUsage : decodeOfficialUsage)
       .catch(() => undefined)
 
-  const get = Effect.fn("OfficialUsageCache.get")(function* (
+  const read = Effect.fn("OfficialUsageCache.read")(function* (
+    source: Source,
     _credentialID: string,
     key: string,
     workspaceID?: string,
@@ -120,10 +132,12 @@ export function createOfficialUsageCache(options: {
     // An explicitly selected but invalid workspace cannot safely fall back
     // to an unscoped request: that would expose the wrong organization's
     // allowance. Preserve the adapter's unavailable result instead.
-    if (workspaceID !== undefined && !validWorkspace(workspaceID)) {
+    if ((source === "console" && (workspaceID === undefined ||
+      !key || key.trim() !== key || /[\x00-\x1f\x7f]/.test(key))) ||
+      (workspaceID !== undefined && !validWorkspace(workspaceID))) {
       return { snapshot: undefined, fetchedAt: 0, ageMs: 0, status: "error" as const }
     }
-    const identity = gateIdentity(key, workspaceID)
+    const identity = gateIdentity(source, key, workspaceID)
     let entry = entries.get(identity)
     if (!entry) {
       entry = {
@@ -144,7 +158,7 @@ export function createOfficialUsageCache(options: {
       const startedAt = at
       const version = ++entry.flightVersion
       entry.inFlightAt = startedAt
-      entry.inFlight = runFetch(key, workspaceID).then((result) => {
+      entry.inFlight = runFetch(source, key, workspaceID).then((result) => {
         // Production timeout is far shorter than the gate TTL, but keep the
         // cache correct even under injected clocks/custom TTLs: an older slow
         // request must never overwrite a newer gate window.
@@ -174,7 +188,12 @@ export function createOfficialUsageCache(options: {
     }
   })
 
-  return { get }
+  return {
+    get: (credentialID: string, key: string, workspaceID?: string) =>
+      read("api-key", credentialID, key, workspaceID),
+    getConsole: (credentialID: string, accessToken: string, orgID: string) =>
+      read("console", credentialID, accessToken, orgID),
+  }
 }
 
 // The one process-global gate the /fork/usage handler uses. Tests build their
@@ -366,6 +385,50 @@ function decodeOfficialWindow(input: unknown): OfficialWindow | undefined {
     resetsAt,
     status: typeof input.status === "string" ? input.status : undefined,
   }
+}
+
+const CONSOLE_GO_PRODUCTS = new Set(["go", "go-plus", "go-teams"])
+
+function microCents(input: unknown): bigint | undefined {
+  // Monetary meters are *integer microcents*. Do not round unsafe JSON
+  // numbers and then show a fabricated percentage; decimal strings can
+  // preserve their full precision without floating-point conversion.
+  if (typeof input === "number")
+    return Number.isSafeInteger(input) && input >= 0 ? BigInt(input) : undefined
+  if (typeof input === "string" && /^\d{1,32}$/.test(input)) return BigInt(input)
+  return undefined
+}
+
+function decodeConsoleGoWindow(input: unknown): OfficialWindow | undefined {
+  if (!isRecord(input) || typeof input.resetsAt !== "string") return undefined
+  const limit = microCents(input.limitMicroCents)
+  const used = microCents(input.usedMicroCents)
+  if (limit === undefined || limit <= 0n || used === undefined) return undefined
+  const resetsAt = Date.parse(input.resetsAt)
+  if (!Number.isFinite(resetsAt)) return undefined
+  // Integer arithmetic preserves exact microcents, even when Console sends
+  // a quoted amount above Number.MAX_SAFE_INTEGER. Four decimal percentage
+  // places are enough for UI use without exposing invalid floating values.
+  const scaled = (used * 1_000_000n) / limit
+  return {
+    percent: Number(scaled > 1_000_000n ? 1_000_000n : scaled) / 10_000,
+    resetsAt,
+  }
+}
+
+function decodeConsoleGoUsage(input: unknown): OfficialUsage | undefined {
+  if (!isRecord(input) || typeof input.product !== "string" || !CONSOLE_GO_PRODUCTS.has(input.product)) return undefined
+  if (!isRecord(input.access) || !isRecord(input.access.meters)) return undefined
+  const meters = input.access.meters
+  const decoded: OfficialUsage = {
+    "5h": decodeConsoleGoWindow(meters.fiveHour),
+    week: decodeConsoleGoWindow(meters.week),
+    month: decodeConsoleGoWindow(meters.month),
+  }
+  // An unrecognized product, missing entitlement, or an all-invalid meter
+  // response must not overwrite the last valid selected-org allowance.
+  if (!decoded["5h"] && !decoded.week && !decoded.month) return undefined
+  return decoded
 }
 
 function isRecord(input: unknown): input is Record<string, unknown> {

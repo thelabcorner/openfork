@@ -273,6 +273,117 @@ describe("QuotaProviders", () => {
     expect(result.configured).toBe(false)
     expect(result.ok).toBe(false)
   })
+
+  test("legacy unscoped OAuth tokens are never misrouted as OpenCode Go API keys", async () => {
+    let fetches = 0
+    const auth = authWith({
+      opencode: { type: "oauth", access: "legacy-oauth", refresh: "refresh", expires: Date.now() + 100_000 },
+      "opencode-go": { type: "oauth", access: "wrong-go-oauth", refresh: "refresh", expires: Date.now() + 100_000 },
+    })
+    const gate = createOfficialUsageCache({
+      fetch: async () => {
+        fetches++
+        return new Response("{}", { status: 200 })
+      },
+    })
+    const adapter = opencodeGo(auth, credentialsWith(undefined), gate)
+    expect(await run(adapter.configured())).toBe(false)
+    const result = await run(adapter.fetch())
+    expect(result.ok).toBe(false)
+    expect(result.configured).toBe(false)
+    expect(fetches).toBe(0)
+  })
+
+  test("an authorized selected Console Go account uses only the Console status route and selected organization", async () => {
+    const requests: Array<{ url: string; auth: string | null; org: string | null; legacyOrg: string | null }> = []
+    const gate = createOfficialUsageCache({
+      fetch: async (url, init) => {
+        const headers = new Headers(init?.headers)
+        requests.push({
+          url: typeof url === "string" ? url : url instanceof URL ? url.href : url.url,
+          auth: headers.get("authorization"),
+          org: headers.get("x-org-id"),
+          legacyOrg: headers.get("x-opencode-org-id"),
+        })
+        return new Response(JSON.stringify({
+          product: "go-teams",
+          access: { meters: { fiveHour: {
+            limitMicroCents: 400, usedMicroCents: 100, resetsAt: "2026-08-12T12:00:00.000Z",
+          } } },
+        }), { status: 200, headers: { "content-type": "application/json" } })
+      },
+    })
+    const source = {
+      configured: () => Effect.succeed(true),
+      current: () => Effect.succeed({
+        accountID: "console-1", orgID: "org_selected", accessToken: "selected-token",
+        server: "https://opencode.ai/console",
+      }),
+    }
+    const adapter = opencodeGo(authWith({}), credentialsWith(undefined), gate, source)
+    expect(await run(adapter.configured())).toBe(true)
+    const result = await run(adapter.fetch())
+    expect(result.ok).toBe(true)
+    expect(result.usage?.windows["5h"].usedPercent).toBe(25)
+    expect(requests).toEqual([{
+      url: "https://opencode.ai/console/api/go/status",
+      auth: "Bearer selected-token",
+      org: "org_selected",
+      legacyOrg: null,
+    }])
+    await run(adapter.fetch())
+    expect(requests).toHaveLength(1)
+  })
+
+  test("unverified, switched, or custom Console selections cannot leak bearer tokens to Go quota routes", async () => {
+    let fetches = 0
+    const gate = createOfficialUsageCache({
+      fetch: async () => {
+        fetches++
+        return new Response("{}", { status: 200 })
+      },
+    })
+    const source = {
+      configured: () => Effect.succeed(true),
+      current: () => Effect.succeed(undefined),
+    }
+    const noOrg = opencodeGo(authWith({}), credentialsWith(undefined), gate, source)
+    expect((await run(noOrg.fetch())).ok).toBe(false)
+    const custom = opencodeGo(authWith({}), credentialsWith(undefined), gate, {
+      configured: () => Effect.succeed(true),
+      current: () => Effect.succeed({
+        accountID: "console-1", orgID: "org_selected", accessToken: "secret",
+        server: "https://third-party.example/console",
+      }),
+    })
+    expect((await run(custom.fetch())).ok).toBe(false)
+    expect(fetches).toBe(0)
+  })
+
+  test("explicit OpenCode Go API credentials retain precedence over a selected Console account", async () => {
+    let consoleCalls = 0
+    const urls: string[] = []
+    const gate = createOfficialUsageCache({
+      fetch: async (url) => {
+        urls.push(typeof url === "string" ? url : url instanceof URL ? url.href : url.url)
+        return new Response(JSON.stringify({
+          usage: { rolling: { percent: 3, resetsAt: "2026-08-12T12:00:00.000Z" } },
+        }), { status: 200, headers: { "content-type": "application/json" } })
+      },
+    })
+    const adapter = opencodeGo(authWith({
+      "opencode-go": { type: "api", key: "explicit-go" },
+    }), credentialsWith(undefined), gate, {
+      configured: () => Effect.succeed(true),
+      current: () => {
+        consoleCalls++
+        return Effect.succeed(undefined)
+      },
+    })
+    expect((await run(adapter.fetch())).usage?.windows["5h"].usedPercent).toBe(3)
+    expect(consoleCalls).toBe(0)
+    expect(urls).toEqual(["https://opencode.ai/zen/go/v1/usage"])
+  })
 })
 
 describe("ClaudeProvider", () => {

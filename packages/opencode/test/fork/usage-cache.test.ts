@@ -292,6 +292,149 @@ describe("OfficialUsageCache (L1 remote gate)", () => {
     expect(result.snapshot?.month?.percent).toBe(33.5)
   })
 
+  test("Console Go status uses only the selected org and dedicated status endpoint", async () => {
+    const calls: Array<{ url: string; bearer: string | null; org: string | null; legacyOrg: string | null; redirect?: RequestRedirect }> = []
+    const cache = createOfficialUsageCache({
+      fetch: async (url, init) => {
+        const h = new Headers(init?.headers)
+        calls.push({
+          url: typeof url === "string" ? url : url instanceof URL ? url.href : url.url,
+          bearer: h.get("authorization"),
+          org: h.get("x-org-id"),
+          legacyOrg: h.get("x-opencode-org-id"),
+          redirect: init?.redirect,
+        })
+        return fakeResponse({
+          product: "go-plus",
+          access: {
+            meters: {
+              fiveHour: { limitMicroCents: 2_000_000, usedMicroCents: 500_000, resetsAt: "2026-08-12T12:00:00.000Z" },
+              week: { limitMicroCents: "8000000", usedMicroCents: "2000000", resetsAt: "2026-08-16T12:00:00.000Z" },
+              month: { limitMicroCents: 4_000_000, usedMicroCents: 4_000_000, resetsAt: "2026-08-31T12:00:00.000Z" },
+            },
+          },
+        })
+      },
+    })
+    const read = () => Effect.runPromise(cache.getConsole("account-a", "console-access", "org_123"))
+    const result = await read()
+    expect(result.status).toBe("ok")
+    expect(result.snapshot?.["5h"]?.percent).toBe(25)
+    expect(result.snapshot?.week?.percent).toBe(25)
+    expect(result.snapshot?.month?.percent).toBe(100)
+    expect((await read()).snapshot).toEqual(result.snapshot)
+    expect(calls).toEqual([{
+      url: "https://opencode.ai/console/api/go/status",
+      bearer: "Bearer console-access",
+      org: "org_123",
+      legacyOrg: null,
+      redirect: "error",
+    }])
+  })
+
+  test("Console Go and legacy API-key caches never share an authority bucket", async () => {
+    const urls: string[] = []
+    const cache = createOfficialUsageCache({
+      fetch: async (url) => {
+        const requestUrl = typeof url === "string" ? url : url instanceof URL ? url.href : url.url
+        urls.push(requestUrl)
+        return requestUrl.includes("/console/")
+          ? fakeResponse({ product: "go", access: { meters: { fiveHour: {
+              limitMicroCents: 100, usedMicroCents: 90, resetsAt: "2026-08-12T12:00:00.000Z",
+            } } } })
+          : fakeResponse(OK_PAYLOAD)
+      },
+    })
+    const api = await Effect.runPromise(cache.get("alias", "identical-bearer", "org_a"))
+    const console = await Effect.runPromise(cache.getConsole("alias", "identical-bearer", "org_a"))
+    expect(api.snapshot?.["5h"]?.percent).toBe(25)
+    expect(console.snapshot?.["5h"]?.percent).toBe(90)
+    expect(urls).toEqual([
+      "https://opencode.ai/zen/go/v1/usage",
+      "https://opencode.ai/console/api/go/status",
+    ])
+  })
+
+  test("Console Go keeps selected organizations isolated despite a shared OAuth bearer", async () => {
+    const orgs: string[] = []
+    const cache = createOfficialUsageCache({
+      fetch: async (_url, init) => {
+        const org = new Headers(init?.headers).get("x-org-id") ?? ""
+        orgs.push(org)
+        if (org === "org_denied") return fakeResponse({ error: "forbidden" }, false)
+        return fakeResponse({
+          product: "go",
+          access: { meters: { fiveHour: {
+            limitMicroCents: 1000,
+            usedMicroCents: org === "org_a" ? 100 : 800,
+            resetsAt: "2026-08-12T12:00:00.000Z",
+          } } },
+        })
+      },
+    })
+    const a = await Effect.runPromise(cache.getConsole("account", "shared-bearer", "org_a"))
+    const b = await Effect.runPromise(cache.getConsole("account", "shared-bearer", "org_b"))
+    const denied = await Effect.runPromise(cache.getConsole("account", "shared-bearer", "org_denied"))
+    const aAgain = await Effect.runPromise(cache.getConsole("other-alias", "shared-bearer", "org_a"))
+    expect(a.snapshot?.["5h"]?.percent).toBe(10)
+    expect(b.snapshot?.["5h"]?.percent).toBe(80)
+    expect(denied.status).toBe("error")
+    expect(denied.snapshot).toBeUndefined()
+    expect(aAgain.snapshot).toEqual(a.snapshot)
+    expect(orgs).toEqual(["org_a", "org_b", "org_denied"])
+  })
+
+  test("Console Go missing membership evidence or invalid product never becomes a successful quota", async () => {
+    let calls = 0
+    const cache = createOfficialUsageCache({
+      fetch: async () => {
+        calls++
+        return fakeResponse({ product: "zen", access: { meters: { fiveHour: {
+          limitMicroCents: 100, usedMicroCents: 1, resetsAt: "2026-08-12T12:00:00.000Z",
+        } } } })
+      },
+    })
+    for (const org of ["", "org_a\r\nx-org-id: org_b", "  "]) {
+      const invalid = await Effect.runPromise(cache.getConsole("account", "token", org))
+      expect(invalid.status).toBe("error")
+      expect(invalid.snapshot).toBeUndefined()
+    }
+    for (const bearer of ["", "  ", "token\r\nx-org-id: org_other"]) {
+      const invalid = await Effect.runPromise(cache.getConsole("account", bearer, "org_a"))
+      expect(invalid.status).toBe("error")
+      expect(invalid.snapshot).toBeUndefined()
+    }
+    expect(calls).toBe(0)
+    const wrongProduct = await Effect.runPromise(cache.getConsole("account", "token", "org_a"))
+    expect(wrongProduct.status).toBe("error")
+    expect(wrongProduct.snapshot).toBeUndefined()
+    expect(calls).toBe(1)
+  })
+
+  test("Console Go rejects malformed and zero-limit meters but retains the last valid snapshot", async () => {
+    let now = 15_000_000
+    let calls = 0
+    const cache = createOfficialUsageCache({
+      now: () => now,
+      fetch: async () => fakeResponse(calls++ === 0
+        ? { product: "go", access: { meters: { fiveHour: {
+            limitMicroCents: "9007199254740993", usedMicroCents: "4503599627370496", resetsAt: "2026-08-12T12:00:00.000Z",
+          } } } }
+        : { product: "go", access: { meters: { fiveHour: {
+            limitMicroCents: 0, usedMicroCents: 4, resetsAt: "2026-08-12T12:00:00.000Z",
+          } } } }),
+    })
+    const first = await Effect.runPromise(cache.getConsole("account", "access", "wrk_123"))
+    expect(first.status).toBe("ok")
+    expect(first.snapshot?.["5h"]?.percent).toBeCloseTo(50, 2)
+    now += 5 * 60_000 + 1
+    const stale = await Effect.runPromise(cache.getConsole("account", "access", "wrk_123"))
+    expect(stale.status).toBe("stale")
+    expect(stale.snapshot).toEqual(first.snapshot)
+    expect(stale.fetchedAt).toBe(first.fetchedAt)
+    expect(calls).toBe(2)
+  })
+
   test("credential switch serves that credential's own gated snapshot; does not force a remote call", async () => {
     let now = 5_000_000
     let calls = 0
