@@ -81,6 +81,15 @@ const cases: Check[] = [
     cwd: pkg,
     argv: ["test", "--timeout", "45000", "test/oxp/batch.test.ts", "test/oxp/batch-benchmark.test.ts"],
   },
+  {
+    // A green broker test under healthy SQLite does not prove safe operation
+    // when a different process holds the single WAL writer. This disposable
+    // real-dispatch oracle must fail closed before tool execution and preserve
+    // committed results even if later optional attribution settlement fails.
+    label: "OXP history-admission WAL outage and mutation safety",
+    cwd: pkg,
+    argv: ["test", "--timeout", "120000", "test/oxp/oxp-history-outage-dispatch-oracle-20261124.test.ts"],
+  },
   ...(!quick
     ? [
         {
