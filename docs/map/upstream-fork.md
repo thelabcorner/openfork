@@ -340,3 +340,12 @@ tests (23 assertions), all passed. No live Console OAuth/entitlement
 or hosted free request was attempted. The separate
 `forkUsageSnapshot` reset agenda is not yet certified to attribute
 selected Console OAuth organization allowances; do not assume parity.
+
+Security follow-up `f9ccfc3162` also closes a distinct legacy path:
+`forkUsageSnapshot`, which feeds the reset agenda and local capacity
+projections, previously accepted a Go `auth.json` OAuth access token
+as if it were a Go API key. It now refuses that credential class for
+`/zen/go/v1/usage`, leaving genuine direct keys and independent
+vault/pool bearer use intact. Red-to-green OAuth-only and vault
+isolation tests pass; six related usage/quota/reset files passed
+**72 tests, 315 assertions**. No real Console request was performed.
