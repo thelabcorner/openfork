@@ -1,4 +1,5 @@
 import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js"
+import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js"
 import type {
   OAuthClientMetadata,
   OAuthTokens,
@@ -58,6 +59,32 @@ export class McpOAuthProvider implements OAuthClientProvider {
       token_endpoint_auth_method: this.config.clientSecret ? "client_secret_post" : "none",
       ...(this.config.scope ? { scope: this.config.scope } : {}),
     }
+  }
+
+  /**
+   * RFC 8707 resource binding follows the server's compatible published
+   * protected resource, not necessarily a transport URL's query parameters.
+   * Adapt upstream current's selection policy to the V1 SDK while validating
+   * the published resource against the configured account's origin and path.
+   */
+  async validateResourceURL(_serverUrl: string | URL, resource?: string): Promise<URL> {
+    const identity = resourceUrlFromServerUrl(this.serverUrl)
+    if (!resource) return identity
+    if (!checkResourceAllowed({ requestedResource: identity, configuredResource: resource })) {
+      throw new Error(`Protected resource ${resource} does not cover the configured MCP server`)
+    }
+    const canonical = resourceUrlFromServerUrl(resource)
+    // Upstream transports may add a connection-only ?codemode=false. Remove
+    // only that injected parameter, not other published resource query values.
+    if (
+      canonical.origin === identity.origin &&
+      canonical.pathname === identity.pathname &&
+      canonical.searchParams.has("codemode") &&
+      !identity.searchParams.has("codemode")
+    ) {
+      canonical.searchParams.delete("codemode")
+    }
+    return canonical
   }
 
   async clientInformation(): Promise<OAuthClientInformation | undefined> {
