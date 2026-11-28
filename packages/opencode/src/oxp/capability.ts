@@ -3,6 +3,8 @@ import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { OxpAuthority } from "./authority"
 import { OxpArchive } from "./archive"
+import { OxpDownload } from "./download"
+import { OxpPdf } from "./pdf"
 import { OxpError } from "./error"
 import { OxpEdit } from "./edit"
 import { OxpFind } from "./find"
@@ -302,6 +304,8 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const authority = yield* OxpAuthority.Service
     const archive = yield* OxpArchive.Service
+    const download = yield* OxpDownload.Service
+    const pdf = yield* OxpPdf.Service
     const edit = yield* OxpEdit.Service
     const read = yield* OxpRead.Service
     const find = yield* OxpFind.Service
@@ -349,6 +353,43 @@ const layer = Layer.effect(
             Schema.decodeUnknownEffect(OxpArchive.Parameters)(input, { onExcessProperty: "error" }).pipe(
               Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OXP archive arguments" })),
               Effect.flatMap((params) => archive.execute(params, signal)),
+            ),
+        },
+      ],
+      [
+        "download",
+        {
+          id: "download",
+          namespace: "openfork",
+          description: OxpProse.capabilityDescription("download"),
+          authority: "integrations",
+          authorities: ["integrations", "write"],
+          exposure: "brokered",
+          workspaceTier: 1,
+          mutation: "write",
+          schema: OxpDownload.Parameters,
+          execute: (input, signal) =>
+            Schema.decodeUnknownEffect(OxpDownload.Parameters)(input, { onExcessProperty: "error" }).pipe(
+              Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OXP download arguments" })),
+              Effect.flatMap((params) => download.execute(params, signal)),
+            ),
+        },
+      ],
+      [
+        "pdf",
+        {
+          id: "pdf",
+          namespace: "openfork",
+          description: OxpProse.capabilityDescription("pdf"),
+          authority: "read",
+          exposure: "brokered",
+          workspaceTier: 1,
+          mutation: "none",
+          schema: OxpPdf.Parameters,
+          execute: (input, signal) =>
+            Schema.decodeUnknownEffect(OxpPdf.Parameters)(input, { onExcessProperty: "error" }).pipe(
+              Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OXP PDF arguments" })),
+              Effect.flatMap((params) => pdf.execute(params, signal)),
             ),
         },
       ],
@@ -1420,6 +1461,8 @@ export const node = makeGlobalNode({
   deps: [
     OxpAuthority.node,
     OxpArchive.node,
+    OxpDownload.node,
+    OxpPdf.node,
     OxpEdit.node,
     OxpPatch.node,
     OxpProcess.node,

@@ -420,6 +420,7 @@ root, then run the OXP parity and capability tests.
 | `@browser` | `browser` | augmentation | default |
 | `@checkpoint` | `openfork_session.checkpoint` | supervision | lazy |
 | `@code` | `code` | augmentation | default |
+| `@download` | `download` | augmentation | lazy |
 | `@dream` | `openfork_worker` | delegation | lazy |
 | `@edit` | `edit` | augmentation | default |
 | `@find` | `find` | augmentation | default |
@@ -433,6 +434,7 @@ root, then run the OXP parity and capability tests.
 | `@models` | `models` | augmentation | lazy |
 | `@ofxp` | `ofxp` | augmentation | default |
 | `@patch` | `patch` | augmentation | default |
+| `@pdf` | `pdf` | augmentation | lazy |
 | `@plan_exit` | **Explicit exception** | parent-native | default |
 | `@project` | `project` | augmentation | default |
 | `@question` | `openfork_request` | parent-native | default |

@@ -25,6 +25,7 @@ import { OxpSurface } from "@/oxp/surface"
 import { OxpSession } from "@/oxp/session"
 import { OxpToolCoverage } from "@/oxp/tool-coverage"
 import { ZipFile } from "@/tool/archive/zipfile"
+import { makePdfFixture } from "../pdf/fixture"
 import { testEffect } from "../lib/effect"
 
 const suite = path.join(os.tmpdir(), `opencode-oxp-capability-${randomUUID()}`)
@@ -428,7 +429,7 @@ describe("OxpCapability", () => {
         "archive",
         "browser",
         "code",
-
+        "download",
         "edit",
         "file.transfer",
         "find",
@@ -443,6 +444,7 @@ describe("OxpCapability", () => {
         "openfork_swarm",
         "openfork_worker",
         "patch",
+        "pdf",
         "process",
         "project",
         "read",
@@ -596,7 +598,7 @@ describe("OxpCapability", () => {
           .filter((row) => row.authorities)
           .map((row) => row.id)
           .toSorted(),
-      ).toEqual(["archive", "json", "memory", "project", "refactor", "sqlite", "test", "typecheck", "write"])
+      ).toEqual(["archive", "download", "json", "memory", "project", "refactor", "sqlite", "test", "typecheck", "write"])
       expect(rows.find((row) => row.id === "schedule.create")).toMatchObject({
         authority: "automation",
         exposure: "brokered",
@@ -620,6 +622,7 @@ describe("OxpCapability", () => {
         "archive",
         "browser",
         "code",
+        "download",
         "edit",
         "file.transfer",
         "git",
@@ -714,10 +717,12 @@ describe("OxpCapability", () => {
       const lazyRows = yield* capability.list(undefined, "lazy")
       expect(lazyRows.map((row) => row.id)).toEqual([
         "archive",
+        "download",
         "json",
         "models",
         "openfork_session.checkpoint",
         "openfork_swarm",
+        "pdf",
         "refactor",
         "sqlite",
         "sympy",
@@ -740,10 +745,12 @@ describe("OxpCapability", () => {
       const brokerDefaultRows = JSON.parse(brokerDefault.output) as Array<{ id: string; load: string }>
       expect(brokerDefaultRows.map((row) => row.id)).toEqual([
         "archive",
+        "download",
         "json",
         "models",
         "openfork_session.checkpoint",
         "openfork_swarm",
+        "pdf",
         "refactor",
         "sqlite",
         "sympy",
@@ -790,6 +797,47 @@ describe("OxpCapability", () => {
       })
       expect(result.inputSchema).toMatchObject({ type: "object" })
       expect(JSON.stringify(result.inputSchema)).toContain("rootID")
+    }),
+  )
+
+  it.live(
+    "enforces distinct OXP download network and write authority before any remote transfer",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const roots = yield* OxpRoot.Service
+      const capability = yield* OxpCapability.Service
+      const directory = path.join(suite, "download-auth-root")
+      yield* Effect.promise(() => fs.mkdir(directory, { recursive: true }))
+      const root = yield* roots.approve(directory)
+      yield* config.setEnabled(true)
+      const descriptor = yield* capability.describe("download")
+      expect(descriptor.capability).toMatchObject({ id: "download", load: "lazy" })
+      const args = { rootID: root.id, url: "https://example.com/artifact.bin", destination: "artifact.bin" }
+
+      yield* config.setGrant({ write: true, integrations: false })
+      const noNetwork = yield* capability.call("download", args).pipe(Effect.flip)
+      expect(noNetwork._tag).toBe("OXP_AUTH_DENIED")
+
+      yield* config.setGrant({ integrations: true, write: false })
+      const noWrite = yield* capability.call("download", args).pipe(Effect.flip)
+      expect(noWrite._tag).toBe("OXP_AUTH_DENIED")
+
+      yield* config.setGrant({ integrations: true, write: true })
+      const privateNetwork = yield* capability
+        .call("download", {
+          ...args,
+          url: "http://127.0.0.1/private",
+        })
+        .pipe(Effect.flip)
+      expect(privateNetwork._tag).toBe("OXP_INVALID_ARGUMENT")
+      const escape = yield* capability
+        .call("download", {
+          ...args,
+          destination: "../escape.bin",
+        })
+        .pipe(Effect.flip)
+      expect(["OXP_PATH_ESCAPE", "OXP_ROOT_NOT_FOUND"]).toContain(escape._tag)
+      expect(yield* Effect.promise(() => fs.readdir(directory))).toEqual([])
     }),
   )
 
@@ -1435,6 +1483,40 @@ describe("OxpCapability", () => {
       const result = yield* capability.call("read", { rootID: root.id, path: "a.txt" })
       expect(result.output).toContain("1: hello")
       expect(result.output).not.toContain(rootDir)
+    }),
+  )
+
+  it.live(
+    "executes the read-only lazy PDF owner under approved-root authority and denies edit and revoked read",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const roots = yield* OxpRoot.Service
+      const capability = yield* OxpCapability.Service
+      const directory = path.join(suite, "pdf-root")
+      yield* Effect.promise(() => fs.mkdir(directory))
+      yield* Effect.promise(() => fs.writeFile(path.join(directory, "manual.pdf"), makePdfFixture()))
+      const root = yield* roots.approve(directory)
+      yield* config.setEnabled(true)
+      yield* config.setGrant({ read: true, write: false, process: false })
+      const described = yield* capability.describe("pdf")
+      expect(described.capability).toMatchObject({ id: "pdf", load: "lazy", mutation: "none" })
+      const inspected = yield* capability.call("pdf", { rootID: root.id, action: "inspect", path: "manual.pdf" })
+      expect(inspected.output).toContain('"pageCount":2')
+      expect(inspected.output).not.toContain(directory)
+      const searched = yield* capability.call("pdf", { rootID: root.id, action: "search", path: "manual.pdf", queries: ["morphology"] })
+      expect(searched.output).toContain("Crystalline morphology")
+      expect(searched.metadata).toMatchObject({ action: "search", readOnly: true })
+      const rendered = yield* capability.call("pdf", { rootID: root.id, action: "render", path: "manual.pdf", page: 1 })
+      expect(rendered.mediaContent).toHaveLength(1)
+      expect(rendered.mediaContent![0]).toMatchObject({ type: "image", mimeType: "image/png" })
+      expect(Buffer.from(rendered.mediaContent![0]!.data, "base64").subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a")
+      expect(rendered.output).not.toContain("iVBOR")
+      expect(JSON.stringify(rendered.structured)).not.toContain("iVBOR")
+      const invalid = yield* capability.call("pdf", { rootID: root.id, action: "edit", path: "manual.pdf" }).pipe(Effect.flip)
+      expect(invalid._tag).toBe("OXP_INVALID_ARGUMENT")
+      yield* config.setGrant({ read: false, write: false })
+      const denied = yield* capability.call("pdf", { rootID: root.id, action: "read", path: "manual.pdf", page: 1 }).pipe(Effect.flip)
+      expect(denied._tag).toBe("OXP_AUTH_DENIED")
     }),
   )
 

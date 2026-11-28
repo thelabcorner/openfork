@@ -67,6 +67,7 @@ export function classify(plane: OxpSchema.Plane, operation: string): OxpSchema.A
 
   if (
     operation === "read" ||
+    operation === "pdf.read" ||
     operation === "find" ||
     operation === "project" ||
     operation === "symbols" ||
@@ -87,7 +88,7 @@ export function classify(plane: OxpSchema.Plane, operation: string): OxpSchema.A
   if (operation === "capability.list" || operation === "capability.describe") return "catalog"
   if (operation === "usage.global") return "globalUsageAnalytics"
   if (operation === "code" || operation.startsWith("code.")) return "code"
-  if (operation === "write" || operation === "edit" || operation === "patch" || operation === "memory.write" || operation === "sqlite.write" || operation === "refactor.write" || operation === "json.write" || operation === "archive.write") return "write"
+  if (operation === "write" || operation === "edit" || operation === "patch" || operation === "memory.write" || operation === "sqlite.write" || operation === "refactor.write" || operation === "json.write" || operation === "archive.write" || operation === "download.write") return "write"
   if (operation === "git" || operation.startsWith("git.")) return "git"
   if (operation === "test.run") return "process"
   if (operation === "archive.system") return "process"

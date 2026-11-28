@@ -10,6 +10,10 @@ import { OxpCode } from "./code"
 export const CAPABILITY_DESCRIPTIONS = Object.freeze({
   archive:
     "Inspect archive contents or read entries without extraction; create/extract verified formats when authorized. External codecs run only through OXP-owned processes.",
+  download:
+    "Stream public HTTP(S) bytes into an approved root without overwriting. Hash SHA-256 and optionally verify a supplied digest. Requires integrations and write grants.",
+  pdf:
+    "Inspect, search, read and render PDFs within approved roots. Return page-grounded text and PNG/JPEG visual pages for vision models; never OCR, edit or write PDF content.",
   browser:
     "Control the shared Desktop browser through OXP without creating a Session. Uses connector-owned tab isolation; SnapEye visual operations require an approved root.",
   code: OxpCode.DESCRIPTION,
