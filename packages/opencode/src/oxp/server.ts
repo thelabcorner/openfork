@@ -717,15 +717,26 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             if (!isInfoRead) {
               const activityAt = performance.now()
-              recording = yield* activity.begin(activityInput).pipe(
-                Effect.catchCause((cause) =>
-                  Effect.sync(() => {
-                    reportActivityFailure(Cause.squash(cause), name, args)
-                    return undefined
-                  }),
-                ),
+              // Decision A fail-closed: identity admission failure blocks dispatch.
+              // Never dispatch the tool; convert to a toolError result below.
+              const beginExit = yield* Effect.exit(activity.begin(activityInput)).pipe(
                 Effect.ensuring(Effect.sync(() => latency.activityBegin.observe(performance.now() - activityAt))),
               )
+              if (beginExit._tag === "Failure") {
+                const squash = Cause.squash(beginExit.cause)
+                reportActivityFailure(squash, name, args)
+                const historyError = OxpError.isError(squash)
+                  ? squash
+                  : new OxpError.HistoryUnavailable({ detail: "OXP history unavailable; identity admission failed" })
+                const finalResult = withContinuity(
+                  toolError(historyError),
+                  continuity,
+                  parentEpochs.hasDurableContinuation(parentCorrelation),
+                )
+                metricState.failures += 1
+                return { result: finalResult }
+              }
+              recording = beginExit.value
             }
             const callContext: OxpCapability.CallContext =
               parentCorrelation?.scope === "conversation" && requiresParentConversationContext(name, args)
@@ -748,7 +759,7 @@ const layer = Layer.effect(
                     )
                     if (!isInfoRead) {
                       const settlementAt = performance.now()
-                      yield* activity.failure(recording, activityInput, error, resultContextChars(finalResult)).pipe(
+                      yield* activity.failure(recording, activityInput, error, resultContextChars(finalResult), finalResult).pipe(
                         Effect.catchCause((cause) =>
                           Effect.sync(() => reportActivityFailure(Cause.squash(cause), name, args)),
                         ),
@@ -770,7 +781,7 @@ const layer = Layer.effect(
                     )
                     if (!isInfoRead) {
                       const settlementAt = performance.now()
-                      yield* activity.success(recording, activityInput, result, resultContextChars(finalResult)).pipe(
+                      yield* activity.success(recording, activityInput, result, resultContextChars(finalResult), finalResult).pipe(
                         Effect.catchCause((cause) =>
                           Effect.sync(() => reportActivityFailure(Cause.squash(cause), name, args)),
                         ),
@@ -801,7 +812,7 @@ const layer = Layer.effect(
         if (!isInfoRead) {
           const settlementAt = performance.now()
           await Effect.runPromise(
-            activity.failure(recording, activityInput, error, resultContextChars(finalResult)),
+            activity.failure(recording, activityInput, error, resultContextChars(finalResult), finalResult),
           ).catch((cause) => reportActivityFailure(cause, name, args))
             .finally(() => latency.activitySettle.observe(performance.now() - settlementAt))
         }

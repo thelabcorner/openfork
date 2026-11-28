@@ -1,10 +1,15 @@
-import { Cause, Context, Effect, Layer, Option } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option } from "effect"
 import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
 import { OxpActivity } from "@opencode-ai/core/oxp-activity/activity"
 import { OxpActivitySchema } from "@opencode-ai/core/oxp-activity/schema"
+import { OxpActivity as OxpActivityContract } from "@opencode-ai/schema/oxp-activity"
+import { EventV2 } from "@opencode-ai/core/event"
 import { RuntimeOwner } from "@opencode-ai/core/runtime-owner"
-import { retrySqliteBusyCause } from "@opencode-ai/core/database/sqlite-busy"
+import { Global } from "@opencode-ai/core/global"
+import { OxpHistoryRecorder } from "@opencode-ai/core/oxp-activity/history-recorder"
+import type { CallToolResult } from "@modelcontextprotocol/server"
 import { OxpActivityIdentity } from "./activity-identity"
+import { OxpAdmissionDiagnostics } from "./admission-diagnostics"
 import { OxpDiagnostics } from "./diagnostics"
 import { OxpSurface } from "./surface"
 import { OxpConfig } from "./config"
@@ -12,6 +17,7 @@ import { OxpError } from "./error"
 import type { OxpResult } from "./result"
 import type { ParentCorrelation } from "./parent-tool-epoch"
 import { BOUNDARY_CONTEXT_SCHEMA, requestContextChars } from "./context-footprint"
+import { OxpToolTranscript } from "./tool-transcript"
 
 export interface Handle {
   readonly activityID: OxpActivitySchema.ActivityID
@@ -27,18 +33,20 @@ export interface BeginInput {
 }
 
 export interface Interface {
-  readonly begin: (input: BeginInput) => Effect.Effect<Handle | undefined>
+  readonly begin: (input: BeginInput) => Effect.Effect<Handle | undefined, OxpError.HistoryUnavailable>
   readonly success: (
     handle: Handle | undefined,
     input: BeginInput,
     result: OxpResult.CapabilityResult,
     resultContextChars?: number,
+    mcpResponse?: CallToolResult,
   ) => Effect.Effect<void>
   readonly failure: (
     handle: Handle | undefined,
     input: BeginInput,
     error: OxpError.Error,
     resultContextChars?: number,
+    mcpResponse?: CallToolResult,
   ) => Effect.Effect<void>
   /**
    * Register the logical session behind one conversation: resolves the
@@ -66,6 +74,12 @@ export interface RegisterSessionOutcome {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/OxpActivityRecorder") {}
 
+function boundHistoryDetail(cause: unknown): string {
+  const raw = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : cause == null ? "" : String(cause)
+  const text = raw.length > 0 ? raw : "OXP history unavailable; identity admission failed"
+  if (text.length <= 1024) return text
+  return text.slice(0, 1021) + "..."
+}
 function reportFailure(cause: Cause.Cause<unknown>, input: BeginInput, activityOperation: "begin" | "settle") {
   try {
     const tool = OxpSurface.TOOLS.some((definition) => definition.name === input.tool) ? input.tool : undefined
@@ -142,24 +156,51 @@ const DETAIL_MAX_DEPTH = 6
 const DETAIL_MAX_ARRAY_ITEMS = 32
 const DETAIL_MAX_OBJECT_KEYS = 64
 // Activity is optional observability, not user-visible tool execution.
-// Retry only SQLITE_BUSY/SNAPSHOT, and only the complete atomic DB operation.
-// The native busy_timeout stays short to avoid blocking Bun's event loop.
-// NOTE: a Core transaction can independently retry BEGIN for up to 15 seconds
-// on the primary SQLite lane, BEFORE its failure reaches our retry owner.
-// Bound the whole optional activity attempt as well as our own busy retries.
-// The timeout is an UNKNOWN attribution outcome, not evidence of rollback:
-// never replay non-idempotent user mutations based on it.
+// The SQLite adapter owns the ONLY safe retry: a rejected native BEGIN before
+// any user statement executes. Never replay the whole activity transaction:
+// its body, counters and COMMIT may already have run, and a lost COMMIT
+// acknowledgement is an unknown outcome, not evidence of rollback. The Core
+// activity service now serializes writers on an interruptible FIFO gate, so
+// this optional deadline can preempt queue wait. A native statement or a
+// blocked JavaScript event loop can still delay timer enforcement; the typed
+// deadline below remains an UNKNOWN attribution outcome, never permission to
+// replay non-idempotent user mutations or a possibly committed activity row.
 class ActivityDeadlineExceeded extends Error {
   readonly code = "OXP_ACTIVITY_TIMEOUT"
   constructor() { super("Optional OXP activity recording deadline exceeded; durable outcome may be unknown") }
 }
 const recordWrite = <A, E, R>(attempt: () => Effect.Effect<A, E, R>) =>
-  retrySqliteBusyCause(attempt, { maxElapsedMs: 450, delayMs: 20, maxDelayMs: 75 }).pipe(
+  attempt().pipe(
     Effect.timeoutOption(650),
     Effect.flatMap((outcome) => Option.isSome(outcome)
       ? Effect.succeed(outcome.value)
       : Effect.fail(new ActivityDeadlineExceeded())),
   )
+const isDeadlineFailure = (squash: unknown) =>
+  squash instanceof ActivityDeadlineExceeded ||
+  (squash !== null && typeof squash === "object" && (squash as { code?: unknown }).code === "OXP_ACTIVITY_TIMEOUT")
+/**
+ * Measure one fixed admission phase. The exit is re-raised unchanged so this
+ * wrapper cannot change fail-closed behaviour, retries or cancellation.
+ */
+const timedPhase = <A, E, R>(phase: OxpAdmissionDiagnostics.Phase, effect: () => Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const startedAt = performance.now()
+    const outcome = yield* Effect.exit(effect())
+    const elapsed = performance.now() - startedAt
+    OxpAdmissionDiagnostics.observe(phase, elapsed)
+    if (Exit.isFailure(outcome)) {
+      OxpAdmissionDiagnostics.noteFailure(phase)
+    } else if (phase === "activityTransaction" && elapsed > OxpAdmissionDiagnostics.ADMISSION_DEADLINE_MS) {
+      // Effect's 650ms timer cannot preempt an uninterruptible native statement
+      // or a blocked JavaScript event loop. A successful late return is real
+      // evidence that the nominal bound did not hold; never report it as a
+      // timeout because the durable outcome is known.
+      OxpAdmissionDiagnostics.increment("lateSuccess")
+    }
+    if (Exit.isSuccess(outcome)) return outcome.value
+    return yield* Effect.failCause(outcome.cause)
+  })
 const SECRET_KEY =
   /(?:pass(?:word)?|secret|token|api[_-]?key|authorization|cookie|credential|private[_-]?key|access[_-]?key|refresh[_-]?token)/i
 
@@ -588,6 +629,57 @@ function finishSummary(value: Record<string, unknown>): OxpActivitySchema.SafeSu
  * UI is allowed to render. Raw args/results, prompts, file contents, patch
  * bodies, process output and credentials never cross this boundary.
  */
+function losslessRecord(value: unknown): Record<string, unknown> {
+  if (value === undefined || value === null) return {}
+  if (typeof value === "object" && !Array.isArray(value)) {
+    try {
+      const roundTripped = JSON.parse(JSON.stringify(value)) as unknown
+      if (roundTripped && typeof roundTripped === "object" && !Array.isArray(roundTripped)) return roundTripped as Record<string, unknown>
+    } catch { /* fall through */ }
+    return { value: String(value) }
+  }
+  try {
+    return { args: JSON.parse(JSON.stringify(value)) as unknown }
+  } catch {
+    return { args: String(value) }
+  }
+}
+
+function resilientRequestRecord(args: unknown): Record<string, unknown> {
+  const transcript = OxpToolTranscript.requestTranscript(args)
+  // requestTranscript.args is the sanitized object; lossless JSON round-trip
+  // guarantees no getters/cycles escape into the event payload.
+  const serialized = JSON.stringify(transcript)
+  const parsed = JSON.parse(serialized) as Record<string, unknown>
+  const innerArgs = record(parsed.args)
+  return innerArgs ?? losslessRecord(parsed)
+}
+
+function requestCaptureFlags(args: unknown): { truncated: boolean; redacted: boolean } {
+  const transcript = OxpToolTranscript.requestTranscript(args)
+  return { truncated: transcript.capture.truncated, redacted: transcript.capture.redacted }
+}
+
+function outcomeTranscriptRecord(
+  result: OxpResult.CapabilityResult,
+  mcpResponse?: CallToolResult,
+): Record<string, unknown> {
+  // Capture the result actually delivered to the parent, not just a summary
+  // assembled before OXP adds MCP content, metadata or continuation text.
+  // The transcript sanitizer retains ordered text and unfamiliar structured
+  // fields but replaces binary media with descriptors (never raw base64).
+  const response: CallToolResult = mcpResponse ?? {
+    content: [{ type: "text", text: result.output }, ...(result.mediaContent ?? [])],
+    structuredContent: {
+      output: result.output,
+      ...(result.structured === undefined ? {} : { data: result.structured }),
+      ...(result.metadata === undefined ? {} : { metadata: result.metadata }),
+      ...(result.mutation === undefined ? {} : { mutation: result.mutation }),
+      ...(result.attachments?.length ? { attachments: result.attachments } : {}),
+    },
+  }
+  return OxpToolTranscript.outcomeTranscript(response) as unknown as Record<string, unknown>
+}
 function safeSummary(
   input: BeginInput,
   result?: OxpResult.CapabilityResult,
@@ -929,12 +1021,16 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
   return value.startsWith("runtime-owner:") ? (value as RuntimeOwner.ID) : undefined
 }
 
-const layer = Layer.effect(
+  const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const activity = yield* OxpActivity.Service
+    const events = yield* EventV2.Service
+    const scope = yield* Effect.scope
     const identity = yield* OxpActivityIdentity.Service
     const config = yield* OxpConfig.Service
+    const _global = yield* Global.Service
+    void _global
     const runtime = yield* RuntimeOwner.Service
     const retention = yield* runtime.retain.pipe(
       Effect.map((value) => value as RuntimeOwner.Retention | undefined),
@@ -1046,9 +1142,56 @@ const layer = Layer.effect(
       )
     }
 
+    const settleFailedBeginOnce = (handle: Handle) =>
+      recordWrite(() =>
+        activity.settle({
+          invocationID: handle.invocationID,
+          status: "failed",
+          errorCode: "OXP_HISTORY_UNAVAILABLE",
+          mutationAttempted: false,
+          mutationCommitted: false,
+        }),
+      )
+
+    // A held writer can make the immediate compensation fail even though the
+    // exact invocation was committed and no tool was dispatched. Keep retrying
+    // only that exact invocation while this host remains alive. The retry is
+    // scoped to the recorder service and is interrupted on shutdown; crash
+    // recovery remains the dead-host path. Never sweep by age or status alone.
+    const retryFailedBegin = (handle: Handle, input: BeginInput) =>
+      Effect.gen(function* () {
+        let delay = 250
+        // Cover a 15s+ writer hold without turning this into an unbounded
+        // background workload. A longer hold falls back to dead-host recovery
+        // after restart; this host never guesses that a live tool is dead.
+        for (let attempt = 0; attempt < 8; attempt++) {
+          yield* Effect.sleep(delay)
+          const settled = yield* settleFailedBeginOnce(handle).pipe(
+            Effect.catchCause((cause) => {
+              reportFailure(cause, input, "settle")
+              return Effect.succeed(false)
+            }),
+          )
+          if (settled) return
+          delay = Math.min(delay * 2, 8_000)
+        }
+      })
+
+    const settleFailedBegin = (handle: Handle, input: BeginInput) =>
+      settleFailedBeginOnce(handle).pipe(
+        // Compensation is best-effort. The original history failure remains the
+        // caller-visible result; a failed immediate compensation schedules a
+        // scoped exact-invocation retry.
+        Effect.catchCause((cause) =>
+          Effect.gen(function* () {
+            reportFailure(cause, input, "settle")
+            yield* retryFailedBegin(handle, input).pipe(Effect.forkIn(scope, { startImmediately: true }))
+          }),
+        ),
+      )
+
     const beginRaw = Effect.fn("OxpActivityRecorder.beginRaw")(function* (input: BeginInput) {
-      if (!input.parentCorrelation) return undefined
-      const correlation = yield* identity.pseudonymize(input.parentCorrelation)
+      const prepareAt = performance.now()
       const args = record(input.args)
       const rootID = text(args, "rootID", 128)
       const action = text(args, "action", 256)
@@ -1057,6 +1200,106 @@ const layer = Layer.effect(
       const detail = requestDetail(input)
       const requestChars = requestContextChars(input.args)
       const initialLinks = inputLinks(input.tool, input.args, rootAlias)
+      const contextRequest =
+        requestChars === undefined
+          ? {}
+          : {
+              contextRequest: {
+                chars: requestChars,
+                source: "observed_boundary" as const,
+                schema: BOUNDARY_CONTEXT_SCHEMA,
+              },
+            }
+      OxpAdmissionDiagnostics.observe("prepare", performance.now() - prepareAt)
+      const admitHistory = (handle: Handle, turnKind: "attributed" | "unattributed") =>
+        timedPhase("historyAdmission", () =>
+          OxpHistoryRecorder.admit(events, {
+            activityID: handle.activityID,
+            invocationID: handle.invocationID,
+            hostRunID,
+            ...(input.observedEpoch === undefined ? {} : { observedEpoch: input.observedEpoch }),
+            plane: plane(input.tool),
+            tool: input.tool,
+            ...(action === undefined ? {} : { action }),
+            ...(rootID === undefined ? {} : { rootID }),
+            ...(rootAlias === undefined ? {} : { rootAlias }),
+            request: resilientRequestRecord(input.args),
+            turnKind,
+            ...(requestCaptureFlags(input.args).truncated ? { truncated: true } : {}),
+            ...(requestCaptureFlags(input.args).redacted ? { redacted: true } : {}),
+          }),
+        ).pipe(
+          // The invocation row is committed before history admission. If the
+          // mandatory history write fails, no tool will be dispatched; settle
+          // the already-created invocation so it cannot remain `running`
+          // forever. Preserve the original failure even if compensation fails.
+          Effect.catchCause((cause) =>
+            settleFailedBegin(handle, input).pipe(
+              Effect.andThen(Effect.failCause(cause)),
+            ),
+          ),
+        )
+      if (!input.parentCorrelation) {
+        const started = yield* timedPhase("activityTransaction", () =>
+          recordWrite(() =>
+            activity.beginUnattributed({
+              hostRunID,
+              observedEpoch: input.observedEpoch,
+              plane: plane(input.tool),
+              tool: input.tool,
+              action,
+              rootID,
+              rootAlias,
+              ...(summary ? { summary } : {}),
+              ...(detail ? { detail } : {}),
+              ...contextRequest,
+            }),
+          ),
+        )
+        yield* timedPhase("links", () => linkAll(started.invocationID, initialLinks))
+        yield* admitHistory(started, "unattributed")
+        return {
+          activityID: started.activityID,
+          invocationID: started.invocationID,
+        } satisfies Handle
+      }
+      const correlation = yield* identity.pseudonymize(input.parentCorrelation).pipe(
+        Effect.catchIf(
+          (error) => error._tag === "OXP_DEPENDENCY_UNAVAILABLE",
+          () =>
+            timedPhase("activityTransaction", () =>
+              recordWrite(() =>
+                activity.beginUnattributed({
+                  hostRunID,
+                  observedEpoch: input.observedEpoch,
+                  plane: plane(input.tool),
+                  tool: input.tool,
+                  action,
+                  rootID,
+                  rootAlias,
+                  ...(summary ? { summary } : {}),
+                  ...(detail ? { detail } : {}),
+                  ...contextRequest,
+                }),
+              ),
+            )
+              .pipe(
+                Effect.flatMap((started) =>
+                  Effect.gen(function* () {
+                    yield* timedPhase("links", () => linkAll(started.invocationID, initialLinks))
+                    yield* admitHistory(started, "unattributed")
+                    return {
+                      activityID: started.activityID,
+                      invocationID: started.invocationID,
+                    } satisfies Handle
+                  }),
+                ),
+              ),
+        ),
+      )
+      if ("activityID" in correlation) {
+        return correlation
+      }
       // The production Core owner can insert initial lineage in the same
       // transaction as the invocation. Older/mocked services retain the
       // per-link compatibility path rather than silently losing links.
@@ -1073,96 +1316,220 @@ const layer = Layer.effect(
         rootAlias,
         ...(summary ? { summary } : {}),
         ...(detail ? { detail } : {}),
-        ...(requestChars === undefined
-          ? {}
-          : {
-              contextRequest: {
-                chars: requestChars,
-                source: "observed_boundary" as const,
-                schema: BOUNDARY_CONTEXT_SCHEMA,
-              },
-            }),
+        ...contextRequest,
       }
-      const started = yield* recordWrite(() =>
-        inlineLinks
-          ? activity.beginWithLinks({ ...beginInput, initialLinks })
-          : activity.begin(beginInput),
+      const started = yield* timedPhase("activityTransaction", () =>
+        recordWrite(() =>
+          inlineLinks
+            ? activity.beginWithLinks({ ...beginInput, initialLinks })
+            : activity.begin(beginInput),
+        ),
       )
-      if (!inlineLinks) yield* linkAll(started.invocationID, initialLinks)
+      if (!inlineLinks) yield* timedPhase("links", () => linkAll(started.invocationID, initialLinks))
+      yield* admitHistory(started, "attributed")
       return {
         activityID: started.activityID,
         invocationID: started.invocationID,
       } satisfies Handle
     })
 
-    const begin: Interface["begin"] = (input) =>
-      beginRaw(input).pipe(
-        Effect.catchCause((cause) =>
+    const begin: Interface["begin"] = (input) => {
+      const startedAt = performance.now()
+      OxpAdmissionDiagnostics.increment("beginCalls")
+      return beginRaw(input).pipe(
+        Effect.onExit((exit) =>
           Effect.sync(() => {
-            reportFailure(cause, input, "begin")
-            return undefined
+            // This is the exact caller-visible begin span the OXP server
+            // observes. Sub-phase histograms explain it without changing it.
+            OxpAdmissionDiagnostics.observe("beginTotal", performance.now() - startedAt)
+            if (Exit.isSuccess(exit)) {
+              OxpAdmissionDiagnostics.increment("beginSuccess")
+              return
+            }
+            OxpAdmissionDiagnostics.increment("beginFailure")
+            if (isDeadlineFailure(Cause.squash(exit.cause))) {
+              OxpAdmissionDiagnostics.increment("deadlineExceeded")
+            }
           }),
         ),
-      )
-
-    const success: Interface["success"] = (handle, input, result, resultContextChars) => {
-      if (!handle) return Effect.void
-      const args = record(input.args)
-      const action = text(args, "action", 256)
-      return Effect.gen(function* () {
-        yield* linkAll(handle.invocationID, resultLinks(input.tool, action, input.args, result))
-        yield* recordWrite(() => activity.settle({
-          invocationID: handle.invocationID,
-          status: result.mutation?.committed ? "committed" : "success",
-          mutationAttempted: result.mutation?.attempted ?? false,
-          mutationCommitted: result.mutation?.committed ?? false,
-          summary: safeSummary(input, result),
-          detail: outcomeDetail(input, result),
-          ...(resultContextChars === undefined
-            ? {}
-            : {
-                contextResult: {
-                  chars: resultContextChars,
-                  source: "observed_boundary" as const,
-                  schema: BOUNDARY_CONTEXT_SCHEMA,
-                },
-              }),
-        }))
-      }).pipe(
         Effect.catchCause((cause) =>
-          Effect.sync(() => reportFailure(cause, input, "settle")),
+          Effect.gen(function* () {
+            const squash = Cause.squash(cause)
+            reportFailure(cause, input, "begin")
+            return yield* new OxpError.HistoryUnavailable({
+              detail: boundHistoryDetail(squash),
+            })
+          }),
         ),
       )
     }
 
-    const failure: Interface["failure"] = (handle, input, error, resultContextChars) => {
+    const success = (handle: Handle | undefined, input: BeginInput, result: OxpResult.CapabilityResult, resultContextChars?: number, mcpResponse?: CallToolResult) => {
       if (!handle) return Effect.void
-      return Effect.gen(function* () {
-        yield* linkAll(handle.invocationID, errorLinks(input.tool, error))
-        const committed = error.metadata?.committed === true
-        yield* recordWrite(() => activity.settle({
-          invocationID: handle.invocationID,
-          status: status(error),
-          errorCode: error._tag,
-          mutationAttempted: committed,
-          mutationCommitted: committed,
-          summary: safeSummary(input),
-          detail: failureDetail(error),
-          ...(resultContextChars === undefined
-            ? {}
-            : {
-                contextResult: {
-                  chars: resultContextChars,
-                  source: "observed_boundary" as const,
-                  schema: BOUNDARY_CONTEXT_SCHEMA,
-                },
+      const args = record(input.args)
+      const action = text(args, "action", 256)
+      const startedAt = performance.now()
+      OxpAdmissionDiagnostics.increment("settleCalls")
+      return Effect.suspend(() => {
+        let optionalSettlementFailed = false
+        return Effect.gen(function* () {
+          yield* linkAll(handle.invocationID, resultLinks(input.tool, action, input.args, result))
+          yield* recordWrite(() => activity.settle({
+            invocationID: handle.invocationID,
+            status: result.mutation?.committed ? "committed" : "success",
+            mutationAttempted: result.mutation?.attempted ?? false,
+            mutationCommitted: result.mutation?.committed ?? false,
+            summary: safeSummary(input, result),
+            detail: outcomeDetail(input, result),
+            ...(resultContextChars === undefined
+              ? {}
+              : {
+                  contextResult: {
+                    chars: resultContextChars,
+                    source: "observed_boundary" as const,
+                    schema: BOUNDARY_CONTEXT_SCHEMA,
+                  },
+                }),
+          })).pipe(
+            // Optional attribution must not gate canonical history settlement.
+            // Interruption still stops this flow instead of forcing another write.
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterrupts(cause),
+              (cause) => Effect.sync(() => {
+                optionalSettlementFailed = true
+                reportFailure(cause, input, "settle")
               }),
-        }))
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.sync(() => reportFailure(cause, input, "settle")),
-        ),
-      )
+            ),
+          )
+          const outcomeRecord = outcomeTranscriptRecord(result, mcpResponse)
+          const captured = record(outcomeRecord.capture)
+          let payloadAvailable = true
+          try {
+            if (JSON.stringify(outcomeRecord).length === 0) payloadAvailable = false
+          } catch {
+            payloadAvailable = false
+          }
+          yield* OxpHistoryRecorder.settle(events, {
+            activityID: handle.activityID,
+            invocationID: handle.invocationID,
+            status: result.mutation?.committed ? "committed" : "success",
+            ...(result.mutation ? { mutationAttempted: result.mutation.attempted, mutationCommitted: result.mutation.committed } : {}),
+            ...(payloadAvailable ? { outcome: outcomeRecord } : {}),
+            payloadState: payloadAvailable ? "inline" : "unavailable",
+            ...(captured?.truncated === true ? { truncated: true } : {}),
+            ...(captured?.redacted === true ? { redacted: true } : {}),
+            ...(typeof captured?.mediaOmitted === "number" && captured.mediaOmitted > 0
+              ? { mediaOmitted: captured.mediaOmitted }
+              : {}),
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.sync(() => reportFailure(cause, input, "settle")).pipe(
+                Effect.andThen(
+                  OxpHistoryRecorder.settle(events, {
+                    activityID: handle.activityID,
+                    invocationID: handle.invocationID,
+                    status: result.mutation?.committed ? "committed" : "success",
+                    ...(result.mutation ? { mutationAttempted: result.mutation.attempted, mutationCommitted: result.mutation.committed } : {}),
+                    outcome: {},
+                    payloadState: "unavailable",
+                  }).pipe(Effect.catchCause(() => Effect.void)),
+                ),
+              ),
+            ),
+          )
+        }).pipe(
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              OxpAdmissionDiagnostics.observe("settleTotal", performance.now() - startedAt)
+              if (optionalSettlementFailed || Exit.isFailure(exit)) OxpAdmissionDiagnostics.increment("settleFailure")
+            }),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.sync(() => reportFailure(cause, input, "settle")),
+          ),
+        )
+      })
+    }
+
+    const failure = (handle: Handle | undefined, input: BeginInput, error: OxpError.Error, resultContextChars?: number, mcpResponse?: CallToolResult) => {
+      if (!handle) return Effect.void
+      const startedAt = performance.now()
+      OxpAdmissionDiagnostics.increment("settleCalls")
+      return Effect.suspend(() => {
+        let optionalSettlementFailed = false
+        return Effect.gen(function* () {
+          void mcpResponse
+          yield* linkAll(handle.invocationID, errorLinks(input.tool, error))
+          const committed = error.metadata?.committed === true
+          const settledStatus = status(error)
+          yield* recordWrite(() => activity.settle({
+            invocationID: handle.invocationID,
+            status: settledStatus,
+            errorCode: error._tag,
+            mutationAttempted: committed,
+            mutationCommitted: committed,
+            summary: safeSummary(input),
+            detail: failureDetail(error),
+            ...(resultContextChars === undefined
+              ? {}
+              : {
+                  contextResult: {
+                    chars: resultContextChars,
+                    source: "observed_boundary" as const,
+                    schema: BOUNDARY_CONTEXT_SCHEMA,
+                  },
+                }),
+          })).pipe(
+            // Optional attribution must not gate canonical history settlement.
+            // Interruption still stops this flow instead of forcing another write.
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterrupts(cause),
+              (cause) => Effect.sync(() => {
+                optionalSettlementFailed = true
+                reportFailure(cause, input, "settle")
+              }),
+            ),
+          )
+          const failureOutcome = losslessRecord({ error: { code: error._tag, message: error.message } })
+          yield* OxpHistoryRecorder.settle(events, {
+            activityID: handle.activityID,
+            invocationID: handle.invocationID,
+            status: settledStatus as "success" | "committed" | "cancelled_before_commit" | "cancelled_after_commit" | "denied" | "conflict" | "failed" | "ambiguous_external_result" | "interrupted",
+            errorCode: error._tag,
+            mutationAttempted: committed,
+            mutationCommitted: committed,
+            outcome: failureOutcome,
+            payloadState: "inline",
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.sync(() => reportFailure(cause, input, "settle")).pipe(
+                Effect.andThen(
+                  OxpHistoryRecorder.settle(events, {
+                    activityID: handle.activityID,
+                    invocationID: handle.invocationID,
+                    status: settledStatus as "success" | "committed" | "cancelled_before_commit" | "cancelled_after_commit" | "denied" | "conflict" | "failed" | "ambiguous_external_result" | "interrupted",
+                    errorCode: error._tag,
+                    mutationAttempted: committed,
+                    mutationCommitted: committed,
+                    outcome: {},
+                    payloadState: "unavailable",
+                  }).pipe(Effect.catchCause(() => Effect.void)),
+                ),
+              ),
+            ),
+          )
+        }).pipe(
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              OxpAdmissionDiagnostics.observe("settleTotal", performance.now() - startedAt)
+              if (optionalSettlementFailed || Exit.isFailure(exit)) OxpAdmissionDiagnostics.increment("settleFailure")
+            }),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.sync(() => reportFailure(cause, input, "settle")),
+          ),
+        )
+      })
     }
 
     const registerSession: Interface["registerSession"] = (input) => {
@@ -1214,7 +1581,7 @@ const layer = Layer.effect(
 export const node = makeGlobalNode({
   service: Service,
   layer,
-  deps: [OxpActivity.node, OxpActivityIdentity.node, OxpConfig.node, RuntimeOwner.node],
+  deps: [OxpActivity.node, OxpActivityIdentity.node, OxpConfig.node, RuntimeOwner.node, Global.node, EventV2.node],
 })
 
 export * as OxpActivityRecorder from "./activity-recorder"
