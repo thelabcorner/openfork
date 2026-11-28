@@ -1413,6 +1413,30 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
 })
 
 /**
+ * Full-fidelity V1 history reads can hydrate very large tool parts, so they
+ * must not compete with the latency-sensitive interactive SQLite reader.
+ * Lease the existing worker-backed scan pool for one canonical history page.
+ * Injected/legacy Database fixtures without a scan pool retain the same
+ * authoritative pageOn behavior.
+ */
+const HISTORY_SCAN_ADMISSION_MS = 30_000
+
+export const historyPage = Effect.fn("MessageV2.historyPage")(function* (input: {
+  sessionID: SessionID
+  limit: number
+  before?: string
+}) {
+  const database = yield* Database.Service
+  if (database.withScanDb) {
+    return yield* database.withScanDb(
+      (reader) => pageOn(input, reader),
+      { admissionTimeoutMs: HISTORY_SCAN_ADMISSION_MS },
+    )
+  }
+  return yield* pageOn(input, database.db)
+})
+
+/**
  * Versioned scalar-only part view for ordinary Context ledger pages. The
  * message headers still come from the canonical V1 message projection, but
  * all Part.data bodies—including multi-megabyte tool outputs—remain in SQLite.
