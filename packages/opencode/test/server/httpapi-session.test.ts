@@ -1213,7 +1213,7 @@ describe("session HttpApi", () => {
   )
 
   it.instance(
-    "surfaces and stops an orphaned same-process generation with an unresolved tool effect",
+    "keeps a raw same-process owner busy and refuses false Stop success while its tool is unresolved",
     () =>
       Effect.gen(function* () {
         const test = yield* TestInstance
@@ -1246,8 +1246,9 @@ describe("session HttpApi", () => {
           state: { status: "running", input: { command: "unknown external effect" }, time: { start: Date.now() } },
         })
 
-        // Acquire through the durable owner API without registering a local
-        // Runner activation, reproducing a same-process orphaned generation.
+        // Raw tryAcquire is *itself* a live owner activation now. The session
+        // must stay busy and Stop must not invent death or claim the tool's
+        // external side effects were safely contained without a real Runner.
         const acquired = yield* owner.tryAcquire(session.id)
         expect(acquired.state).toBe("acquired")
         if (acquired.state !== "acquired") return
@@ -1255,19 +1256,20 @@ describe("session HttpApi", () => {
         const headers = { "x-opencode-directory": test.directory }
         const status = yield* request(`/session/status?directory=${encodeURIComponent(test.directory)}`)
         expect(status.status).toBe(200)
-        expect(yield* responseJson(status)).toMatchObject({ [session.id]: { type: "interrupted" } })
+        expect(yield* responseJson(status)).toMatchObject({ [session.id]: { type: "busy" } })
 
         const stopped = yield* request(pathFor(SessionPaths.abort, { sessionID: session.id }), {
           method: "POST",
           headers,
         })
         expect(stopped.status).toBe(200)
-        expect(yield* responseJson(stopped)).toBe(true)
-        expect((yield* owner.snapshot(session.id)).ownerID).toBeUndefined()
-        expect((yield* sessions.get(session.id)).pausedAt).toBeDefined()
-        const repaired = yield* db.select().from(PartTable).where(eq(PartTable.id, part.id)).get().pipe(Effect.orDie)
-        if (!repaired || !("state" in repaired.data)) throw new Error("interrupted tool state was not persisted")
-        expect(repaired.data.state).toMatchObject({ status: "error", metadata: { interrupted: true } })
+        expect(yield* responseJson(stopped)).toBe(false)
+        expect((yield* owner.snapshot(session.id)).ownerID).toBe(acquired.token.ownerID)
+        expect((yield* sessions.get(session.id)).pausedAt).toBeUndefined()
+        const unresolved = yield* db.select().from(PartTable).where(eq(PartTable.id, part.id)).get().pipe(Effect.orDie)
+        if (!unresolved || !("state" in unresolved.data)) throw new Error("unresolved tool state was not persisted")
+        expect(unresolved.data.state).toMatchObject({ status: "running" })
+        yield* owner.release(acquired.token)
       }),
     { git: true, config: { formatter: false, lsp: false } },
     15_000,
@@ -1605,7 +1607,7 @@ describe("session HttpApi", () => {
   )
 
   it.instance(
-    "rejects abort for producer-owned sessions without canceling their active owner",
+    "lets the human operator Stop a producer-owned execution without altering protected producer identity",
     () =>
       Effect.gen(function* () {
         const test = yield* TestInstance
@@ -1629,9 +1631,12 @@ describe("session HttpApi", () => {
           method: "POST",
           headers: { "x-opencode-directory": test.directory },
         })
-        expect(response.status).toBe(400)
+        expect(response.status).toBe(200)
+        expect(yield* responseJson(response)).toBe(true)
         expect((yield* owner.snapshot(session.id)).generation).toBe(before.generation)
-        expect((yield* owner.snapshot(session.id)).ownerID).toBe(before.ownerID)
+        expect((yield* owner.snapshot(session.id)).ownerID).toBeUndefined()
+        expect((yield* db.select({ metadata: SessionTable.metadata })
+          .from(SessionTable).where(eq(SessionTable.id, session.id)).get())?.metadata).toEqual(metadata)
         yield* runState.cancel(session.id)
         yield* Fiber.await(running)
       }),
@@ -2830,7 +2835,13 @@ describe("session HttpApi", () => {
             expect(messages[0]!.info).toMatchObject({
               role: "user",
               provenance: { owner: "user", source: "prompt" },
-              model: { providerID: "test", modelID: "test-model", accountID: "assigned-account", variant: "max" },
+              model: {
+                providerID: "test",
+                modelID: "test-model",
+                accountID: "assigned-account",
+                routeIntent: { kind: "account", accountID: "assigned-account", pin: "hard" },
+                variant: "max",
+              },
             })
             expect(messages[0]!.parts).toMatchObject([{ type: "text", text: "human follow-up" }])
             expect(messages[0]!.parts[0]).toMatchObject({
@@ -2998,11 +3009,6 @@ describe("session HttpApi", () => {
             method: "POST",
           },
           {
-            name: "abort",
-            path: pathFor(SessionPaths.abort, { sessionID: session.id }),
-            method: "POST",
-          },
-          {
             name: "pause",
             path: pathFor(SessionPaths.pause, { sessionID: session.id }),
             method: "POST",
@@ -3061,6 +3067,17 @@ describe("session HttpApi", () => {
           })
           expect(response.status, operation.name).toBe(400)
         }
+
+        // Human Stop is an execution-safety control, not permission to
+        // mutate a scheduled-task-owned aggregate or its historical turns.
+        // It remains available to authenticated operators even when public
+        // metadata/edit/pause/resume operations are correctly fenced.
+        const stopped = yield* request(pathFor(SessionPaths.abort, { sessionID: session.id }), {
+          method: "POST",
+          headers,
+        })
+        expect(stopped.status).toBe(200)
+        expect(yield* responseJson(stopped)).toBe(true)
 
         const update = yield* request(
           pathFor(SessionPaths.updatePart, {
