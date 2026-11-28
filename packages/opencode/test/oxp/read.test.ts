@@ -507,6 +507,41 @@ describe("OxpRead", () => {
   )
 
   it.live(
+    "prevalidates a late conflicting batch root before grounding an earlier sibling",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const roots = yield* OxpRoot.Service
+      const read = yield* OxpRead.Service
+      const grounding = yield* OxpGrounding.Service
+      const rootDir = path.join(suite, "prevalidated-batch")
+      const otherDir = path.join(suite, "prevalidated-other")
+      yield* Effect.promise(() => Promise.all([
+        fs.mkdir(rootDir, { recursive: true }),
+        fs.mkdir(otherDir, { recursive: true }),
+      ]))
+      const filename = path.join(rootDir, "first.txt")
+      yield* Effect.promise(() => fs.writeFile(filename, "this first read must not execute\n"))
+      const root = yield* roots.approve(rootDir)
+      const other = yield* roots.approve(otherDir)
+      yield* config.setEnabled(true)
+      yield* config.setGrant({ read: true })
+      const current = yield* config.get()
+      const fileGrounding = grounding.scoped(current.connector.id)
+      expect(fileGrounding.get(root.id, filename)).toBeUndefined()
+
+      const error = yield* read.execute({
+        rootID: root.id,
+        reads: [{ path: "first.txt" }, { rootID: other.id, path: "invalid-second.txt" }],
+      }).pipe(Effect.flip)
+      expect(error._tag).toBe("OXP_INVALID_ARGUMENT")
+      expect(error.detail).toContain("conflicts")
+      // A sequential loop previously grounded the first file before noticing
+      // that the second child contradicted the parent-approved root.
+      expect(fileGrounding.get(root.id, filename)).toBeUndefined()
+    }),
+  )
+
+  it.live(
     "returns a virtual-path not-found error for a missing direct target",
     Effect.gen(function* () {
       const config = yield* OxpConfig.Service

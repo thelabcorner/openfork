@@ -285,25 +285,28 @@ const layer = Layer.effect(
         // consume the entire batch projection budget.
         const itemMaxBytes = Math.max(4 * 1024, Math.floor((OUTPUT_BYTES - 4 * 1024) / input.reads.length))
         const itemMaxLines = Math.max(32, Math.floor((OUTPUT_LINES - 16) / input.reads.length))
-        for (const [index, item] of input.reads.entries()) {
+        // Validate all batch-level root conflicts before dispatching any leaf.
+        for (const item of input.reads) {
           if (input.rootID && item.rootID && item.rootID !== input.rootID) {
             return yield* new OxpError.InvalidArgument({
               detail: "reads[] item rootID conflicts with the top-level rootID",
             })
           }
-          const outcome = yield* one(
-            {
-              ...item,
-              rootID: item.rootID ?? input.rootID,
-            },
-            "read",
-            signal,
-          ).pipe(
-            Effect.match({
-              onFailure: (error) => ({ ok: false as const, error }),
-              onSuccess: (result) => ({ ok: true as const, result }),
-            }),
-          )
+        }
+        // Independent, root-authorized leaves overlap; results remain in caller
+        // order so fairness projection and pagination receipts never drift.
+        const outcomes = yield* Effect.forEach(
+          input.reads,
+          (item) =>
+            one({ ...item, rootID: item.rootID ?? input.rootID }, "read", signal).pipe(
+              Effect.match({
+                onFailure: (error) => ({ ok: false as const, error }),
+                onSuccess: (result) => ({ ok: true as const, result }),
+              }),
+            ),
+          { concurrency: 3 },
+        )
+        for (const [index, outcome] of outcomes.entries()) {
           if (outcome.ok) {
             const itemProjection = ToolOutputProjection.project(outcome.result.output, {
               maxLines: itemMaxLines,
@@ -341,7 +344,7 @@ const layer = Layer.effect(
           return yield* Effect.fail(outcome.error)
         }
         if (results.length === 0 && errors.length > 0) {
-          if (errors.length === 1) return yield* Effect.fail(errors[0]!.error)
+          if (errors.length === 1) return yield* Effect.fail(errors[0].error)
           return yield* new OxpError.Conflict({
             detail: OxpError.boundDetail(
               errors.map((error) => `read[${error.index}]: ${error.detail}`).join("\n"),
