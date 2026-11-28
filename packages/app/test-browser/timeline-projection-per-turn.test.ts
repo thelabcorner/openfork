@@ -43,9 +43,13 @@ function turn(userID: string, assistantID: string, createdAt: number, text: stri
 }
 
 describe("createTimelineProjection: per-turn reactive memoization", () => {
-  test("streaming a delta into the active turn only recomputes that turn, and matches a full non-memoized rebuild", () => {
+  test("streaming active assistant text reads only that assistant and matches a full non-memoized rebuild", () => {
     createRoot((dispose) => {
-      const sourceInit = [...turn("u1", "a1", 1, "answer one"), ...turn("u2", "a2", 10, "answer two"), ...turn("u3", "a3", 20, "answer three")]
+      const sourceInit = [
+        ...turn("u1", "a1", 1, "answer one"),
+        ...turn("u2", "a2", 10, "answer two"),
+        ...turn("u3", "a3", 20, "answer three"),
+      ]
       const normalized = normalizeSessionMessages("ses_1", sourceInit)
 
       const [sessionMessages] = createSignal<SessionMessageInfo[]>(sourceInit)
@@ -90,7 +94,8 @@ describe("createTimelineProjection: per-turn reactive memoization", () => {
 
       const touchedTurns = new Set(partReadLog)
       expect(touchedTurns.has("a3")).toBe(true)
-      expect(touchedTurns.has("u3")).toBe(true)
+      // Pure text growth does not change the user row or timeline topology.
+      expect(touchedTurns.has("u3")).toBe(false)
       expect(touchedTurns.has("a1")).toBe(false)
       expect(touchedTurns.has("a2")).toBe(false)
       expect(touchedTurns.has("u1")).toBe(false)
@@ -99,11 +104,15 @@ describe("createTimelineProjection: per-turn reactive memoization", () => {
       // Equivalence: the memoized projection's final rows must match a from-scratch,
       // non-memoized rebuild (Timeline.constructSessionMessageRows) over the same final state.
       const messageByID = new Map(messageStore.list.map((m) => [m.id, m] as const))
-      const fresh = Timeline.constructSessionMessageRows(
-        sessionMessages(),
-        (id) => messageByID.get(id) as UserMessage,
-        (id) => partStore.map[id] ?? [],
-        true,
+      const fresh = Timeline.constructSessionMessageRows(
+        sessionMessages(),
+
+        (id) => messageByID.get(id) as UserMessage,
+
+        (id) => partStore.map[id] ?? [],
+
+        true,
+
         false,
         "busy",
         true,
@@ -199,7 +208,10 @@ describe("createTimelineProjection: per-turn reactive memoization", () => {
       const nextSource = [...sourceInit, ...added]
       const nextNormalized = normalizeSessionMessages("ses_1", nextSource)
       setSessionMessages(nextSource)
-      setMessageStore("list", produce((draft) => draft.push(...nextNormalized.messages.slice(normalized.messages.length))))
+      setMessageStore(
+        "list",
+        produce((draft) => draft.push(...nextNormalized.messages.slice(normalized.messages.length))),
+      )
       for (const [id, value] of nextNormalized.parts) {
         if (!partStore.map[id]) setPartStore("map", id, value)
       }

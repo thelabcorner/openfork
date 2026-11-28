@@ -140,44 +140,55 @@ describe("normalizeProviderList", () => {
     expect(normalizeProviderList([] as ProviderListOutput["data"], [], null).defaultModel).toBeNull()
   })
 
-  test("classifies legacy OpenCode-hosted Jev catalog rows as System One for Zen and Go", () => {
-    const result = normalizeProviderList(
-      [
-        { id: "opencode", name: "OpenCode", package: "@ai-sdk/openai-compatible" },
-        { id: "opencode-go", name: "OpenCode Go", package: "@ai-sdk/openai-compatible" },
-      ] as ProviderListOutput["data"],
-      [
-        {
-          id: "jev-1.13-free",
-          modelID: "jev-1.13-free",
-          providerID: "opencode",
-          name: "Jev 1.13 Free",
-          capabilities: { tools: false, input: ["text"], output: ["text"] },
-          variants: [],
-          time: { released: 1 },
-          cost: [],
-          status: "active",
-          enabled: true,
-          limit: { context: 128_000, output: 8_192 },
-        },
-        {
-          id: "jev-1.13",
-          modelID: "jev-1.13",
-          providerID: "opencode-go",
-          name: "Jev 1.13",
-          capabilities: { tools: false, input: ["text"], output: ["text"] },
-          variants: [],
-          time: { released: 1 },
-          cost: [],
-          status: "active",
-          enabled: true,
-          limit: { context: 64_000, output: 0 },
-        },
-      ] as ModelListOutput["data"],
-    )
+  test("accepts explicit primitive metadata on extended model rows without guessing from hosted IDs", () => {
+    // The older generated V2 ModelInfo type does not guarantee a primitive
+    // field. Support a forward-compatible wire extension only when present;
+    // a bare model name is never evidence of System One authority.
+    const models = [
+      {
+        id: "jev-1.13-free",
+        modelID: "jev-1.13-free",
+        primitive: "system-one",
+        providerID: "opencode",
+        name: "Jev 1.13 Free",
+        capabilities: { tools: false, input: ["text"], output: ["text"] },
+        variants: [],
+        time: { released: 1 },
+        cost: [],
+        status: "active",
+        enabled: true,
+        limit: { context: 128_000, output: 8_192 },
+      },
+      {
+        id: "jev-1.13",
+        modelID: "jev-1.13",
+        primitive: "system-one",
+        providerID: "opencode-go",
+        name: "Jev 1.13",
+        capabilities: { tools: false, input: ["text"], output: ["text"] },
+        variants: [],
+        time: { released: 1 },
+        cost: [],
+        status: "active",
+        enabled: true,
+        limit: { context: 64_000, output: 0 },
+      },
+    ] satisfies Array<ModelListOutput["data"][number] & { primitive: "system-one" }>
+    const providers = [
+      { id: "opencode", name: "OpenCode", package: "@ai-sdk/openai-compatible" },
+      { id: "opencode-go", name: "OpenCode Go", package: "@ai-sdk/openai-compatible" },
+    ] as ProviderListOutput["data"]
 
-    expect(result.all.get("opencode")?.models["jev-1.13-free"]?.primitive).toBe("system-one")
-    expect(result.all.get("opencode-go")?.models["jev-1.13"]?.primitive).toBe("system-one")
+    const extended = normalizeProviderList(providers, models)
+    expect(extended.all.get("opencode")?.models["jev-1.13-free"]?.primitive).toBe("system-one")
+    expect(extended.all.get("opencode-go")?.models["jev-1.13"]?.primitive).toBe("system-one")
+
+    const withoutPrimitive = normalizeProviderList(
+      providers,
+      models.map(({ primitive: _primitive, ...model }) => model),
+    )
+    expect(withoutPrimitive.all.get("opencode")?.models["jev-1.13-free"]?.primitive).toBe("language")
+    expect(withoutPrimitive.all.get("opencode-go")?.models["jev-1.13"]?.primitive).toBe("language")
   })
 })
 

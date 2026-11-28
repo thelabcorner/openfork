@@ -26,6 +26,7 @@ describe("normalizeSessionInfo", () => {
       directory: "/repo/worktree",
       path: "worktree",
       parentID: undefined,
+      humanInterjection: false,
       cost: 0,
       tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
       title: "New session",

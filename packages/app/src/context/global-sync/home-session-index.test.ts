@@ -193,4 +193,22 @@ describe("Home V2 session index", () => {
     expect(queryClient.getQueryData(cache.indexKey)).toBeUndefined()
     expect(cache.sessions({ sessions, eventSequence: 0 }, undefined).map((item) => item.id)).toEqual(["b"])
   })
+
+  test("releases an unmounted archive fence when an authoritative restore arrives", () => {
+    const queryClient = new QueryClient()
+    const cache = createHomeSessionIndexCache(queryClient, "server")
+    const sessions = [
+      { id: "a", time: { created: 1, updated: 1 } },
+      { id: "b", time: { created: 1, updated: 1 } },
+    ] as Session[]
+
+    cache.remove("a")
+    expect(cache.sessions({ sessions, eventSequence: 0 }, undefined).map((item) => item.id)).toEqual(["b"])
+    cache.apply({
+      type: "session.updated",
+      properties: { sessionID: "a", info: { ...sessions[0]!, time: { created: 1, updated: 2 } } },
+    })
+    expect(cache.sessions({ sessions, eventSequence: 0 }, undefined).map((item) => item.id)).toEqual(["a", "b"])
+    expect(queryClient.getQueryData(cache.indexKey)).toBeUndefined()
+  })
 })

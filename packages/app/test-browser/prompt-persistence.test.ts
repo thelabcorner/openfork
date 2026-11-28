@@ -6,10 +6,10 @@ import { createPromptReady, createPromptSession } from "@/context/prompt-state"
 import { ServerScope } from "@/utils/server-scope"
 import { createDraftStore } from "@/utils/draft-store"
 
-let read: ((value: string | null) => void) | undefined
+const readRequested = Promise.withResolvers<(value: string | null) => void>()
 
 const storage: AsyncStorage = {
-  getItem: () => new Promise((resolve) => (read = resolve)),
+  getItem: () => new Promise((resolve) => readRequested.resolve(resolve)),
   setItem: async () => undefined,
   removeItem: async () => undefined,
   clear: async () => undefined,
@@ -41,12 +41,16 @@ describe("prompt persistence", () => {
         expect(ready()).toBe(false)
         expect(session.current()[0]).toMatchObject({ type: "text", content: "" })
 
-        read?.(
-          JSON.stringify({
-            prompt: [{ type: "text", content: "persisted draft", start: 0, end: 15 }],
-            cursor: 15,
-            context: { items: [] },
-          }),
+        // Draft storage deliberately hydrates after paint. Wait for the actual
+        // read request instead of silently dropping data before it starts.
+        void readRequested.promise.then((read) =>
+          read(
+            JSON.stringify({
+              prompt: [{ type: "text", content: "persisted draft", start: 0, end: 15 }],
+              cursor: 15,
+              context: { items: [] },
+            }),
+          ),
         )
 
         createEffect(() => {
@@ -147,7 +151,10 @@ test("does not let an in-flight older commit overwrite a newer draft", async () 
     },
     getBlob: async () => null,
   })
-  const older = store.setItem("prompt", JSON.stringify({ prompt: [{ type: "image", dataUrl: "data:image/png;base64,YQ==" }] }))
+  const older = store.setItem(
+    "prompt",
+    JSON.stringify({ prompt: [{ type: "image", dataUrl: "data:image/png;base64,YQ==" }] }),
+  )
   const firstCommit = store.flush()
   await store.setItem("prompt", JSON.stringify({ prompt: [{ type: "text", content: "latest" }] }))
 

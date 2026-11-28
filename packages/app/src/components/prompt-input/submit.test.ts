@@ -154,18 +154,16 @@ beforeAll(async () => {
     toaster: { show: () => 0, dismiss: () => undefined, promise: () => 0 },
   }))
 
-  mock.module("@opencode-ai/core/util/encode", () => ({
-    base64Encode: (value: string) => value,
-  }))
-
   mock.module("@/context/local", () => ({
     useLocal: () => ({
       model: {
         current: () => ({ id: "model", provider: { id: "provider" } }),
         variant: { current: () => variant },
+        routeIntent: { current: () => undefined },
       },
       agent: {
         current: () => ({ name: "agent" }),
+        explicitSession: () => undefined,
       },
       session: {
         promote(directory: string, sessionID: string) {
@@ -311,6 +309,7 @@ beforeAll(async () => {
 
   mock.module("@/context/language", () => ({
     useLanguage: () => ({
+      locale: () => "en",
       t: (key: string) => key,
     }),
   }))
@@ -397,6 +396,7 @@ describe("prompt submit worktree selection", () => {
       model: {
         current: () => ({ id: "longcat", provider: { id: "longcat-provider" } }),
         variant: { current: () => "high" },
+        routeIntent: { current: () => undefined },
         subProvider: { current: () => undefined },
       } as unknown as ModelSelection,
       info: () => ({ id: "ses_worker", projectID: "project", directory: "/repo/main", ...delegatedWorker }) as never,
@@ -419,7 +419,7 @@ describe("prompt submit worktree selection", () => {
     expect(promptInputs).toHaveLength(1)
     expect(promptInputs[0]).toMatchObject({
       sessionID: "ses_worker",
-      agent: undefined,
+      agent: "build",
       model: { providerID: "longcat-provider", modelID: "longcat" },
       variant: "high",
       subProvider: undefined,
@@ -726,6 +726,7 @@ describe("prompt submit worktree selection", () => {
     const model = {
       current: () => ({ id: "draft-model", provider: { id: "draft-provider" } }),
       variant: { current: () => "draft-variant" },
+      routeIntent: { current: () => undefined },
     } as unknown as ModelSelection
     const submit = createPromptSubmit({
       prompt,

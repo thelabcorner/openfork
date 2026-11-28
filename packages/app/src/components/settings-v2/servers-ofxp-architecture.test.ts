@@ -48,7 +48,10 @@ describe("Servers settings OFXP separation", () => {
   })
 
   test("gives WSL the same backend-scope and OFXP relationship surfaces", async () => {
-    const [source, wsl] = await Promise.all([read("./servers.tsx"), Bun.file(new URL("../../wsl/settings.tsx", import.meta.url)).text()])
+    const [source, wsl] = await Promise.all([
+      read("./servers.tsx"),
+      Bun.file(new URL("../../wsl/settings.tsx", import.meta.url)).text(),
+    ])
     expect(source).toContain("renderNetwork={(key) => <ServerConnectionNetworkStrip")
     expect(source).toContain("onManage={(key) => setSearch({ server: key })}")
     expect(source).toContain("onUse={(key) =>")
@@ -80,8 +83,10 @@ describe("Servers settings OFXP separation", () => {
   })
 
   test("states explicitly that app servers do not grant OFXP trust or authority", async () => {
-    const i18n = await Bun.file(new URL("../../i18n/en.ts", import.meta.url)).text()
-    expect(i18n).toContain('"settings.ofxp.connections.title": "App server connections"')
-    expect(i18n).toContain("They are separate from OFXP peer trust and never grant peer capabilities by themselves.")
+    const { dict } = await import("../../i18n/en")
+    expect(dict["settings.ofxp.connections.title"]).toBe("App server connections")
+    expect(dict["settings.ofxp.connections.description"]).toContain(
+      "They are separate from OFXP peer trust and never grant peer capabilities by themselves.",
+    )
   })
 })
