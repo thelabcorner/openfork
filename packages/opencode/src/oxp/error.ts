@@ -174,6 +174,16 @@ export class AmbiguousExternalResult extends Schema.TaggedErrorClass<AmbiguousEx
   }
 }
 
+export class HistoryUnavailable extends Schema.TaggedErrorClass<HistoryUnavailable>()(
+  "OXP_HISTORY_UNAVAILABLE",
+  fields,
+) {
+  override get message() {
+    return this.detail
+  }
+}
+
+
 export type Error =
   | InvalidArgument
   | AuthDenied
@@ -194,6 +204,7 @@ export type Error =
   | RouteBindingUnavailable
   | IntegrationOffline
   | AmbiguousExternalResult
+  | HistoryUnavailable
 
 const tags = new Set([
   "OXP_INVALID_ARGUMENT",
@@ -215,6 +226,7 @@ const tags = new Set([
   "OXP_ROUTE_BINDING_UNAVAILABLE",
   "OXP_INTEGRATION_OFFLINE",
   "OXP_AMBIGUOUS_EXTERNAL_RESULT",
+  "OXP_HISTORY_UNAVAILABLE",
 ])
 
 export function isError(value: unknown): value is Error {

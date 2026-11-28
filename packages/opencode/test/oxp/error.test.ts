@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { OxpError } from "@/oxp/error"
+import { OxpResult } from "@/oxp/result"
 
 describe("OXP error contract", () => {
   test("bounds verbose downstream diagnostics before tagged-error construction", () => {
@@ -26,5 +27,20 @@ describe("OXP error contract", () => {
     expect(route).not.toBeInstanceOf(OxpError.ProviderAccountUnavailable)
     expect(route).not.toBeInstanceOf(OxpError.Conflict)
     expect(route.metadata).toBeUndefined()
+  })
+
+  test("fail-closed history admission has a typed non-retryable OXP error", () => {
+    const detail = "Durable admission outcome could not be established"
+    const failure = new OxpError.HistoryUnavailable({ detail })
+    expect(failure._tag).toBe("OXP_HISTORY_UNAVAILABLE")
+    expect(failure.message).toBe(detail)
+    expect(OxpError.isError(failure)).toBe(true)
+    expect(failure).not.toBeInstanceOf(OxpError.Internal)
+    expect(failure).not.toBeInstanceOf(OxpError.DependencyUnavailable)
+    expect(OxpResult.projectError(failure)).toEqual({
+      code: "OXP_HISTORY_UNAVAILABLE",
+      message: detail,
+      retryable: false,
+    })
   })
 })
