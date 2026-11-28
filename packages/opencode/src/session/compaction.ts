@@ -28,6 +28,7 @@ import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-e
 import { ToolOutputProjection } from "@opencode-ai/core/tool-output-projection"
 import { hasUsableCompactionCheckpoint } from "./compaction-checkpoint"
 import { firstFittingSuffix, isMonotoneTextSuffix } from "./lace-checkpoint-retention"
+import * as CompactionSubagents from "./compaction-subagents"
 
 export const Event = SessionCompactionEvent
 
@@ -139,7 +140,10 @@ const serialize = (message: SessionV1.WithParts) => {
 
 function summaryText(message: SessionV1.WithParts) {
   const text = message.parts
-    .filter((part): part is SessionV1.TextPart => part.type === "text")
+    // A child list is an authoritative snapshot of a different live
+    // aggregate, not a fact for the model to summarize into the next
+    // checkpoint. Refresh it from Session.children at each promotion.
+    .filter((part): part is SessionV1.TextPart => part.type === "text" && !CompactionSubagents.isSnapshotPart(part))
     .map((part) => part.text.trim())
     .filter(Boolean)
     .join("\n\n")
@@ -864,6 +868,26 @@ const layer = Layer.effect(
           hasPersistedMessage: Boolean(checkpoint),
         })
         return "stop"
+      }
+
+      // V2 preserves direct child-session IDs in a durable compaction event.
+      // V1's checkpoint is a materialized assistant text message instead:
+      // append a synthetic, identifiable part only after a usable checkpoint
+      // exists, before promoting its boundary. Do not trust the LLM summary
+      // to retain subagent handles, and never copy child messages or tool
+      // output into the parent's authorization/context domain.
+      const children = yield* session.children(input.sessionID)
+      const subagents = CompactionSubagents.format(input.sessionID, children)
+      if (subagents) {
+        yield* session.updatePart({
+          id: PartID.ascending(),
+          messageID: msg.id,
+          sessionID: input.sessionID,
+          type: "text",
+          synthetic: true,
+          metadata: { compaction_subagents: true },
+          text: subagents,
+        })
       }
 
       if (currentMarker && (

@@ -674,7 +674,12 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           assistantMessage.parts.push({
             type: "text",
             text,
-            ...(differentModel ? {} : { providerMetadata: part.metadata }),
+            // Internal checkpoint ownership markers are for V1 replay only.
+            // Never leak their boolean metadata into provider-specific
+            // metadata (whose schema belongs to the selected LLM transport).
+            ...(differentModel || part.metadata?.compaction_subagents === true
+              ? {}
+              : { providerMetadata: part.metadata }),
           })
         }
         if (part.type === "step-start")
