@@ -291,3 +291,24 @@ weakening live generation ownership or producer-session metadata fences.
 V1 typechecking retains the seven historical `MessageV2.historyPage`
 errors. None of these test passes certifies a merge, installed app,
 successful hosted OAuth/inference, or a production release.
+
+### V1 prompt ownership regression acceptance
+
+Follow-up commit `6cb5617a88` resolved the full V1 prompt test-file
+blocker through **test-contract reconciliation, not widened runtime
+authority**. Under the correct `OPENCODE_EFFECT_TEST_TIMEOUT_MS=30000`
+fixture override, the same 132-case file moved from **110 passed,
+14 skipped, 8 failed** to **118 passed, 14 skipped, zero failures (649
+assertions)**. The eight failures involved live owner vs dead orphan,
+SPAD's three deliberately observe-only heuristic lanes, pause vs cancel
+recovery cursor semantics, missing provider stream finish evidence,
+and the causal parent-selected subtask model. Two additional previously
+failing prompt cases verified human per-turn delegated-worker agent
+selection and independent Goal Auditor retry on failed worker completion.
+
+The current implementation and tests must retain those fail-closed
+contracts through any future V2 donor integration. See the verified
+case breakdown in
+[the V1.19.6 integration handoff](../architecture/2026-11-27-upstream-v1.19.6-integration-handoff.md).
+The full HTTP suite, hosted acceptance, seven existing `historyPage`
+type errors and installed desktop remain **independent release gates**.
