@@ -235,3 +235,32 @@ assumptions do **not** transfer into OpenFork. Keep Go usage isolation,
 account ownership, remote-meter admission and provider credential routing
 within the fork-owned V1 boundaries and require real authorized acceptance
 before changing which hosted endpoints a credential is sent to.
+
+## V2.4.2 selective source-resynchronization pass
+
+The November 27 `v2.4.0..v2.4.2` donor inventory examined all **204
+non-merge commit paths** and reviewed the highest-impact local runtime changes.
+Do **not** equate the V2 tag list with the official V1 release-tag merge
+policy; `v2.4.2` remains a current/V2 **donor**. The category counts,
+reviewed upstream hashes, exact local adaptations, security exclusions,
+pending hypotheses and verification gaps are documented in
+[the V2.4.2 donor audit](../architecture/2026-11-27-upstream-v2.4.2-donor-audit.md).
+
+Four V2 mechanisms were adapted to the fork's owners, rather than merged as
+V2 package implementations: verified compaction checkpoints now retain only
+bounded direct subagent IDs; a moved parent propagates its location to still
+co-located descendants under the fork project/workspace constraints; and
+successful **human HTTP input** reopens archived sessions while rejected and
+synthetic input do not. V2's archived-search affordance also now dims
+archived result titles in OpenFork's **Home and Chat-sidebar search** without
+replacing its V1-backed search service. Refer to source/test commits
+`2737826b5d`, `d6cac8f134`, `cd7bc167a9`, `f872970ae9`, and
+`da5e8fd0d3`.
+
+The HTTP-session **whole-file** suite has unresolved five-second fixture
+timeouts even for an individually selected read-route test; the new targeted
+human-prompt regressions pass. V1 typechecking retains seven historical
+`MessageV2.historyPage` errors, but the new compaction-test narrowing error
+was fixed and did not add a permanent new diagnostic. Neither the V2 donor
+audit nor these focused tests certify a merge, installed app, successful
+hosted OAuth/inference, or a production release.
