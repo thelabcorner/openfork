@@ -21,6 +21,7 @@ import { OxpSessionTitle } from "./session-title"
 import { OxpActivityRecorder } from "./activity-recorder"
 import { OxpActivityIdentity } from "./activity-identity"
 import { OxpDiagnostics } from "./diagnostics"
+import { OxpAdmissionDiagnostics } from "./admission-diagnostics"
 import { OxpRuntimeRefresh } from "./runtime-refresh"
 import { AX_IMPLEMENTATION } from "./ax-revisions"
 import { resultContextChars } from "./context-footprint"
@@ -111,6 +112,33 @@ function toolError(error: OxpError.Error): CallToolResult {
     content: [{ type: "text", text }],
     structuredContent: { output: text, error: projected },
     isError: true,
+  }
+}
+
+/**
+ * Shared explicit-diagnostics report.
+ *
+ * `admissionPhases` is the bounded, fixed-cardinality
+ * OxpAdmissionDiagnostics snapshot: six fixed phases, ten fixed counters and
+ * three deadline scalars. It retains no arguments, tool results, paths,
+ * prompts, credentials, Session/message identities or SQL text, and performs
+ * no SQL or additional database read. This is additive to the existing
+ * authorized diagnostics surfaces only; `status` remains the compact
+ * transport fallback.
+ */
+export function diagnosticsReport(input: {
+  readonly incidents: ReturnType<typeof OxpDiagnostics.list>
+  readonly latency: Metrics["latency"]
+  readonly parentToolObservation: OxpParentToolEpoch.Stats
+}) {
+  return {
+    incidents: input.incidents,
+    capacity: 64,
+    retained: OxpDiagnostics.size(),
+    latency: input.latency,
+    parentToolObservation: input.parentToolObservation,
+    admissionPhases: OxpAdmissionDiagnostics.snapshot(),
+    note: "Process-local diagnostics; no arguments, tool results, prompts, credentials, or absolute paths are retained.",
   }
 }
 
@@ -544,14 +572,13 @@ const layer = Layer.effect(
           } satisfies OxpResult.CapabilityResult
         }
         if (input.action === "diagnostics") {
-          const incidents = OxpDiagnostics.list({ limit: input.limit, id: input.incidentID })
-          const report = {
-            incidents,
-            capacity: 64,
-            retained: OxpDiagnostics.size(),
+          const report = diagnosticsReport({
+            incidents: OxpDiagnostics.list({ limit: input.limit, id: input.incidentID }),
             latency: metrics().latency,
-            note: "Process-local diagnostics; no arguments, tool results, prompts, credentials, or absolute paths are retained.",
-          }
+            // Explicit diagnostics only: aggregate per-conversation observation,
+            // never a proven host turn/lease duration or parent identity.
+            parentToolObservation: parentEpochs.stats(),
+          })
           return {
             output: JSON.stringify(report, null, 2),
             structured: report,
@@ -644,13 +671,13 @@ const layer = Layer.effect(
         const input = yield* Schema.decodeUnknownEffect(OxpSurface.DiagnosticsParameters)(args, {
           onExcessProperty: "error",
         }).pipe(Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OpenFork diagnostics arguments" })))
-        const report = {
+        const report = diagnosticsReport({
           incidents: OxpDiagnostics.list({ limit: input.limit, id: input.incidentID }),
-          capacity: 64,
-          retained: OxpDiagnostics.size(),
           latency: metrics().latency,
-          note: "Process-local diagnostics; no arguments, tool results, prompts, credentials, or absolute paths are retained.",
-        }
+          // Explicit diagnostics only: aggregate per-conversation observation,
+          // never a proven host turn/lease duration or parent identity.
+          parentToolObservation: parentEpochs.stats(),
+        })
         return {
           output: JSON.stringify(report, null, 2),
           structured: report,
