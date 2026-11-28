@@ -73,6 +73,14 @@ const cases: Check[] = [
       "test/tool/quota-usage.test.ts",
     ],
   },
+  {
+    // Listing and ordinary read tests do not prove the mixed read/find path.
+    // Gate both the shared fanout budget and real disposable MCP evidence;
+    // no latency threshold or autonomous-adoption claim is implied.
+    label: "OXP batch admission, shared fanout, and real MCP evidence",
+    cwd: pkg,
+    argv: ["test", "--timeout", "45000", "test/oxp/batch.test.ts", "test/oxp/batch-benchmark.test.ts"],
+  },
   ...(!quick
     ? [
         {
