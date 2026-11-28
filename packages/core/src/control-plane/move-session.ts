@@ -87,7 +87,7 @@ const layer = Layer.effect(
     const database = yield* Database.Service
     const db = database.db
 
-    const moveSession = Effect.fn("MoveSession.moveSession")(function* (input: Input) {
+    const moveSession: Interface["moveSession"] = Effect.fn("MoveSession.moveSession")(function* (input: Input) {
       const current = yield* sessions.get(input.sessionID)
       if (!current) return yield* new SessionV2.NotFoundError({ sessionID: input.sessionID })
       const requestedDirectory = AbsolutePath.make(input.destination.directory)
@@ -102,6 +102,27 @@ const layer = Layer.effect(
         // without transferring changes instead.
         return yield* new DestinationProjectMismatchError({ expected: current.projectID, actual: destination.id })
       }
+
+      // V2 donor 05a8196c1e: a parent move must also carry direct child
+      // sessions, recursively. Do not scoop up a separately rehomed child
+      // merely because it still names this parent, and do not transfer a
+      // different workspace's or project's independent execution.
+      const linkedChildren = (yield* db
+        .select({
+          id: SessionTable.id,
+          directory: SessionTable.directory,
+          workspaceID: SessionTable.workspace_id,
+          projectID: SessionTable.project_id,
+        })
+        .from(SessionTable)
+        .where(eq(SessionTable.parent_id, input.sessionID))
+        .all()
+        .pipe(Effect.orDie)).filter(
+        (child) =>
+          child.directory === current.location.directory &&
+          (child.workspaceID ?? undefined) === current.location.workspaceID &&
+          child.projectID === current.projectID,
+      )
 
       // The Chat project root is a routing/catalog identity, not a conversation
       // working directory. Moving a session to Chat gets the same isolated
@@ -194,6 +215,33 @@ const layer = Layer.effect(
         Effect.ensuring(cleanupAllocatedDestination),
       )
 
+      // Only after the parent move becomes durable may its descendants move.
+      // Recheck each child immediately before recursing so an independently
+      // rehomed child is never overwritten from a stale list snapshot.
+      // Moving a child never carries the parent's captured Git changes a
+      // second time; a failed child is logged, not silently reported as moved.
+      for (const child of linkedChildren) {
+        const id = SessionSchema.ID.make(child.id)
+        const live = yield* sessions.get(id)
+        if (
+          !live ||
+          live.parentID !== input.sessionID ||
+          live.projectID !== current.projectID ||
+          live.location.directory !== current.location.directory ||
+          live.location.workspaceID !== current.location.workspaceID
+        )
+          continue
+        yield* moveSession({ sessionID: id, destination: { directory }, moveChanges: false }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("parent session moved, but child could not be relocated", {
+              parentSessionID: input.sessionID,
+              childSessionID: id,
+              error,
+            }),
+          ),
+        )
+      }
+
       // A session leaving Chat can make its old scratch directory unreachable.
       // Reclaim it only after the moved event has synchronously updated the
       // projection, and only when no fork/child/other session still references
@@ -212,7 +260,9 @@ const layer = Layer.effect(
                 .get()
                 .pipe(Effect.orDie)
               if (referenced) return
-              yield* Effect.promise(() => removeChatSessionDirectory(current.location.directory, source.directory)).pipe(
+              yield* Effect.promise(() =>
+                removeChatSessionDirectory(current.location.directory, source.directory),
+              ).pipe(
                 Effect.catchCause((cause) =>
                   Effect.logWarning("failed to reclaim moved Chat session directory", {
                     directory: current.location.directory,
