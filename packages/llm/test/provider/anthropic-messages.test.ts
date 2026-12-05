@@ -605,6 +605,45 @@ describe("Anthropic Messages route", () => {
     }),
   )
 
+  it.effect("preserves unsigned thinking for GLM and DeepSeek compatible models but never for native Claude", () =>
+    Effect.gen(function* () {
+      for (const modelID of ["glm-4.7", "deepseek-v4.1-flash"]) {
+        const compatible = AnthropicMessages.route
+          .with({ endpoint: { baseURL: "https://proxy.example.test/v1/" }, auth: Auth.header("x-api-key", "test") })
+          .model({ id: modelID })
+        const prepared = yield* LLMClient.prepare<AnthropicMessages.AnthropicMessagesBody>(
+          LLM.request({
+            model: compatible,
+            messages: [Message.assistant([
+              { type: "reasoning", text: "Do not erase this compatible reasoning" },
+              { type: "text", text: "Model output" },
+            ])],
+          }),
+        )
+        expect(prepared.body.messages).toEqual([{
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Do not erase this compatible reasoning", signature: "" },
+            { type: "text", text: "Model output", cache_control: undefined },
+          ],
+        }])
+      }
+      const native = yield* LLMClient.prepare<AnthropicMessages.AnthropicMessagesBody>(
+        LLM.request({
+          model,
+          messages: [Message.assistant([
+            { type: "reasoning", text: "Claude unsigned thought must not replay" },
+            { type: "text", text: "Native output" },
+          ])],
+        }),
+      )
+      expect(native.body.messages).toEqual([
+        { role: "assistant", content: [{ type: "text", text: "Native output", cache_control: undefined }] },
+      ])
+      expect(JSON.stringify(native.body)).not.toContain("Claude unsigned thought")
+    }),
+  )
+
   it.effect("parses text, reasoning, and usage stream fixtures", () =>
     Effect.gen(function* () {
       const body = sseEvents(

@@ -294,6 +294,11 @@ const requiresThinkingSignature = (request: LLMRequest) => {
   ) return false
   if (provider.includes("xiaomi") || model.includes("mimo") || baseURL.includes("xiaomimimo.com")) return false
   if (model.startsWith("qwen") || model.startsWith("minimax-")) return false
+  // GLM and DeepSeek Anthropic-compatible endpoints may emit useful reasoning
+  // without Anthropic's cryptographic thinking signature. Retain its native
+  // thinking-block role instead of dropping it or laundering it into user-
+  // visible assistant text. Real Claude requests stay strict.
+  if (model.startsWith("glm-") || model.startsWith("deepseek-")) return false
   return true
 }
 
