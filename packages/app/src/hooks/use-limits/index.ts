@@ -442,6 +442,10 @@ export function useLimits(options?: { now?: Accessor<number>; active?: Accessor<
   const goByCredential = () => forkUsage.usage.latest?.byCredential ?? []
   const goAggregate = () => forkUsage.usage.latest?.aggregate ?? []
   const goCredentials = () => forkUsage.credentials.latest ?? []
+  // This is the authoritative fork routing projection, independent of the
+  // provider quota adapter's selected-account snapshot. Do not guess the
+  // inference route by inspecting which quota credential was fetched.
+  const goRouting = () => forkUsage.usage.latest
   const openRouterFree = () => freeUsage.data()
 
   const refresh = () => {
@@ -468,6 +472,7 @@ export function useLimits(options?: { now?: Accessor<number>; active?: Accessor<
     goByCredential,
     goAggregate,
     goCredentials,
+    goRouting,
     openRouterFree,
     isLoading,
     hasError,

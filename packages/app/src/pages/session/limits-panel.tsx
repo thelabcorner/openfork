@@ -40,6 +40,7 @@ import {
   resolveTierGate,
   tierGateState,
   forkWindowToUsageWindow,
+  sortWindows,
   parseWorkBuddyKey,
   aggregateWorkbuddyModels,
   workbuddyModelDisplayName,
@@ -48,11 +49,13 @@ import {
   type WorkBuddyAccountLimits,
   type WorkBuddyModelLimit,
   type ZenKeyLimits,
+  type ProviderResult,
 } from "@/utils/limits-format"
-import type { ForkCredentialInfo, ForkCredentialUsage, ForkWindowUsage } from "@/utils/fork-client"
+import type { ForkCredentialInfo, ForkCredentialUsage, ForkWindowUsage, ForkUsageResult } from "@/utils/fork-client"
 import type { FreeUsageReport } from "@/utils/openrouter-free-usage"
 import { DrainMeter, ToneDot, type Tone } from "@/components/limits/limit-meter"
 import { reuseStableEntries } from "./limits-panel-entry-identity"
+import { goQuotaProvenance, goWindowsForGlobalSummary, isGoQuotaSnapshotStale } from "./limits-go-provenance"
 
 /**
  * One continuous, column-aligned list — the same six-column rhythm (dot ·
@@ -956,21 +959,47 @@ function mapForkWindows(usage: ForkWindowUsage[]) {
   })
 }
 
+const GO_SOURCE_I18N = {
+  "go-auth": "limits.go.source.goAuth",
+  "shared-pool": "limits.go.source.sharedPool",
+  "active-vault": "limits.go.source.activeVault",
+  console: "limits.go.source.console",
+  "opencode-auth": "limits.go.source.opencodeAuth",
+} as const
+
+const GO_ALIGNMENT_I18N = {
+  aligned: "limits.go.route.aligned",
+  "same-key": "limits.go.route.sameKey",
+  "scope-unverified": "limits.go.route.scopeUnverified",
+  "different-snapshot": "limits.go.route.different",
+  unverified: "limits.go.route.unverified",
+} as const
+
 function GoGroup(props: {
   aggregate: ForkWindowUsage[]
   byCredential: ForkCredentialUsage[]
   credentials: ForkCredentialInfo[]
+  quota?: ProviderResult
+  routing?: ForkUsageResult
   now: number
   keysExpanded: boolean
   onToggleKeys: () => void
 }) {
   const language = useLanguage()
+  const selected = createMemo(() => goQuotaProvenance(props.quota, props.routing))
+  const officialWindows = createMemo(() =>
+    props.quota?.usage
+      ? sortWindows(Object.entries(props.quota.usage.windows) as [string, UsageWindow][])
+      : [],
+  )
   const aggregateWindows = createMemo(() => mapForkWindows(props.aggregate))
   const aggregateGate = createMemo<TierGate>(() =>
     resolveTierGate(aggregateWindows().map(({ key, mapped }) => [key, mapped])),
   )
   const aggregateRemaining = () => aggregateGate().effectiveRemaining
-  const aggregateTone = () => toneForRemaining(aggregateRemaining())
+  const officialGate = createMemo(() => resolveTierGate(officialWindows()))
+  const headerRemaining = () => aggregateWindows().length > 0 ? aggregateRemaining() : officialGate().effectiveRemaining
+  const aggregateTone = () => toneForRemaining(headerRemaining())
   const keyCount = () => Math.max(props.credentials.length, props.byCredential.length)
 
   return (
@@ -979,13 +1008,15 @@ function GoGroup(props: {
       class="overflow-hidden rounded-[10px] border border-v2-border-border-muted bg-v2-background-bg-base"
     >
       <div class={`grid ${GRID_COLS} items-center gap-2 bg-v2-background-bg-layer-01 px-2.5 py-2`}>
-        <ToneDot tone={aggregateTone()} pulse={aggregateRemaining() !== null && aggregateRemaining()! <= 0} />
+        <ToneDot tone={aggregateTone()} pulse={headerRemaining() !== null && headerRemaining()! <= 0} />
         <div class="flex min-w-0 items-center gap-1.5">
           <ProviderIcon id="opencode-go" class="size-3.5 shrink-0 opacity-85" />
           <span class="min-w-0 truncate text-[11px] font-[650] leading-3 text-v2-text-text-base">OpenCode Go</span>
-          <span class="hidden shrink-0 text-[8px] font-[560] uppercase leading-none tracking-[0.03em] text-v2-text-text-faint sm:inline">
-            {language.t("limits.go.keys", { count: keyCount(), plural: keyCount() === 1 ? "" : "s" })}
-          </span>
+          <Show when={keyCount() > 0}>
+            <span class="hidden shrink-0 text-[8px] font-[560] uppercase leading-none tracking-[0.03em] text-v2-text-text-faint sm:inline">
+              {language.t("limits.go.keys", { count: keyCount(), plural: keyCount() === 1 ? "" : "s" })}
+            </span>
+          </Show>
         </div>
         <span />
         <span />
@@ -993,6 +1024,77 @@ function GoGroup(props: {
         <span />
       </div>
 
+      <Show when={selected()}>
+        {(source) => (
+          <div class="border-t border-v2-border-border-muted/50 bg-v2-background-bg-base">
+            <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5">
+              <span class="shrink-0 text-[8px] font-[650] uppercase tracking-[0.03em] text-v2-text-text-faint">
+                {language.t("limits.go.selectedQuota")}
+              </span>
+              <span
+                class="min-w-0 max-w-full truncate text-[10px] font-[600] text-v2-text-text-base"
+                title={source().displayLabel}
+              >
+                {source().displayLabel}
+              </span>
+              <span class="text-[8px] text-v2-text-text-faint">
+                {language.t(GO_SOURCE_I18N[source().account.source])}
+              </span>
+              <StatePill
+                tone={
+                  source().alignment === "aligned"
+                    ? "success"
+                    : source().alignment === "different-snapshot"
+                      ? "warning"
+                      : undefined
+                }
+              >
+                {language.t(GO_ALIGNMENT_I18N[source().alignment])}
+              </StatePill>
+              <Show when={isGoQuotaSnapshotStale(props.quota, props.now)}>
+                <StatePill>{language.t("limits.go.quota.cached")}</StatePill>
+              </Show>
+            </div>
+            <For each={officialWindows()}>
+              {([key, w], index) => {
+                const remaining = remainingOf(w)
+                return (
+                  <WindowRow
+                    now={props.now}
+                    guide={index() === officialWindows().length - 1 ? "leaf" : "branch"}
+                    label={displayWindowLabel(key, language.t)}
+                    remaining={remaining}
+                    valueLabel={w.valueLabel}
+                    used={w.usedPercent}
+                    tone={toneForRemaining(remaining)}
+                    resetAt={w.resetAt}
+                    resetAfterSeconds={w.resetAfterSeconds}
+                  />
+                )
+              }}
+            </For>
+            <Show when={source().alignment === "different-snapshot"}>
+              <p class="px-2.5 pb-1.5 text-[9px] leading-3 text-v2-text-text-faint">
+                <Show when={source().routedLabel}>
+                  {(label) => <span class="font-[600]">{language.t("limits.go.route.observed", { label: label() })}. </span>}
+                </Show>
+                {language.t("limits.go.quota.differentNote")}
+              </p>
+            </Show>
+          </div>
+        )}
+      </Show>
+      <Show when={props.quota?.configured && !selected()}>
+        <div class="border-t border-v2-border-border-muted/50 px-2.5 py-1.5 text-[9px] text-v2-text-text-faint">
+          {language.t("limits.go.quota.unavailable")}
+        </div>
+      </Show>
+
+      <Show when={aggregateWindows().length > 0}>
+        <div class="border-t border-v2-border-border-muted/50 px-2.5 py-1 text-[8px] font-[650] uppercase tracking-[0.03em] text-v2-text-text-faint">
+          {language.t("limits.go.aggregate")}
+        </div>
+      </Show>
       <div class="flex flex-col divide-y divide-v2-border-border-muted/50 border-t border-v2-border-border-muted/50">
         <For each={aggregateWindows()}>
           {({ key, mapped }, index) => (
@@ -1115,6 +1217,7 @@ export function LimitsPanelContent(props: { active?: Accessor<boolean> }) {
     goAggregate,
     goByCredential,
     goCredentials,
+    goRouting,
     openRouterFree,
     isLoading,
     hasError,
@@ -1123,7 +1226,10 @@ export function LimitsPanelContent(props: { active?: Accessor<boolean> }) {
     isCoolingDown,
     cooldownRemainingMs,
   } = useLimits({ now, active: props.active })
-  const showGoAggregate = createMemo(() => goAggregate().length > 0 || goByCredential().length > 0)
+  const goQuota = createMemo(() => providers()?.find((item) => item.result.providerId === "opencode-go")?.result)
+  const showGoAggregate = createMemo(
+    () => goAggregate().length > 0 || goByCredential().length > 0 || !!goQuota()?.configured,
+  )
 
   // Fixed order: OpenCode Zen (the only automatic/IP-based free quota) pinned
   // first so it's visible without scrolling, everything else ordered by a
@@ -1209,7 +1315,8 @@ export function LimitsPanelContent(props: { active?: Accessor<boolean> }) {
         }
       }
     }
-    for (const { key, mapped } of mapForkWindows(goAggregate())) {
+    const forkWindows = mapForkWindows(goAggregate()).map(({ key, mapped }) => [key, mapped] as const)
+    for (const [key, mapped] of goWindowsForGlobalSummary(forkWindows, goQuota())) {
       const bucket = bucketForWindow(key, mapped.windowSeconds)
       if (!bucket) continue
       accumulateBucket(acc[bucket], mapped.remainingPercent, 1, mapped.resetAt)
@@ -1406,6 +1513,8 @@ export function LimitsPanelContent(props: { active?: Accessor<boolean> }) {
                         aggregate={goAggregate()}
                         byCredential={goByCredential()}
                         credentials={goCredentials()}
+                        quota={goQuota()}
+                        routing={goRouting()}
                         now={now()}
                         keysExpanded={goKeysExpanded()}
                         onToggleKeys={() => setGoKeysExpanded((v) => !v)}
