@@ -117,9 +117,10 @@ export class ToolReference {
 /**
  * Maximum nesting depth for values crossing a data boundary. Fixed (not a configurable
  * limit) purely because it produces a clearer diagnostic than a native stack-overflow
- * RangeError would.
+ * RangeError would. Some real tool payloads (notably accessibility trees) exceed 32
+ * levels; matching the V2.4.5 Code Mode donor's 256-level boundary keeps them usable.
  */
-const MAX_VALUE_DEPTH = 32
+const MAX_VALUE_DEPTH = 256
 
 export class ToolRuntimeError extends Error {
   constructor(

@@ -1,6 +1,46 @@
 import { describe, expect, test } from "bun:test"
 import { Cause, Effect, Schema } from "effect"
 import { CodeMode, Tool, ToolError, toolError } from "../src/index.js"
+import { copyIn } from "../src/tool-runtime.js"
+
+const deeplyNested = (depth: number): unknown => {
+  let value: unknown = "leaf"
+  for (let index = 0; index < depth; index++) value = { next: value }
+  return value
+}
+
+describe("CodeMode host data boundary depth", () => {
+  test("round-trips a deeply nested host tool result through a real Code Mode execution", async () => {
+    const nested = deeplyNested(128) as Schema.Json
+    const result = await Effect.runPromise(
+      CodeMode.make({
+        tools: {
+          host: {
+            data: Tool.make({
+              description: "Return a nested accessibility-style document",
+              input: Schema.Struct({}),
+              output: Schema.Json,
+              run: () => Effect.succeed(nested),
+            }),
+          },
+        },
+      }).execute("return await tools.host.data({})"),
+    )
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.value).toEqual(nested)
+  })
+
+  test("accepts compact accessibility-style values past the old 32-level ceiling", () => {
+    expect(copyIn(deeplyNested(128), "tool output")).toEqual(deeplyNested(128))
+    expect(copyIn(deeplyNested(256), "tool output")).toEqual(deeplyNested(256))
+  })
+
+  test("rejects deeper values with a bounded diagnostic instead of recursing indefinitely", () => {
+    expect(() => copyIn(deeplyNested(257), "tool output")).toThrow(
+      "tool output exceeds the maximum value depth of 256.",
+    )
+  })
+})
 
 /**
  * WP0.5 - host tool failure classification at the sandbox boundary.
