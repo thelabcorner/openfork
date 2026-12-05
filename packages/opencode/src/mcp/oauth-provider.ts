@@ -31,8 +31,11 @@ export class McpOAuthProvider implements OAuthClientProvider {
    */
   private observedAccessToken?: string
   private observedRefreshToken?: string
+  private observedScope?: string
   private observedClientId?: string
   private observedClientSecret?: string
+  /** Scope requested for the current interactive OAuth exchange, if any. */
+  protected authorizationScope?: string
   constructor(
     protected mcpName: string,
     protected serverUrl: string,
@@ -142,6 +145,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
     const entry = await Effect.runPromise(this.auth.getForUrl(this.mcpName, this.serverUrl))
     this.observedAccessToken = entry?.tokens?.accessToken
     this.observedRefreshToken = entry?.tokens?.refreshToken
+    this.observedScope = entry?.tokens?.scope
     if (!entry?.tokens) return undefined
 
     return {
@@ -163,7 +167,10 @@ export class McpOAuthProvider implements OAuthClientProvider {
           accessToken: tokens.access_token,
           refreshToken: tokens.refresh_token,
           expiresAt: tokens.expires_in ? Date.now() / 1000 + tokens.expires_in : undefined,
-          scope: tokens.scope,
+          // RFC 6749 section 5.1 allows omitting scope when unchanged. Keep
+          // the requested grant (or last saved scope on refresh) rather than
+          // silently erasing it. Donor: OpenCode V2 0081ffabb4.
+          scope: tokens.scope ?? this.observedScope ?? this.authorizationScope ?? this.config.scope,
         },
         this.serverUrl,
         { accessToken: this.observedAccessToken, refreshToken: this.observedRefreshToken },
@@ -183,6 +190,14 @@ export class McpOAuthProvider implements OAuthClientProvider {
       throw new Error(
         `MCP server "${this.serverUrl}" returned a ${authorizationUrl.protocol} authorization URL; only http and https are supported`,
       )
+    // A new interactive authorization supersedes any previously observed
+    // grant; later refreshes inherit the saved token's actual scope instead.
+    this.observedScope = undefined
+    this.authorizationScope = authorizationUrl.searchParams.get("scope") ?? this.config.scope
+    // Google's refresh-token grant uses access_type, not the generic
+    // offline_access scope. Preserve an explicit online/offline selection.
+    if (authorizationUrl.hostname === "accounts.google.com" && !authorizationUrl.searchParams.has("access_type"))
+      authorizationUrl.searchParams.set("access_type", "offline")
     await this.callbacks.onRedirect(authorizationUrl)
   }
 
@@ -231,6 +246,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
     if (type === "all" || type === "tokens") {
       this.observedAccessToken = undefined
       this.observedRefreshToken = undefined
+      this.observedScope = undefined
     }
     if (type === "all" || type === "client") {
       this.observedClientId = undefined
@@ -278,7 +294,7 @@ export class McpOAuthPendingProvider extends McpOAuthProvider {
             accessToken: this.pendingTokens.access_token,
             refreshToken: this.pendingTokens.refresh_token,
             expiresAt: this.pendingTokens.expires_in ? Date.now() / 1000 + this.pendingTokens.expires_in : undefined,
-            scope: this.pendingTokens.scope,
+            scope: this.pendingTokens.scope ?? this.authorizationScope ?? this.config.scope,
           },
           clientInfo:
             this.pendingClientInfo && !this.config.clientId

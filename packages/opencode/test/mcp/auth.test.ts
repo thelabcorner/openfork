@@ -4,7 +4,7 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Effect, Layer } from "effect"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { McpAuth } from "../../src/mcp/auth"
-import { McpOAuthProvider } from "../../src/mcp/oauth-provider"
+import { McpOAuthPendingProvider, McpOAuthProvider } from "../../src/mcp/oauth-provider"
 
 function authFile() {
   let raw = ""
@@ -52,6 +52,83 @@ function authService(fsLayer: Layer.Layer<FSUtil.Service>) {
     Effect.provide(AppNodeBuilder.build(McpAuth.node, [[FSUtil.node, fsLayer]])),
   )
 }
+
+test("MCP Google OAuth requests offline access without overriding an explicit access_type", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const redirects: string[] = []
+  const provider = new McpOAuthProvider(
+    "google-mcp",
+    "https://mcp.example/mcp",
+    {},
+    { onRedirect: async (url) => { redirects.push(url.toString()) } },
+    auth,
+  )
+  await provider.redirectToAuthorization(new URL("https://accounts.google.com/o/oauth2/v2/auth?scope=docs.read"))
+  await provider.redirectToAuthorization(new URL("https://accounts.google.com/o/oauth2/v2/auth?access_type=online"))
+  await provider.redirectToAuthorization(new URL("https://login.example/authorize?scope=files.read"))
+  expect(new URL(redirects[0]!).searchParams.get("access_type")).toBe("offline")
+  expect(new URL(redirects[1]!).searchParams.get("access_type")).toBe("online")
+  expect(new URL(redirects[2]!).searchParams.has("access_type")).toBe(false)
+  await expect(provider.redirectToAuthorization(new URL("file:///etc/passwd"))).rejects.toThrow(/http and https/)
+})
+
+test("MCP OAuth retains requested grant scope when a token or refresh response omits scope", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const name = "scope-mcp"
+  const url = "https://mcp.example/mcp"
+  const provider = new McpOAuthProvider(name, url, { scope: "fallback.scope" }, { onRedirect: async () => {} }, auth)
+  await provider.redirectToAuthorization(new URL("https://login.example/authorize?scope=files.read%20files.write"))
+  await provider.saveTokens({ access_token: "first", refresh_token: "rt-first", token_type: "Bearer" })
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.scope).toBe("files.read files.write")
+  expect((await provider.tokens())?.scope).toBe("files.read files.write")
+  await provider.saveTokens({ access_token: "second", refresh_token: "rt-second", token_type: "Bearer" })
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.scope).toBe("files.read files.write")
+
+  // A newly connected transport has no interactive-request context; it must
+  // preserve the persisted grant even when its runtime config is different.
+  const refreshed = new McpOAuthProvider(name, url, { scope: "new.config.scope" }, { onRedirect: async () => {} }, auth)
+  expect((await refreshed.tokens())?.scope).toBe("files.read files.write")
+  await refreshed.saveTokens({ access_token: "third", refresh_token: "rt-third", token_type: "Bearer" })
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.scope).toBe("files.read files.write")
+  await refreshed.tokens()
+  await refreshed.saveTokens({ access_token: "fourth", token_type: "Bearer", scope: "files.read" })
+  expect((await Effect.runPromise(auth.get(name)))?.tokens?.scope).toBe("files.read")
+})
+
+test("MCP OAuth does not restore requested scope after a server explicitly grants less", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const provider = new McpOAuthProvider(
+    "reduced-scope-mcp",
+    "https://mcp.example/mcp",
+    { scope: "files.read files.write" },
+    { onRedirect: async () => {} },
+    auth,
+  )
+  await provider.redirectToAuthorization(new URL("https://login.example/authorize?scope=files.read%20files.write"))
+  await provider.saveTokens({ access_token: "initial", token_type: "Bearer", scope: "files.read" })
+  await provider.tokens()
+  await provider.saveTokens({ access_token: "refreshed", token_type: "Bearer" })
+  expect((await Effect.runPromise(auth.get("reduced-scope-mcp")))?.tokens?.scope).toBe("files.read")
+})
+
+test("pending MCP authorization retains the requested scope until tokens are committed", async () => {
+  const file = authFile()
+  const auth = await Effect.runPromise(authService(file.fsLayer))
+  const provider = new McpOAuthPendingProvider(
+    "pending-scope-mcp",
+    "https://mcp.example/mcp",
+    { scope: "config.scope" },
+    { onRedirect: async () => {} },
+    auth,
+  )
+  await provider.redirectToAuthorization(new URL("https://login.example/authorize?scope=requested.scope"))
+  await provider.saveTokens({ access_token: "pending", token_type: "Bearer" })
+  await provider.commit()
+  expect((await Effect.runPromise(auth.get("pending-scope-mcp")))?.tokens?.scope).toBe("requested.scope")
+})
 
 test("an obsolete MCP OAuth provider cannot invalidate a different URL's current credentials", async () => {
   const file = authFile()
