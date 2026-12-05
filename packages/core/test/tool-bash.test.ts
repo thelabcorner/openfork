@@ -31,6 +31,7 @@ const runs: Array<{
   readonly options?: AppProcess.RunOptions
 }> = []
 let denyAction: string | undefined
+let correctionAction: string | undefined
 let result: AppProcess.RunResult = {
   command: "mock",
   exitCode: 0,
@@ -50,6 +51,11 @@ const permission = Layer.succeed(
     assert: (input) =>
       Effect.sync(() => assertions.push(input)).pipe(
         Effect.andThen(Effect.suspend(() => afterPermission(input))),
+        Effect.andThen(
+          input.action === correctionAction
+            ? Effect.fail(new PermissionV2.CorrectedError({ feedback: "Please use the reviewed command." }))
+            : Effect.void,
+        ),
         Effect.andThen(
           input.action === denyAction ? Effect.fail(new PermissionV2.BlockedError({ rules: [] })) : Effect.void,
         ),
@@ -83,6 +89,7 @@ const reset = () => {
   assertions.length = 0
   runs.length = 0
   denyAction = undefined
+  correctionAction = undefined
   runFailure = undefined
   afterPermission = () => Effect.void
   result = {
@@ -309,6 +316,28 @@ describe("BashTool", () => {
         Effect.promise(() =>
           Promise.all([active[Symbol.asyncDispose](), outside[Symbol.asyncDispose]()]).then(() => undefined),
         ),
+    ),
+  )
+
+  it.live("surfaces a user correction without launching the denied command", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        correctionAction = "bash"
+        return withTool(tmp.path, (registry) =>
+          executeTool(registry, call({ command: "echo rejected" })),
+        ).pipe(
+          Effect.andThen((settled) =>
+            Effect.sync(() => {
+              expect(settled).toEqual({ type: "error", value: "Please use the reviewed command." })
+              expect(assertions.map((item) => item.action)).toEqual(["bash"])
+              expect(runs).toEqual([])
+            }),
+          ),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),
   )
 
