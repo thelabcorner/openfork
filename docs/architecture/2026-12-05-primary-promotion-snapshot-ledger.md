@@ -72,8 +72,8 @@ changing.
   `git diff --check`. Do not mechanically trim Markdown line breaks or
   rewrite template literals just to make this provisional WIP copy appear
   formatting-clean; review before final promotion.
-- OXP canonical release verifier: **8/8** pass on the earlier complete
-  primary overlay; reverify when further source conflicts change.
+- OXP canonical release verifier: **8/8** pass on the final merged
+  source tree (recorded below).
 - Session delegation, compaction checkpoints, LLM billing, Go quota,
   source migration digests and scoped tool permissions have separate
   focused receipts in
@@ -88,3 +88,40 @@ OpenFork behaves identically. Before any actual main promotion, require a
 stable primary-owner source baseline, reconcile material file divergences,
 verify all relevant gates on the final tree, and preserve every untracked
 file independently of the Git commit.
+
+## B15 completed two-parent integration and final acceptance
+
+The clean, separately committed source checkpoint is `21d437fcd0`
+(`chore(reconcile): checkpoint primary source overlay for main promotion`).
+Git then merged `merge/main-integrations-20261205` at `5132068ee6`
+into the isolated snapshot branch, producing the two-parent merge
+`ca54eba272`. The merge was **automatic, conflict-free**, with only
+`docs/architecture/2026-12-05-main-integration-branch-convergence.md`
+added/updated at this last step. All code and tests were **unchanged**
+between the preceding acceptance runs and this merge.
+
+The acceptance runs on this combined source included:
+
+| Gate | Executed result |
+| --- | --- |
+| Full workspace typecheck | 23/23 successful |
+| Canonical App unit | 2,918 pass, 1 skip, 0 fail |
+| Full native MCP protocol | 121 pass, 0 fail, 373 assertions |
+| Canonical Solid-browser App | 26 pass, 0 fail, 68,363 assertions |
+| Final OXP native release verifier | **8/8 passed, exit 0** |
+
+The final OXP verifier checked generated manifest drift, transport-only
+eager dependency boundaries, Core's browser-safe context footprint,
+broker/native usage and shared-domain parity, bounded batch/fanout with
+real MCP evidence, actual WAL/history outage and mutation safety
+(5 passing tests), native project-tool behavior (19 passing tests) and
+App context occupancy (10 passing tests).
+
+This **does not** conclude that the currently checked-out primary `main`
+source is stable or that every one of its untracked/generated artifacts is
+a candidate for source control. Its original commit remained
+`9fe569c0a7` at the final merge. There was **no update to that ref**,
+no primary index or checkout mutation, no push and no installed-app
+acceptance. Review the 45 materially different tracked paths and the
+excluded incomplete P8 claim tests against a stable owner-approved
+primary baseline before moving the checked-out branch.
