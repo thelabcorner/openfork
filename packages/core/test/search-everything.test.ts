@@ -6,12 +6,15 @@ import {
   certifyCandidateTopK,
   compareShadow,
   normalizeCandidate,
+  resetShadowSchedulerForTests,
+  setShadowExecutorForTests,
   searchCandidatePage,
   searchCandidates,
   searchCandidatesExhaustive,
 } from "../src/search/everything"
 import { basenameContainsQuerySubsequence, omittedSingleTokenScoreUpperBound, searchFileMentionsFast } from "../src/search/mention-fast"
 import type { Matcher } from "../src/search/matcher"
+import { MAX_MENTION_RECENCY_BOOST } from "../src/search/mention-ranking"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..")
 
@@ -22,6 +25,7 @@ function certify(input: {
   pageLimit: number
   basenameSubsequenceComplete?: boolean
   discardedPaths?: readonly string[]
+  corpus?: readonly Matcher.PathEntry[]
 }) {
   return certifyCandidateTopK({
     query: input.query,
@@ -29,6 +33,8 @@ function certify(input: {
     pageLimit: input.pageLimit,
     basenameSubsequenceComplete: input.basenameSubsequenceComplete ?? true,
     discardedPaths: input.discardedPaths ?? [],
+    corpus: input.corpus,
+    root: ROOT,
   })
 }
 
@@ -43,31 +49,51 @@ describe("Everything candidate provider", () => {
     }
   })
 
-  test("shadow comparison reports top-k coverage without affecting native ordering", async () => {
-    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..")
+  test("shadow comparison reports top-k coverage and preserves native order without a live index", async () => {
+    const root = ROOT
     const corpus = [
       { path: "src/filesystem/search.ts", isDir: false },
       { path: "src/search/mention-fast.ts", isDir: false },
     ]
     const input = { query: "search", limit: 2, offset: 0 }
     const native = searchFileMentionsFast(corpus, input)
-    const result = await Effect.runPromise(
-      compareShadow({
-        root,
-        query: input.query,
-        count: 200,
-        native: native.results,
-        corpus,
-        limit: input.limit,
-        offset: input.offset,
-      }),
-    )
-    expect(result.nativeTopK).toBe(2)
-    expect(result.coveredTopK).toBeGreaterThanOrEqual(0)
-    expect(result.coveredTopK).toBeLessThanOrEqual(2)
-    expect(result.recall).toBeGreaterThanOrEqual(0)
-    expect(result.recall).toBeLessThanOrEqual(1)
-    if (result.provenTopK) expect(result.orderedExact).toBe(true)
+    // The original test required an installed Everything index and failed
+    // with nativeTopK: undefined when transport was unavailable. Drive the
+    // real shadow rerank+proof with the existing offline test-only executor.
+    // Reverse provider order to prove the native corpus owns tie-break order.
+    resetShadowSchedulerForTests()
+    setShadowExecutorForTests(async () => ({
+      status: "measured",
+      paths: [...corpus].reverse(),
+      discardedPaths: [],
+      basenameSubsequenceComplete: true,
+      complete: true,
+      requiredCount: corpus.length,
+      exhaustible: true,
+    }))
+    try {
+      const result = await Effect.runPromise(
+        compareShadow({
+          root,
+          query: input.query,
+          count: 200,
+          native: native.results,
+          corpus,
+          limit: input.limit,
+          offset: input.offset,
+        }),
+      )
+      expect(result.measured).toBe(true)
+      expect(result.nativeTopK).toBe(2)
+      expect(result.coveredTopK).toBe(2)
+      expect(result.recall).toBe(1)
+      expect(result.missing).toEqual([])
+      expect(result.orderedExact).toBe(true)
+      if (result.provenTopK) expect(result.orderedExact).toBe(true)
+    } finally {
+      setShadowExecutorForTests(undefined)
+      resetShadowSchedulerForTests()
+    }
   })
 
   test("concurrent provider calls expose busy/unavailable state instead of cross-wiring", async () => {
@@ -154,8 +180,11 @@ describe("top-K certificate refuses to certify", () => {
     expect(equal.omittedScoreUpperBound).toBe(ceiling)
     expect(equal.proofFloor).toBe(ceiling)
     expect(equal.provenTopK).toBe(false)
-    // One point of strict margin is what it takes.
-    expect(certify({ query, pageScores: [ceiling + 1], pageLimit: 1 }).provenTopK).toBe(true)
+    // The strict margin is derived from the same ranking table as the
+    // native visible recency prior; ties at that margin remain unproven.
+    expect(certify({ query, pageScores: [ceiling + 1], pageLimit: 1 }).provenTopK).toBe(false)
+    expect(certify({ query, pageScores: [ceiling + MAX_MENTION_RECENCY_BOOST], pageLimit: 1 }).provenTopK).toBe(false)
+    expect(certify({ query, pageScores: [ceiling + MAX_MENTION_RECENCY_BOOST + 1], pageLimit: 1 }).provenTopK).toBe(true)
     expect(certify({ query, pageScores: [ceiling - 1], pageLimit: 1 }).provenTopK).toBe(false)
   })
 
@@ -163,12 +192,13 @@ describe("top-K certificate refuses to certify", () => {
   //    enumerated but candidate filtering discarded is an UNBOUNDED member of
   //    the omitted set. Before the gate it could outrank the floor and the
   //    certificate still passed.
-  test("a discarded row whose basename is not covered refuses certification", () => {
+  test("discarded rows without same-generation corpus provenance refuse certification", () => {
     const query = "ab"
     const ceiling = omittedSingleTokenScoreUpperBound(query, "path-substring+basename-subsequence")!
     const floor = ceiling + 40
-    // This row scored high in the real corpus, yet normalizeCandidate drops it
-    // for the dot segment, so it is enumerated-but-discarded and unbounded.
+    // A row dropped by normalization is enumerated-but-unscored. Without
+    // authoritative same-generation membership there is no way to prove
+    // whether it could outrank the page, regardless of its basename.
     const highScoring = searchFileMentionsFast([{ path: "x/ab.ts", isDir: false }], { query, limit: 1, offset: 0 })
     expect(highScoring.results[0]!.score).toBeGreaterThan(floor)
     expect(normalizeCandidate(ROOT, { fullPath: path.join(ROOT, ".openfork", "ab.ts"), isDir: false })).toBeUndefined()
@@ -184,15 +214,14 @@ describe("top-K certificate refuses to certify", () => {
     expect(blocked.provenTopK).toBe(false)
   })
 
-  test("discarded rows that satisfy the precondition keep the certificate", () => {
+  test("out-of-corpus discarded rows do not veto the same-generation certificate", () => {
     const query = "ab"
     const ceiling = omittedSingleTokenScoreUpperBound(query, "path-substring+basename-subsequence")!
     const floor = ceiling + 40
-    // Real corpora discard the large majority of enumerated rows. A discarded
-    // row whose basename lacks the query as a subsequence is indistinguishable
-    // from a never-enumerated row, so the bound covers it and certification
-    // stands. This is what keeps the accelerator usable at the measured
-    // 94-98% discard rate instead of being permanently unprovable.
+    // A same-generation snapshot proves these are outside the native
+    // corpus; their basename shapes are irrelevant. This keeps the
+    // accelerator usable without treating an ignored-but-tracked row
+    // as a harmless omission.
     const result = certify({
       query,
       pageScores: [floor],
@@ -203,12 +232,13 @@ describe("top-K certificate refuses to certify", () => {
         path.join(ROOT, "dist", "chunk.js"),
         path.join(ROOT, "zz.ts"),
       ],
+      corpus: [{ path: "src/ab.ts", isDir: false }],
     })
     expect(result.discardedCoverageSafe).toBe(true)
     expect(result.provenTopK).toBe(true)
   })
 
-  test("one uncovered discarded row among many covered ones still refuses", () => {
+  test("one in-corpus unscored row among out-of-corpus discards still vetoes", () => {
     const query = "ab"
     const ceiling = omittedSingleTokenScoreUpperBound(query, "path-substring+basename-subsequence")!
     const result = certify({
@@ -216,9 +246,56 @@ describe("top-K certificate refuses to certify", () => {
       pageScores: [ceiling + 40],
       pageLimit: 1,
       discardedPaths: [path.join(ROOT, "a", "zz.ts"), path.join(ROOT, "src", "a-b.ts")],
+      corpus: [{ path: "src/a-b.ts", isDir: false }],
     })
     expect(result.discardedCoverageSafe).toBe(false)
     expect(result.provenTopK).toBe(false)
+  })
+
+  test("a tracked ignored path cannot evade the membership veto", () => {
+    const query = "ab"
+    const ceiling = omittedSingleTokenScoreUpperBound(query, "path-substring+basename-subsequence")!
+    const discarded = path.join(ROOT, ".openfork", "zz.ts")
+    const floor = ceiling + MAX_MENTION_RECENCY_BOOST + 20
+    const inCorpus = certify({
+      query, pageScores: [floor], pageLimit: 1,
+      discardedPaths: [discarded], corpus: [{ path: ".openfork/zz.ts", isDir: false }],
+    })
+    const outOfCorpus = certify({
+      query, pageScores: [floor], pageLimit: 1,
+      discardedPaths: [discarded], corpus: [{ path: "src/unrelated.ts", isDir: false }],
+    })
+    expect(inCorpus.discardedCoverageSafe).toBe(false)
+    expect(inCorpus.provenTopK).toBe(false)
+    expect(outOfCorpus.discardedCoverageSafe).toBe(true)
+    expect(outOfCorpus.provenTopK).toBe(true)
+  })
+
+  test("invalid relative discard and absent root fail closed, even with a dominant floor", () => {
+    const corpus = [{ path: "src/a-b.ts", isDir: false }]
+    const floor = 10_000
+    expect(certify({
+      query: "ab", pageScores: [floor], pageLimit: 1,
+      discardedPaths: ["src/a-b.ts"], corpus,
+    }).discardedCoverageSafe).toBe(false)
+    expect(certifyCandidateTopK({
+      query: "ab", pageScores: [floor], pageLimit: 1,
+      basenameSubsequenceComplete: true, discardedPaths: [path.join(ROOT, "src", "a-b.ts")],
+      corpus,
+    }).provenTopK).toBe(false)
+  })
+
+  test("outside-root discards cannot veto files belonging to another project", () => {
+    const query = "ab"
+    const floor = 10_000
+    const outside = path.resolve(ROOT, "..", "unrelated-project", "a-b.ts")
+    const proof = certify({
+      query, pageScores: [floor], pageLimit: 1,
+      discardedPaths: [outside],
+      corpus: [{ path: "src/a-b.ts", isDir: false }],
+    })
+    expect(proof.discardedCoverageSafe).toBe(true)
+    expect(proof.provenTopK).toBe(true)
   })
 
   // 3. PAGE / LIMIT VARIATION.
