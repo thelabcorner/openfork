@@ -116,7 +116,7 @@ export class UnavailableError extends Schema.TaggedErrorClass<UnavailableError>(
   message: Schema.String,
 }) {}
 
-type PendingEntry = { readonly requestID: string; readonly baselineTitle: string }
+type PendingEntry = { readonly requestID: string; readonly baselineTitle: string; readonly renamed: boolean }
 
 export interface Interface {
   /**
@@ -162,6 +162,16 @@ const layer = Layer.effect(
     const scope = yield* Scope.Scope
     const pending = yield* Ref.make(new Map<SessionSchema.ID, PendingEntry>())
     const titleLocks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
+    // A same-text user rename is still a committed user decision. Comparing only
+    // title strings after an LLM request cannot detect it (V2.4.5 donor #68122).
+    // The layer's event projector observes it while the request is pending.
+    yield* events.project(SessionEvent.Renamed, (event) =>
+      Ref.update(pending, (map) => {
+        const active = map.get(event.data.sessionID)
+        if (active) map.set(event.data.sessionID, { ...active, renamed: true })
+        return map
+      }),
+    )
     const generatedTitleTool = Tool.make({
       description:
         "Commit the final session title. This is the only valid successful completion for title generation. Supply only the title artifact; do not put explanations or reasoning in the title field. IMMEDIATELY END GENERATION after this tool call; do not reason, emit prose, or call another tool afterward.",
@@ -307,7 +317,8 @@ const layer = Layer.effect(
       readonly title: string
       readonly defaultOnly: boolean
     }) {
-      if ((yield* Ref.get(pending)).get(input.sessionID)?.requestID !== input.requestID) return false
+      const active = (yield* Ref.get(pending)).get(input.sessionID)
+      if (active?.requestID !== input.requestID || active.renamed) return false
       const current = yield* store.get(input.sessionID)
       if (current === undefined) return false
       if (current.title !== input.baselineTitle) {
@@ -648,7 +659,7 @@ const layer = Layer.effect(
       }) {
         const requestID = crypto.randomUUID()
         yield* Ref.update(pending, (map) => {
-          map.set(input.session.id, { requestID, baselineTitle: input.session.title })
+          map.set(input.session.id, { requestID, baselineTitle: input.session.title, renamed: false })
           return map
         })
         yield* runCurrent(
@@ -680,7 +691,7 @@ const layer = Layer.effect(
         if (input.messages.filter(SessionTurnProvenance.isWorkerPromptTurn).length !== 1) return
         const requestID = crypto.randomUUID()
         yield* Ref.update(pending, (map) => {
-          map.set(session.id, { requestID, baselineTitle: session.title })
+          map.set(session.id, { requestID, baselineTitle: session.title, renamed: false })
           return map
         })
         yield* runCurrent(

@@ -289,6 +289,28 @@ describe("SessionTitle.regenerate", () => {
     }),
   )
 
+  fx.live("same-text manual rename while generation is in flight also wins", () =>
+    Effect.gen(function* () {
+      h.reset()
+      yield* insertSession(sessionID)
+      const session = yield* SessionV2.Service
+      const baseline = (yield* session.get(sessionID)).title
+      yield* insertUserMessage(sessionID, "first message")
+      h.enqueueTitleEffect(Effect.sleep("75 millis").pipe(Effect.as(generatedTitleResponse("Generated title"))))
+      const fiber = yield* regenerate().pipe(Effect.forkScoped)
+      yield* Effect.sleep("20 millis")
+      // A user rename publishes Renamed even if its text did not change.
+      yield* (yield* EventV2.Service).publish(SessionEvent.Renamed, {
+        sessionID,
+        title: baseline,
+        timestamp: yield* DateTime.now,
+      })
+      yield* Fiber.join(fiber)
+      expect(yield* waitForNoChange(baseline, 500)).toBe(true)
+      expect((yield* session.get(sessionID)).title).toBe(baseline)
+    }),
+  )
+
   fx.live("supersedes: a newer regenerate wins, the stale completion no-ops", () =>
     Effect.gen(function* () {
       h.reset()
