@@ -61,7 +61,11 @@ test("MCP Google OAuth requests offline access without overriding an explicit ac
     "google-mcp",
     "https://mcp.example/mcp",
     {},
-    { onRedirect: async (url) => { redirects.push(url.toString()) } },
+    {
+      onRedirect: async (url) => {
+        redirects.push(url.toString())
+      },
+    },
     auth,
   )
   await provider.redirectToAuthorization(new URL("https://accounts.google.com/o/oauth2/v2/auth?scope=docs.read"))
