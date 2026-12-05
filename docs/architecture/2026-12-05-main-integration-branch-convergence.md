@@ -57,6 +57,46 @@ This is an integration inventory, not an instruction to delete archived branches
 rewrite their history, or record sham `-s ours` merge commits just to silence
 the list.
 
+### Post-ACP graph re-evaluation
+
+After the real two-parent ACP merge, patch equivalence against the **updated
+main candidate** falls to **23 unique non-equivalent commits** in
+`integration/all-local-worktrees-20261007` (43 before ACP integration),
+and **24** in `consolidation/openfork-clean-frontier-20261014`
+(44 before). Most are shared across those two archival branches, so summing
+their counts would double-count the same change. These are historical patch
+identities, not proof that today's runtime is missing the behavior.
+
+Read-only source review of remaining substantive donors identified:
+
+- `8c60725587`: old session-running/config/provider mutation safeguards
+  touch 27 files, including the V1 provider and fork-credential authorities.
+  The primary owner has newer uncommitted changes in overlapping files; an
+  October bulk cherry-pick would overwrite current credential precedence.
+- `e81cb38e47`: evidence-based edit/patch/write path repair adds a new
+  549-line `mutation-path.ts` and rewires V1 file mutations. No equivalent
+  file exists in the current clean or primary tree. **Genuine candidate** for
+  a separately tested semantic backport after preserving current stale-content
+  and authorization safeguards; do not silently introduce automatic path
+  guesses by merging the entire old tree.
+- `0f83b8d3c9`: search omission/recency certification changes Core
+  search, with different live indexing and exclusion contracts today.
+  Investigate against the current search owner before transplant.
+- `849ff3991e`, `9f94bef215`: session-scoped MCP catalog
+  pinning, config revision and physical-transport retirement. The current
+  integration already includes generation-fenced native and isolated OXP MCP
+  list-change revocation and on-demand reconnection; transplant only a
+  reproducible remaining authority gap, not a competing second lifecycle.
+- `2d8e828671`: old T3 Code Windows alias/external-server fallback.
+  May be useful but is **not** a reason to switch the fork's primary V1
+  runtime, alter ACP ownership, or enable hosted T-series tenants.
+
+Accordingly, **the historical donor branches are preserved for selective
+review, not recorded as fully merged or declared equivalent wholesale**.
+Merge feasibility was measured (46–209 textual conflicts depending on donor);
+individual omitted capabilities are tracked as candidates rather than hidden
+behind an artificial Git ancestry merge.
+
 ## ACP reconciliation and safety decisions
 
 - New, fork-owned KEEP packages:
@@ -122,3 +162,99 @@ then run Core, canonical App, OXP, Desktop and provider gates on the _actual_
 combined tree. Do not force-update a checked-out dirty branch's ref: that can
 leave its HEAD/index/working-tree relationship inconsistent and put untracked
 files at risk.
+
+## Second-stage primary overlay: tested, not an owner-approved main commit
+
+This section records an **additional, non-mutating reconciliation of the
+original main owner checkout** after the ACP history merge. It does not
+supersede the owner-freeze requirement above.
+
+- Independent disposable worktree:
+  `../opencode-primary-overlay-20261205`,
+  branch `reconcile/primary-dirty-overlay-20261205`, based on
+  `03be057e4c`. This is deliberately **not** the checked-out `main`.
+- Captured original main's tracked binary patch into a temporary file of
+  ~7.2 MB (SHA-256
+  `D6CFD7B87224F77C1569DC7AF1057FAC4C0446B233A20F2A2C9702142BC867A4`)
+  and separately inventoried **871 untracked paths**. The inventory includes
+  ~150 Desktop build/artifact entries, substantial architecture/performance
+  documents and active source/test additions. This is a _point-in-time_
+  observation; never claim a frozen or atomic source revision.
+- The ACP-inclusive read-only three-way rehearsal reported **750 clean
+  tracked applications and 10 conflicts**. The tenth is
+  `docs/map/surfaces.md` (ACP+OXP ownership map). All ten were resolved
+  **only in the disposable overlay** by preserving both intended product
+  semantics; the index has no unmerged paths. The overlay does not alter
+  `main` or its current untracked files.
+- Copied **553 source/test/config paths** from that untracked inventory
+  (~5.39 MB) into the disposable overlay without overwriting existing files.
+  Also copied the missing imported `packages/opencode/src/tool/docker.txt`.
+  The other **317** untracked entries were deliberately _not_ assumed
+  suitable for source overlay, nor deleted. A final owner-approved
+  commit must still account for the complete primary working state.
+- Conflict resolution preserved primary V1 compaction checkpoint
+  compare-and-swap, pending/background promotion semantics and older
+  direct subagent-handle retention; required `CompactionSubagents` witness
+  is added to the accepted checkpoint instead of racing marker commit.
+  The Session prompt union retains both host principal/Task denials and
+  primary mention/delegation tests. History scan retains the worker-owned
+  leased workload and 30s admission. OpenAI LLM economics retains both
+  hosted usage/cost evidence and rejects duplicate schema fields.
+- OpenCode Go uses current `/inference/go/v1/usage` and Console's dedicated
+  organization status route, with strict finite 0–100% meter validation,
+  malformed-response rejection, cached stale-last-good and account
+  provenance. Stale legacy endpoint and percent-clamping assertions were
+  updated in the **overlay only**.
+- The primary overlay exposed three non-conflicting App regressions. We
+  removed raw server `capacityReason` codes from translated inspector copy,
+  retained provenance marking for assumed cache-read pricing, and changed the
+  older DeepSeek pricing test to supply explicit catalog-decoded peak/off-peak
+  rows instead of inventing such rows from a model name.
+- The migration registry's existing canonical/alternate SHA-256 digests are
+  unchanged. Two old FTS migrations have historical canonical hashes not
+  equal to a naive conversion of their current LF files to CRLF; the overlay
+  acceptance test now verifies actual checked-out source bytes against the
+  already-authorized digest pair. It does **not** bless unknown source
+  mutations or rewrite durable journal identity.
+- Native OXP capability prose was too long for its compact discovery
+  contract after the primary overlay (Read, Find and Process). The overlay
+  shortens those descriptions, preserves key permissions and opaque process
+  semantics, and regenerates/verifies the **15-tool** transport manifest.
+
+### Second-stage verification receipt
+
+- `bun install --frozen-lockfile` in the overlay: exit 0, 1,637 packages.
+- Full 23-package workspace typecheck: **23/23 successful, exit 0** after
+  combined fixes (22 cached/1 executed in final pass).
+- Canonical App unit: **2,918 pass / 0 fail / 1 skip**, 169,100 assertions,
+  347 test files. Canonical App browser: **26 pass / 0 fail**,
+  68,363 assertions. Both use the app's required Solid/Browser runner.
+- Compaction direct child-handle checkpoint: **1 pass / 16 assertions**;
+  delegated-worker/Task/prompt admission: **5 pass / 40 assertions**;
+  app timeline reactive equivalence/delegation: **5 pass / 55 assertions**.
+- LLM OpenAI chat/responses and billing witness: **115 pass / 209 assertions**;
+  Go official-cache and quota-provider adapter: **63 pass / 316
+  assertions**; Core event/compaction writer: **9 pass / 35 assertions**;
+  App inspector and pricing tests: **33 pass / 22,117 assertions**.
+- Core generated migration source-digest acceptance: **1 pass / 0 fail**,
+  with no migration registry hashes changed.
+- OXP targeted canonical capability descriptions and discovery: **6 pass /
+  269 assertions**; the newly generated 15-tool manifest passes its own
+  `--check` check. The **full selected 8-gate OXP verifier then exited 0**
+  independently on the complete primary overlay: generated manifest,
+  transport-only boundary, Core context footprint, broker/native parity,
+  batch/fanout/real MCP, WAL outage and mutation safety, native project-tool
+  execution, and App context occupancy. The project-tool suite itself
+  reported 19 pass / 116 assertions and App context occupancy reported
+  10 pass / 12 assertions. This final verdict was executed, not inferred
+  from the focused discovery tests.
+
+**Promotion boundary**: The original `main` checkout is active, large and
+dirty, so advancing that branch by force, stashing it, or committing all
+primary-owner modifications on their behalf would risk unrelated work.
+Keep the clean committed merge candidate `merge/main-integrations-20261205`
+available. Freeze/commit the owner-approved primary source and untracked
+manifest before building a final main promotion candidate from this
+overlay's verified union. No remote push, installed Electron acceptance,
+signed installer, live provider credential proof, or original main-ref
+change is claimed by this receipt.
