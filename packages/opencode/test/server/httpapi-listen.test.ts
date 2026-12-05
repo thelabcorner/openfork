@@ -167,6 +167,28 @@ async function openPtySocket(listener: Awaited<ReturnType<typeof startListener>>
 }
 
 describe("HttpApi Server.listen", () => {
+  test("rejects a passwordless all-interface bind before opening any socket", async () => {
+    Flag.OPENCODE_SERVER_PASSWORD = undefined
+    delete process.env.OPENCODE_SERVER_PASSWORD
+    await expect(Server.listen({ hostname: "0.0.0.0", port: 0, mdns: true })).rejects.toThrow(
+      "Refusing unauthenticated non-loopback OpenFork server bind",
+    )
+    await expect(Server.listen({ hostname: "::", port: 0 })).rejects.toThrow(
+      "Refusing unauthenticated non-loopback OpenFork server bind",
+    )
+    // No listener was constructed; there can be no lingering server to stop.
+  })
+
+  test("still serves local requests without a password", async () => {
+    const listener = await startNoAuthListener()
+    try {
+      const response = await fetch(new URL("/global/health", listener.url))
+      expect(response.status).not.toBe(401)
+    } finally {
+      await stop(listener, "local passwordless server did not stop")
+    }
+  })
+
   testPty("serves HTTP routes and upgrades PTY websocket through Server.listen", async () => {
     await using tmp = await tmpdir({ config: { formatter: false, lsp: false } })
     const listener = await startListener()

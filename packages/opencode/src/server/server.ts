@@ -15,6 +15,7 @@ import { PublicApi } from "./routes/instance/httpapi/public"
 import type { CorsOptions } from "@opencode-ai/server/cors"
 import { lazy } from "@/util/lazy"
 import { publishServiceDescriptor } from "./service-discovery"
+import { ServerAuth } from "./auth"
 
 // @ts-ignore This global is needed to prevent ai-sdk from logging warnings to stdout https://github.com/vercel/ai/blob/2dc67e0ef538307f21368db32d5a12345d98831b/packages/ai/src/logger/log-warnings.ts#L85
 globalThis.AI_SDK_LOG_WARNINGS = false
@@ -73,6 +74,10 @@ export async function openapi() {
 export let url: URL | undefined
 
 export async function listen(opts: ListenOptions): Promise<Listener> {
+  // Preflight before any listener, mDNS broadcast, session service or global
+  // mutable router is created. ConfigProvider reads this same environment
+  // variable at listener-layer construction.
+  ServerAuth.assertSafeListenHost(opts.hostname, process.env.OPENCODE_SERVER_PASSWORD)
   const listener = await Effect.runPromise(listenEffect(opts))
   return {
     hostname: listener.hostname,

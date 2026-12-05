@@ -56,4 +56,29 @@ describe("ServerAuth", () => {
     expect(ServerAuth.authorized({ username: "alice", password: Redacted.make("secret") }, config)).toBe(true)
     expect(ServerAuth.authorized({ username: "opencode", password: Redacted.make("secret") }, config)).toBe(false)
   })
+
+  test("passwordless listeners only allow exact loopback bindings", () => {
+    for (const host of ["localhost", "LOCALHOST.", "127.0.0.1", "127.22.33.44", "::1", "[::1]"]) {
+      expect(() => ServerAuth.assertSafeListenHost(host, undefined)).not.toThrow()
+    }
+    for (const host of [
+      "0.0.0.0", "::", "[::]", "192.168.1.25", "10.0.0.1",
+      "8.8.8.8", "opencode.local", "localhost.evil.test",
+      "", " ", "127.0.0.1.evil.test",
+    ]) {
+      expect(() => ServerAuth.assertSafeListenHost(host, undefined)).toThrow(
+        "Refusing unauthenticated non-loopback OpenFork server bind",
+      )
+      expect(() => ServerAuth.assertSafeListenHost(host, "protected-secret")).not.toThrow()
+    }
+  })
+
+  test("an empty password is not a remote-listener credential", () => {
+    expect(() => ServerAuth.assertSafeListenHost("0.0.0.0", "")).toThrow(
+      "Refusing unauthenticated non-loopback OpenFork server bind",
+    )
+    expect(() => ServerAuth.assertSafeListenHost("0.0.0.0", "    ")).toThrow(
+      "Refusing unauthenticated non-loopback OpenFork server bind",
+    )
+  })
 })
