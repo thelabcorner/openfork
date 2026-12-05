@@ -258,3 +258,47 @@ manifest before building a final main promotion candidate from this
 overlay's verified union. No remote push, installed Electron acceptance,
 signed installer, live provider credential proof, or original main-ref
 change is claimed by this receipt.
+
+## Subsequent October donor B14: native MCP replacement continuity
+
+Historical donor `e5d14541cf` contained a useful failure mode not previously
+covered: a failed replacement attempt could retire an already healthy native
+MCP client even when the remote tool server and credentials were unchanged.
+Cherry-picking the 2026-10-07 file wholesale would have overwritten today's
+native lease owner, fail-closed `tools/list_changed` revocation, OXP catalog
+isolation and reconnect gates. Instead the integration candidate contains a
+selective adaptation with four live protocol negatives/positives:
+
+- An active client is retained only when a **failed** forced replacement has
+  the **exact same SHA-256 configuration digest** as the configuration that
+  established the connected generation. This binds endpoint, headers,
+  credentials, command and transport options together. No raw credentials
+  are copied into a retained label or public catalog.
+- Different URL or rotated credentials on the **same URL** revoke the old
+  client and cached tools on replacement failure. An explicit disabled
+  configuration revokes too; `needs_auth` and a failed tool-list revocation
+  are not treated as successful authorization. Even the normal non-forced
+  fast path rechecks config identity before reusing an existing connection.
+- Digest state is cleared on client close, transport close and service
+  disposal. The OXP-only MCP client/catalog remains separately owned.
+- A failed replacement is a pre-dispatch outcome, not permission to replay
+  a tool call whose remote completion may be unknown.
+
+Commits: `7d47100a48` (the guarded behavior) and `bc7e029cfc` (restoration
+of untouched file formatting plus same-URL credential-rotation regression).
+This is **not** a fake merge of the obsolete October branch or a rewrite
+of its history. Relative to the prior product tree, the effective native
+MCP delta is 39 additions / 6 deletions, plus 70+ focused test lines.
+
+**Executed verification:** the complete native/OXP MCP suite on the clean
+merge candidate passed **121 tests / 0 failures / 373 assertions** across
+14 files. Root workspace typecheck passed **23/23**. The exact two-file
+source/test backport was also applied with `git apply --3way` to the
+isolated `reconcile/primary-dirty-overlay-20261205` working tree:
+**both files applied cleanly, with zero additional merge conflicts**.
+The combined primary-overlay tree independently repeated **121/0/373 MCP**
+and **23/23 workspace typechecks**.
+
+The primary checkout still holds uncommitted and untracked concurrent work.
+These passing checks authorize the **merge candidate's code**, not a forced
+`main` ref update, unreviewed hosted features or live installed-app rollout.
