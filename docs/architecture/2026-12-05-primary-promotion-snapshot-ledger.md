@@ -380,3 +380,32 @@ as a **whole ancestry**; its relevant semantics have been transplanted
 and independently tested. Main promotion, signed installer parity, native
 Everything IPC corpus/live ranking evidence, and independent P8 ledger
 authority remain separate acceptance boundaries.
+
+## B19 — early tool-progress recovery and versioned CSM fixture convergence
+
+Historical donor `2ae28c6053` (2026-10-08, "preserve early tool progress and bound cancelled HTTP fixture teardown") contains a genuine missing behavior. The modern processor already owns per-call admission mutexes, durable settlements and CSM supervision. Only the bounded early-progress behavior was backported; no wholesale cherry-pick, stale server teardown change, or timeout inflation.
+
+**RED proof:** An added disposable `processor-effect.test.ts` fixture invoked `Handle.updateToolCall` for `early-call` before `startToolCall` created its durable ToolPart. On the original candidate source it failed **0 pass, 1 fail**: expected "Running task", received undefined.
+
+**Change:** `packages/opencode/src/session/processor.ts` now keeps at most **256 pending call IDs**, scoped to one assistant-message generation, storing only the latest part-update callback for each missing call. The existing `toolAdmissionLocks` per-ID mutex serializes late callback admission and first durable Part creation. The buffered callback is applied only to its own call ID, never to another Part, never as a tool execution/retry, and never after a terminal outcome. Existing slots remain updatable at capacity; unknown IDs beyond 256 are not stored. Pending updates are cleared at settlement and finalization.
+
+**Targeted GREEN:** Two live regressions prove that a preadmission update lands on the matching Part, latest metadata wins, a different tool never inherits it, settled tools stay immutable, a full 256-entry buffer remains bounded, and the 257th unknown ID does not steal progress. **2 pass, 0 fail, 15 assertions.**
+
+**Independent baseline defect in CSM tests:** The full processor file initially returned **35 pass, 2 fail**: two existing consent fixtures started new assistant messages after acquiring a versioned execution lease without publishing exact owner/generation provenance. The same two failures were reproduced on unchanged `reconcile/search-certificate-20261205` source with error "New V1 assistant lacks exact generation provenance" (**0 pass, 2 fail**). The test helper was corrected to pass the **already acquired** owner ID and generation through `Session.updateMessage`, following the current production `SessionPrompt` code. The fail-closed canonical projector and supervision authority were not relaxed. Both recovered CSM tests then passed **109 assertions**.
+
+**Verification:** Full `packages/opencode/test/session/processor-effect.test.ts` suite **37 pass, 0 fail, 282 assertions**, exit 0. Adjacent metadata throttling/tool routing files **33 pass, 0 fail, 109 assertions**, exit 0. Workspace `bun run typecheck` **23/23** tasks successful, exit 0. Scoped `git diff --check` clean.
+
+**Archive decisions:** The T3 Code native alias (`2d8e828671`), recovery-owner GC references (`6e8a5eec2f`), ACP early EOF (`b99d0c500f`), ripgrep exclusions (`3f23fd22bf`), and MCP failed replacement (`e5d14541cf`) were inspected; their pertinent behavior already exists in newer current source. No redundant historical changes were applied.
+
+**Boundary:** Source-only integration candidate, not an installed/packaged runtime. No user grants, original EventV2 records, independent P8 ledger, primary dirty `main` checkout, or remote branches were modified.
+
+**Exact combined-source OXP parity:** In this candidate worktree,
+`bun packages/opencode/script/verify-oxp-native-parity.ts` ran as
+`proc_1b10a84448934fb5a023b0401d9578b6` and exited **0**.
+All **8/8** selected release gates passed: transport manifest, eager
+dependency boundary, Core footprint, OXP broker/usage, bounded batch
+with real MCP, WAL history admission and mutation outage, native
+project tool, and App context occupancy. Expected outage-oracle
+`OXP_HISTORY_UNAVAILABLE` incident logs were deliberately injected faults;
+the associated oracle suite passed **5/5** tests. No installed runtime
+parity is inferred from this source-only verification.

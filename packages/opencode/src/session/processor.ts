@@ -369,6 +369,12 @@ const layer = Layer.effect(
       const settledToolcalls = new Map<string, ToolCall>()
       const executingHostTools = new Set<string>()
       const toolAdmissionLocks = KeyedMutex.makeUnsafe<string>()
+      // The provider SDK may execute a host tool (and emit metadata) before
+      // its tool-call stream event has created a durable Part. Retain only the
+      // latest progress per call in this one assistant-message generation.
+      // Never replay a tool: this buffer holds Part transformations only.
+      const earlyToolProgress = new Map<string, (part: SessionV1.ToolPart) => SessionV1.ToolPart>()
+      const MAX_EARLY_TOOL_PROGRESS = 256
       let projectID = input.projectID
       const recordToolSettlement = Effect.fnUntraced(function* (
         part: SessionV1.ToolPart,
@@ -434,6 +440,7 @@ const layer = Layer.effect(
         })
 
       const settleToolCall = Effect.fn("SessionProcessor.settleToolCall")(function* (toolCallID: string) {
+        earlyToolProgress.delete(toolCallID)
         executingHostTools.delete(toolCallID)
         const call = ctx.toolcalls[toolCallID]
         const done = call?.done
@@ -462,7 +469,13 @@ const layer = Layer.effect(
         update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
       ) {
         const match = yield* readToolCall(toolCallID)
-        if (!match) return undefined
+        if (!match) {
+          if (!ctx.assistantMessage.time.completed &&
+              (earlyToolProgress.has(toolCallID) || earlyToolProgress.size < MAX_EARLY_TOOL_PROGRESS)) {
+            earlyToolProgress.set(toolCallID, update)
+          }
+          return undefined
+        }
         if (match.part.state.status === "completed" || match.part.state.status === "error") return match.part
         const part = yield* session.updatePart(update(match.part))
         ctx.toolcalls[toolCallID] = {
@@ -675,7 +688,13 @@ const layer = Layer.effect(
           messageID: part.messageID,
           sessionID: part.sessionID,
         }
-        return { call: ctx.toolcalls[input.id], part }
+        // This is guarded by the same per-call mutex as updateToolCall:
+        // an early metadata callback cannot race between admission and replay.
+        const early = earlyToolProgress.get(input.id)
+        if (!early) return { call: ctx.toolcalls[input.id], part }
+        earlyToolProgress.delete(input.id)
+        const updated = yield* session.updatePart(early(part))
+        return { call: ctx.toolcalls[input.id], part: updated }
       })
 
       const ensureToolCall = (input: Parameters<typeof ensureToolCallUnlocked>[0]) =>
@@ -1268,6 +1287,7 @@ const layer = Layer.effect(
             yield* settleToolCall(toolCallID)
           }))
         }
+        earlyToolProgress.clear()
         ctx.assistantMessage.time.completed = Date.now()
         yield* session.updateMessage(ctx.assistantMessage)
       })

@@ -190,6 +190,7 @@ const assistant = Effect.fn("TestSession.assistant")(function* (
   parentID: MessageID,
   root: string,
   model: typeof ref = ref,
+  origin?: { readonly execution: { readonly ownerID: string; readonly generation: number } },
 ) {
   const session = yield* Session.Service
   const msg: SessionV1.Assistant = {
@@ -213,7 +214,7 @@ const assistant = Effect.fn("TestSession.assistant")(function* (
     time: { created: Date.now() },
     finish: "end_turn",
   }
-  yield* session.updateMessage(msg)
+  yield* session.updateMessage(msg, origin)
   return msg
 })
 
@@ -631,7 +632,12 @@ it.live("CSM physical terminal attempt retains only its pre-dispatch completion 
       if (acquired.state !== "acquired") return
       const model = yield* provider.getModel(ref.providerID, ref.modelID)
       const makeHandle = Effect.fnUntraced(function* () {
-        const msg = yield* assistant(chat.id, root.id, path.resolve(dir))
+        // The exact protocol owner was acquired above. Publish that SAME
+        // owner/generation with each new assistant start; the canonical V1
+        // projector must reject untagged new assistants under this lease.
+        const msg = yield* assistant(chat.id, root.id, path.resolve(dir), ref, {
+          execution: { ownerID: acquired.token.ownerID, generation: acquired.token.generation },
+        })
         const handle = yield* processors.create({
           assistantMessage: msg, sessionID: chat.id, model,
           supervision: { workerRootMessageID: rootID, objective: grant.objective,
@@ -2702,5 +2708,132 @@ itCoalesce.live("session.processor effect tests coalesce rapid text deltas into 
         expect(currentParts.snapshot(chat.id, [msg.id])).toEqual([])
       }),
     { config: cfg },
+  ),
+)
+
+
+it.live("session.processor preserves tool progress received before the durable tool part exists", () =>
+  provideTmpdirServer(
+    ({ dir }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "early child progress")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const first = yield* handle.updateToolCall("early-call", (part) => ({
+          ...part,
+          state: {
+            status: "running" as const,
+            input: { task: "alpha" },
+            metadata: { queueStartedAt: 10 },
+            title: "Queued task",
+            time: { start: Date.now() },
+          },
+        }))
+        const second = yield* handle.updateToolCall("early-call", (part) => ({
+          ...part,
+          state: {
+            status: "running" as const,
+            input: { task: "alpha" },
+            metadata: { queueStartedAt: 10, startedAt: 20 },
+            title: "Running task",
+            time: { start: Date.now() },
+          },
+        }))
+        expect(first).toBeUndefined()
+        expect(second).toBeUndefined()
+
+        // The other call's durable metadata must never receive early-call's progress.
+        yield* handle.startToolCall!("another-call", "task", { task: "beta" })
+        yield* handle.startToolCall!("early-call", "task", { task: "alpha" })
+        const parts = yield* MessageV2.parts(msg.id)
+        const early = parts.find((part): part is SessionV1.ToolPart => part.type === "tool" && part.callID === "early-call")
+        const other = parts.find((part): part is SessionV1.ToolPart => part.type === "tool" && part.callID === "another-call")
+        expect(early?.state.status).toBe("running")
+        expect(other?.state.status).toBe("running")
+        if (early?.state.status === "running") {
+          expect(early.state.title).toBe("Running task")
+          expect(early.state.metadata).toEqual({ queueStartedAt: 10, startedAt: 20 })
+        }
+        if (other?.state.status === "running") {
+          expect(other.state.metadata).toBeUndefined()
+        }
+
+        yield* handle.completeToolCall("early-call", { title: "Finished", metadata: {}, output: "ok" })
+        yield* handle.completeToolCall("another-call", { title: "Finished", metadata: {}, output: "ok" })
+        let invokedAfterSettlement = false
+        const terminal = yield* handle.updateToolCall("early-call", (part) => {
+          invokedAfterSettlement = true
+          return part
+        })
+        expect(invokedAfterSettlement).toBe(false)
+        expect(terminal?.state.status).toBe("completed")
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+
+it.live("session.processor bounds pending tool metadata to 256 identities without stealing progress", () =>
+  provideTmpdirServer(
+    ({ dir }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "unmatched metadata cap")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+        for (let i = 0; i < 256; i++) {
+          yield* handle.updateToolCall("absent-" + i, (part) => ({
+            ...part,
+            state: {
+              status: "running" as const, input: {}, title: "Queued " + i,
+              metadata: { index: i }, time: { start: Date.now() },
+            },
+          }))
+        }
+        // An existing slot stays current at capacity, while a new unmatched
+        // identity cannot grow the map or borrow another call's metadata.
+        yield* handle.updateToolCall("absent-0", (part) => ({
+          ...part,
+          state: {
+            status: "running" as const, input: {}, title: "Latest zero",
+            metadata: { index: 999 }, time: { start: Date.now() },
+          },
+        }))
+        yield* handle.updateToolCall("overflow", (part) => ({
+          ...part,
+          state: {
+            status: "running" as const, input: {}, title: "Must not leak",
+            metadata: { index: 1000 }, time: { start: Date.now() },
+          },
+        }))
+        yield* handle.startToolCall!("absent-0", "task", {})
+        yield* handle.startToolCall!("overflow", "task", {})
+        const parts = yield* MessageV2.parts(msg.id)
+        const existing = parts.find((part): part is SessionV1.ToolPart => part.type === "tool" && part.callID === "absent-0")
+        const overflow = parts.find((part): part is SessionV1.ToolPart => part.type === "tool" && part.callID === "overflow")
+        expect(existing?.state.status).toBe("running")
+        if (existing?.state.status === "running") {
+          expect(existing.state.title).toBe("Latest zero")
+          expect(existing.state.metadata).toEqual({ index: 999 })
+        }
+        expect(overflow?.state.status).toBe("running")
+        if (overflow?.state.status === "running") {
+          expect(overflow.state.title).toBeUndefined()
+          expect(overflow.state.metadata).toBeUndefined()
+        }
+        yield* handle.completeToolCall("absent-0", { title: "Done", metadata: {}, output: "ok" })
+        yield* handle.completeToolCall("overflow", { title: "Done", metadata: {}, output: "ok" })
+      }),
+    { config: (url) => providerCfg(url) },
   ),
 )
