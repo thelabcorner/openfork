@@ -7,6 +7,7 @@ import { Effect, Schema } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Global } from "@opencode-ai/core/global"
+import { OxpAuthority } from "@/oxp/authority"
 import { OxpConfig } from "@/oxp/config"
 import { OxpError } from "@/oxp/error"
 import { OxpFileExchange } from "@/oxp/file-exchange"
@@ -18,7 +19,7 @@ const suite = path.join(os.tmpdir(), `opencode-oxp-file-exchange-${randomUUID()}
 const configDir = path.join(suite, ".config")
 const stateDir = path.join(suite, ".state")
 const layer = AppNodeBuilder.build(
-  LayerNode.group([OxpFileExchange.node, OxpConfig.node, OxpRoot.node]),
+  LayerNode.group([OxpFileExchange.node, OxpAuthority.node, OxpConfig.node, OxpRoot.node]),
   [[Global.node, Global.layerWith({ config: configDir, state: stateDir })]],
 )
 const it = testEffect(layer)
@@ -199,6 +200,103 @@ describe("OxpFileExchange publication", () => {
     }
   }))
 
+  it.live("metadata-only OpenAI Files admission pins rootless connector and refuses an egress-revoked grant", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const authority = yield* OxpAuthority.Service
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ read: true, write: true, filesReceive: true, filesSend: false })
+    // A metadata LIST is a rootless account-scoped discovery, not permission
+    // to receive bytes to a local root. The authority still authenticates
+    // the exact connector, receive grant and issuer revision for egress.
+    const accepted = yield* authority.authorize({
+      plane: "augmentation", operation: "file.receive.metadata", phase: "read",
+    })
+    expect(accepted.root).toBeUndefined()
+    expect(accepted.authority).toBe("filesReceive")
+    yield* config.setGrant({ read: true, write: true, filesSend: true, filesReceive: true })
+    const send = yield* authority.authorize({
+      plane: "augmentation", operation: "file.send.metadata", phase: "read",
+    })
+    expect(send.root).toBeUndefined()
+    expect(send.authority).toBe("filesSend")
+    for (const operation of ["file.receive", "file.send", "file.receive.bytes", "file.send.bytes"]) {
+      const refused = yield* authority.authorize({
+        plane: "augmentation", operation, phase: "read",
+      }).pipe(Effect.flip)
+      expect(refused._tag).toBe("OXP_ROOT_REQUIRED")
+    }
+    yield* config.setGrant({ read: true, write: true, filesReceive: false, filesSend: false })
+    const refused = yield* authority.revalidate(accepted, "egress").pipe(Effect.flip)
+    expect(refused._tag).toBe("OXP_AUTH_REVOKED")
+    expect(refused.metadata).toMatchObject({ admittedRevision: accepted.revision })
+  }))
+
+  it.live("never discloses OpenAI file metadata after its original receive grant is revoked mid-request", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const files = yield* OxpFileExchange.Service
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ read: true, write: true, filesReceive: true, filesSend: false })
+    const oldFetch = globalThis.fetch
+    const oldKey = process.env.OPENCODE_OXP_OPENAI_API_KEY
+    process.env.OPENCODE_OXP_OPENAI_API_KEY = "test-key"
+    let fetched = 0
+    globalThis.fetch = (async () => {
+      fetched++
+      // The OpenAI metadata transport is in-flight with a real HTTP reply
+      // pending; an independent OXP grant change occurs before egress.
+      await Effect.runPromise(config.setGrant({
+        read: true, write: true, filesReceive: false, filesSend: false,
+      }))
+      return new Response(JSON.stringify({
+        object: "list", has_more: false,
+        data: [{ id: "file-private", filename: "secret-metadata.txt",
+          bytes: 15, purpose: "user_data", created_at: 1234 }],
+      }), { status: 200, headers: { "content-type": "application/json" } })
+    }) as unknown as typeof fetch
+    try {
+      const refused = yield* files.execute({
+        action: "list_openai_files", limit: 1,
+      }).pipe(Effect.flip)
+      expect(refused._tag).toBe("OXP_AUTH_REVOKED")
+      expect(JSON.stringify(refused)).not.toContain("secret-metadata.txt")
+      expect(fetched).toBe(1)
+    } finally {
+      globalThis.fetch = oldFetch
+      if (oldKey === undefined) delete process.env.OPENCODE_OXP_OPENAI_API_KEY
+      else process.env.OPENCODE_OXP_OPENAI_API_KEY = oldKey
+    }
+  }))
+
+  it.live("never substitutes a new receive grant for a revoked send grant during metadata GET", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const files = yield* OxpFileExchange.Service
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ read: true, write: true, filesSend: true, filesReceive: false })
+    const previousFetch = globalThis.fetch
+    const previousKey = process.env.OPENCODE_OXP_OPENAI_API_KEY
+    process.env.OPENCODE_OXP_OPENAI_API_KEY = "test-key"
+    let fetched = 0
+    globalThis.fetch = (async () => {
+      fetched++
+      await Effect.runPromise(config.setGrant({ read: true, write: true, filesSend: false, filesReceive: true }))
+      return new Response(JSON.stringify({
+        id: "file-private", filename: "private-get.txt", bytes: 15, purpose: "user_data", created_at: 1234,
+      }), { status: 200, headers: { "content-type": "application/json" } })
+    }) as unknown as typeof fetch
+    try {
+      const refused = yield* files.execute({
+        action: "get_openai_file", file_id: "file-private",
+      }).pipe(Effect.flip)
+      expect(refused._tag).toBe("OXP_AUTH_REVOKED")
+      expect(JSON.stringify(refused)).not.toContain("private-get.txt")
+      expect(fetched).toBe(1)
+    } finally {
+      globalThis.fetch = previousFetch
+      if (previousKey === undefined) delete process.env.OPENCODE_OXP_OPENAI_API_KEY
+      else process.env.OPENCODE_OXP_OPENAI_API_KEY = previousKey
+    }
+  }))
+
   it.live("preserves cancellation intent while marking an in-flight upload result ambiguous", Effect.gen(function* () {
     const config = yield* OxpConfig.Service
     const roots = yield* OxpRoot.Service
@@ -213,6 +311,15 @@ describe("OxpFileExchange publication", () => {
     const previousKey = process.env.OPENCODE_OXP_OPENAI_API_KEY
     process.env.OPENCODE_OXP_OPENAI_API_KEY = "test-key"
     const controller = new AbortController()
+    // Observe the real descriptor opened by stableSource, not a mocked file.
+    // Restrict the instrumentation to this test's exact source path.
+    const originalOpen = fs.open
+    let sourceHandle: Awaited<ReturnType<typeof fs.open>> | undefined
+    fs.open = async (...args: Parameters<typeof fs.open>) => {
+      const handle = await originalOpen(...args)
+      if (args[0] === path.join(rootDir, "payload.txt")) sourceHandle = handle
+      return handle
+    }
     globalThis.fetch = (async () => {
       controller.abort()
       throw new DOMException("aborted", "AbortError")
@@ -229,7 +336,12 @@ describe("OxpFileExchange publication", () => {
       ).pipe(Effect.flip)
       expect(cancelled._tag).toBe("OXP_CANCELLED")
       expect(cancelled.metadata).toMatchObject({ ambiguous: true })
+      expect(sourceHandle).toBeDefined()
+      expect(sourceHandle?.fd).toBe(-1)
     } finally {
+      fs.open = originalOpen
+      // Avoid a leaked test descriptor if this regression is ever reintroduced.
+      if (sourceHandle && sourceHandle.fd !== -1) yield* Effect.promise(() => sourceHandle!.close())
       globalThis.fetch = previousFetch
       if (previousKey === undefined) delete process.env.OPENCODE_OXP_OPENAI_API_KEY
       else process.env.OPENCODE_OXP_OPENAI_API_KEY = previousKey

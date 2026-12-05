@@ -159,6 +159,16 @@ function requiresRoot(plane: OxpSchema.Plane, operation: string, authority: OxpS
     // selection preference, not connector-level authority.
     return true
   }
+  // OpenAI Files LIST/GET are account-scoped metadata reads, with NO local
+  // filesystem path or root. The leaf has historically authorized these via
+  // discover(); requiring a fabricated filesystem root here would make it
+  // impossible to pin the actual connector + grant through egress. Only the
+  // two exact metadata operations get a rootless *admission*, not a blanket
+  // file.receive/file.send authorization (bytes/uploads remain root-bound).
+  if (plane === "augmentation" && (
+    (operation === "file.receive.metadata" && authority === "filesReceive") ||
+    (operation === "file.send.metadata" && authority === "filesSend")
+  )) return false
   if (authority === "integrations" || authority === "ofxpManagement" || authority === "browser" || authority === "code") return false
   if (operation === "capability.list" || operation === "capability.describe" || operation.startsWith("info.")) return false
   if (operation === "usage.global") return false

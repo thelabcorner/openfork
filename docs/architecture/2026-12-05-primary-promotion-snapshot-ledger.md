@@ -125,3 +125,82 @@ no primary index or checkout mutation, no push and no installed-app
 acceptance. Review the 45 materially different tracked paths and the
 excluded incomplete P8 claim tests against a stable owner-approved
 primary baseline before moving the checked-out branch.
+
+## B16 tracked-path semantic audit and missing file-exchange safety correction
+
+The independently re-read live primary HEAD was still `9fe569c0a7`, with
+762 changed tracked paths: 630 byte-identical to the B15 candidate, 87
+line-ending-only, and the same 45 material differences. This is a
+point-in-time comparison, not an atomic snapshot or permission to promote
+the concurrently edited primary tree. Expanded untracked inventory:
+876 individual paths (Git's default directory-collapsed status showed
+573 entries), 678 byte-identical to the candidate, 6 materially different
+and 192 absent from the candidate.
+
+### Semantic audit of the original 45 tracked divergences
+
+| Area | Count | Observed disposition |
+| --- | ---: | --- |
+| Surface ownership map | 1 | Retain ACP opt-in/installed-acceptance boundary. |
+| App tooltip/submit/Go quota/i18n/types | 5 | Retain translated tooltip instead of raw reason code, real encoder fixture and authoritative route/account projection. |
+| Core title and tests | 4 | Retain explicit same-title rename fence, actual pre-authorized migration digests, and ordinary event-path witness. |
+| LLM protocols, event schema and Anthropic test | 6 | Retain compatible unsigned GLM/DeepSeek reasoning, strict native Claude handling, terminal finish mappings and finite provider-billed USD. |
+| Account/Go cache/provider and quota tests | 8 | Retain transactionally scoped Console org refresh, bearer+org cache isolation, canonical inference allowlist, V2 credential/variant isolation and opaque quota provenance. |
+| OXP authority/file exchange/test/prose/generated manifest | 5 | Recover the three missing safety-related primary files below; retain prior deliberately compact manifest/prose and verified schema fingerprint. |
+| Session/HTTP lifecycle and associated tests | 12 | Retain explicit human unarchive/Stop, protected worker route, same-title rename, checkpoint child-handle CAS, bounded image replay, HTTP mutation-origin guard and truthful lifecycle/replay tests; do not restore unsafe same-process owner stealing, heuristic truncation or unknown-finish automatic replays. |
+| Code Mode/webfetch and tests | 4 | Retain scoped offline MCP discovery and native reconnect authority; no blanket persistent web approval. |
+
+The 45 were inspected by path-level source/test diffs (not a blanket
+copy or textual equality claim). Test-only divergences reflect the
+combined runtime's assertions; this audit does not claim each old donor
+branch is merged or every changed suite was independently rerun in B16.
+
+**Genuine omission:** B15 lacked the primary's independent P8.13
+*leaf* safety correction. The three primary paths
+`packages/opencode/src/oxp/authority.ts`,
+`packages/opencode/src/oxp/file-exchange.ts`, and
+`packages/opencode/test/oxp/file-exchange.test.ts`
+were copied only into the isolated promotion candidate, with matching
+SHA-256 at copy time. Exact rootless LIST/GET metadata admission pins
+the original connector and receive/send grant, revalidates before
+egress, and never relaxes root authority for bytes/uploads. Structured
+Effect.acquireUseRelease closes the native upload descriptor on failed
+or cancelled POST, success and unknown outcome; close failure retains
+ambiguous-result semantics rather than licensing a replay. Added
+regressions prove root-bound byte operations, no send-to-receive
+authority substitution during a metadata GET, and actual native
+descriptor closure (fd=-1) after in-flight cancellation. These use
+disposable files and mocked HTTP; no real OpenAI API operation occurred.
+
+**Executed B16 checks:** first file-exchange suite 11/11, 42 assertions,
+OpenCode typecheck exit 0; expanded authority+file-exchange suite
+26/26, 126 assertions, OpenCode typecheck exit 0. The full suite contains
+the initial subset; do not sum them as independent tests.
+
+Canonical native OXP parity was independently rerun against the B16
+corrected source: **8/8 gates passed, exit 0** (`proc_91c49dca3e1a4c2e9e7aafad8cea784e`).
+The generated 15-tool manifest fingerprint remained
+`8cbfde0f7ddcdc2c96b026667dc12324121b52f62abfa97e04707d373ed5a8f5`.
+This is source/disposable-fixture evidence, not installed parity.
+
+### Concurrent reliability source boundary
+
+The 6 divergent untracked originals are the P8 reliability checkpoint
+and LEDGER docs, ledger-claim-authority and private-ledger-recorder source,
+and real-dispatch and claim-authority tests. The 192 primary-only files
+include four P8/P6 claim/route-coverage tests and a new source-only
+HTTP route coverage inventory helper, in addition to generated
+distribution binaries, disposable probes, evidence and anomalous names.
+The primary reliability checkpoint records newer P8.13-P8.15 and P6/R5
+source-only proof; this is **not** evidence that the promotion
+candidate contains those newer private-ledger APIs or that any installed
+single-generation cutover is approved. The independent ledger remains
+unactivated. Preserve these newer originals in the primary checkout;
+do not copy partial claim machinery, reclassify unfinished tests,
+mount an unbound HTTP history actor, or authorize a production migration.
+
+No primary checkout, primary index or main ref change, no stash/reset,
+no push and no installed-app restart. Promotion still needs an
+owner-stable, complete source baseline and a final gate on the exact
+merged tree. Do not advance the checked-out dirty branch behind its
+owner's back.

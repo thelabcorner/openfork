@@ -499,8 +499,12 @@ const layer = Layer.effect(Service, Effect.gen(function* () {
       if (!admission.root) return yield* new OxpError.RootRequired({ detail: "File send requires an approved root" })
       if (!("path" in admission.root)) return yield* new OxpError.InvalidArgument({ detail: "File send source was not path-resolved" })
       const sourceTarget = admission.root
-      const opened = yield* Effect.tryPromise({ try: () => stableSource(sourceTarget.path), catch: (e) => OxpError.isError(e) ? e : new OxpError.NotFound({ detail: "Local upload source is unavailable, linked, or unstable" }) })
-      try {
+      // Effect.gen's ordinary JS try/finally is NOT a structured finalizer
+      // when a yielded Effect fails or is interrupted. The upload source must
+      // close on EVERY cancellation, failed POST, unknown ACK and success.
+      return yield* Effect.acquireUseRelease(
+        Effect.tryPromise({ try: () => stableSource(sourceTarget.path), catch: (e) => OxpError.isError(e) ? e : new OxpError.NotFound({ detail: "Local upload source is unavailable, linked, or unstable" }) }),
+        (opened) => Effect.gen(function* () {
         yield* authority.revalidate(admission, "network")
         const upload = multipartUpload(
           opened.handle,
@@ -563,15 +567,37 @@ const layer = Layer.effect(Service, Effect.gen(function* () {
           return yield* new OxpError.AmbiguousExternalResult({ detail: "Local source changed while uploading; inspect the returned OpenAI file before retrying", metadata: { fileID: uploaded.id } })
         }
         return { output: "Uploaded " + sourceTarget.virtualPath + " to OpenAI as " + uploaded.id + ".", structured: { action: input.action, source: sourceTarget.virtualPath, source_bytes: opened.before.size, source_sha256: sourceSha256, file: compact(uploaded) }, mutation: { attempted: true, committed: true } } satisfies OxpResult.CapabilityResult
-      } finally { yield* Effect.promise(() => opened.handle.close().catch(() => undefined)) }
+        }),
+        (opened) => Effect.tryPromise({
+          try: () => opened.handle.close(),
+          // Never ignore a failed native resource release. A remote POST may
+          // already have committed, so a lost close acknowledgment cannot
+          // authorize another upload of the same original external effect.
+          catch: () => new OxpError.AmbiguousExternalResult({
+            detail: "Upload source cleanup failed; inspect the remote file state before any retry",
+          }),
+        }),
+      )
     }
 
     const canReceive = yield* authority.discover({ plane: "augmentation", operation: "file.receive.metadata" })
     const canSend = yield* authority.discover({ plane: "augmentation", operation: "file.send.metadata" })
     if (!canReceive && !canSend) return yield* new OxpError.AuthDenied({ detail: "OpenAI file metadata requires receive or send authority" })
+    // A discover() boolean proves only an instant in time, not who may
+    // receive the eventual network response. Bind one exact existing grant
+    // and its connector to a rootless metadata-only admission before fetch.
+    // Rootless metadata is not permission to send/receive file bytes.
+    const admitted = yield* authority.authorize({
+      plane: "augmentation",
+      operation: canReceive ? "file.receive.metadata" : "file.send.metadata",
+      phase: "read",
+    })
     if (input.action === "get_openai_file") {
       const id = fileID(input.file_id)
       const file = parseFile(yield* Effect.tryPromise({ try: async () => json(await openAi("/files/" + encodeURIComponent(id), { signal }), signal), catch: (e) => OxpError.isError(e) ? e : new OxpError.DependencyUnavailable({ detail: "Unable to read OpenAI file metadata" }) }))
+      // The connector identity or file grant may change while HTTP is in
+      // flight. Never publish cached account metadata to a former principal.
+      yield* authority.revalidate(admitted, "egress")
       return { output: "OpenAI file " + file.id + ": " + file.filename + ".", structured: { action: input.action, file: compact(file) } } satisfies OxpResult.CapabilityResult
     }
     const query = new URLSearchParams({ limit: String(input.limit ?? 20), order: "desc" })
@@ -580,6 +606,7 @@ const layer = Layer.effect(Service, Effect.gen(function* () {
     const raw = yield* Effect.tryPromise({ try: async () => json(await openAi("/files?" + query.toString(), { signal }), signal), catch: (e) => OxpError.isError(e) ? e : new OxpError.DependencyUnavailable({ detail: "Unable to list OpenAI files" }) })
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || !Array.isArray((raw as any).data) || typeof (raw as any).has_more !== "boolean") return yield* new OxpError.DependencyUnavailable({ detail: "OpenAI returned a malformed file list" })
     const files = (raw as any).data.slice(0, input.limit ?? 20).map(parseFile)
+    yield* authority.revalidate(admitted, "egress")
     return { output: "Found " + files.length + " OpenAI files.", structured: { action: input.action, files: files.map(compact), has_more: (raw as any).has_more } } satisfies OxpResult.CapabilityResult
   })
   return Service.of({ execute })
