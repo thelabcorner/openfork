@@ -230,6 +230,7 @@ import { errorLayer } from "./middleware/error"
 import { fenceLayer } from "./middleware/fence"
 import { schemaErrorLayer } from "./middleware/schema-error"
 import { INSTANCE_IDENTITY_PATH, instanceIdentity } from "@/server/shared/instance-identity"
+import { isAllowedMutationOrigin } from "@/server/shared/mutation-origin"
 
 export const context = Context.makeUnsafe<unknown>(new Map())
 
@@ -239,6 +240,23 @@ const cors = (corsOptions?: CorsOptions) =>
       allowedOrigins: (origin) => isAllowedCorsOrigin(origin, corsOptions),
       maxAge: 86_400,
     }),
+    { global: true },
+  )
+
+const mutationOriginGuard = (corsOptions?: CorsOptions) =>
+  HttpRouter.middleware(
+    (effect) =>
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        if (!isAllowedMutationOrigin({
+          method: request.method,
+          origin: request.headers.origin,
+          host: request.headers.host,
+          fetchSite: request.headers["sec-fetch-site"],
+          cors: corsOptions,
+        })) return HttpServerResponse.empty({ status: 403 })
+        return yield* effect
+      }),
     { global: true },
   )
 
@@ -707,6 +725,7 @@ export function createRoutes(
       instancePin,
       fenceLayer,
       requestBodyLimit,
+      mutationOriginGuard(corsOptions),
       cors(corsOptions),
       AppNodeBuilderV1.build(MoveSession.node, [[LocationServiceMap.node, locationServiceMapV2]]),
       HttpServer.layerServices,
