@@ -519,8 +519,12 @@ const layer = Layer.effect(
     )
 
     function watch(s: State, name: string, client: MCPClient, bridge: EffectBridge.Shape, timeout?: number) {
+      // A server may send another list_changed while an earlier tools/list is
+      // still outstanding. Only the newest result may become executable.
+      let toolsRevision = 0
       client.onclose = () => {
         if (s.clients[name] !== client) return
+        toolsRevision++
         delete s.clients[name]
         delete s.defs[name]
         delete s.instructions[name]
@@ -541,9 +545,18 @@ const layer = Layer.effect(
       client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
         if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
 
+        const revision = ++toolsRevision
+        // list_changed is also a revocation signal. The previous catalog is
+        // no longer authoritative; do not advertise or invoke stale leaves
+        // while listing, including when the new list request fails.
+        delete s.defs[name]
+        await bridge.promise(events.publish(ToolsChanged, { server: name }).pipe(Effect.ignore))
         const listed = await bridge.promise(McpCatalog.defs(client, timeout))
-        if (!listed) return
-        if (s.clients[name] !== client || s.status[name]?.status !== "connected") return
+        if (s.clients[name] !== client || s.status[name]?.status !== "connected" || toolsRevision !== revision) return
+        if (!listed) {
+          bridge.fork(Effect.logWarning("MCP tool catalog invalidated; refresh failed", { server: name }))
+          return
+        }
 
         s.defs[name] = listed
         await bridge.promise(events.publish(ToolsChanged, { server: name }).pipe(Effect.ignore))
@@ -1278,19 +1291,28 @@ const layer = Layer.effect(
           return { status, tools: [] } satisfies OxpActivation
         }
         const client = result.mcpClient
+        let toolsRevision = 0
         client.onclose = () => {
+          toolsRevision++
           if (s.oxp[name]?.client === client) delete s.oxp[name]
         }
         if (client.getServerCapabilities()?.tools?.listChanged) {
           client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
+            const active = s.oxp[name]
+            if (active?.client !== client) return
+            const revision = ++toolsRevision
+            // An OXP-only catalog is a distinct execution authority from the
+            // native inventory. Revoke its old definitions immediately; a
+            // failed refresh must never keep an obsolete tool executable.
+            active.defs = []
             // Refresh exact identities after server-driven schema changes,
             // serialized against calls/release and without renewing idle time.
             await s.bridge.promise(
               gateFor(oxpPoolGates, name).withPermits(1)(Effect.gen(function* () {
-                if (s.oxp[name]?.client !== client) return
+                if (s.oxp[name]?.client !== client || toolsRevision !== revision) return
                 const cfg = yield* cfgSvc.get()
                 const defs = yield* McpCatalog.defs(client, requestTimeout(s, name, cfg.mcp?.[name], cfg.experimental?.mcp_timeout))
-                if (defs && s.oxp[name]?.client === client) s.oxp[name]!.defs = defs
+                if (defs && s.oxp[name]?.client === client && toolsRevision === revision) s.oxp[name]!.defs = defs
               })).pipe(Effect.ignore),
             ).catch(() => {})
           })

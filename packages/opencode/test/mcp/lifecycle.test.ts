@@ -37,6 +37,7 @@ interface LifecycleServerState {
   resourcePages?: Record<string, Page<{ name: string; uri: string; description?: string }>>
   resourceTemplatePages?: Record<string, Page<{ name: string; uriTemplate: string; description?: string }>>
   listToolsError?: string
+  beforeListToolsResponse?: () => Promise<void>
   requestDelay?: number
   beforeToolResponse?: () => Promise<void>
   roots?: Array<{ uri: string; name?: string }>
@@ -70,10 +71,13 @@ function lifecycleServer(input?: { capabilities?: ServerCapabilities; instructio
         })
 
         if (capabilities.tools) {
-          protocol.setRequestHandler(ListToolsRequestSchema, (request) => {
+          protocol.setRequestHandler(ListToolsRequestSchema, async (request) => {
             if (state.listToolsError) throw new Error(state.listToolsError)
             const page = state.toolPages?.[request.params?.cursor ?? "initial"]
-            return Promise.resolve({ tools: page?.items ?? state.tools, nextCursor: page?.nextCursor })
+            const listed = page?.items ?? state.tools
+            const nextCursor = page?.nextCursor
+            await state.beforeListToolsResponse?.()
+            return { tools: listed, nextCursor }
           })
           protocol.setRequestHandler(CallToolRequestSchema, ({ params }) => {
             state.toolCalls.push({
@@ -257,6 +261,97 @@ it.instance("tools() reuses cached definitions until a protocol notification", (
       "tool cache did not refresh",
     )
     expect(Object.keys(yield* mcp.tools())).toEqual(["cache-server_next_tool"])
+  }),
+)
+
+it.instance("tools/list_changed fails closed on a failed catalog refresh and recovers on a later notification", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer({ capabilities: { tools: { listChanged: true } } })
+    const mcp = yield* MCP.Service
+    yield* mcp.add("revocable", remote(server.url))
+    expect(Object.keys(yield* mcp.tools())).toEqual(["revocable_test_tool"])
+    server.state.listToolsError = "temporary discovery failure"
+    yield* Effect.promise(server.sendToolListChanged)
+    yield* pollWithTimeout(
+      Effect.gen(function* () {
+        return Object.keys(yield* mcp.tools()).length === 0 ? true : undefined
+      }),
+      "stale MCP tool survived failed tools/list_changed refresh",
+    )
+    expect((yield* mcp.status())["revocable"]?.status).toBe("connected")
+    expect(yield* mcp.exactTools()).toEqual([])
+    expect(Exit.isFailure(yield* mcp.invokeTool({ server: "revocable", tool: "test_tool", args: {} }).pipe(Effect.exit))).toBe(true)
+    expect(server.state.toolCalls).toEqual([])
+
+    server.state.listToolsError = undefined
+    server.state.tools = [{ name: "replacement", inputSchema: { type: "object", properties: {} } }]
+    yield* Effect.promise(server.sendToolListChanged)
+    yield* pollWithTimeout(
+      Effect.gen(function* () {
+        return Object.keys(yield* mcp.tools()).includes("revocable_replacement") ? true : undefined
+      }),
+      "MCP catalog did not recover on a fresh tools/list_changed",
+    )
+    expect(Object.keys(yield* mcp.tools())).toEqual(["revocable_replacement"])
+  }),
+)
+
+it.instance("tools/list_changed immediately revokes cached tools and cannot restore them after disconnect", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer({ capabilities: { tools: { listChanged: true } } })
+    const mcp = yield* MCP.Service
+    yield* mcp.add("slow-revocation", remote(server.url))
+    let release!: () => void
+    const barrier = new Promise<void>((resolve) => { release = resolve })
+    let listing = false
+    server.state.beforeListToolsResponse = () => {
+      listing = true
+      return barrier
+    }
+    server.state.tools = [{ name: "new_tool", inputSchema: { type: "object", properties: {} } }]
+    yield* Effect.promise(server.sendToolListChanged)
+    yield* pollWithTimeout(
+      Effect.sync(() => listing ? true : undefined),
+      "MCP server did not receive its tools/list_changed refresh",
+    )
+    expect(Object.keys(yield* mcp.tools())).toEqual([])
+    expect(yield* mcp.exactTools()).toEqual([])
+    expect(Exit.isFailure(yield* mcp.invokeTool({ server: "slow-revocation", tool: "test_tool", args: {} }).pipe(Effect.exit))).toBe(true)
+    expect(server.state.toolCalls).toEqual([])
+    yield* mcp.disconnect("slow-revocation")
+    release()
+    yield* Effect.promise(() => Bun.sleep(25))
+    expect((yield* mcp.status())["slow-revocation"]?.status).toBe("disabled")
+    expect(Object.keys(yield* mcp.tools())).toEqual([])
+  }),
+)
+
+it.instance("overlapping tools/list_changed notifications cannot restore an older tool list", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer({ capabilities: { tools: { listChanged: true } } })
+    const mcp = yield* MCP.Service
+    yield* mcp.add("revisioned", remote(server.url))
+    let release!: () => void
+    const firstListing = new Promise<void>((resolve) => { release = resolve })
+    let listed = 0
+    server.state.beforeListToolsResponse = () => ++listed === 1 ? firstListing : Promise.resolve()
+
+    server.state.tools = [{ name: "obsolete", inputSchema: { type: "object", properties: {} } }]
+    yield* Effect.promise(server.sendToolListChanged)
+    yield* pollWithTimeout(Effect.sync(() => listed === 1 ? true : undefined), "first refresh was not admitted")
+
+    server.state.tools = [{ name: "current", inputSchema: { type: "object", properties: {} } }]
+    yield* Effect.promise(server.sendToolListChanged)
+    yield* pollWithTimeout(
+      Effect.gen(function* () {
+        return Object.keys(yield* mcp.tools()).includes("revisioned_current") ? true : undefined
+      }),
+      "latest refresh was blocked behind an obsolete list request",
+    )
+    release()
+    yield* Effect.promise(() => Bun.sleep(35))
+    expect(Object.keys(yield* mcp.tools())).toEqual(["revisioned_current"])
+    expect(yield* mcp.exactTools()).toHaveLength(1)
   }),
 )
 
@@ -679,6 +774,39 @@ it.instance("OXP dynamic tool notifications refresh only its isolated catalog", 
     expect((yield* mcp.oxpCatalog()).map((entry) => entry.def.name)).toEqual(["new_tool"])
     expect(yield* mcp.exactTools()).toEqual([])
     yield* mcp.oxpRelease("oxp-dynamic")
+  }),
+)
+
+it.instance("OXP list_changed invalidates failed tool discovery without touching native MCP inventory", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer({ capabilities: { tools: { listChanged: true } } })
+    const mcp = yield* MCP.Service
+    yield* mcp.add("oxp-revoked", { ...remote(server.url), enabled: false })
+    yield* mcp.oxpActivate("oxp-revoked")
+    expect((yield* mcp.oxpCatalog()).map((tool) => tool.def.name)).toEqual(["test_tool"])
+    server.state.listToolsError = "MCP listing unavailable"
+    yield* Effect.promise(server.sendToolListChanged)
+    yield* pollWithTimeout(
+      Effect.gen(function* () {
+        return (yield* mcp.oxpCatalog()).length === 0 ? true : undefined
+      }),
+      "OXP retained revoked tools after failed server refresh",
+    )
+    expect(Exit.isFailure(yield* mcp.oxpCall({ server: "oxp-revoked", tool: "test_tool", args: {} }).pipe(Effect.exit))).toBe(true)
+    expect(server.state.toolCalls).toEqual([])
+    expect(yield* mcp.exactTools()).toEqual([])
+    server.state.listToolsError = undefined
+    server.state.tools = [{ name: "replacement", inputSchema: { type: "object", properties: {} } }]
+    yield* Effect.promise(server.sendToolListChanged)
+    yield* pollWithTimeout(
+      Effect.gen(function* () {
+        return (yield* mcp.oxpCatalog()).some((tool) => tool.def.name === "replacement") ? true : undefined
+      }),
+      "OXP did not restore the latest valid catalog",
+    )
+    expect((yield* mcp.oxpCatalog()).map((tool) => tool.def.name)).toEqual(["replacement"])
+    expect(yield* mcp.exactTools()).toEqual([])
+    yield* mcp.oxpRelease("oxp-revoked")
   }),
 )
 
