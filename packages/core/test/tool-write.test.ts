@@ -24,16 +24,17 @@ const sessionID = SessionV2.ID.make("ses_write_tool_test")
 const assertions: PermissionV2.AssertInput[] = []
 const writes: string[] = []
 let denyAction: string | undefined
+let correctionAction: string | undefined
 
 const permission = Layer.succeed(
   PermissionV2.Service,
   PermissionV2.Service.of({
-    assert: (input) =>
-      Effect.sync(() => assertions.push(input)).pipe(
-        Effect.andThen(
-          input.action === denyAction ? Effect.fail(new PermissionV2.BlockedError({ rules: [] })) : Effect.void,
-        ),
-      ),
+    assert: (input) => Effect.gen(function* () {
+      assertions.push(input)
+      if (input.action === denyAction) return yield* new PermissionV2.BlockedError({ rules: [] })
+      if (input.action === correctionAction)
+        return yield* new PermissionV2.CorrectedError({ feedback: "Review the proposed write before applying." })
+    }),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
     get: () => Effect.die("unused"),
@@ -46,6 +47,7 @@ const reset = () => {
   assertions.length = 0
   writes.length = 0
   denyAction = undefined
+  correctionAction = undefined
 }
 
 const filesystem = Layer.effect(
@@ -282,7 +284,7 @@ describe("WriteTool", () => {
             ),
           ).toEqual({
             type: "error",
-            value: `Unable to write ${external}`,
+            value: "Tool request denied by permission policy.",
           })
           expect(assertions.map((input) => input.action)).toEqual(["external_directory"])
           expect(writes).toEqual([])
@@ -295,7 +297,7 @@ describe("WriteTool", () => {
             ),
           ).toEqual({
             type: "error",
-            value: "Unable to write denied.txt",
+            value: "Tool request denied by permission policy.",
           })
           expect(assertions.map((input) => input.action)).toEqual(["edit"])
           expect(writes).toEqual([])
@@ -304,6 +306,28 @@ describe("WriteTool", () => {
         Effect.promise(() =>
           Promise.all([active[Symbol.asyncDispose](), outside[Symbol.asyncDispose]()]).then(() => undefined),
         ),
+    ),
+  )
+
+  it.live("retains a bounded user correction without writing a file", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        correctionAction = "edit"
+        return withTool(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            expect(yield* executeTool(registry, call({ path: "review.txt", content: "do not commit" }))).toEqual({
+              type: "error",
+              value: "Review the proposed write before applying.",
+            })
+            expect(assertions.map((input) => input.action)).toEqual(["edit"])
+            expect(writes).toEqual([])
+            expect(yield* Effect.promise(() => fs.stat(path.join(tmp.path, "review.txt")).then(() => true, () => false))).toBe(false)
+          }),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),
   )
 })

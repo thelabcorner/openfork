@@ -1,5 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { eq } from "drizzle-orm"
+import { and, eq } from "drizzle-orm"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Effect, Layer, Option, Schema, Context } from "effect"
 
@@ -23,6 +23,8 @@ export interface Interface {
     accessToken: AccessToken
     refreshToken: RefreshToken
     expiry: Option.Option<number>
+    /** Validated Console-selected org; omit when refresh did not provide one. */
+    orgID?: OrgID
   }) => Effect.Effect<void, AccountRepoError>
   readonly persistAccount: (input: {
     id: AccountID
@@ -109,15 +111,34 @@ const layer = Layer.effect(
 
     const persistToken = Effect.fn("AccountRepo.persistToken")((input) =>
       query(
-        db
-          .update(AccountTable)
-          .set({
-            access_token: input.accessToken,
-            refresh_token: input.refreshToken,
-            token_expiry: Option.getOrNull(input.expiry),
-          })
-          .where(eq(AccountTable.id, input.accountID))
-          .run(),
+        db.transaction((tx) =>
+          Effect.gen(function* () {
+            yield* tx
+              .update(AccountTable)
+              .set({
+                access_token: input.accessToken,
+                refresh_token: input.refreshToken,
+                token_expiry: Option.getOrNull(input.expiry),
+              })
+              .where(eq(AccountTable.id, input.accountID))
+              .run()
+            if (input.orgID !== undefined) {
+              // A background refresh cannot activate a different account.
+              // Keep the selected workspace coherent with its rotated token
+              // in the same transaction as the credential update.
+              yield* tx
+                .update(AccountStateTable)
+                .set({ active_org_id: input.orgID })
+                .where(
+                  and(
+                    eq(AccountStateTable.id, ACCOUNT_STATE_ID),
+                    eq(AccountStateTable.active_account_id, input.accountID),
+                  ),
+                )
+                .run()
+            }
+          }),
+        ),
       ).pipe(Effect.asVoid),
     )
 

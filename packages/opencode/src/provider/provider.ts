@@ -2490,7 +2490,11 @@ export function consoleModel(
     options: consoleRecord(raw.options),
     headers: mergeDeep(capability.headers ?? {}, consoleRecord(raw.headers) as Record<string, string>),
     release_date: consoleString(raw.release_date) ?? base?.release_date ?? "",
-    variants: base?.variants ?? {},
+    // A V2 Console account's model roster is authoritative for variants as
+    // well as headers and options. Inheriting the ambient base model's
+    // variants can transplant secret-bearing settings from another account.
+    // Preserve the legacy V1 config merge only for older non-V2 snapshots.
+    variants: accountModel.modern ? {} : base?.variants ?? {},
   }
 
   const configuredVariants = consoleRecord(raw.variants)
@@ -2589,6 +2593,8 @@ const layer = Layer.effect(
           readonly accountID: string
           readonly label: string
           readonly apiKey: string
+          /** Selected explicit Go organization, never inferred from a key alias. */
+          readonly workspaceID?: string
           readonly source: "env" | "vault" | "legacy"
           readonly state: "READY" | "COOLING_DOWN" | "QUOTA_EXHAUSTED"
           readonly resetAt?: number
@@ -2611,6 +2617,8 @@ const layer = Layer.effect(
       // precedence, so one physical key can never become two candidates.
       const legacy: string[] = []
       const stored = yield* auth.get(providerID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+      const scopedGoKey = providerID === "opencode-go" && stored?.type === "api" ? stored.key : undefined
+      const scopedGoWorkspace = scopedGoKey && stored?.type === "api" ? stored.metadata?.orgID : undefined
       if (stored?.type === "api" && stored.key) legacy.push(stored.key)
       const configured = yield* config.get()
       const configuredKey = configured.provider?.[providerID]?.options?.apiKey
@@ -2618,8 +2626,16 @@ const layer = Layer.effect(
 
       for (const apiKey of legacy) {
         const accountID = stableZenIdentity(apiKey)
-        if (inventory.has(accountID)) continue
-        inventory.set(accountID, { accountID, label: `key-${accountID.slice(4, 12)}`, apiKey, source: "legacy", state: "READY" })
+        const workspaceID = apiKey === scopedGoKey ? scopedGoWorkspace : undefined
+        const existing = inventory.get(accountID)
+        if (existing) {
+          if (workspaceID !== undefined) inventory.set(accountID, { ...existing, workspaceID })
+          continue
+        }
+        inventory.set(accountID, {
+          accountID, label: `key-${accountID.slice(4, 12)}`, apiKey, source: "legacy", state: "READY",
+          ...(workspaceID === undefined ? {} : { workspaceID }),
+        })
       }
 
       return [...inventory.values()]
@@ -2697,7 +2713,7 @@ const layer = Layer.effect(
             const snapshots = yield* Effect.all(
               usageAccounts.map((entry) =>
                 officialUsageCache
-                  .get(entry.accountID, entry.apiKey)
+                  .get(entry.accountID, entry.apiKey, entry.workspaceID)
                   .pipe(
                     Effect.map((snapshot) => ({ accountID: entry.accountID, snapshot })),
                     Effect.catchCause(() =>

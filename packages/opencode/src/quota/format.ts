@@ -84,6 +84,7 @@ export const buildResult = (input: {
   configured: boolean
   error?: string
   planLabel?: string | null
+  account?: ProviderResult["account"]
   usage?: ProviderResult["usage"]
   fetchedAt?: number
   nextRefreshAt?: number
@@ -94,6 +95,7 @@ export const buildResult = (input: {
   configured: input.configured,
   ...(input.error !== undefined ? { error: input.error } : {}),
   ...(input.planLabel !== undefined ? { planLabel: input.planLabel } : {}),
+  ...(input.account !== undefined ? { account: input.account } : {}),
   usage: input.usage ?? null,
   fetchedAt: input.fetchedAt ?? Date.now(),
   ...(input.nextRefreshAt !== undefined ? { nextRefreshAt: input.nextRefreshAt } : {}),

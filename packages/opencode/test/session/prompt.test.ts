@@ -935,6 +935,108 @@ delegatedRouteIt.instance(
 )
 
 delegatedRouteIt.instance(
+  "a repeated composer model without account preserves the delegated worker's hard-pinned route on that turn",
+  () =>
+    Effect.gen(function* () {
+      delegatedRouteInputs.length = 0
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const metadata = SessionMetadataOwnership.delegatedWorker({
+        producer: "oxp",
+        principalRef: "oxp:omitted-account",
+        invocationRef: "oxp-inv:omitted-account",
+        rootRef: "root-omitted-account",
+        agent: "build",
+        model: {
+          providerID: String(ref.providerID),
+          modelID: String(ref.modelID),
+          accountID: "account-pinned",
+        },
+        nestedDelegation: false,
+      })
+      const chat = yield* sessions.create({
+        title: "Account-pinned delegated worker",
+        agent: "build",
+        model: { providerID: ref.providerID, id: ref.modelID, accountID: "account-pinned" },
+        metadata,
+      })
+      const admitted = yield* prompt.interactivePrompt({
+        sessionID: chat.id,
+        noReply: true,
+        model: { providerID: ref.providerID, modelID: ref.modelID },
+        variant: "max",
+        parts: [{ type: "text", text: "human repeats the delegated worker model" }],
+      })
+      if (admitted.info.role !== "user") throw new Error("expected user-authored turn")
+      expect(admitted.info.model).toMatchObject({
+        providerID: ref.providerID,
+        modelID: ref.modelID,
+        accountID: "account-pinned",
+        routeIntent: { kind: "account", accountID: "account-pinned", pin: "hard" },
+        variant: "max",
+      })
+      yield* prompt.loop({ sessionID: chat.id })
+      expect(delegatedRouteInputs).toHaveLength(1)
+      expect(delegatedRouteInputs[0]).toMatchObject({
+        accountID: "account-pinned",
+        routeIntent: { kind: "account", accountID: "account-pinned", pin: "hard" },
+      })
+      const unchanged = yield* sessions.get(chat.id)
+      expect(unchanged.model).toEqual(chat.model)
+      expect(unchanged.metadata).toEqual(metadata)
+    }),
+  { config: cfg },
+  { timeout: 15000 },
+)
+
+delegatedRouteIt.instance(
+  "an explicit different account on the assigned model remains a human per-turn override",
+  () =>
+    Effect.gen(function* () {
+      delegatedRouteInputs.length = 0
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const metadata = SessionMetadataOwnership.delegatedWorker({
+        producer: "oxp",
+        principalRef: "oxp:explicit-account",
+        invocationRef: "oxp-inv:explicit-account",
+        rootRef: "root-explicit-account",
+        agent: "build",
+        model: {
+          providerID: String(ref.providerID),
+          modelID: String(ref.modelID),
+          accountID: "account-pinned",
+        },
+        nestedDelegation: false,
+      })
+      const chat = yield* sessions.create({
+        title: "Account-override delegated worker",
+        agent: "build",
+        model: { providerID: ref.providerID, id: ref.modelID, accountID: "account-pinned" },
+        metadata,
+      })
+      const admitted = yield* prompt.interactivePrompt({
+        sessionID: chat.id,
+        noReply: true,
+        model: { providerID: ref.providerID, modelID: ref.modelID, accountID: "account-human" },
+        parts: [{ type: "text", text: "explicitly select the other account" }],
+      })
+      if (admitted.info.role !== "user") throw new Error("expected user-authored turn")
+      expect(admitted.info.model.accountID).toBe("account-human")
+      expect(admitted.info.model.routeIntent).toBeUndefined()
+      yield* prompt.loop({ sessionID: chat.id })
+      expect(delegatedRouteInputs).toHaveLength(1)
+      expect(delegatedRouteInputs[0]?.accountID).toBe("account-human")
+      expect(delegatedRouteInputs[0]?.routeIntent).toBeUndefined()
+      const unchanged = yield* sessions.get(chat.id)
+      expect(unchanged.model).toEqual(chat.model)
+      expect(unchanged.metadata).toEqual(metadata)
+    }),
+  { config: cfg },
+  { timeout: 15000 },
+)
+
+delegatedRouteIt.instance(
   "a human model selection overrides the delegated worker model for that turn without inheriting its route",
   () =>
     Effect.gen(function* () {
@@ -1159,7 +1261,7 @@ noLLMServer.instance(
 )
 
 noLLMServer.instance(
-  "delegated-worker prompt admission rejects selection takeover, wrong/missing principal or source, and malformed envelopes",
+  "delegated-worker prompt admission allows human agent overrides but rejects unauthorized host principals and malformed origins",
   () =>
     Effect.gen(function* () {
       const prompt = yield* SessionPrompt.Service
@@ -1193,19 +1295,42 @@ noLLMServer.instance(
         metadata: SessionMetadataOwnership.delegatedWorker(origin),
       })
 
-      // A user may choose a different model for a turn, but cannot change the
-      // producer-owned worker identity or its permissions.
-      expectRefused(
-        yield* prompt
-          .prompt({
-            sessionID: chat.id,
-            noReply: true,
-            agent: "other",
-            model: ref,
-            parts: [{ type: "text", text: "user takeover attempt" }],
-          })
-          .pipe(Effect.exit),
-      )
+      // An unknown agent must fail before persisting the turn; this is an
+      // ordinary bad agent selection, not a delegated ownership violation.
+      const unknownAgent = yield* prompt
+        .prompt({
+          sessionID: chat.id,
+          noReply: true,
+          agent: "other",
+          model: ref,
+          parts: [{ type: "text", text: "unknown agent" }],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(unknownAgent)).toBe(true)
+      if (Exit.isFailure(unknownAgent)) {
+        expect(Cause.squash(unknownAgent.cause)).toMatchObject({
+          name: "UnknownError",
+          data: { message: expect.stringContaining('Agent not found: "other"') },
+        })
+      }
+      expect(yield* sessions.messages({ sessionID: chat.id })).toHaveLength(0)
+
+      // A valid alternate *human* agent belongs only to that user turn. The
+      // OXP producer's durable default and model/permissions cannot change.
+      const human = yield* prompt.prompt({
+        sessionID: chat.id,
+        noReply: true,
+        agent: "plan",
+        model: ref,
+        parts: [{ type: "text", text: "human uses plan just for this turn" }],
+      })
+      expect(human.info).toMatchObject({
+        role: "user",
+        agent: "plan",
+        provenance: { owner: "user" },
+      })
+      expect((yield* sessions.get(chat.id)).agent).toBe("build")
+      expect((yield* sessions.get(chat.id)).metadata).toEqual(chat.metadata)
 
       // A privileged host turn with the wrong source is not the delegation seam.
       expectRefused(
@@ -1247,7 +1372,9 @@ noLLMServer.instance(
           .pipe(Effect.exit),
       )
 
-      expect(yield* sessions.messages({ sessionID: chat.id })).toHaveLength(0)
+      // Only the genuine human turn is durable. Neither failed host call
+      // may append another message or alter the OXP producer contract.
+      expect(yield* sessions.messages({ sessionID: chat.id })).toHaveLength(1)
 
       // Presence of the envelope is fail-closed even when it cannot be parsed:
       // a corrupt row must not downgrade into an ordinary promptable Session.
@@ -2120,6 +2247,13 @@ goalCompactionResetIt.instance(
       const goals = yield* Goal.Service
       const automation = yield* GoalAutomation.Service
 
+      // This fixture captures a resumed worker and returns a processor-level
+      // stop, not a successful provider finish. The V1 Goal owner MUST send
+      // its partial work to the independent auditor, and an unavailable
+      // auditor MUST leave a durable retry instead of manufacturing success.
+      // Never inherit another test's temporary model-server URL.
+      goalAuditorBaseURL = "http://127.0.0.1:1/v1"
+
       const chat = yield* sessions.create({
         title: "Goal compaction continuation reset",
         permission: [{ permission: "*", pattern: "*", action: "allow" }],
@@ -2245,11 +2379,14 @@ goalCompactionResetIt.instance(
       expect(
         resetContinuation ? SessionTurnProvenance.goalContinuationSourceMessageID(resetContinuation) : undefined,
       ).toBe(source.info.id)
-      // The capturing processor deliberately stops after proving the reset
-      // handoff reached the worker. That operator/error-style stop cancels only
-      // automation ownership; it must not manufacture Goal completion/blocking.
+      // The capturing processor returns stop before a valid model finish.
+      // The Goal owner audits partial work, but a failed independent audit
+      // preserves the active Goal and a bounded retry rather than producing
+      // another worker reservation, completion or blocking.
       expect((yield* goals.focused(chat.id))?.detail.goal.status).toBe("active")
-      expect(yield* automation.runtime(chat.id)).toBeUndefined()
+      const retry = yield* automation.runtime(chat.id)
+      expect(retry).toMatchObject({ phase: "audit_error", error: expect.stringContaining("Goal audit provider request failed") })
+      expect(retry?.phase === "audit_error" ? retry.retryAt : undefined).toBeDefined()
     }),
   { config: cfg },
   30_000,
@@ -3590,7 +3727,7 @@ it.instance(
 )
 
 orphanIt.instance(
-  "new user input repairs an orphaned unfinished assistant before starting the replacement generation",
+  "new human input cannot take over a live owner with an unresolved external tool effect",
   () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig(providerCfg)
@@ -3616,8 +3753,8 @@ orphanIt.instance(
         },
       })
 
-      // Reproduce the production brick: this runtime durably owns the Session,
-      // but no SessionRunState activation/Runner exists to finish or release it.
+      // tryAcquire registers a live local activation even without a Runner.
+      // A user turn must not seize it without proof of quiescence/containment.
       const orphan = yield* ownership.tryAcquire(chat.id)
       expect(orphan.state).toBe("acquired")
       if (orphan.state !== "acquired") return
@@ -3628,38 +3765,37 @@ orphanIt.instance(
         agent: "build",
         model: ref,
         parts: [{ type: "text", text: "superseding request" }],
-      })
+      }).pipe(Effect.exit)
 
-      expect(result.info.role).toBe("assistant")
-      expect(yield* llm.hits).toHaveLength(1)
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) expect(Cause.squash(result.cause)).toBeInstanceOf(Session.BusyError)
+      expect(yield* llm.hits).toHaveLength(0)
 
       const messages = yield* sessions.messages({ sessionID: chat.id })
       const repaired = messages.find((message) => message.info.id === stale.assistant.id)
       expect(repaired?.info.role).toBe("assistant")
       if (repaired?.info.role === "assistant") {
-        expect(repaired.info.time.completed).toBeDefined()
-        expect(repaired.info.error).toBeDefined()
+        expect(repaired.info.time.completed).toBeUndefined()
+        expect(repaired.info.error).toBeUndefined()
         const tool = repaired.parts.find(
           (part): part is SessionV1.ToolPart => part.type === "tool" && part.id === staleToolID,
         )
-        expect(tool?.state.status).toBe("error")
-        if (tool?.state.status === "error") {
-          expect(tool.state.metadata?.interrupted).toBe(true)
+        expect(tool?.state.status).toBe("running")
+        if (tool?.state.status === "running") {
           expect(tool.state.time.start).toBe(toolStarted)
-          expect(tool.state.time.end).toBeGreaterThanOrEqual(toolStarted)
         }
       }
 
-      const hit = (yield* llm.hits)[0]
-      if (!hit) throw new Error("expected replacement provider request")
-      expect(providerRoleTexts(hit.body, "user").at(-1)).toBe("superseding request")
-      expect((yield* ownership.snapshot(chat.id)).ownerID).toBeUndefined()
+      expect((yield* ownership.snapshot(chat.id)).ownerID).toBe(orphan.token.ownerID)
+      // The fixture holds the live owner token; it must release that exact
+      // token explicitly rather than relying on forbidden orphan reaping.
+      expect(yield* ownership.release(orphan.token)).toBe("released")
     }),
   30_000,
 )
 
 orphanIt.instance(
-  "fresh activation resumes the current orphaned turn through the durable unknown-finish continuation",
+  "a quiescent owner release permits fresh activation to repair unknown finish through a durable continuation",
   () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig(providerCfg)
@@ -3672,6 +3808,9 @@ orphanIt.instance(
       const orphan = yield* ownership.tryAcquire(chat.id)
       expect(orphan.state).toBe("acquired")
       if (orphan.state !== "acquired") return
+      // A still-live owner cannot be stolen; this fixture explicitly
+      // quiesces/releases it before asking for a new activation.
+      expect(yield* ownership.release(orphan.token)).toBe("released")
 
       yield* llm.text("resumed-answer")
       const result = yield* prompt.loop({ sessionID: chat.id })
@@ -4169,7 +4308,7 @@ it.instance("SPAD truncation keeps the healthy prefix across chunked deltas", ()
   }),
 )
 
-it.instance("SPAD expansion lane recovers a growing restatement ledger", () =>
+it.instance("SPAD expansion lane observes a growing ledger without destructively rewriting it", () =>
   Effect.gen(function* () {
     clearPersistedMotifs()
     const { llm } = yield* useServerConfig((url) => ({
@@ -4192,7 +4331,6 @@ it.instance("SPAD expansion lane recovers a growing restatement ledger", () =>
       parts: [{ type: "text", text: "Maintain the cumulative incident ledger across all cycles." }],
     })
     yield* llm.text(ledger)
-    yield* llm.text("The ledger is complete; all incidents are recorded.")
 
     const result = yield* prompt.loop({ sessionID: session.id })
     const messages = yield* sessions.messages({ sessionID: session.id })
@@ -4203,17 +4341,18 @@ it.instance("SPAD expansion lane recovers a growing restatement ledger", () =>
       .flatMap((message) => message.parts)
       .find((part) => part.type === "text" && part.text.includes("INCIDENT LEDGER"))
 
-    expect(synthetic).toBe(true)
+    // The expansion heuristic may detect repetitions, but it is not
+    // authorized to erase legitimate cumulative incident data. Only
+    // independently proved exact raw loops have destructive authority.
+    expect(synthetic).toBe(false)
     expect(truncated?.type).toBe("text")
-    if (truncated?.type === "text") expect(truncated.text.length).toBeLessThan(ledger.length)
-    expect(result.parts.some((part) => part.type === "text" && part.text.includes("all incidents are recorded"))).toBe(
-      true,
-    )
-    expect(yield* llm.hits).toHaveLength(2)
+    if (truncated?.type === "text") expect(truncated.text).toBe(ledger)
+    expect(result.parts.some((part) => part.type === "text" && part.text === ledger)).toBe(true)
+    expect(yield* llm.hits).toHaveLength(1)
   }),
 )
 
-it.instance("SPAD canonical lane recovers whitespace and case drift loops", () =>
+it.instance("SPAD canonical lane observes case/whitespace drift without deleting generated text", () =>
   Effect.gen(function* () {
     clearPersistedMotifs()
     const { llm } = yield* useServerConfig((url) => ({
@@ -4234,7 +4373,6 @@ it.instance("SPAD canonical lane recovers whitespace and case drift loops", () =
       parts: [{ type: "text", text: "Investigate the failing build." }],
     })
     yield* llm.text(drift)
-    yield* llm.text("The investigation finished with a concrete fix.")
 
     const result = yield* prompt.loop({ sessionID: session.id })
     const messages = yield* sessions.messages({ sessionID: session.id })
@@ -4245,11 +4383,13 @@ it.instance("SPAD canonical lane recovers whitespace and case drift loops", () =
       .flatMap((message) => message.parts)
       .find((part) => part.type === "text" && part.text.toUpperCase().includes("BUILD STEP FAILED"))
 
-    expect(synthetic).toBe(true)
+    // Canonicalization is an imprecise heuristic: until the precision gate
+    // is met, changing case/whitespace alone must not authorize truncation.
+    expect(synthetic).toBe(false)
     expect(truncated?.type).toBe("text")
-    if (truncated?.type === "text") expect(truncated.text.length).toBeLessThan(drift.length)
-    expect(result.parts.some((part) => part.type === "text" && part.text.includes("concrete fix"))).toBe(true)
-    expect(yield* llm.hits).toHaveLength(2)
+    if (truncated?.type === "text") expect(truncated.text).toBe(drift)
+    expect(result.parts.some((part) => part.type === "text" && part.text === drift)).toBe(true)
+    expect(yield* llm.hits).toHaveLength(1)
   }),
 )
 
@@ -4328,7 +4468,7 @@ it.instance("SPAD intent gate skips recovery when the user explicitly requests r
 it.instance.skip("SPAD structured output stays observe-only under json_schema format", () => Effect.void)
 
 it.instance(
-  "SPAD thrash lane recovers cross-turn tool stagnation without truncation",
+  "SPAD thrash heuristic remains observe-only during repeated non-mutating tool reads",
   () =>
     Effect.gen(function* () {
       clearPersistedMotifs()
@@ -4371,7 +4511,10 @@ it.instance(
         .flatMap((message) => message.parts)
         .filter((part) => part.type === "text" && part.text.includes(narration.trim()))
 
-      expect(synthetic).toBe(true)
+      // Cross-turn stagnation is not proof that destructive recovery is
+      // safe. Preserve every tool result and model narration; do not inject
+      // a synthetic recovery turn while heuristics remain observe-only.
+      expect(synthetic).toBe(false)
       expect(narrations.length).toBeGreaterThan(0)
       for (const part of narrations) if (part.type === "text") expect(part.text).toContain(narration.trim())
       expect(result.parts.some((part) => part.type === "text" && part.text.includes("bottleneck"))).toBe(true)
@@ -4627,7 +4770,7 @@ it.instance(
   20_000,
 )
 
-it.instance("cancel and pause retire active recovery continuations before clearing authority", () =>
+it.instance("cancel retires recovery while pause disarms and preserves its resumable cursor", () =>
   Effect.gen(function* () {
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
@@ -4670,15 +4813,42 @@ it.instance("cancel and pause retire active recovery continuations before cleari
       })
       expect(MessageV2.latest(yield* sessions.messages({ sessionID: session.id })).user?.id).toBe(continuation.id)
 
-      if (operation === "cancel") yield* prompt.cancel(session.id)
-      else yield* prompt.pause(session.id)
+      if (operation === "cancel") {
+        yield* prompt.cancel(session.id)
+      } else {
+        // Mirror authenticated HTTP/OXP pause: persist the hard lifecycle
+        // gate before interrupting execution and disarming auto-resume.
+        yield* sessions.setPaused({ sessionID: session.id, pausedAt: Date.now() })
+        yield* prompt.pause(session.id)
+      }
 
-      expect(yield* SessionLimitRecovery.get(db, SessionSchema.ID.make(session.id))).toBeUndefined()
       const transcript = yield* sessions.messages({ sessionID: session.id })
       const retired = transcript.find((message) => message.info.id === continuation.id)
       if (!retired || retired.info.role !== "user") throw new Error("expected persisted recovery continuation")
-      expect(retired.info.provenance?.lifetime).toBe("historical")
-      expect(MessageV2.latest(transcript).user?.id).toBe(source.user.id)
+      const current = yield* SessionLimitRecovery.get(db, SessionSchema.ID.make(session.id))
+      if (operation === "cancel") {
+        expect(current).toBeUndefined()
+        expect(retired.info.provenance?.lifetime).toBe("historical")
+        expect(MessageV2.latest(transcript).user?.id).toBe(source.user.id)
+      } else {
+        // Pause is NOT cancel. The stopped turn survives for a later
+        // deliberate Resume Now, but neither unattended auto-resume nor
+        // manual authority can execute while the Session remains paused.
+        expect(current).toMatchObject({
+          generation: recovery.generation,
+          continuationID: recovery.continuationID,
+          autoResume: false,
+          manualResume: false,
+        })
+        expect((yield* sessions.get(session.id)).pausedAt).toBeDefined()
+        expect(yield* SessionLimitRecovery.requestManualResume(db, {
+          sessionID: SessionSchema.ID.make(session.id),
+          generation: recovery.generation,
+        })).toBeUndefined()
+        // resumeWakeNeeded is only queried *after* the HTTP handler clears
+        // paused_at; the scheduler itself must not consider paused recovery due.
+        expect(yield* SessionLimitRecovery.due(db, Date.now() + 120_000)).toEqual([])
+      }
     }
   }),
 )
@@ -4761,7 +4931,7 @@ it.instance("loop continues when finish is tool-calls", () =>
   }),
 )
 
-it.instance("loop continues when finish is unknown", () =>
+it.instance("an OpenAI-compatible stream without terminal finish fails closed without replaying provider work", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)
     const prompt = yield* SessionPrompt.Service
@@ -4780,24 +4950,22 @@ it.instance("loop continues when finish is unknown", () =>
     yield* llm.text("second")
 
     const result = yield* prompt.loop({ sessionID: session.id })
-    expect(yield* llm.calls).toBe(2)
+    // [DONE] alone is a transport sentinel, not provider proof of a
+    // completed step. A physical retry could repeat hidden tool effects.
+    expect(yield* llm.calls).toBe(1)
+    expect(yield* llm.pending).toBe(1)
     expect(result.info.role).toBe("assistant")
     if (result.info.role === "assistant") {
-      expect(result.parts.some((part) => part.type === "text" && part.text === "second")).toBe(true)
-      expect(result.info.finish).toBe("stop")
+      expect(result.info.error).toMatchObject({
+        name: "APIError",
+        data: {
+          message: "OpenAI-compatible stream ended without a recognized finish_reason",
+          metadata: { code: "ProviderResponseStreamError" },
+        },
+      })
+      expect(result.parts.some((part) => part.type === "text" && part.text === "second")).toBe(false)
     }
 
-    // Continuation context (#43892): the N+1 generation must be told why it is
-    // running (previous response ended "unknown"), instead of appearing as a
-    // blank/phantom user turn. The continuation is now a durable host-owned
-    // synthetic turn, matching the V2 semantic-message model.
-    const hits = yield* llm.hits
-    const firstBody = JSON.stringify(hits[0]?.body)
-    expect(firstBody).not.toContain("AUTOMATIC CONTINUATION")
-    const secondMessages = ((hits[1]?.body as { messages?: Array<{ role: string; content: unknown }> })?.messages ??
-      []) as Array<{ role: string; content: unknown }>
-    const lastUserTurn = secondMessages.findLast((m) => m.role === "user")
-    expect(JSON.stringify(lastUserTurn?.content)).toContain("AUTOMATIC CONTINUATION")
     const finalMsgs = yield* sessions.messages({ sessionID: session.id })
     const continuations = finalMsgs.filter(
       (message) =>
@@ -4805,18 +4973,9 @@ it.instance("loop continues when finish is unknown", () =>
         message.info.provenance?.owner === "host" &&
         message.info.provenance.source === SessionTurnProvenance.Source.UnknownFinishContinuation,
     )
-    expect(continuations).toHaveLength(1)
-    const continuation = continuations[0]!
-    expect(SessionTurnProvenance.semanticKind(continuation)).toBe("synthetic")
-    expect(
-      continuation.parts.some((part) => part.type === "text" && part.text.includes("AUTOMATIC CONTINUATION")),
-    ).toBe(true)
-    if (continuation.info.role !== "user") throw new Error("expected synthetic provider-user turn")
-    expect(continuation.info.provenance?.owner).toBe("host")
-    if (continuation.info.provenance?.owner !== "host") throw new Error("expected host provenance")
-    const source = finalMsgs.find(SessionTurnProvenance.isWorkerPromptTurn)
-    expect(source).toBeDefined()
-    expect(continuation.info.provenance.sourceMessageID).toBe(source?.info.id)
+    expect(continuations).toHaveLength(0)
+    // The distinct path for an already-persisted genuine unknown-finish
+    // assistant is covered by the quiescent owner continuation regression.
   }),
 )
 
@@ -4887,7 +5046,7 @@ it.instance("loop continues when finish is stop but assistant has tool parts", (
   }),
 )
 
-it.instance("failed subtask preserves metadata on error tool state", () =>
+it.instance("failed delegated subtask preserves parent-selected model and child metadata on error tool state", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({
       ...providerCfg(url),
@@ -4900,11 +5059,10 @@ it.instance("failed subtask preserves metadata on error tool state", () =>
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
     const chat = yield* sessions.create({ title: "Pinned" })
-    yield* llm.tool("task", {
-      description: "inspect bug",
-      prompt: "look into the cache key path",
-      subagent_type: "general",
-    })
+    // The child's default is the actual causal parent's model, NOT the
+    // unrelated agent config model. Force a *real* failed child request
+    // rather than expecting agent.general.model to override this binding.
+    yield* llm.error(400, { error: { type: "invalid_request_error", message: "forced child provider failure" } })
     yield* llm.text("done")
     const msg = yield* user(chat.id, "hello")
     yield* addSubtask(chat.id, msg.id)
@@ -4926,7 +5084,7 @@ it.instance("failed subtask preserves metadata on error tool state", () =>
     expect(tool.state.metadata?.sessionId).toBeDefined()
     expect(tool.state.metadata?.model).toEqual({
       providerID: ProviderV2.ID.make("test"),
-      modelID: ModelV2.ID.make("missing-model"),
+      modelID: ModelV2.ID.make("test-model"),
     })
   }),
 )

@@ -62,13 +62,16 @@ describe("SkillTool", () => {
           const assertions: PermissionV2.AssertInput[] = []
           const calls = { list: 0, refresh: 0 }
           let deny = false
+          let correction = false
           const permission = Layer.succeed(
             PermissionV2.Service,
             PermissionV2.Service.of({
-              assert: (input) =>
-                Effect.sync(() => assertions.push(input)).pipe(
-                  Effect.andThen(deny ? Effect.fail(new PermissionV2.BlockedError({ rules: [] })) : Effect.void),
-                ),
+              assert: (input) => Effect.gen(function* () {
+                assertions.push(input)
+                if (deny) return yield* new PermissionV2.BlockedError({ rules: [] })
+                if (correction)
+                  return yield* new PermissionV2.CorrectedError({ feedback: "Select a different skill first." })
+              }),
               ask: () => Effect.die("unused"),
               reply: () => Effect.die("unused"),
               get: () => Effect.die("unused"),
@@ -149,8 +152,17 @@ describe("SkillTool", () => {
                 ...toolIdentity,
                 call: { type: "tool-call", id: "call-denied-skill", name: "skill", input: { name: "effect" } },
               }),
-            ).toEqual({ type: "error", value: "Unable to load skill effect" })
+            ).toEqual({ type: "error", value: "Tool request denied by permission policy." })
             deny = false
+            correction = true
+            expect(
+              yield* executeTool(registry, {
+                sessionID,
+                ...toolIdentity,
+                call: { type: "tool-call", id: "call-corrected-skill", name: "skill", input: { name: "effect" } },
+              }),
+            ).toEqual({ type: "error", value: "Select a different skill first." })
+            correction = false
             const authorizedBeforeDrift = assertions.length
             // Same byte length, different bytes: the pinned package no longer
             // describes these bytes, so the load must fail closed instead of

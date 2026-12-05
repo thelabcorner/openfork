@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test"
+import { afterAll, beforeAll, describe, expect, it } from "bun:test"
 import {
   clearPreparedCache,
   estimateTextHeight,
@@ -70,6 +70,25 @@ describe("textLayoutMode", () => {
 })
 
 describe("pretext integration", () => {
+  // Bun + HappyDOM has no real canvas. Supply only the deterministic measureText
+  // contract needed to test preparation, caching and width-dependent layout.
+  // Browser font metrics and pixel parity remain separate real-browser gates.
+  const originalCanvas = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas")
+  beforeAll(() => {
+    Object.defineProperty(globalThis, "OffscreenCanvas", {
+      configurable: true,
+      value: class {
+        getContext(kind: string) {
+          if (kind !== "2d") return null
+          return { font: "", measureText: (text: string) => ({ width: text.length * 8 }) }
+        }
+      },
+    })
+  })
+  afterAll(() => {
+    if (originalCanvas) Object.defineProperty(globalThis, "OffscreenCanvas", originalCanvas)
+    else Reflect.deleteProperty(globalThis, "OffscreenCanvas")
+  })
   it("prepares and estimates text height deterministically", async () => {
     await loadPretext()
     clearPreparedCache()

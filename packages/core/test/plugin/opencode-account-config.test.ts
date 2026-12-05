@@ -3,10 +3,9 @@ import { Effect } from "effect"
 import { HttpClient, type HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { Credential } from "@opencode-ai/core/credential"
 import { Integration } from "@opencode-ai/core/integration"
-import {
-  consoleConfigFetcher,
-  makeAccountConfigCache,
-} from "@opencode-ai/core/plugin/provider/opencode-account-config"
+import { consoleConfigFetcher, makeAccountConfigCache } from "@opencode-ai/core/plugin/provider/opencode-account-config"
+import { projectAccountCapabilities } from "@opencode-ai/core/plugin/provider/opencode-account-capability"
+import { DEFAULT_SERVER } from "@opencode-ai/core/plugin/provider/opencode-console"
 
 const METHOD_ID = Integration.MethodID.make("device")
 
@@ -36,6 +35,65 @@ const input = (
 })
 
 describe("OpenCode account config cache", () => {
+  test("upstream canonical v2 config stays scoped by credential and organization through the capability cache", async () => {
+    const requests: Array<{ url: string; bearer?: string; orgID?: string }> = []
+    const http = HttpClient.make((request) => {
+      requests.push({
+        url: request.url,
+        bearer: request.headers.authorization,
+        orgID: request.headers["x-org-id"],
+      })
+      const orgID = request.headers["x-org-id"]
+      const model = orgID === "org-one" ? "alpha" : "beta"
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(
+            JSON.stringify({
+              providers: {
+                opencode: {
+                  name: `Account ${orgID}`,
+                  package: "aisdk:@ai-sdk/openai-compatible",
+                  settings: { baseURL: "https://opencode.ai/inference/openai/v1", apiKey: "remote-key-to-drop" },
+                  models: { [model]: { modelID: `served-${model}`, body: { temperature: 0.2 } } },
+                },
+              },
+              policies: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        ),
+      )
+    })
+    const cache = makeAccountConfigCache({ fetch: consoleConfigFetcher(http) })
+    const one = input("realm-v2", "cred-one", 3, "secret-one", DEFAULT_SERVER, "org-one")
+    const two = input("realm-v2", "cred-two", 3, "secret-two", DEFAULT_SERVER, "org-two")
+
+    const [snapOne, snapTwo] = await Promise.all([
+      Effect.runPromise(cache.resolve(one)),
+      Effect.runPromise(cache.resolve(two)),
+    ])
+    const a = projectAccountCapabilities(snapOne)
+    const b = projectAccountCapabilities(snapTwo)
+    expect(snapOne.config).toBeUndefined()
+    expect(snapTwo.config).toBeUndefined()
+    expect(a.servesModel("opencode", "alpha")).toBe(true)
+    expect(a.servesModel("opencode", "beta")).toBe(false)
+    expect(b.servesModel("opencode", "beta")).toBe(true)
+    expect(b.servesModel("opencode", "alpha")).toBe(false)
+    expect(a.providers.opencode?.models.alpha?.apiID).toBe("served-alpha")
+    expect(b.providers.opencode?.models.beta?.apiID).toBe("served-beta")
+    expect(requests).toEqual([
+      { url: `${DEFAULT_SERVER}/api/v2/config`, bearer: "Bearer secret-one", orgID: "org-one" },
+      { url: `${DEFAULT_SERVER}/api/v2/config`, bearer: "Bearer secret-two", orgID: "org-two" },
+    ])
+    for (const secret of ["secret-one", "secret-two", "remote-key-to-drop"]) {
+      expect(JSON.stringify([snapOne, snapTwo, a.providers, b.providers])).not.toContain(secret)
+    }
+    await Effect.runPromise(cache.resolve(one))
+    expect(requests).toHaveLength(2)
+  })
+
   test("production fetch adapter delegates to the shared Console config wire owner", async () => {
     const seen: HttpClientRequest.HttpClientRequest[] = []
     const http = HttpClient.make((request) => {

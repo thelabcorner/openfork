@@ -380,6 +380,24 @@ describe("session.llm.ai-sdk adapter", () => {
     })
   })
 
+  test("keeps finite nonnegative USD billing on AI SDK step finish even with no token counts", async () => {
+    for (const billed of [0, 0.005, -4, Infinity, "0.01"] as const) {
+      const events = await adapt([
+        uncheckedAdapterEvent({
+          type: "finish-step",
+          response: { id: "r-billing", timestamp: new Date(0), modelId: "test-model" },
+          finishReason: "stop",
+          rawFinishReason: "stop",
+          usage: { cost: billed },
+        }),
+      ])
+      const event = events.find((item) => item.type === "step-finish")
+      if (!event || event.type !== "step-finish") throw new Error("expected step-finish")
+      expect(event.usage?.cost).toBe(typeof billed === "number" && Number.isFinite(billed) && billed >= 0 ? billed : undefined)
+      if (billed === 0) expect(event.usage).toBeDefined()
+    }
+  })
+
   test("emits undefined usage when every AI SDK usage field is missing", async () => {
     // If every numeric field is undefined the translator should signal "no usage info"
     // by emitting undefined, not by polluting the event with usage: {}. Downstream cost

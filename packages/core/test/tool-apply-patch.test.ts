@@ -22,6 +22,7 @@ import { toolIdentity, executeTool, settleTool, toolDefinitions } from "./lib/to
 const sessionID = SessionV2.ID.make("ses_apply_patch_tool_test")
 const assertions: PermissionV2.AssertInput[] = []
 let denyAction: string | undefined
+let correctionAction: string | undefined
 let failRemoveTarget: string | undefined
 let readsBeforeEditApproval = 0
 let editApproved = false
@@ -42,6 +43,12 @@ const permission = Layer.succeed(
         Effect.andThen(
           input.action === denyAction ? Effect.fail(new PermissionV2.BlockedError({ rules: [] })) : Effect.void,
         ),
+        Effect.andThen(
+          Effect.gen(function* () {
+            if (input.action === correctionAction)
+              return yield* new PermissionV2.CorrectedError({ feedback: "Review the complete patch before applying." })
+          }),
+        ),
       ),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
@@ -54,6 +61,7 @@ const permission = Layer.succeed(
 const reset = () => {
   assertions.length = 0
   denyAction = undefined
+  correctionAction = undefined
   failRemoveTarget = undefined
   readsBeforeEditApproval = 0
   editApproved = false
@@ -130,6 +138,38 @@ const exists = (target: string) =>
 const it = testEffect(Layer.empty)
 
 describe("ApplyPatchTool", () => {
+  it.live("denied and corrected patch operations never create the target", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        const target = path.join(tmp.path, "blocked.txt")
+        const patchText = "*** Begin Patch\n*** Add File: blocked.txt\n+never\n*** End Patch"
+        return withTool(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            denyAction = "edit"
+            expect(yield* executeTool(registry, call(patchText, "call-blocked"))).toEqual({
+              type: "error",
+              value: "Tool request denied by permission policy.",
+            })
+            expect(yield* exists(target)).toBe(false)
+            expect(readsBeforeEditApproval).toBe(0)
+            denyAction = undefined
+            correctionAction = "edit"
+            expect(yield* executeTool(registry, call(patchText, "call-corrected"))).toEqual({
+              type: "error",
+              value: "Review the complete patch before applying.",
+            })
+            expect(yield* exists(target)).toBe(false)
+            expect(assertions.map((input) => input.action)).toEqual(["edit", "edit"])
+            expect(readsBeforeEditApproval).toBe(0)
+          }),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+
   it.live("registers and sequentially applies add, update, and delete hunks", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),

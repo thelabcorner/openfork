@@ -57,9 +57,9 @@ describe("openSessionTab", () => {
     )
   })
 
-  test("keeps the preview when switching to Changes", () => {
+  test("replaces the preview when directly opening a distinct non-file tab", () => {
     expect(openSessionTab(state(["file://a.ts"], "file://a.ts", "file://a.ts"), "changes")).toEqual(
-      state(["file://a.ts"], "changes", "file://a.ts"),
+      state(["changes"], "changes"),
     )
   })
 

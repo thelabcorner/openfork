@@ -262,6 +262,104 @@ describe("OpencodePlugin", () => {
     ),
   )
 
+  it.live("projects canonical Console v2 into the active catalog without legacy option lowering", () =>
+    Effect.gen(function* () {
+      const requests: Array<{ url: string; bearer?: string; org?: string }> = []
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          requests.push({
+            url: request.url,
+            bearer: request.headers.authorization,
+            org: request.headers["x-org-id"],
+          })
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({
+              providers: {
+                remote: {
+                  name: "Workspace remote",
+                  package: "aisdk:@ai-sdk/openai-compatible",
+                  settings: {
+                    baseURL: "https://opencode.ai/inference/openai/v1",
+                    apiKey: "discard-this-remote-key",
+                  },
+                  headers: { "x-workspace": "org-a", Authorization: "discard-this-remote-header" },
+                  body: { response_format: { type: "json_object" } },
+                  models: {
+                    chat: {
+                      modelID: "served-chat",
+                      name: "Workspace Chat",
+                      type: "chat",
+                      body: { max_output_tokens: 77, temperature: 0.4 },
+                      variants: [{ id: "precise", body: { top_p: 0.2 }, headers: { "x-variant": "precise" } }],
+                    },
+                    image: { type: "image" },
+                  },
+                },
+              },
+              policies: [],
+            }),
+          )
+        }),
+      )
+      const credentials = yield* Credential.Service
+      const catalog = yield* Catalog.Service
+      yield* catalog.transform((draft) => {
+        draft.provider.update(ProviderV2.ID.make("remote"), () => {})
+        draft.model.update(ProviderV2.ID.make("remote"), ModelV2.ID.make("chat"), () => {})
+      })
+      yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "selected-console-secret",
+          metadata: { server: "https://opencode.ai/console", orgID: "org-a" },
+        }),
+      })
+      yield* addPlugin(http)
+      const provider = required(
+        yield* eventually(
+          catalog.provider.get(ProviderV2.ID.make("remote")),
+          (item) => item?.integrationID === Integration.ID.make("opencode"),
+        ),
+      )
+      const chat = required(yield* catalog.model.get(ProviderV2.ID.make("remote"), ModelV2.ID.make("chat")))
+      expect(provider.api).toEqual({
+        type: "aisdk",
+        package: "@ai-sdk/openai-compatible",
+        url: "https://opencode.ai/inference/openai/v1",
+      })
+      expect(provider.request).toEqual({
+        headers: { "x-workspace": "org-a" },
+        body: { response_format: { type: "json_object" } },
+      })
+      expect(chat.api.id).toBe(ModelV2.ID.make("served-chat"))
+      expect(chat.name).toBe("Workspace Chat")
+      expect(chat.request.body).toEqual({
+        response_format: { type: "json_object" },
+        max_output_tokens: 77,
+        temperature: 0.4,
+      })
+      expect(chat.variants).toEqual([
+        {
+          id: ModelV2.VariantID.make("precise"),
+          headers: { "x-variant": "precise" },
+          body: { top_p: 0.2 },
+        },
+      ])
+      expect(requests).toEqual([
+        {
+          url: "https://opencode.ai/console/api/v2/config",
+          bearer: "Bearer selected-console-secret",
+          org: "org-a",
+        },
+      ])
+      for (const secret of ["discard-this-remote-key", "discard-this-remote-header", "selected-console-secret"]) {
+        expect(JSON.stringify({ provider, chat })).not.toContain(secret)
+      }
+    }),
+  )
+
   it.effect("uses a public key and disables paid models without credentials", () =>
     withEnv({ OPENCODE_API_KEY: undefined }, () =>
       Effect.gen(function* () {

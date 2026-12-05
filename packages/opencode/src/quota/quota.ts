@@ -5,6 +5,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { HttpClient } from "effect/unstable/http"
 import { Auth } from "@/auth"
+import { Account } from "@/account/account"
+import { AccountRepo } from "@/account/repo"
 import { ForkCredentials } from "@/fork/credentials"
 import { forkUsageSnapshot } from "@/fork/usage"
 import { SessionUsage } from "@opencode-ai/core/session/usage"
@@ -16,6 +18,7 @@ import { deepseek } from "./providers/deepseek"
 import { genspark } from "./providers/genspark"
 import { kimi } from "./providers/kimi"
 import { opencodeGo } from "./providers/opencode-go"
+import { consoleGoAccountSource } from "./providers/console-account"
 import { opencodeZen } from "./providers/opencode-zen"
 import { openrouter } from "./providers/openrouter"
 import { claude } from "./providers/claude"
@@ -73,6 +76,8 @@ const layer: Layer.Layer<
   Service,
   never,
   | Auth.Service
+  | Account.Service
+  | AccountRepo.Service
   | ForkCredentials.Service
   | SessionUsage.Service
   | HttpClient.HttpClient
@@ -81,12 +86,15 @@ const layer: Layer.Layer<
   Service,
   Effect.gen(function* () {
     const auth = yield* Auth.Service
+    const account = yield* Account.Service
+    const accountRepo = yield* AccountRepo.Service
     const credentials = yield* ForkCredentials.Service
     const sessionUsage = yield* SessionUsage.Service
     const http = yield* HttpClient.HttpClient
     const zenFreeUsage = yield* ZenFreeUsage.Service
+    const consoleGo = consoleGoAccountSource(account, accountRepo)
     const adapters: readonly Adapter[] = [
-      opencodeGo(auth, credentials),
+      opencodeGo(auth, credentials, undefined, consoleGo),
       opencodeZen(zenFreeUsage),
       openrouter(http, auth),
       kimi(http, auth),
@@ -209,5 +217,5 @@ const layer: Layer.Layer<
 export const node = LayerNode.make({
   service: Service,
   layer,
-  deps: [Auth.node, ForkCredentials.node, SessionUsage.node, httpClient, ZenFreeUsage.node],
+  deps: [Auth.node, Account.node, AccountRepo.node, ForkCredentials.node, SessionUsage.node, httpClient, ZenFreeUsage.node],
 })

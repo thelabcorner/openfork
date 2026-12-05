@@ -47,13 +47,24 @@ export function projectHostedNeutralModels(
     // URL chosen by account-qualified catalog metadata. This is the exact
     // upstream-operated Zen/Go host contract, NOT a generic custom-provider
     // alias compatibility rule.
-    const hostedURL = provider.id === "opencode-go"
-      ? "https://opencode.ai/zen/go/v1"
-      : "https://opencode.ai/zen/v1"
+    // The upstream models.dev catalog now advertises the canonical
+    // protocol-specific /inference/* routes while older hosted V1 catalogs
+    // still use /zen/*. This is a metadata projection allowlist, NOT a new
+    // inference authorization or permission to use a foreign transport.
+    // Go routes and Public Zen routes must never be accepted for each other.
+    const hostedURLs = provider.id === "opencode-go"
+      ? new Set(["https://opencode.ai/zen/go/v1", "https://opencode.ai/inference/go/openai/v1"])
+      : new Set([
+          "https://opencode.ai/zen/v1",
+          "https://opencode.ai/inference/openai/v1",
+          "https://opencode.ai/inference/anthropic/v1",
+          "https://opencode.ai/inference/systemone/v1",
+        ])
     // Reject the ENTIRE group if any alias lacks an explicit underlying API
     // witness. Never use one known alias to bless a conflicting sibling.
     if (candidates.some((model) =>
-      model.api.id !== baseModelID || model.api.url !== hostedURL || model.providerID !== provider.id ||
+      model.api.id !== baseModelID || !hostedURLs.has(model.api.url) || model.providerID !== provider.id ||
+      (model.api.url === "https://opencode.ai/inference/systemone/v1" && model.primitive !== "system-one") ||
       splitModelIDForProvider(model.id, provider.id).baseModelID !== baseModelID
     )) continue
     // Account-scoped metadata must not become a generic routable model with

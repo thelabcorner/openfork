@@ -14,10 +14,10 @@ import {
 } from "./translate-app"
 
 describe("translate app", () => {
-  test("parses one locale with the public model defaults", () => {
-    expect(parseTranslationArgs(["fr"])).toEqual({
-      target: "fr",
-      concurrency: 1,
+  test("parses the shipped-catalog check with public model defaults", () => {
+    expect(parseTranslationArgs(["all"])).toEqual({
+      target: "all",
+      concurrency: 4,
       model: "opencode/gpt-5.5",
       variant: "xhigh",
       dryRun: false,
@@ -51,30 +51,31 @@ describe("translate app", () => {
 
   test("rejects unsupported targets and invalid concurrency", () => {
     expect(() => parseTranslationArgs(["en"])).toThrow("Unknown locale")
+    expect(() => parseTranslationArgs(["fr"])).toThrow("Unknown locale") // English-only release
     expect(() => parseTranslationArgs(["fr", "de"])).toThrow("one locale")
     expect(() => parseTranslationArgs(["all", "--concurrency", "0"])).toThrow("positive integer")
   })
 
   test("parses fresh-process parity checks without requesting translation", () => {
-    expect(parseTranslationArgs(["fr", "--check"]).check).toBe(true)
+    expect(parseTranslationArgs(["all", "--check"]).check).toBe(true)
   })
 
-  test("limits each locale to its app surfaces", () => {
-    expect(targetFiles("fr")).toEqual([
-      "packages/app/src/i18n/fr.ts",
-      "packages/ui/src/i18n/fr.ts",
-      "packages/desktop/src/renderer/i18n/fr.ts",
-    ])
-    expect(targetFiles("tr")).toEqual([
-      "packages/app/src/i18n/tr.ts",
-      "packages/ui/src/i18n/tr.ts",
-      "packages/desktop/src/renderer/i18n/tr.ts",
-    ])
-    expect(targetFiles("dv")).toEqual([
-      "packages/app/src/i18n/dv.ts",
-      "packages/ui/src/i18n/dv.ts",
-      "packages/desktop/src/renderer/i18n/dv.ts",
-    ])
+  test("does not advertise unshipped native-desktop dictionaries for future locale paths", () => {
+    expect(targetFiles("fr")).toEqual(["packages/app/src/i18n/fr.ts", "packages/ui/src/i18n/fr.ts"])
+    expect(targetFiles("tr")).toEqual(["packages/app/src/i18n/tr.ts", "packages/ui/src/i18n/tr.ts"])
+    expect(targetFiles("dv")).toEqual(["packages/app/src/i18n/dv.ts", "packages/ui/src/i18n/dv.ts"])
+  })
+
+  test("English-only CLI check reports not applicable without starting an agent", () => {
+    const result = Bun.spawnSync([process.execPath, `${import.meta.dir}/translate-app.ts`, "all", "--check"], {
+      cwd: `${import.meta.dir}/..`,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(result.exitCode).toBe(0)
+    expect(new TextDecoder().decode(result.stdout)).toContain("translation check is not applicable")
+    expect(new TextDecoder().decode(result.stderr)).toBe("")
   })
 
   test("maps product locale codes to their glossaries", () => {

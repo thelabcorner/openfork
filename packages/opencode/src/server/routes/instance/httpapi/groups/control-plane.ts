@@ -29,7 +29,7 @@ export const ControlPlaneApi = HttpApi.make("controlPlane").add(
           identifier: "experimental.controlPlane.moveSession",
           summary: "Move session",
           description:
-            "Move a session to another directory, optionally transferring local changes within the same project. Moving without transferring changes re-associates the session with the destination's project.",
+            "Move a session to an existing absolute directory, optionally transferring local changes within the same project. Moving without transferring changes re-associates the session with the destination's project. Relative, missing, non-directory and inaccessible destinations are rejected before mutation.",
         }),
       ),
     )

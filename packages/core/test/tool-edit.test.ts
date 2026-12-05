@@ -25,6 +25,7 @@ const assertions: PermissionV2.AssertInput[] = []
 const writes: string[] = []
 let reads = 0
 let denyAction: string | undefined
+let correctionAction: string | undefined
 let afterRead = (_target: string, _content: Uint8Array): Effect.Effect<void> => Effect.void
 
 const permission = Layer.succeed(
@@ -33,7 +34,11 @@ const permission = Layer.succeed(
     assert: (input) =>
       Effect.sync(() => assertions.push(input)).pipe(
         Effect.andThen(
-          input.action === denyAction ? Effect.fail(new PermissionV2.BlockedError({ rules: [] })) : Effect.void,
+          Effect.gen(function* () {
+            if (input.action === denyAction) return yield* new PermissionV2.BlockedError({ rules: [] })
+            if (input.action === correctionAction)
+              return yield* new PermissionV2.CorrectedError({ feedback: "Review the replacement first." })
+          }),
         ),
       ),
     ask: () => Effect.die("unused"),
@@ -49,6 +54,7 @@ const reset = () => {
   writes.length = 0
   reads = 0
   denyAction = undefined
+  correctionAction = undefined
   afterRead = () => Effect.void
 }
 
@@ -228,7 +234,7 @@ describe("EditTool", () => {
             ),
           ).toEqual({
             type: "error",
-            value: `Unable to edit ${external}`,
+            value: "Tool request denied by permission policy.",
           })
           expect(assertions.map((input) => input.action)).toEqual(["external_directory"])
           expect(reads).toBe(0)
@@ -242,7 +248,7 @@ describe("EditTool", () => {
             ),
           ).toEqual({
             type: "error",
-            value: `Unable to edit ${external}`,
+            value: "Tool request denied by permission policy.",
           })
           expect(assertions.map((input) => input.action)).toEqual(["external_directory", "edit"])
           expect(reads).toBe(0)
@@ -276,13 +282,41 @@ describe("EditTool", () => {
                   call({ path: "secret.txt", oldString: "not present", newString: "replacement" }),
                 )
 
-                expect(matching).toEqual({ type: "error", value: "Unable to edit secret.txt" })
+                expect(matching).toEqual({ type: "error", value: "Tool request denied by permission policy." })
                 expect(missing).toEqual(matching)
                 expect(assertions.map((input) => input.action)).toEqual(["edit", "edit"])
                 expect(reads).toBe(0)
                 expect(writes).toEqual([])
               }),
             ),
+          ),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+
+  it.live("preserves user correction feedback without reading or modifying the file", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        correctionAction = "edit"
+        const target = path.join(tmp.path, "secret.txt")
+        return Effect.promise(() => fs.writeFile(target, "before")).pipe(
+          Effect.andThen(
+            withTool(tmp.path, (registry) =>
+              executeTool(registry, call({ path: "secret.txt", oldString: "before", newString: "after" })),
+            ),
+          ),
+          Effect.andThen((result) =>
+            Effect.gen(function* () {
+              expect(result).toEqual({ type: "error", value: "Review the replacement first." })
+              expect(assertions.map((input) => input.action)).toEqual(["edit"])
+              expect(reads).toBe(0)
+              expect(writes).toEqual([])
+              expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("before")
+            }),
           ),
         )
       },

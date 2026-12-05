@@ -151,6 +151,7 @@ async function buildTool() {
     Layer.mock(MCP.Service, {
       tools: () => Effect.succeed(mcpTools),
       clients: () => Effect.succeed({ [SERVER]: {} as any }),
+      exactTools: () => Effect.succeed(listed.map((def) => ({ server: SERVER, def }))),
       invokeTool: ({ server, tool, args, signal }) => {
         const prefix = `${McpCatalog.sanitize(server)}_`
         const entry = Object.entries(mcpTools).find(([key, candidate]) => key.startsWith(prefix) && candidate.def.name === tool)?.[1]

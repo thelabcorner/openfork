@@ -18,6 +18,7 @@ import {
 } from "./home-sessions-controller"
 import type { HomeSearchHit } from "./home-session-search-controller"
 import type { SessionSearchMessageMatch } from "./home-session-search-response"
+import { isArchivedSearchSession } from "./home-session-search-response"
 import { DialogSessionGroupName } from "@/components/dialog-session-group"
 import {
   HomeArchivedSessionRow,
@@ -487,6 +488,7 @@ function HomeSessionSearchRow(
       id={`home-session-search-option-${key()}`}
       data-key={key()}
       data-component="home-session-search-row"
+      data-archived={isArchivedSearchSession(props.hit.session) ? "true" : undefined}
       role="option"
       aria-selected={props.selected}
       class={`
@@ -519,7 +521,10 @@ function HomeSessionSearchRow(
         }}
         revealProjectOnHover={!!showProjectName()}
       />
-      <div class="flex min-w-0 flex-1 items-center gap-1.5">
+      <div
+        class="flex min-w-0 flex-1 items-center gap-1.5"
+        classList={{ "opacity-70": isArchivedSearchSession(props.hit.session) }}
+      >
         <HomeSessionTitle title={title()} showProjectName={!!showProjectName()} search />
         <Show when={showProjectName()}>
           <HomeSessionProjectName name={props.hit.projectName} search />

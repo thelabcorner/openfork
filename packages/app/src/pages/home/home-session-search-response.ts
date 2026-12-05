@@ -17,6 +17,14 @@ export type SessionSearchResult = {
   messageMatches: SessionSearchMessageMatch[]
 }
 
+/** V2 donor 45277af6cf: archived matches remain discoverable and selectable,
+ * but visibly recede from an active session in a typed search result.
+ * A zero archive timestamp is still archived; boolean coercion is incorrect.
+ */
+export function isArchivedSearchSession(session: Pick<Session, "time">): boolean {
+  return session.time.archived !== undefined
+}
+
 export function normalizeSessionSearchResponse(response: unknown): SessionSearchResult {
   if (isSessionSearchResult(response)) return response
   const record = asRecord(response)

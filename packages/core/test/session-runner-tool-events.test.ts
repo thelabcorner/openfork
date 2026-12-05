@@ -26,6 +26,10 @@ const capture = (snapshot?: Effect.Effect<string | undefined>) => {
         })
         return event
       }),
+    // This publisher must use the ordinary event path; durable writer APIs are unexpected here.
+    publishOutbox: () => Effect.die(new Error("unexpected outbox publication")),
+    publishWithAdmission: () => Effect.die(new Error("unexpected atomic admission")),
+    removeWithDomain: () => Effect.die(new Error("unexpected domain removal")),
     subscribe: () => Stream.empty,
     all: () => Stream.empty,
     durable: () => Stream.empty,

@@ -7,13 +7,15 @@ export const HOME_V2_SESSION_FIRST_PAGE = 256
 export const HOME_V2_SESSION_PAGE_LIMIT = 5_000
 export const HOME_SESSION_EVENT_OVERLAY_LIMIT = 512
 
-export type HomeSessionEvent = {
-  type: "session.created" | "session.updated" | "session.deleted"
-  properties: { sessionID: string; info: Session }
-} | {
-  type: "session.renamed"
-  properties: { sessionID: string; title: string; updated: number }
-}
+export type HomeSessionEvent =
+  | {
+      type: "session.created" | "session.updated" | "session.deleted"
+      properties: { sessionID: string; info: Session }
+    }
+  | {
+      type: "session.renamed"
+      properties: { sessionID: string; title: string; updated: number }
+    }
 export type HomeSessionEvents = {
   sequence: number
   entries: Array<{ sequence: number; event: HomeSessionEvent }>
@@ -192,12 +194,20 @@ export function createHomeSessionIndexCache(queryClient: QueryClient, server: st
       queryClient.setQueryData<HomeSessionEvents>(eventsKey, { sequence: next.sequence, entries: [] })
     },
     remove(sessionID: string) {
-      if (!queryClient.getQueryState(indexKey)) return
+      if (!queryClient.getQueryState(indexKey)) {
+        // Archiving can succeed while Home has never mounted its index. Fence
+        // stale caller-held snapshots until an authoritative fetch or restore
+        // proves the row current; do not create a query solely for decoration.
+        if (removed.size < HOME_SESSION_EVENT_OVERLAY_LIMIT) removed.add(sessionID)
+        return
+      }
       const current = queryClient.getQueryData<HomeSessionEvents>(eventsKey)
       const eventAlreadyRemoves = (current?.entries ?? []).some(({ event }) => {
         if (event.properties.sessionID !== sessionID) return false
-        return event.type === "session.deleted" ||
+        return (
+          event.type === "session.deleted" ||
           (event.type === "session.updated" && typeof event.properties.info.time.archived === "number")
+        )
       })
       // Retain an ID only when an older in-flight snapshot could reinsert it.
       // Bound this guard; crossing the cap requests a fresh authoritative index.
@@ -223,8 +233,7 @@ export function createHomeSessionIndexCache(queryClient: QueryClient, server: st
     refresh(event: Event["type"], repair = false) {
       const result = homeSessionIndexRefresh(event, connected, repair)
       connected = result.connected
-      const sessionChange =
-        event === "session.created" || event === "session.updated" || event === "session.deleted"
+      const sessionChange = event === "session.created" || event === "session.updated" || event === "session.deleted"
       // Live Home consumers receive the event through apply(). If Home has no
       // observer, preserve a stale marker so its next mount cannot trust an
       // index that missed session changes while it was unmounted.

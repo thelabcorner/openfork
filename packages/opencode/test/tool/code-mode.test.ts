@@ -42,6 +42,7 @@ function mcpTool(
 function harness(input: {
   mcpTools: Record<string, MCP.McpTool>
   servers: string[]
+  offline?: boolean
   permission?: PermissionV1.Rule[]
   trigger?: Plugin.Interface["trigger"]
 }) {
@@ -59,8 +60,15 @@ function harness(input: {
       get: () => Effect.succeed({ permission: [] } as any),
     }),
     Layer.mock(MCP.Service, {
-      tools: () => Effect.succeed(input.mcpTools),
-      clients: () => Effect.succeed(Object.fromEntries(input.servers.map((name) => [name, {} as any]))),
+      tools: () => Effect.succeed(input.offline ? {} : input.mcpTools),
+      clients: () => Effect.succeed(input.offline ? {} : Object.fromEntries(input.servers.map((name) => [name, {} as any]))),
+      exactTools: () => Effect.succeed(
+        Object.entries(input.mcpTools).map(([key, entry]) => {
+          const server = [...input.servers].sort((a, b) => b.length - a.length)
+            .find((name) => key.startsWith(McpCatalog.sanitize(name) + "_")) ?? key.split("_")[0]!
+          return { server, def: entry.def, ...(entry.timeout === undefined ? {} : { timeout: entry.timeout }) }
+        }),
+      ),
       invokeTool: ({ server, tool, args, signal }) => {
         const prefix = `${McpCatalog.sanitize(server)}_`
         const entry = Object.entries(input.mcpTools).find(([key, candidate]) => key.startsWith(prefix) && candidate.def.name === tool)?.[1]
@@ -88,12 +96,13 @@ function build(
   servers?: string[],
   permission?: PermissionV1.Rule[],
   trigger?: Plugin.Interface["trigger"],
+  offline = false,
 ) {
   const names = serverNames(mcpTools, servers)
   return Effect.runPromise(
     CodeModeTool.pipe(
       Effect.flatMap(Tool.init),
-      Effect.provide(harness({ mcpTools, servers: names, permission, trigger })),
+      Effect.provide(harness({ mcpTools, servers: names, permission, trigger, offline })),
     ),
   )
 }
@@ -311,6 +320,24 @@ describe("code mode execute", () => {
     expect(output.output).toBe("HELLO WORLD")
     expect(output.metadata.toolCalls).toEqual([
       { tool: "greeter.hello", status: "completed", input: { name: "world" } },
+    ])
+  })
+
+  test("Code Mode discovers an offline-but-pinned MCP tool and invokes it through the native reconnect owner", async () => {
+    const seen: unknown[] = []
+    const tool = await build({
+      greeter_hello: mcpTool("hello", (args) => {
+        seen.push(args)
+        return { content: [{ type: "text", text: `hello ${args.name}` }] }
+      }),
+    }, ["greeter"], undefined, undefined, true)
+    const output = await Effect.runPromise(
+      tool.execute({ code: "return await tools.greeter.hello({ name: 'offline' })" }, ctx),
+    )
+    expect(output.output).toBe("hello offline")
+    expect(seen).toEqual([{ name: "offline" }])
+    expect(output.metadata.toolCalls).toEqual([
+      { tool: "greeter.hello", status: "completed", input: { name: "offline" } },
     ])
   })
 

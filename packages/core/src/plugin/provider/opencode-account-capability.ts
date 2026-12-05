@@ -1,5 +1,6 @@
 import { Hash } from "../../util/hash"
 import type { Snapshot } from "./opencode-account-config"
+import type { ConsoleV2Config, ConsoleV2Model } from "./opencode-console-v2"
 
 const SENSITIVE_OPTION_KEYS = new Set([
   "apikey",
@@ -55,12 +56,25 @@ export interface AccountModelCapability {
   readonly apiID: string
   readonly providerID: string
   readonly config: Readonly<Record<string, unknown>>
+  /** Raw modern direct request overlays; not legacy provider options. */
+  readonly modern?: {
+    readonly body?: Readonly<Record<string, unknown>>
+    readonly settings?: Readonly<Record<string, unknown>>
+    readonly variants?: ReadonlyArray<{
+      readonly id: string
+      readonly headers?: Readonly<Record<string, string>>
+      readonly body?: Readonly<Record<string, unknown>>
+      readonly settings?: Readonly<Record<string, unknown>>
+    }>
+  }
 }
 
 export interface AccountProviderCapability {
   /** Account-neutral V1 provider selection key from the config record. */
   readonly id: string
   readonly name?: string
+  /** V2 canonical model donor; not an account selector or a route witness. */
+  readonly canonical?: string
   readonly configuredID?: string
   readonly api?: string
   readonly npm?: string
@@ -69,6 +83,154 @@ export interface AccountProviderCapability {
   readonly models: Readonly<Record<string, AccountModelCapability>>
   /** Stable, secret-free identity of this account-specific transport definition. */
   readonly configIdentity: string
+  readonly modern?: { readonly body?: Readonly<Record<string, unknown>> }
+}
+
+const modernRecord = (value: unknown): Readonly<Record<string, unknown>> =>
+  value && typeof value === "object" && !Array.isArray(value) ? (value as Readonly<Record<string, unknown>>) : {}
+
+const modernFinite = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+
+/** Upstream V2 uses aisdk-prefixed package specifiers, while V1 SDK
+ * construction expects the real import. Unknown protocols fail closed.
+ */
+function sdkPackage(value: string | undefined): string | undefined {
+  if (!value) return undefined
+  if (value.startsWith("aisdk:")) {
+    const name = value.slice("aisdk:".length)
+    if (!name) throw new Error("OpenCode Console V2 provider has an empty SDK package")
+    return name
+  }
+  if (value.includes(":")) throw new Error("OpenCode Console V2 provider uses an unsupported package protocol")
+  return value
+}
+
+/** V2 may publish context pricing tiers. Do not misstate a variable schedule as one flat V1 cost. */
+function modernCost(model: ConsoleV2Model) {
+  const price = Array.isArray(model.cost) ? (model.cost.length === 1 ? model.cost[0] : undefined) : model.cost
+  const cost = modernRecord(price)
+  const input = modernFinite(cost.input)
+  const output = modernFinite(cost.output)
+  if (input === undefined || output === undefined) return undefined
+  const cache = modernRecord(cost.cache)
+  return {
+    input,
+    output,
+    ...(modernFinite(cache.read) === undefined ? {} : { cache_read: modernFinite(cache.read) }),
+    ...(modernFinite(cache.write) === undefined ? {} : { cache_write: modernFinite(cache.write) }),
+  }
+}
+
+export function projectConsoleV2Providers(modern: ConsoleV2Config): Record<string, AccountProviderCapability> {
+  const providers: Record<string, AccountProviderCapability> = Object.create(null)
+  for (const [providerID, source] of Object.entries(modern.providers)) {
+    if (!providerID || ["__proto__", "prototype", "constructor"].includes(providerID)) continue
+    const options = (sanitize(source.settings ?? {}) ?? {}) as Record<string, unknown>
+    const npm = sdkPackage(source.package)
+    const headers = sanitizeHeaders(source.headers)
+    const body = (sanitize(source.body ?? {}) ?? {}) as Record<string, unknown>
+    const models: Record<string, AccountModelCapability> = Object.create(null)
+
+    for (const [modelID, raw] of Object.entries(source.models ?? {})) {
+      if (raw.disabled || !modelID || ["__proto__", "prototype", "constructor"].includes(modelID)) continue
+      // V2's non-language primitives have different transport contracts.
+      // A V1 language adapter must not present them as ordinary chat models.
+      if (raw.type !== undefined && raw.type !== "chat" && raw.type !== "decision") continue
+      const settings = (sanitize(raw.settings ?? {}) ?? {}) as Record<string, unknown>
+      const modelHeaders = sanitizeHeaders(raw.headers)
+      const modelBody = (sanitize(raw.body ?? {}) ?? {}) as Record<string, unknown>
+      const modelNpm = sdkPackage(raw.package) ?? npm
+      const choices = raw.variants?.map((variant) => ({
+        id: variant.id,
+        headers: sanitizeHeaders(variant.headers),
+        body: (sanitize(variant.body ?? {}) ?? {}) as Record<string, unknown>,
+        settings: (sanitize(variant.settings ?? {}) ?? {}) as Record<string, unknown>,
+      }))
+      const wireID = raw.modelID?.trim() || modelID
+      const api =
+        typeof settings.baseURL === "string" && settings.baseURL.trim()
+          ? settings.baseURL
+          : typeof options.baseURL === "string"
+            ? options.baseURL
+            : undefined
+      const cost = modernCost(raw)
+      const limit = modernRecord(raw.limit)
+      const supports = modernRecord(raw.capabilities)
+      const input = Array.isArray(supports.input) ? supports.input : undefined
+      const output = Array.isArray(supports.output) ? supports.output : undefined
+      const reasoning = modernRecord(supports.reasoning)
+      const modelConfig: Record<string, unknown> = {
+        id: wireID,
+        ...(raw.name ? { name: raw.name } : {}),
+        ...(raw.family ? { family: raw.family } : {}),
+        ...(raw.releaseDate ? { release_date: raw.releaseDate } : {}),
+        ...(raw.type === "decision" ? { primitive: "system-one" } : {}),
+        ...(cost ? { cost } : {}),
+        ...(modernFinite(limit.context) !== undefined && modernFinite(limit.output) !== undefined
+          ? {
+              limit: {
+                context: modernFinite(limit.context),
+                output: modernFinite(limit.output),
+                ...(modernFinite(limit.input) === undefined ? {} : { input: modernFinite(limit.input) }),
+              },
+            }
+          : {}),
+        ...(typeof supports.tools === "boolean" ? { tool_call: supports.tools } : {}),
+        ...(typeof supports.temperature === "boolean" ? { temperature: supports.temperature } : {}),
+        ...(typeof reasoning.supported === "boolean" ? { reasoning: reasoning.supported } : {}),
+        ...(input || output
+          ? {
+              modalities: {
+                ...(input ? { input: input.filter((item): item is string => typeof item === "string") } : {}),
+                ...(output ? { output: output.filter((item): item is string => typeof item === "string") } : {}),
+              },
+            }
+          : {}),
+        provider: {
+          ...(modelNpm ? { npm: modelNpm } : {}),
+          ...(api ? { api } : {}),
+        },
+        options: settings,
+        ...(modelHeaders ? { headers: modelHeaders } : {}),
+        variants: Object.fromEntries(
+          (choices ?? []).map((variant) => [
+            variant.id,
+            {
+              options: variant.settings,
+              ...(variant.headers ? { headers: variant.headers } : {}),
+            },
+          ]),
+        ),
+      }
+      models[modelID] = {
+        id: modelID,
+        apiID: wireID,
+        providerID,
+        config: modelConfig,
+        modern: {
+          settings,
+          body: modelBody,
+          variants: choices,
+        },
+      }
+    }
+
+    const transport = { providerID, package: npm, options, headers, body, models }
+    providers[providerID] = {
+      id: providerID,
+      ...(source.name ? { name: source.name } : {}),
+      ...(source.canonical ? { canonical: source.canonical } : {}),
+      ...(npm ? { npm } : {}),
+      ...(typeof options.baseURL === "string" ? { api: options.baseURL } : {}),
+      options,
+      ...(headers ? { headers } : {}),
+      models,
+      modern: { body },
+      configIdentity: Hash.fast(JSON.stringify(canonical(transport))),
+    }
+  }
+  return providers
 }
 
 export interface AccountCapabilitySnapshot {
@@ -86,6 +248,17 @@ export interface AccountCapabilitySnapshot {
  * it remains account-specific and is safe to attach to a router Candidate.
  */
 export function projectAccountCapabilities(snapshot: Snapshot): AccountCapabilitySnapshot {
+  if (snapshot.modern) {
+    const providers = projectConsoleV2Providers(snapshot.modern)
+    return {
+      scope: snapshot.scope,
+      credentialID: snapshot.credentialID,
+      credentialRevision: snapshot.credentialRevision,
+      configVersion: snapshot.version,
+      providers,
+      servesModel: (providerID, modelID) => providers[providerID]?.models[modelID] !== undefined,
+    }
+  }
   const providers: Record<string, AccountProviderCapability> = {}
 
   for (const [providerKey, rawProvider] of Object.entries(snapshot.config?.provider ?? {})) {
@@ -116,9 +289,7 @@ export function projectAccountCapabilities(snapshot: Snapshot): AccountCapabilit
       npm: rawProvider.npm,
       options,
       headers: providerHeaders,
-      models: Object.fromEntries(
-        Object.entries(models).map(([id, model]) => [id, model.config]),
-      ),
+      models: Object.fromEntries(Object.entries(models).map(([id, model]) => [id, model.config])),
     }
     providers[providerID] = {
       id: providerID,

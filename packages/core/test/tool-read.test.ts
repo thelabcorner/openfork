@@ -58,13 +58,16 @@ const reader = Layer.succeed(
   }),
 )
 let allow = true
+let correctionAction: string | undefined
 const permission = Layer.succeed(
   PermissionV2.Service,
   PermissionV2.Service.of({
-    assert: (input) =>
-      Effect.sync(() => {
-        assertions.push(input)
-      }).pipe(Effect.andThen(allow ? Effect.void : Effect.fail(new PermissionV2.BlockedError({ rules: [] })))),
+    assert: (input) => Effect.gen(function* () {
+      assertions.push(input)
+      if (correctionAction === input.action)
+        return yield* new PermissionV2.CorrectedError({ feedback: "Please read a smaller section." })
+      if (!allow) return yield* new PermissionV2.BlockedError({ rules: [] })
+    }),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
     get: () => Effect.die("unused"),
@@ -151,6 +154,7 @@ describe("ReadTool", () => {
     readCalls.length = 0
     listCalls.length = 0
     allow = true
+    correctionAction = undefined
     resolvedType = "file"
     resolveFailure = undefined
     readResult = {
@@ -539,8 +543,24 @@ describe("ReadTool", () => {
           ...toolIdentity,
           call: { type: "tool-call", id: "call-read", name: "read", input: { path: "README.md" } },
         }),
-      ).toEqual({ type: "error", value: "Unable to read README.md" })
+      ).toEqual({ type: "error", value: "Tool request denied by permission policy." })
       expect(readCalls).toEqual([])
+    }),
+  )
+
+  it.effect("reports user correction feedback without invoking the reader", () =>
+    Effect.gen(function* () {
+      correctionAction = "read"
+      const registry = yield* ToolRegistry.Service
+      const result = yield* executeTool(registry, {
+        sessionID,
+        ...toolIdentity,
+        call: { type: "tool-call", id: "call-corrected-read", name: "read", input: { path: "README.md" } },
+      })
+      expect(result).toEqual({ type: "error", value: "Please read a smaller section." })
+      expect(assertions.map((input) => input.action)).toEqual(["read"])
+      expect(readCalls).toEqual([])
+      expect(listCalls).toEqual([])
     }),
   )
 
@@ -594,7 +614,7 @@ describe("ReadTool", () => {
           ...toolIdentity,
           call: { type: "tool-call", id: "call-read-directory-denied", name: "read", input: { path: "src" } },
         }),
-      ).toEqual({ type: "error", value: "Unable to read src" })
+      ).toEqual({ type: "error", value: "Tool request denied by permission policy." })
       expect(listCalls).toEqual([])
     }),
   )

@@ -14,7 +14,16 @@ import {
   type ToolResultPart,
 } from "../schema"
 import { isRecord } from "../utils/record"
+import { reportedCost } from "../schema/events"
 export { isRecord }
+
+/** OpenRouter, LiteLLM and hosted Zen include actual USD charges in usage.cost.
+ * A bad price must not make valid token usage fail decoding or poison billing.
+ */
+export const reportedBilling = (usage: unknown) => {
+  const amount = isRecord(usage) ? reportedCost(usage.cost) : undefined
+  return amount === undefined ? {} : { cost: amount }
+}
 
 export const Json = Schema.fromJsonString(Schema.Unknown)
 export const decodeJson = Schema.decodeUnknownSync(Json)

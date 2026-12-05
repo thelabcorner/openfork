@@ -13,6 +13,7 @@ import { PermissionV2 } from "../permission"
 import { ToolRegistry } from "./registry"
 import { Tool } from "./tool"
 import { Tools } from "./tools"
+import { toolFailure } from "./permission-failure"
 
 export const name = "apply_patch"
 
@@ -186,7 +187,11 @@ const layer = Layer.effectDiscard(
                   { discard: true },
                 )
                 return { applied, files: patchFiles }
-              }).pipe(Effect.mapError((error) => (error instanceof ToolFailure ? error : fail("patch"))))
+              }).pipe(Effect.mapError((error) =>
+                error instanceof PermissionV2.BlockedError || error instanceof PermissionV2.CorrectedError
+                  ? toolFailure(error, "Unable to apply patch")
+                  : error instanceof ToolFailure ? error : fail("patch"),
+              ))
             },
           }),
           "edit",

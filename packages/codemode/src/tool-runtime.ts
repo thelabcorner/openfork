@@ -117,9 +117,10 @@ export class ToolReference {
 /**
  * Maximum nesting depth for values crossing a data boundary. Fixed (not a configurable
  * limit) purely because it produces a clearer diagnostic than a native stack-overflow
- * RangeError would.
+ * RangeError would. Some real tool payloads (notably accessibility trees) exceed 32
+ * levels; matching the V2.4.5 Code Mode donor's 256-level boundary keeps them usable.
  */
-const MAX_VALUE_DEPTH = 32
+const MAX_VALUE_DEPTH = 256
 
 export class ToolRuntimeError extends Error {
   constructor(
@@ -258,7 +259,7 @@ export const copyIn = (
   preserveSandboxValues = false,
   rootBudget?: CodeExecutionBudget,
 ): unknown => {
-  const budget = rootBudget ? { root: rootBudget, bytes: 0 } satisfies LeafBudget : undefined
+  const budget = rootBudget ? ({ root: rootBudget, bytes: 0 } satisfies LeafBudget) : undefined
   const copied = copyBounded(value, label, 0, new Set(), preserveSandboxValues, budget)
   if (budget) rootBudget!.remainingAggregateBytes -= budget.bytes
   return copied
@@ -500,6 +501,35 @@ const termForms = (term: string): Array<string> => {
   return forms
 }
 
+// V2 donor df2f7837e1: a model often searches the exact tool path returned by
+// a prior discovery call. Re-tokenizing every path and rendering every call
+// expression on each repeated exact query is linear in the whole catalog.
+// Keep one weakly held lookup per *prepared* catalog, and retain original
+// positions for the fork's existing first-in-scope semantics when a literal
+// path and a rendered JavaScript expression collide.
+type IndexedSearchEntry = { readonly entry: SearchEntry; readonly position: number }
+type ExactSearchIndex = {
+  readonly paths: ReadonlyMap<string, ReadonlyArray<IndexedSearchEntry>>
+  readonly expressions: ReadonlyMap<string, ReadonlyArray<IndexedSearchEntry>>
+}
+const exactSearchIndexes = new WeakMap<ReadonlyArray<SearchEntry>, ExactSearchIndex>()
+const exactSearchIndex = (entries: ReadonlyArray<SearchEntry>): ExactSearchIndex => {
+  const known = exactSearchIndexes.get(entries)
+  if (known) return known
+  const paths = new Map<string, IndexedSearchEntry[]>()
+  const expressions = new Map<string, IndexedSearchEntry[]>()
+  for (const [position, entry] of entries.entries()) {
+    const indexed = { entry, position }
+    const path = entry.description.path
+    const expression = toolExpression(path)
+    paths.set(path, [...(paths.get(path) ?? []), indexed])
+    expressions.set(expression, [...(expressions.get(expression) ?? []), indexed])
+  }
+  const made = { paths, expressions }
+  exactSearchIndexes.set(entries, made)
+  return made
+}
+
 const makeSearchTool = (searchIndex: ReadonlyArray<SearchEntry>): Definition => ({
   _tag: "CodeModeTool",
   description: "Search available Code Mode tools",
@@ -510,20 +540,25 @@ const makeSearchTool = (searchIndex: ReadonlyArray<SearchEntry>): Definition => 
       const request = input as typeof SearchInput.Type
       const query = request.query ?? ""
       const offset = request.offset ?? 0
-      const scoped =
-        request.namespace === undefined
-          ? searchIndex
-          : searchIndex.filter((entry) => entry.namespace === request.namespace)
       // A query that names one tool path exactly (canonical path or rendered JavaScript
       // expression) is a lookup, not a search: return that tool alone.
       const trimmed = query.trim()
       const pathQuery = trimmed.startsWith("tools.") ? trimmed.slice("tools.".length) : trimmed
-      const exact =
-        pathQuery === ""
-          ? undefined
-          : scoped.find(
-              (entry) => entry.description.path === pathQuery || toolExpression(entry.description.path) === trimmed,
-            )
+      const inScope = (entry: SearchEntry) => request.namespace === undefined || entry.namespace === request.namespace
+      let exact: SearchEntry | undefined
+      if (pathQuery !== "") {
+        const lookup = exactSearchIndex(searchIndex)
+        let first: IndexedSearchEntry | undefined
+        for (const candidate of [...(lookup.paths.get(pathQuery) ?? []), ...(lookup.expressions.get(trimmed) ?? [])]) {
+          if (!inScope(candidate.entry) || (first && first.position <= candidate.position)) continue
+          first = candidate
+        }
+        exact = first?.entry
+      }
+      // An exact query should not allocate a namespace-filtered copy of the
+      // catalog just to discard it. Non-exact scoring remains unchanged.
+      const scoped =
+        exact !== undefined ? [] : request.namespace === undefined ? searchIndex : searchIndex.filter(inScope)
       const terms = tokenize(query).map(termForms)
       // Additive field-weighted scoring, summed across terms: exact path or path segment
       // (20) > path substring (8) > description substring (4) > any searchable text,
@@ -885,7 +920,12 @@ export const make = <R>(
           const index = yield* Effect.sync(() => {
             recordCall(call)
             return calls.length - 1
-          }).pipe(Effect.tap((callIndex) => hooks?.onToolCallStart?.({ index: callIndex, name: ref, input: externalInput }) ?? Effect.void))
+          }).pipe(
+            Effect.tap(
+              (callIndex) =>
+                hooks?.onToolCallStart?.({ index: callIndex, name: ref, input: externalInput }) ?? Effect.void,
+            ),
+          )
           return yield* observeEnd(
             Effect.gen(function* () {
               const raw = yield* runHost(Effect.suspend(() => hostCall(ref, externalInput)))

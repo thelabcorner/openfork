@@ -1,16 +1,10 @@
 #!/usr/bin/env bun
 
+import { existsSync } from "node:fs"
 import path from "path"
 import { parseArgs } from "util"
 import { pathToFileURL } from "url"
-import {
-  DESKTOP_NATIVE_LOCALES,
-  desktopNativePluralCategories,
-  type DesktopNativeLocale,
-} from "../packages/app/src/i18n/desktop-native"
-
-type Locale = Exclude<DesktopNativeLocale, "en">
-const locales = DESKTOP_NATIVE_LOCALES.filter((locale): locale is Locale => locale !== "en")
+import { DESKTOP_NATIVE_LOCALES } from "../packages/app/src/i18n/desktop-native"
 
 const languages = {
   ar: "Arabic",
@@ -74,14 +68,24 @@ const languages = {
   uz: "Uzbek (Latin)",
   zh: "Simplified Chinese",
   zht: "Traditional Chinese",
-} as const satisfies Record<Locale, string>
+} as const
 
+type Locale = keyof typeof languages
 type Dictionary = Record<string, string>
 type Drift = ReturnType<typeof findDrift>
 type Domain = { name: string; source: string; target: string; drift: Drift }
 
-const desktopLocales = new Set<Locale>(locales)
 const root = path.resolve(import.meta.dir, "..")
+// App and UI translations are discovered separately from the native desktop catalog.
+// English-only releases intentionally have no non-English translation targets.
+const locales = Object.keys(languages)
+  .filter((locale): locale is Locale => Object.hasOwn(languages, locale))
+  .filter(
+    (locale) =>
+      existsSync(path.join(root, `packages/app/src/i18n/${locale}.ts`)) &&
+      existsSync(path.join(root, `packages/ui/src/i18n/${locale}.ts`)),
+  )
+const desktopLocales = new Set<string>(DESKTOP_NATIVE_LOCALES)
 
 export function parseTranslationArgs(args: string[]) {
   const parsed = parseArgs({
@@ -132,7 +136,7 @@ export function findDrift(source: Dictionary, target: Dictionary, locale?: Local
   const pluralVariants = new Map(
     (locale
       ? pluralFamilies(source).flatMap((key) =>
-          desktopNativePluralCategories(locale)
+          pluralCategories(locale)
             .filter((category) => category !== "one" && category !== "other")
             .map((category) => [`${key}.${category}`, `${key}.other`] as const),
         )
@@ -264,6 +268,11 @@ Examples:
   bun run translate:app -- fr
   bun run translate:app -- all --concurrency 4
 `)
+    return
+  }
+
+  if (options.target === "all" && locales.length === 0) {
+    console.log("No non-English app/UI locales are shipped; translation check is not applicable.")
     return
   }
 
@@ -503,7 +512,19 @@ function changed(drift: Drift) {
 }
 
 function isLocale(value: string): value is Locale {
-  return Object.hasOwn(languages, value)
+  return locales.some((locale) => locale === value)
+}
+
+function pluralCategories(locale: Locale) {
+  // Product aliases are not always BCP 47 language tags (br means pt-BR, not Breton).
+  const tags: Partial<Record<Locale, string>> = {
+    br: "pt-BR",
+    no: "nb",
+    zh: "zh-CN",
+    zht: "zh-TW",
+    pa: "pa-Arab-PK",
+  }
+  return new Intl.PluralRules(tags[locale] ?? locale).resolvedOptions().pluralCategories
 }
 
 function isDictionary(value: unknown): value is Dictionary {

@@ -9,8 +9,7 @@ const record = (value: unknown): Readonly<Record<string, unknown>> =>
     ? (value as Readonly<Record<string, unknown>>)
     : {}
 
-const string = (value: unknown) =>
-  typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined
+const string = (value: unknown) => (typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined)
 
 const sensitiveHeaders = new Set(["authorization", "proxy-authorization", "x-api-key", "api-key"])
 
@@ -63,15 +62,16 @@ export function compile(
 
   const raw = record(capability.config)
   const rawProvider = record(raw.provider)
+  const modern = provider.modern !== undefined
   const packageName =
-    string(rawProvider.npm) ??
-    provider.npm ??
-    (base.api.type === "aisdk" ? base.api.package : undefined)
-  const apiURL =
-    string(rawProvider.api) ??
-    provider.api ??
-    string(provider.options.baseURL) ??
-    base.api.url
+    string(rawProvider.npm) ?? provider.npm ?? (base.api.type === "aisdk" ? base.api.package : undefined)
+  const apiURL = modern
+    ? (string(capability.modern?.settings?.baseURL) ??
+      string(provider.options.baseURL) ??
+      string(rawProvider.api) ??
+      provider.api ??
+      base.api.url)
+    : (string(rawProvider.api) ?? provider.api ?? string(provider.options.baseURL) ?? base.api.url)
 
   const api: ModelV2.Info["api"] = packageName
     ? {
@@ -94,23 +94,35 @@ export function compile(
     ...(provider.headers ?? {}),
     ...headers(raw.headers),
   }
-  const requestBody = {
-    ...lowerer.request(providerOptions),
-    ...lowerer.request(modelOptions),
-  }
+  const requestBody = modern
+    ? {
+        ...withoutTransportCredentials(record(provider.modern?.body)),
+        ...withoutTransportCredentials(record(capability.modern?.body)),
+      }
+    : {
+        ...lowerer.request(providerOptions),
+        ...lowerer.request(modelOptions),
+      }
 
   const configuredVariants = record(raw.variants)
-  const variants =
-    Object.keys(configuredVariants).length === 0
+  const variants = modern
+    ? (capability.modern?.variants ?? []).map((variant) => ({
+        id: ModelV2.VariantID.make(variant.id),
+        headers: headers(variant.headers),
+        body: withoutTransportCredentials(record(variant.body)),
+      }))
+    : Object.keys(configuredVariants).length === 0
       ? []
       : Object.entries(configuredVariants).flatMap(([id, value]) => {
           const item = record(value)
           if (item.disabled === true) return []
-          return [{
-            id: ModelV2.VariantID.make(id),
-            headers: headers(item.headers),
-            body: lowerer.request(withoutTransportCredentials(record(item.options))),
-          }]
+          return [
+            {
+              id: ModelV2.VariantID.make(id),
+              headers: headers(item.headers),
+              body: lowerer.request(withoutTransportCredentials(record(item.options))),
+            },
+          ]
         })
 
   return ModelV2.Info.make({

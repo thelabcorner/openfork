@@ -11,6 +11,7 @@ import { PermissionV2 } from "../permission"
 import { ToolRegistry } from "./registry"
 import { Tool } from "./tool"
 import { Tools } from "./tools"
+import { toolFailure } from "./permission-failure"
 
 export const name = "skill"
 const FILE_LIMIT = 10
@@ -114,7 +115,11 @@ const layer = Layer.effectDiscard(
                   directory,
                   output: toModelOutput(skill, files),
                 }
-              }).pipe(Effect.mapError((error) => unableToLoad(input.name, error)))
+              }).pipe(Effect.mapError((error) =>
+                error instanceof PermissionV2.BlockedError || error instanceof PermissionV2.CorrectedError
+                  ? toolFailure(error, `Unable to load skill ${input.name}`)
+                  : unableToLoad(input.name, error),
+              ))
             }),
         }),
       })

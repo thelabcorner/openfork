@@ -1,6 +1,5 @@
 export * as GrepTool from "./grep"
 
-import { ToolFailure } from "@opencode-ai/llm"
 import { Effect, Layer, Schema } from "effect"
 import path from "path"
 import { makeLocationNode } from "../effect/app-node"
@@ -13,6 +12,7 @@ import { RelativePath } from "../schema"
 import { ToolRegistry } from "./registry"
 import { Tool } from "./tool"
 import { Tools } from "./tools"
+import { toolFailure } from "./permission-failure"
 
 export const name = "grep"
 
@@ -123,7 +123,7 @@ const layer = Layer.effectDiscard(
                     ),
                   ),
                 )
-            }).pipe(Effect.mapError(() => new ToolFailure({ message: `Unable to grep for ${input.pattern}` }))),
+             }).pipe(Effect.mapError((error) => toolFailure(error, `Unable to grep for ${input.pattern}`))),
         }),
       })
       .pipe(Effect.orDie)

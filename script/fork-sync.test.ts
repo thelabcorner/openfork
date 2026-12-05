@@ -1,5 +1,55 @@
 import { describe, expect, test } from "bun:test"
-import { checkSnapshot, classifyConflict, mergePackageJson, mergeWorkspacePackages, snapshotPackageJson, validateOpenCodeHostedCompatibility } from "./fork-sync"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { checkSnapshot, classifyConflict, mergePackageJson, mergeWorkspacePackages, resolveConflictSide, snapshotPackageJson, validateOpenCodeHostedCompatibility } from "./fork-sync"
+
+describe("resolveConflictSide", () => {
+  test("keeps a fork-owned deletion instead of staging the upstream modification", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "openfork-sync-conflict-"))
+    const run = (...args: string[]) => {
+      const out = Bun.spawnSync(["git", "-c", "core.hooksPath=", ...args], { cwd, stdout: "pipe", stderr: "pipe" })
+      return { ok: out.exitCode === 0, out: out.stdout.toString().trim(), errout: out.stderr.toString().trim() }
+    }
+    const git = (...args: string[]) => {
+      const result = run(...args)
+      if (!result.ok) throw new Error(result.errout)
+      return result.out
+    }
+    try {
+      git("init", "--initial-branch=main")
+      git("config", "user.name", "OpenFork test")
+      git("config", "user.email", "test@example.invalid")
+      writeFileSync(join(cwd, "owned.txt"), "base\n")
+      git("add", "owned.txt")
+      git("commit", "-m", "base")
+      git("checkout", "-b", "donor")
+      writeFileSync(join(cwd, "owned.txt"), "upstream\n")
+      git("commit", "-am", "modify upstream")
+      git("checkout", "main")
+      git("rm", "owned.txt")
+      git("commit", "-m", "delete fork-owned file")
+      expect(run("merge", "donor").ok).toBe(false)
+      expect(git("ls-files", "-u", "--", "owned.txt")).not.toBe("")
+      expect(resolveConflictSide("owned.txt", "ours", run)).toBe(true)
+      expect(git("ls-files", "-u", "--", "owned.txt")).toBe("")
+      expect(git("ls-files", "--", "owned.txt")).toBe("")
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  test("does not stage a file if checkout fails", () => {
+    const calls: string[][] = []
+    const result = resolveConflictSide("owned.txt", "ours", (...args) => {
+      calls.push(args)
+      if (args[0] === "ls-files") return { ok: true, out: `100644 ${"a".repeat(40)} 2\towned.txt`, errout: "" }
+      return { ok: false, out: "", errout: "checkout failed" }
+    })
+    expect(result).toBe(false)
+    expect(calls.map((args) => args[0])).toEqual(["ls-files", "checkout"])
+  })
+})
 
 const PRUNE = ["packages/console", "packages/web", "infra", "nix", "sdks", "packages/cli"]
 
