@@ -1,5 +1,6 @@
 import type { ModelsDev } from "@opencode-ai/core/models-dev"
 import { buildRates, type ModelRates } from "./valuation"
+import { createGoValuation, type GoCatalogSnapshot, type GoValuation } from "./go-valuation"
 
 /**
  * Memoize rate projection by the authoritative immutable catalog snapshot.
@@ -18,3 +19,21 @@ export function makeUsageRatesCache() {
     return rates
   }
 }
+
+/**
+ * Memoize Go valuation by the immutable capacity snapshot. `cache.get()`
+ * publishes a new snapshot object on refresh; the same snapshot always reuses
+ * one decoded model index.
+ */
+export function makeGoValuationCache() {
+  let snapshot: GoCatalogSnapshot | undefined
+  let valuation: GoValuation | undefined
+  return (next: GoCatalogSnapshot): GoValuation => {
+    if (next !== snapshot || !valuation) {
+      snapshot = next
+      valuation = createGoValuation(next)
+    }
+    return valuation
+  }
+}
+

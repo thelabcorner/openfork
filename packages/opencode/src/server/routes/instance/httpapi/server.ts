@@ -10,6 +10,7 @@ import {
 } from "effect/unstable/http"
 import * as Socket from "effect/unstable/socket/Socket"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { Global } from "@opencode-ai/core/global"
 import * as Observability from "@opencode-ai/core/observability"
 import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
@@ -62,6 +63,7 @@ import { ScheduledTask } from "@opencode-ai/core/scheduled-task"
 import { ScheduledTaskSessionBinding } from "@opencode-ai/core/scheduled-task/session-binding"
 import { ScheduledTaskLease } from "@opencode-ai/core/scheduled-task/lease"
 import { SwarmRuntimeGraph } from "@/swarm/runtime-graph"
+import { SupervisionRuntimeGraph } from "@/supervision/runtime-graph"
 import { ScheduledTaskRunner } from "@/scheduled-task/runner"
 import { ScheduledTaskExecutor } from "@/scheduled-task/executor"
 import * as SessionContextProjector from "@/session/context/projector"
@@ -143,15 +145,18 @@ import { AgentCatalogApi } from "./groups/agent-catalog"
 import { DirectoryMetadataApi } from "./groups/directory-metadata"
 import { ProviderCatalogApi } from "./groups/provider-catalog"
 import { OpenRouterReferenceApi } from "./groups/openrouter-reference"
+import { ArtificialAnalysisApi } from "./groups/artificial-analysis"
 import { OpenRouterFreeUsageApi } from "./groups/openrouter-free-usage"
 import { SessionReadApi } from "./groups/session-read"
 import { SessionCreateApi } from "./groups/session-create"
 import { SessionControlApi } from "./groups/session-control"
 import { SessionLimitRecoveryApi } from "./groups/session-limit-recovery"
+import { SessionSupervisionApi } from "./groups/session-supervision"
 import { SessionAttachmentApi } from "./groups/session-attachment"
 import { PermissionControlApi } from "./groups/permission"
 import { QuestionControlApi } from "./groups/question"
 import { SessionExecutionOwner } from "@opencode-ai/core/session/execution-owner"
+import * as SupervisionRepository from "@opencode-ai/core/supervision/repository"
 import { RuntimeOwner } from "@opencode-ai/core/runtime-owner"
 import { SessionOperatorRecovery } from "@/session/operator-stop"
 import { PtyConnectApi, PtyShellApi } from "./groups/pty"
@@ -165,6 +170,7 @@ import { agentCatalogHandlers } from "./handlers/agent-catalog"
 import { directoryMetadataHandlers } from "./handlers/directory-metadata"
 import { providerCatalogHandlers } from "./handlers/provider-catalog"
 import { openRouterReferenceHandlers } from "./handlers/openrouter-reference"
+import { artificialAnalysisHandlers } from "./handlers/artificial-analysis"
 import { openRouterFreeUsageHandlers } from "./handlers/openrouter-free-usage"
 import { controlHandlers } from "./handlers/control"
 import { controlPlaneHandlers } from "./handlers/control-plane"
@@ -197,6 +203,7 @@ import { sessionHandlers } from "./handlers/session"
 import { sessionContextHandlers } from "./handlers/session-context"
 import { sessionGroupHandlers } from "./handlers/session-group"
 import { sessionLimitRecoveryHandlers } from "./handlers/session-limit-recovery"
+import { sessionSupervisionHandlers } from "./handlers/session-supervision"
 import { sessionAttachmentHandlers } from "./handlers/session-attachment"
 import { goalHandlers } from "./handlers/goal"
 import { scheduledTaskHandlers } from "./handlers/scheduled-task"
@@ -327,6 +334,15 @@ const sessionLimitRecoveryRoutes = HttpApiBuilder.layer(SessionLimitRecoveryApi)
   // Durable session lookup and event delivery only; deliberately no workspace routing or Instance bootstrap.
   Layer.provide(AppNodeBuilderV1.build(LayerNode.group([Database.node, EventV2Bridge.node]))),
 )
+const sessionSupervisionRoutes = HttpApiBuilder.layer(SessionSupervisionApi).pipe(
+  Layer.provide(sessionSupervisionHandlers),
+  Layer.provide([schemaErrorLayer, httpApiAuthLayer]),
+  // Tier-1 durable supervision projection: Session/Config/Database resolve
+  // from the merged served graph; only the Core repository node is added
+  // here. Deliberately no workspace routing or Instance bootstrap, so status
+  // reads never create execution state.
+  Layer.provide(AppNodeBuilderV1.build(LayerNode.group([SupervisionRepository.node]))),
+)
 const sessionAttachmentRoutes = HttpApiBuilder.layer(SessionAttachmentApi).pipe(
   Layer.provide(sessionAttachmentHandlers),
   Layer.provide([schemaErrorLayer, httpApiAuthLayer]),
@@ -364,6 +380,16 @@ const openRouterReferenceRoutes = HttpApiBuilder.layer(OpenRouterReferenceApi).p
   // Tier 0: authentication + the process-global HTTP client only. No workspace
   // routing and no InstanceContext / InstanceStore acquisition.
   Layer.provide([schemaErrorLayer, httpApiAuthLayer, AppNodeBuilderV1.build(httpClient)]),
+)
+const artificialAnalysisReferenceRoutes = HttpApiBuilder.layer(ArtificialAnalysisApi).pipe(
+  Layer.provide(artificialAnalysisHandlers),
+  // Tier 0: existing durable credentials and outbound HTTP only; no Instance.
+  Layer.provide([
+    schemaErrorLayer,
+    httpApiAuthLayer,
+    AppNodeBuilderV1.build(LayerNode.group([Auth.node, Credential.node, Database.node])),
+    AppNodeBuilderV1.build(httpClient),
+  ]),
 )
 const openRouterFreeUsageRoutes = HttpApiBuilder.layer(OpenRouterFreeUsageApi).pipe(
   Layer.provide(openRouterFreeUsageHandlers),
@@ -540,6 +566,11 @@ type RouteRequirements =
 const app = LayerNode.group([
   Npm.node,
   FSUtil.node,
+  // Process-global path owner. Tier-0 global handlers (for example the OXP
+  // tool-capture routes) yield `Global.Service` per request, so the served graph
+  // must export it directly; transitive dependencies of other nodes are not
+  // visible to route requirements.
+  Global.node,
   Database.node,
   CurrentParts.node,
   // Directory activity fence authority for the dedicated Tier 0 fence endpoints.
@@ -568,7 +599,8 @@ const app = LayerNode.group([
   // service to sibling handlers in this served graph.
   ProviderRoute.node,
   ProviderCatalog.node,
-  // Tier-2 picker graph only; no execution Instance or prompt/tool runtime.
+  // Tier-2 directory picker producer: explicit-location config/provider/agent/
+  // command/skill summaries without the execution Instance graph.
   SkillCatalog.node,
   DirectoryCatalog.node,
   SystemOne.node,
@@ -597,6 +629,7 @@ const app = LayerNode.group([
   // The HTTP sidecar must own the SAME Swarm workers, dispatch and deadlines
   // as direct AppRuntime. Exposing only the DB/wake services strands workers.
   SwarmRuntimeGraph.node,
+  SupervisionRuntimeGraph.node,
   SessionProjector.node,
   SessionContextProjector.node,
   SessionStatus.node,
@@ -605,7 +638,9 @@ const app = LayerNode.group([
   SessionTelemetry.node,
   OxpActivity.node,
   OxpActivityInspection.node,
-  // History pointer projection shares EventV2's writer transaction.
+  // History admission and settlement need writer-aware pointer projection in
+  // the ACTUAL served graph, not only in standalone tests. makeGlobalNode and
+  // the shared memo map reuse the singleton when direct AppRuntime also owns it.
   OxpHistoryProjector.node,
   OxpAttribution.node,
   UsageRecord.node,
@@ -693,11 +728,13 @@ export function createRoutes(
     rootApiRoutes,
     telegramRoutes,
     sessionLimitRecoveryRoutes,
+    sessionSupervisionRoutes,
     sessionAttachmentRoutes,
     agentCatalogRoutes,
     directoryMetadataRoutes,
     providerCatalogRoutes,
     openRouterReferenceRoutes,
+    artificialAnalysisReferenceRoutes,
     openRouterFreeUsageRoutes,
     eventApiRoutes,
     sessionReadRoutes,
@@ -718,7 +755,11 @@ export function createRoutes(
   ).pipe(
     Layer.provide([
       errorLayer,
-      // One process-scoped, revision-fenced catalog map for every route consumer.
+      // One Tier-2 agent catalog map for the whole served graph. Both the
+      // agent-catalog route and durable Session admission consume this exact
+      // layer, so a project retains one catalog and both observe the same
+      // config revision. Providing it twice (per route group) is what created
+      // two catalogs per project.
       agentCatalogMap,
       compressionLayer,
       corsVaryFix,
@@ -751,6 +792,10 @@ export function createRoutes(
     Layer.provide(
       AppNodeBuilderV1.build(app, [
         [LocationServiceMap.node, locationServiceMapV2],
+        // A Tier-2 consumer that depends on `AgentCatalog.mapNode` (the
+        // directory picker catalog once it stops building a private map) must
+        // resolve the same process-scoped catalog map as the agent route and
+        // durable Session admission. One map, one revision fence.
         [AgentCatalog.mapNode, agentCatalogMap],
       ]),
     ),

@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test"
-import { Effect, Exit, Fiber } from "effect"
+import { Cause, Effect, Exit, Fiber, Semaphore } from "effect"
 import { Database as NativeSQLite } from "bun:sqlite"
 import { existsSync, unlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
-import { isSqliteBusy, retrySqliteBusyCause, sqliteBusyCode } from "../../src/database/sqlite-busy"
+import { isSqliteBusy, retrySqliteBusyCause, sqliteBusyCode, sqlitePermitFailureKind } from "../../src/database/sqlite-busy"
+import { boundedSqlitePermit } from "../../src/database/sqlite-acquire-timeout"
+import { makeSqlitePermitTracker } from "../../src/database/sqlite-permit-tracker"
 
 test("SQLite contention classifier recognizes native primary and snapshot codes", () => {
   expect(sqliteBusyCode({ code: "SQLITE_BUSY", errno: 5 })).toBe("SQLITE_BUSY")
@@ -27,6 +29,37 @@ test("SQLite contention classifier recognizes native primary and snapshot codes"
   const revoked = Proxy.revocable({}, {})
   revoked.revoke()
   expect(sqliteBusyCode(revoked.proxy)).toBeUndefined()
+})
+
+test("distinguishes an actual SQLite permit deadline and same-fiber reentrancy from WAL busy", async () => {
+  const deadline = await Effect.runPromiseExit(boundedSqlitePermit(Effect.never, 2))
+  expect(Exit.isFailure(deadline)).toBe(true)
+  if (Exit.isFailure(deadline)) {
+    const original = Cause.squash(deadline.cause)
+    expect(sqliteBusyCode(original)).toBeUndefined()
+    expect(sqlitePermitFailureKind(original)).toBe("timeout")
+    // A real V1 runPromise rejection preserves the native Cause via a FiberFailure.
+    const wrapped = await Effect.runPromise(Effect.die(original)).then(
+      () => undefined,
+      (cause) => cause,
+    )
+    expect(sqlitePermitFailureKind(wrapped)).toBe("timeout")
+  }
+
+  const reentrant = await Effect.runPromise(Effect.gen(function* () {
+    const permit = makeSqlitePermitTracker(yield* Semaphore.make(1), 500, "primary")
+    yield* permit.take
+    const failed = yield* Effect.exit(permit.take)
+    yield* permit.release
+    return failed
+  }))
+  expect(Exit.isFailure(reentrant)).toBe(true)
+  if (Exit.isFailure(reentrant)) {
+    expect(sqlitePermitFailureKind(Cause.squash(reentrant.cause))).toBe("reentrant")
+    expect(sqliteBusyCode(Cause.squash(reentrant.cause))).toBeUndefined()
+  }
+  expect(sqlitePermitFailureKind(new Error("SQLite connection permit unavailable after 30000ms"))).toBeUndefined()
+  expect(sqlitePermitFailureKind({ reason: { operation: "acquire", message: "SQLite connection permit unavailable after 30000ms" } })).toBeUndefined()
 })
 
 test("SQLite native lock errors classify via code without parsing arbitrary text", () => {

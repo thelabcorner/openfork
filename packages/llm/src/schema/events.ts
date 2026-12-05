@@ -4,6 +4,84 @@ import { ModelSchema } from "./options"
 import { Message, ToolCallPart, ToolOutput, ToolResultPart, ToolResultValue, type ContentPart } from "./messages"
 import { ProviderFailureClassification } from "./errors"
 
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+
+const nonNegativeFinite = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+
+const rawBillingSource = (value: unknown): string | undefined =>
+  typeof value === "string" && value.length > 0 && value.length <= 64 ? value : undefined
+
+/**
+ * Normalized OpenCode Console economics witness from the documented final
+ * usage payload (`usage.opencode` / `usageMetadata.opencode` plus the sibling
+ * `cost`). This is evidence only; it is deliberately separate from provider
+ * token accounting and from any balance/plan reconciliation.
+ *
+ * Units are not interchangeable:
+ * - `allowance` is Go plan-limit dollars. Do NOT divide it by a per-model
+ *   monthly equivalent; the exact cross-model normalization is not proven.
+ * - `listCost` is model-price USD.
+ * - `cost` is the balance debit in USD (`0` inside Go limits).
+ *
+ * `billingSource` is the exact raw documented string (bounded), not an enum,
+ * because the public docs list `free | balance | go | go-plus | byok` while
+ * Teams naming remains ambiguous. Invalid, non-finite, negative, or oversized
+ * values are omitted, while an explicit valid zero/false is preserved.
+ *
+ * `opencode.tokens` is intentionally not captured. The existing `Usage` token
+ * mapping already owns input/output/cache/reasoning accounting, and
+ * `tokens.output` already includes reasoning; duplicating it here would create
+ * two sources and risk double-counting.
+ */
+export class UsageEconomics extends Schema.Class<UsageEconomics>("LLM.UsageEconomics")({
+  allowance: Schema.optional(Schema.Number),
+  listCost: Schema.optional(Schema.Number),
+  cost: Schema.optional(Schema.Number),
+  billingSource: Schema.optional(Schema.String),
+  estimated: Schema.optional(Schema.Boolean),
+}) {
+  /**
+   * Extract only the documented witness fields from a provider usage object.
+   * `raw` is the documented AI SDK escape hatch for provider-native usage, so
+   * it is checked once when the normalized object has no witness. No other
+   * provider payload fields are retained.
+   */
+  static from(value: unknown): UsageEconomics | undefined {
+    const direct = extractUsageEconomics(value)
+    if (direct) return direct
+    const raw = asRecord(value)?.raw
+    return raw === undefined ? undefined : extractUsageEconomics(raw)
+  }
+}
+
+function extractUsageEconomics(value: unknown): UsageEconomics | undefined {
+  const usage = asRecord(value)
+  if (!usage) return undefined
+  const opencode = asRecord(usage.opencode)
+  const fields: {
+    allowance?: number
+    listCost?: number
+    cost?: number
+    billingSource?: string
+    estimated?: boolean
+  } = {}
+  const cost = nonNegativeFinite(usage.cost)
+  if (cost !== undefined) fields.cost = cost
+  const allowance = nonNegativeFinite(opencode?.allowance)
+  if (allowance !== undefined) fields.allowance = allowance
+  const listCost = nonNegativeFinite(opencode?.list_cost)
+  if (listCost !== undefined) fields.listCost = listCost
+  const billingSource = rawBillingSource(opencode?.billing_source)
+  if (billingSource !== undefined) fields.billingSource = billingSource
+  const estimated = typeof opencode?.estimated === "boolean" ? opencode.estimated : undefined
+  if (estimated !== undefined) fields.estimated = estimated
+  return Object.keys(fields).length === 0 ? undefined : new UsageEconomics(fields)
+}
+
 /**
  * Provider-reported USD cost is authoritative only when it is a finite,
  * nonnegative number. In particular, zero means the endpoint charged nothing;
@@ -68,6 +146,7 @@ export class Usage extends Schema.Class<Usage>("LLM.Usage")({
   /** USD actually billed by the endpoint; zero is authoritative. */
   cost: Schema.optional(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
   providerMetadata: Schema.optional(ProviderMetadata),
+  economics: Schema.optional(UsageEconomics),
 }) {
   /**
    * Visible output tokens — `outputTokens` minus `reasoningTokens`, clamped

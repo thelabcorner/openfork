@@ -16,6 +16,7 @@ import { OxpResult } from "./result"
 import { OxpReadFanout } from "./read-fanout"
 import { OxpRoot } from "./root"
 import { OxpSchema } from "./schema"
+import { windowRecovery } from "./window-recovery"
 
 const OUTPUT_BYTES = 96 * 1024
 const OUTPUT_LINES = 500
@@ -43,6 +44,8 @@ export const Parameters = Schema.Struct({
   offset: Schema.optional(ReadOffset),
   limit: Schema.optional(ReadLimit),
   action: Schema.optional(Schema.Literals(["read", "tail", "grep", "outline", "around"])),
+  columnOffset: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({ description: "Single text target only: 1-based UTF-16 column from continuation; use with offset and expectedFingerprint." }),
+  expectedFingerprint: Schema.optional(Schema.String.check(Schema.isMaxLength(128))).annotate({ description: "Copy from the continuation to reject a changed file." }),
   pattern: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024))),
   symbol: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
   reads: Schema.optional(Schema.Array(Window).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_BATCH))),
@@ -57,8 +60,10 @@ export const TransportStrategyConstraints = Object.freeze({
         path: {},
         rootID: {},
         offset: {},
-        limit: {},
-        action: { enum: ["read", "tail", "grep", "outline", "around"] },
+         limit: {},
+         action: { enum: ["read", "tail", "grep", "outline", "around"] },
+         columnOffset: {},
+         expectedFingerprint: {},
         pattern: {},
         symbol: {},
       },
@@ -111,7 +116,9 @@ const layer = Layer.effect(
       signal?: AbortSignal,
       pattern?: string,
       symbol?: string,
-      inlineMedia = false,
+       inlineMedia = false,
+       columnOffset?: number,
+       expectedFingerprint?: string,
     ) {
       if (signal?.aborted) return yield* new OxpError.Cancelled({ detail: "OXP read was cancelled" })
       yield* OxpLocation.requireExplicit(window, "read")
@@ -229,10 +236,12 @@ const layer = Layer.effect(
           displayPath: virtualPath,
           action,
           ...(action === "grep" ? { pattern, ripgrep } : {}),
-          offset: window.offset,
-          limit: window.limit,
-          signal,
-          inlineMedia,
+           offset: window.offset,
+           limit: window.limit,
+           columnOffset,
+           expectedFingerprint,
+           signal,
+           inlineMedia,
           projectionMarker: "<note>OXP read output truncated; narrow the read window</note>",
           // The shared exchange read already publishes the one canonical
           // CodingActivity record for this read, so attribution is supplied here
@@ -252,12 +261,18 @@ const layer = Layer.effect(
       grounding.scoped(current.connector.id).note(root.id, target, execution.fingerprint)
       return {
         ...execution.result,
-        metadata: { ...execution.result.metadata, grounded: true },
+        metadata: { ...execution.result.metadata, grounded: true, groundingKind: "file-fingerprint", editRangeVerified: false },
       } satisfies OxpResult.CapabilityResult
     })
 
     const execute = Effect.fn("OxpRead.execute")(function* (input: Input, signal?: AbortSignal) {
-      const action = input.action ?? (input.symbol ? "around" : input.pattern ? "grep" : "read")
+       const action = input.action ?? (input.symbol ? "around" : input.pattern ? "grep" : "read")
+       if (input.columnOffset !== undefined && (action !== "read" || input.offset === undefined || input.reads !== undefined)) {
+         return yield* new OxpError.InvalidArgument({ detail: "columnOffset requires one text target, action=read, and offset; copy the returned continuation" })
+       }
+       if (input.expectedFingerprint !== undefined && (input.reads !== undefined || action !== "read")) {
+         return yield* new OxpError.InvalidArgument({ detail: "expectedFingerprint is for single-target read continuations" })
+       }
       if (input.reads && (input.pattern !== undefined || input.symbol !== undefined)) {
         return yield* new OxpError.InvalidArgument({
           detail: "reads[] does not allow top-level grep or symbol parameters",
@@ -312,7 +327,7 @@ const layer = Layer.effect(
               maxLines: itemMaxLines,
               maxBytes: itemMaxBytes,
               strategy: "head",
-              marker: "<note>OXP batched read item truncated; use this item's nextOffset to continue</note>",
+              marker: `<note>OXP batched read item ${index} truncated; use its recovery receipt, not nextOffset. Retry directly with retryOffset and recommendedLimit unless recoveryUnavailable is set.</note>`,
             })
             results.push({
               index,
@@ -337,7 +352,10 @@ const layer = Layer.effect(
             errors.push(receipt)
             fragments.set(
               index,
-              `<read-error index=${JSON.stringify(index)} code=${JSON.stringify(receipt.code)}>${receipt.detail}</read-error>`,
+              ToolOutputProjection.project(
+                `<read-error index=${JSON.stringify(index)} code=${JSON.stringify(receipt.code)}>${receipt.detail}</read-error>`,
+                { maxLines: itemMaxLines, maxBytes: itemMaxBytes, strategy: "head", marker: "<note>Read error preview truncated; inspect item error receipt.</note>" },
+              ).content,
             )
             continue
           }
@@ -360,7 +378,7 @@ const layer = Layer.effect(
           maxLines: OUTPUT_LINES,
           maxBytes: OUTPUT_BYTES,
           strategy: "head",
-          marker: "<note>OXP batched read output truncated; narrow the read windows</note>",
+            marker: "<note>OXP batched read output truncated; use item recovery receipts, not nextOffset.</note>",
         })
         return {
           title: `read ${input.reads.length} targets`,
@@ -375,27 +393,30 @@ const layer = Layer.effect(
             items: input.reads.map((_, index) => {
               const error = errors.find((item) => item.index === index)
               if (error) return { index, status: "error" as const, code: error.code, detail: error.detail }
-              const success = results.find((item) => item.index === index)
-              const itemMetadata = success?.result.metadata
-              return {
+               const success = results.find((item) => item.index === index)
+               const itemMetadata = success?.result.metadata
+               const batchProjectionTruncated = projected.truncated || success?.batchProjectionTruncated === true
+               const recovery = windowRecovery("read", input.reads![index]!, itemMetadata, batchProjectionTruncated, itemMaxLines - 8)
+               return {
                 index,
                 status: "ok" as const,
                 ...(typeof itemMetadata?.path === "string" ? { path: itemMetadata.path } : {}),
                 ...(typeof itemMetadata?.offset === "number" ? { offset: itemMetadata.offset } : {}),
-                ...(success?.batchProjectionTruncated !== true && typeof itemMetadata?.nextOffset === "number"
-                  ? { nextOffset: itemMetadata.nextOffset }
-                  : {}),
-                ...(typeof itemMetadata?.lines === "number" ? { lines: itemMetadata.lines } : {}),
+                  ...(!recovery && typeof itemMetadata?.nextOffset === "number"
+                   ? { nextOffset: itemMetadata.nextOffset }
+                   : {}),
+                 ...(!recovery && itemMetadata?.continuation ? { continuation: itemMetadata.continuation } : {}),
+                 ...(typeof itemMetadata?.lines === "number" ? { lines: itemMetadata.lines } : {}),
+                 ...(typeof itemMetadata?.lineCountComplete === "boolean" ? { lineCountComplete: itemMetadata.lineCountComplete } : {}),
                 ...(typeof itemMetadata?.entries === "number" ? { entries: itemMetadata.entries } : {}),
                 ...(itemMetadata?.directory === true ? { directory: true as const } : {}),
-                truncated: itemMetadata?.truncated === true || success?.batchProjectionTruncated === true,
-                ...(success?.batchProjectionTruncated === true
-                  ? {
-                      batchProjectionTruncated: true as const,
-                      retryOffset: typeof itemMetadata?.offset === "number" ? itemMetadata.offset : 1,
-                      recommendedLimit: itemMaxLines,
-                    }
-                  : {}),
+                 truncated: itemMetadata?.truncated === true || batchProjectionTruncated,
+                 ...(itemMetadata?.projectionTruncated === true ? { projectionTruncated: true as const } : {}),
+                 ...(batchProjectionTruncated ? { batchProjectionTruncated: true as const } : {}),
+                 ...(recovery ? recovery.stalled
+                   ? { recoveryUnavailable: "Direct leaf already truncated a one-entry window; use another authorized evidence route." }
+                   : { retryOffset: recovery.offset, recommendedLimit: recovery.limit, retryDirect: true as const }
+                   : {}),
               }
             }),
             truncated:
@@ -413,8 +434,10 @@ const layer = Layer.effect(
         action,
         signal,
         input.pattern,
-        input.symbol ?? input.pattern,
-        action === "read",
+         input.symbol ?? input.pattern,
+         action === "read",
+         input.columnOffset,
+         input.expectedFingerprint,
       )
     })
 

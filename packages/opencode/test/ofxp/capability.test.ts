@@ -4,7 +4,7 @@ import { Database as BunDatabase } from "bun:sqlite"
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { Effect, Schema } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { OfxpInvocationReceiptTable } from "@opencode-ai/core/ofxp-invocation/sql"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -16,17 +16,43 @@ import { OfxpPairing } from "@opencode-ai/core/ofxp-peer/pairing"
 import { Ofxp } from "@opencode-ai/schema/ofxp"
 import { SessionID } from "@opencode-ai/schema/session-id"
 import { MAX_SOURCE_BYTES } from "../../src/code/input-admission"
+import { DockerProcess } from "../../src/docker/process"
+import type { DockerTyped } from "../../src/docker/typed"
 import { OfxpCapability } from "../../src/ofxp/capability"
 import { OfxpCertificate } from "../../src/ofxp/certificate"
 import { OfxpRoot } from "../../src/ofxp/root"
 import { OfxpTransport } from "../../src/ofxp/transport"
 import { ZipFile } from "../../src/tool/archive/zipfile"
+import { makePdfFixture } from "../pdf/fixture"
 import { tmpdir } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
+const dockerCalls: DockerTyped.RunInput[] = []
+let surfaceFixture: ((input: DockerTyped.RunInput) => DockerTyped.RunResult) | undefined
+let afterDockerCommand: ((input: DockerTyped.RunInput) => Effect.Effect<void>) | undefined
+const fakeDocker = Layer.succeed(DockerProcess.Service, DockerProcess.Service.of({
+  run: (input) => Effect.sync(() => {
+    dockerCalls.push(input)
+    if (surfaceFixture) return surfaceFixture(input)
+    const args = input.argv
+    const payload = args.includes("context") && args.includes("inspect")
+      ? JSON.stringify({ Name: "fixture-local", Endpoints: { docker: { Host: "unix:///var/run/docker.sock" } } })
+      : args.includes("context") && args.includes("show")
+        ? "fixture-local"
+        : args.includes("compose") && args.includes("version")
+          ? JSON.stringify({ version: "fixture-compose" })
+          : args.includes("compose") && args.includes("ls")
+            ? "[]"
+            : args.includes("version")
+              ? JSON.stringify({ Client: { Version: "fixture-client" }, Server: { Version: "fixture-server" } })
+              : undefined
+    if (payload === undefined) throw new Error("Unexpected Docker fixture command")
+    return { exitCode: 0, stdout: payload, stderr: "" }
+  }).pipe(Effect.tap(() => afterDockerCommand?.(input) ?? Effect.void)),
+}))
 const layer = AppNodeBuilder.build(
   LayerNode.group([Database.node, FSUtil.node, OfxpPeer.node, OfxpRoot.node, OfxpCapability.node]),
-  [[Database.node, Database.layerFromPath(":memory:")]],
+  [[Database.node, Database.layerFromPath(":memory:")], [DockerProcess.node, fakeDocker]],
 )
 const it = testEffect(layer)
 
@@ -120,11 +146,125 @@ function invocationDigest(parts: readonly string[]) {
 }
 
 describe("OFXP capability exchange", () => {
+  it.live("uses the shared Docker executor from a peer and Code without widening read/process grants", Effect.gen(function* () {
+    const tmp = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (item) => Effect.promise(() => item[Symbol.asyncDispose]()))
+    const repo = path.join(tmp.path, "docker-repo")
+    yield* Effect.promise(() => fs.mkdir(repo))
+    const source = identity("Docker Peer")
+    const peers = yield* OfxpPeer.Service
+    const roots = yield* OfxpRoot.Service
+    const capabilities = yield* OfxpCapability.Service
+    const trusted = yield* peers.trust({ identity: source.identity })
+    const peer = { peerID: source.key.peerID, fingerprint: source.key.fingerprint, publicKeySpki: source.key.publicKeySpki }
+    const setGrant = (expectedRevision: number, read: boolean, process: boolean) => peers.setGrant({
+      peerID: source.key.peerID, expectedRevision, grant: { ...Ofxp.DENY_GRANT, code: true, read, process },
+    })
+    let granted = yield* setGrant(trusted.info.grantRevision, true, true)
+    const root = yield* roots.approve(source.key.peerID, repo, "docker-repo")
+    const describe = (capability: string) => capabilities.dispatch(peer, "capability.describe", { capability }).pipe(
+      Effect.map(Schema.decodeUnknownSync(Ofxp.CapabilityDescribeResponse)),
+    )
+    const docker = yield* describe("docker")
+    const code = yield* describe("code")
+    if (!docker.ok || !code.ok) throw new Error("Docker and Code must be discoverable with both grants")
+    const dispatch = (id: string, contract: string, args: unknown, signal?: AbortSignal) => capabilities.dispatch(
+      peer, "capability.call", call(source.key.peerID, root.id, args, contract, id), signal,
+    ).pipe(Effect.map(Schema.decodeUnknownSync(Ofxp.CapabilityResponse)))
+    const direct = () => dispatch("docker", docker.descriptor.contract, { action: "status" })
+    const codeCall = (args: unknown) => dispatch("code", code.descriptor.contract, args)
+    const run = () => codeCall({ action: "run", code: 'return await call("docker", { action: "status" })' })
+    const preview = { action: "plan", project: "fixture-app", container: "c".repeat(64), operation: "restart" }
+    const searched = yield* codeCall({ action: "search", query: "docker" })
+    if (!searched.ok) throw new Error(searched.error.message)
+    expect(searched.result.output).toContain('"docker"')
+    const described = yield* codeCall({ action: "describe", ref: "docker" })
+    if (!described.ok) throw new Error(described.error.message)
+    expect(described.result.output).toContain("docker")
+    const before = dockerCalls.length
+    for (const [read, process] of [[true, false], [false, true]] as const) {
+      granted = yield* setGrant(granted.info.grantRevision, read, process)
+      const hidden = yield* describe("docker")
+      expect(hidden.ok).toBe(false)
+      const denied = yield* direct()
+      expect(denied.ok).toBe(false)
+      if (denied.ok) throw new Error("Docker must deny absent leaf authority")
+      expect(denied.error.code).toBe("AUTHORITY_DENIED")
+      const deniedPlan = yield* dispatch("docker", docker.descriptor.contract, preview)
+      expect(deniedPlan.ok).toBe(false)
+      if (deniedPlan.ok) throw new Error("Docker preview must deny missing leaf authority")
+      expect(deniedPlan.error.code).toBe("AUTHORITY_DENIED")
+      const deniedCode = yield* run()
+      if (!deniedCode.ok) throw new Error(deniedCode.error.message)
+      expect(JSON.parse(deniedCode.result.output)).toMatchObject({ ok: false, error: { kind: "ToolFailure" } })
+      expect(dockerCalls).toHaveLength(before)
+    }
+    granted = yield* setGrant(granted.info.grantRevision, true, true)
+    const ordinary = yield* direct()
+    if (!ordinary.ok) throw new Error(ordinary.error.message)
+    expect(ordinary.result.output).toContain("fixture-server")
+    expect(ordinary.result.metadata).toMatchObject({ authority: "read+process", mutation: { attempted: false, committed: false } })
+    const composed = yield* run()
+    if (!composed.ok) throw new Error(composed.error.message)
+    expect(JSON.parse(composed.result.output)).toMatchObject({ ok: true })
+    expect(composed.result.output).toContain("fixture-server")
+    expect(JSON.stringify(composed)).not.toContain(repo)
+    expect(dockerCalls.length).toBeGreaterThan(before)
+    const { cases, createDockerSurfaceFixture, FIXTURE_SECRET } = yield* Effect.promise(() => import("../docker/surface-fixture"))
+    surfaceFixture = yield* Effect.promise(() => createDockerSurfaceFixture(repo))
+    yield* Effect.gen(function* () {
+      for (const { input, marker } of cases) {
+        const ordinary = yield* dispatch("docker", docker.descriptor.contract, input)
+        if (!ordinary.ok) throw new Error(input.action + ": " + ordinary.error.message)
+        expect(ordinary.result.output, input.action).toContain(marker)
+        expect(JSON.stringify(ordinary), input.action).not.toContain(FIXTURE_SECRET)
+        const composed = yield* codeCall({ action: "run", code: 'return await call("docker", ' + JSON.stringify(input) + ')' })
+        if (!composed.ok) throw new Error(input.action + ": " + composed.error.message)
+        expect(JSON.parse(composed.result.output), input.action).toMatchObject({ ok: true })
+        expect(composed.result.output, input.action).toContain(marker)
+        expect(composed.result.output, input.action).not.toContain(FIXTURE_SECRET)
+      }
+      const structured = yield* codeCall({
+        action: "run",
+        code: 'const d = await call("docker", { action: "containers", project: "fixture-app" }); return { id: d.observations.rows[0].id, health: d.observations.rows[0].health, version: d.observations.version }',
+      })
+      if (!structured.ok) throw new Error(structured.error.message)
+      expect(JSON.parse(structured.result.output)).toMatchObject({ ok: true, value: { id: "c".repeat(64), health: "unhealthy", version: 1 } })
+      const count = dockerCalls.length
+      const blocked = yield* codeCall({ action: "run", code: 'return await call("docker", ' + JSON.stringify({ ...preview, action: "apply" }) + ')' })
+      if (!blocked.ok) throw new Error(blocked.error.message)
+      expect(JSON.parse(blocked.result.output)).toMatchObject({ ok: false })
+      expect(dockerCalls).toHaveLength(count)
+    }).pipe(Effect.ensuring(Effect.sync(() => { surfaceFixture = undefined })))
+    const controller = new AbortController()
+    controller.abort()
+    const cancelled = yield* dispatch("docker", docker.descriptor.contract, { action: "status" }, controller.signal)
+    if (cancelled.ok) throw new Error("Docker must respect cancellation")
+    expect(cancelled.error.code).toBe("CANCELLED")
+    const count = dockerCalls.length
+    afterDockerCommand = (input) => input.argv.includes("show")
+      ? setGrant(granted.info.grantRevision, true, false).pipe(Effect.orDie, Effect.tap((next) => Effect.sync(() => { granted = next })), Effect.asVoid)
+      : Effect.void
+    const revoked = yield* direct().pipe(Effect.ensuring(Effect.sync(() => { afterDockerCommand = undefined })))
+    expect(revoked.ok).toBe(false)
+    if (revoked.ok) throw new Error("Docker must stop after grant revision changes")
+    expect(["STALE_GRANT", "AUTHORITY_DENIED"]).toContain(revoked.error.code)
+    expect(dockerCalls).toHaveLength(count + 1)
+    granted = yield* setGrant(granted.info.grantRevision, true, true)
+    afterDockerCommand = (input) => input.argv.includes("ls")
+      ? setGrant(granted.info.grantRevision, false, true).pipe(Effect.orDie, Effect.asVoid)
+      : Effect.void
+    const revokedCode = yield* run().pipe(Effect.ensuring(Effect.sync(() => { afterDockerCommand = undefined })))
+    if (!revokedCode.ok) throw new Error(revokedCode.error.message)
+    expect(JSON.parse(revokedCode.result.output)).toMatchObject({ ok: false, error: { kind: "ToolFailure" } })
+    expect(revokedCode.result.output).not.toContain("fixture-server")
+  }), 30_000)
+
   it.live("executes a TLS-authenticated remote read only inside the calling peer's approved root", Effect.gen(function* () {
     const tmp = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (item) => Effect.promise(() => item[Symbol.asyncDispose]()))
     const repo = path.join(tmp.path, "repo")
     yield* Effect.promise(() => fs.mkdir(path.join(repo, "src"), { recursive: true }))
     yield* Effect.promise(() => fs.writeFile(path.join(repo, "src", "hello.txt"), "remote hello\nsecond line\n"))
+    yield* Effect.promise(() => fs.writeFile(path.join(repo, "src", "long.txt"), "x".repeat(1999) + "😀" + "TAIL\nNEXT\n"))
     yield* Effect.promise(() =>
       fs.writeFile(path.join(repo, "src", "symbols.ts"), "export function remoteSymbol(value: number) { return value + 1 }\n"),
     )
@@ -186,8 +326,9 @@ describe("OFXP capability exchange", () => {
     )
     expect(listed.ok).toBe(true)
     if (!listed.ok) throw new Error(listed.error.message)
-    expect(listed.capabilities.map((item) => item.id)).toEqual(["read", "find", "project", "skill", "archive", "json", "sqlite", "memory", "refactor", "symbols", "lsp", "typecheck", "test"])
+    expect(listed.capabilities.map((item) => item.id)).toEqual(["read", "find", "project", "skill", "archive", "pdf", "json", "sqlite", "memory", "refactor", "symbols", "lsp", "typecheck", "test"])
     const readDescriptor = yield* Effect.promise(() => describeCapability(connection, "read"))
+    const memoryDescriptor = yield* Effect.promise(() => describeCapability(connection, "memory"))
     const symbolsDescriptor = yield* Effect.promise(() => describeCapability(connection, "symbols"))
     const lspDescriptor = yield* Effect.promise(() => describeCapability(connection, "lsp"))
 
@@ -203,6 +344,48 @@ describe("OFXP capability exchange", () => {
     expect(parsed.result.output).toContain("2: second line")
     expect(parsed.result.output).toContain("/repo/src/hello.txt")
     expect(JSON.stringify(parsed)).not.toContain(repo)
+    const long = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* Effect.promise(() => connection.request<unknown>(
+        "capability.call",
+        call(source.key.peerID, root.id, { path: "src/long.txt" }, readDescriptor.contract),
+      )), { onExcessProperty: "error" },
+    )
+    if (!long.ok) throw new Error(long.error.message)
+    expect(long.result.metadata).toMatchObject({ truncated: true, continuation: { offset: 1, columnOffset: 2000, limit: 1 } })
+    expect(long.result.metadata).not.toHaveProperty("nextOffset")
+    const continuation = (long.result.metadata as Record<string, unknown>).continuation as Record<string, unknown>
+    const resumed = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* Effect.promise(() => connection.request<unknown>(
+        "capability.call",
+        call(source.key.peerID, root.id, { path: "src/long.txt", ...continuation }, readDescriptor.contract),
+      )), { onExcessProperty: "error" },
+    )
+    if (!resumed.ok) throw new Error(resumed.error.message)
+    expect(resumed.result.output).toContain("😀TAIL")
+    expect(resumed.result.metadata).toMatchObject({ nextOffset: 2, truncated: true })
+
+    // Actual TLS OFXP augmentation entrypoint: a huge caller query cannot
+    // escape either as rendered output or through the remote result envelope.
+    // Read permission does not implicitly grant Session supervision.
+    const oversizedMemoryQuery = "OFXP-AX-UNTRUSTED-EXCESSIVE-QUERY" + "z".repeat(70_000)
+    const memoryResponse = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* Effect.promise(() =>
+        connection.request<unknown>(
+          "capability.call",
+          call(source.key.peerID, root.id, {
+            action: "search", query: oversizedMemoryQuery, sources: "memory",
+          }, memoryDescriptor.contract, "memory"),
+        ),
+      ),
+      { onExcessProperty: "error" },
+    )
+    expect(memoryResponse.ok).toBe(true)
+    if (!memoryResponse.ok) throw new Error(memoryResponse.error.message)
+    expect(JSON.parse(memoryResponse.result.output)).toMatchObject({
+      status: "budget-exhausted",
+      recovery: { scope: "invocation", status: "exhausted" },
+    })
+    expect(JSON.stringify(memoryResponse)).not.toContain("OFXP-AX-UNTRUSTED-EXCESSIVE-QUERY")
 
     const symbols = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
       yield* Effect.promise(() =>
@@ -1441,6 +1624,143 @@ describe("OFXP capability exchange", () => {
     expect(["INVALID_REQUEST", "ROOT_NOT_FOUND", "NOT_FOUND"]).toContain(escaped.error.code)
   }))
 
+  it.live("executes peer-authorized read-only PDF search with no edit permission, no source leak and no path escape", Effect.gen(function* () {
+    const tmp = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (item) => Effect.promise(() => item[Symbol.asyncDispose]()))
+    const repo = path.join(tmp.path, "pdf-root")
+    yield* Effect.promise(() => fs.mkdir(repo))
+    yield* Effect.promise(() => fs.writeFile(path.join(repo, "manual.pdf"), makePdfFixture()))
+    const source = identity("PDF Peer")
+    const peers = yield* OfxpPeer.Service
+    const roots = yield* OfxpRoot.Service
+    const capabilities = yield* OfxpCapability.Service
+    const trusted = yield* peers.trust({ identity: source.identity })
+    const granted = yield* peers.setGrant({
+      peerID: source.key.peerID,
+      expectedRevision: trusted.info.grantRevision,
+      grant: { ...Ofxp.DENY_GRANT, read: true },
+    })
+    const root = yield* roots.approve(source.key.peerID, repo, "pdf-root")
+    const peer = { peerID: source.key.peerID, fingerprint: source.key.fingerprint, publicKeySpki: source.key.publicKeySpki }
+    const listed = Schema.decodeUnknownSync(Ofxp.CapabilityListResponse)(
+      yield* capabilities.dispatch(peer, "capability.list", { rootID: root.id }),
+      { onExcessProperty: "error" },
+    )
+    expect(listed.ok).toBe(true)
+    if (!listed.ok) throw new Error(listed.error.message)
+    expect(listed.capabilities.map(item => item.id)).toContain("pdf")
+    const description = Schema.decodeUnknownSync(Ofxp.CapabilityDescribeResponse)(
+      yield* capabilities.dispatch(peer, "capability.describe", { capability: "pdf" }),
+      { onExcessProperty: "error" },
+    )
+    expect(description.ok).toBe(true)
+    if (!description.ok) throw new Error(description.error.message)
+    const contract = description.descriptor.contract
+    const searched = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call",
+        call(source.key.peerID, root.id, { action: "search", path: "manual.pdf", queries: ["morphology"] }, contract, "pdf")),
+      { onExcessProperty: "error" },
+    )
+    expect(searched.ok).toBe(true)
+    if (!searched.ok) throw new Error(searched.error.message)
+    expect(searched.result.output).toContain("Crystalline morphology")
+    expect(searched.result.output).not.toContain(repo)
+    const rendered = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call",
+        call(source.key.peerID, root.id, { action: "render", path: "manual.pdf", page: 1, format: "jpeg", quality: 75 }, contract, "pdf")),
+      { onExcessProperty: "error" },
+    )
+    expect(rendered.ok).toBe(true)
+    if (!rendered.ok) throw new Error(rendered.error.message)
+    expect(rendered.result.media).toHaveLength(1)
+    expect(rendered.result.media![0]).toMatchObject({ type: "image", mimeType: "image/jpeg", page: 1 })
+    expect(Buffer.from(rendered.result.media![0]!.data, "base64").subarray(0, 2).toString("hex")).toBe("ffd8")
+    expect(rendered.result.output).not.toContain("/9j/")
+    const tooMany = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call",
+        call(source.key.peerID, root.id, { action: "render", path: "manual.pdf", page: 1, endPage: 2 }, contract, "pdf")),
+      { onExcessProperty: "error" },
+    )
+    expect(tooMany.ok).toBe(false)
+    const invalid = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call",
+        call(source.key.peerID, root.id, { action: "edit", path: "manual.pdf" }, contract, "pdf")),
+      { onExcessProperty: "error" },
+    )
+    expect(invalid.ok).toBe(false)
+    const escape = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call",
+        call(source.key.peerID, root.id, { action: "inspect", path: "../outside.pdf" }, contract, "pdf")),
+      { onExcessProperty: "error" },
+    )
+    expect(escape.ok).toBe(false)
+    yield* peers.setGrant({
+      peerID: source.key.peerID,
+      expectedRevision: granted.info.grantRevision,
+      grant: { ...Ofxp.DENY_GRANT },
+    })
+    const revoked = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call",
+        call(source.key.peerID, root.id, { action: "read", path: "manual.pdf", page: 1 }, contract, "pdf")),
+      { onExcessProperty: "error" },
+    )
+    expect(revoked.ok).toBe(false)
+    if (revoked.ok) throw new Error("revoked peer read unexpectedly succeeded")
+    expect(revoked.error.code).toBe("AUTHORITY_DENIED")
+  }))
+
+  it.live("dispatches lazy download with independent network/write grants and rejects unsafe destinations", Effect.gen(function* () {
+    const tmp = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (item) => Effect.promise(() => item[Symbol.asyncDispose]()))
+    const repo = path.join(tmp.path, "download-root")
+    yield* Effect.promise(() => fs.mkdir(repo, { recursive: true }))
+    const source = identity("Download Peer")
+    const peers = yield* OfxpPeer.Service
+    const roots = yield* OfxpRoot.Service
+    const capabilities = yield* OfxpCapability.Service
+    const trusted = yield* peers.trust({ identity: source.identity })
+    const writeOnly = yield* peers.setGrant({
+      peerID: source.key.peerID,
+      expectedRevision: trusted.info.grantRevision,
+      grant: { ...Ofxp.DENY_GRANT, write: true },
+    })
+    const root = yield* roots.approve(source.key.peerID, repo, "download-root")
+    const peer = { peerID: source.key.peerID, fingerprint: source.key.fingerprint, publicKeySpki: source.key.publicKeySpki }
+    const described = Schema.decodeUnknownSync(Ofxp.CapabilityDescribeResponse)(
+      yield* capabilities.dispatch(peer, "capability.describe", { capability: "download" }),
+      { onExcessProperty: "error" },
+    )
+    expect(described.ok).toBe(true)
+    if (!described.ok) throw new Error(described.error.message)
+    expect(described.descriptor.capability).toMatchObject({ authority: "write", requiresRoot: true })
+    const denied = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call", call(source.key.peerID, root.id,
+        { url: "http://127.0.0.1/file", destination: "result.bin" },
+        described.descriptor.contract, "download")),
+      { onExcessProperty: "error" },
+    )
+    expect(denied.ok).toBe(false)
+
+    yield* peers.setGrant({
+      peerID: source.key.peerID,
+      expectedRevision: writeOnly.info.grantRevision,
+      grant: { ...Ofxp.DENY_GRANT, write: true, integrations: true },
+    })
+    const forbiddenNetwork = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call", call(source.key.peerID, root.id,
+        { url: "http://127.0.0.1/file", destination: "result.bin" },
+        described.descriptor.contract, "download")),
+      { onExcessProperty: "error" },
+    )
+    expect(forbiddenNetwork.ok).toBe(false)
+    const forbiddenPath = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call", call(source.key.peerID, root.id,
+        { url: "https://example.com/file", destination: "../escape.bin" },
+        described.descriptor.contract, "download")),
+      { onExcessProperty: "error" },
+    )
+    expect(forbiddenPath.ok).toBe(false)
+    expect(yield* Effect.promise(() => fs.readdir(repo))).toEqual([])
+  }))
+
   it.live("routes archive through the shared owner with read/write split, path confinement, and mutation receipts", Effect.gen(function* () {
     const tmp = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (item) => Effect.promise(() => item[Symbol.asyncDispose]()))
     const rootDir = path.join(tmp.path, "archive-root")
@@ -2174,6 +2494,7 @@ describe("OFXP capability exchange", () => {
     const tmp = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (item) => Effect.promise(() => item[Symbol.asyncDispose]()))
     const rootDir = path.join(tmp.path, "memory-root")
     yield* Effect.promise(() => fs.mkdir(rootDir, { recursive: true }))
+    yield* Effect.promise(() => fs.writeFile(path.join(rootDir, "receipt-evidence.txt"), "OFXP memory receipt probe uses the shared ExchangeMemory owner.\n"))
     const source = identity("Memory Peer")
     const peers = yield* OfxpPeer.Service
     const roots = yield* OfxpRoot.Service
@@ -2240,6 +2561,24 @@ describe("OFXP capability exchange", () => {
       expectedRevision: readGrant.info.grantRevision,
       grant: { ...Ofxp.DENY_GRANT, read: true, write: true },
     })
+    const invalidRequest = call(source.key.peerID, root.id, {
+      action: "remember", content: "Missing message evidence must fail before mutation.",
+      stableKey: "ofxp-invalid-evidence-probe",
+      evidence: [{ source_type: "user_message" }],
+    }, contract, "memory")
+    const invalid = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call", invalidRequest),
+      { onExcessProperty: "error" },
+    )
+    if (invalid.ok) throw new Error("Unverified message evidence was accepted")
+    expect(invalid.error.code).toBe("INVALID_REQUEST")
+    expect(invalid.error.message).toContain("session_id")
+    const invalidReplay = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(peer, "capability.call", invalidRequest),
+      { onExcessProperty: "error" },
+    )
+    if (invalidReplay.ok) throw new Error("Failed invocation was replayed")
+    expect(invalidReplay.error.code).toBe("CONFLICT")
     const invocationID = Ofxp.InvocationID.create()
     const request = call(
       source.key.peerID,
@@ -2248,7 +2587,7 @@ describe("OFXP capability exchange", () => {
         action: "remember",
         content: "OFXP memory receipt probe uses the shared ExchangeMemory owner.",
         stableKey: "ofxp-memory-receipt-probe",
-        evidence: [{ source_type: "user_message" }],
+        evidence: [{ source_type: "file", path: "receipt-evidence.txt" }],
       },
       contract,
       "memory",
@@ -2258,8 +2597,8 @@ describe("OFXP capability exchange", () => {
       yield* capabilities.dispatch(peer, "capability.call", request),
       { onExcessProperty: "error" },
     )
+    if (!remembered.ok) throw new Error(`Memory remember failed: ${remembered.error.code}: ${remembered.error.message}`)
     expect(remembered.ok).toBe(true)
-    if (!remembered.ok) throw new Error(remembered.error.message)
     expect(remembered.result.output).toContain("<memory id=")
     expect(remembered.result.metadata).toMatchObject({
       receipt: { state: "committed", invocationID },

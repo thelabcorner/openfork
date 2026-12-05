@@ -1,7 +1,10 @@
-import { Cause, Effect, Exit, Fiber, Layer, Option, Scope } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import { OxpSessionControl } from "./session-control"
 import { OxpRuntimeV1 } from "./runtime-v1"
 import { requireResumeReady } from "@/session/resume-recovery"
+import { Database } from "@opencode-ai/core/database/database"
+import { EventV2 } from "@opencode-ai/core/event"
+import { SessionTurnCompletion } from "./session-turn-completion"
 
 type BasicAction = "pause" | "resume" | "abort" | "archive" | "unarchive" | "delete"
 
@@ -92,10 +95,11 @@ const enter = <A>(
 function provenance(
   runtime: Awaited<ReturnType<typeof runtimeModules>>,
   actorRef: string,
+  source: "oxp.supervisor" | "ofxp.supervisor" = runtime.SessionTurnProvenance.Source.OxpSupervisor,
 ) {
   return {
     owner: "host" as const,
-    source: runtime.SessionTurnProvenance.Source.OxpSupervisor,
+    source,
     ref: actorRef,
   }
 }
@@ -118,7 +122,7 @@ const setSelection = (
         const provider = yield* runtime.Provider.Service
         const sessionID = runtime.SessionSchema.ID.make(target.sessionID)
         yield* sessions.get(sessionID)
-        const actor = provenance(runtime, input.actorRef)
+        const actor = provenance(runtime, input.actorRef, target.actorSource)
 
         const providerID = runtime.ProviderV2.ID.make(input.model.providerID)
         const modelID = runtime.ModelV2.ID.make(input.model.modelID)
@@ -199,7 +203,7 @@ const ensurePromptSelection = (
     const agents = yield* runtime.Agent.Service
     const sessionID = runtime.SessionSchema.ID.make(target.sessionID)
     let current = yield* sessions.get(sessionID)
-    const actor = provenance(runtime, actorRef)
+    const actor = provenance(runtime, actorRef, target.actorSource)
 
     let agent = current.agent ? String(current.agent) : undefined
     if (!agent) {
@@ -306,7 +310,7 @@ const startSteer = (
               parts: [{ type: "text", text: input.text }],
             },
             {
-              source: runtime.SessionTurnProvenance.Source.OxpSupervisor,
+              source: target.actorSource ?? runtime.SessionTurnProvenance.Source.OxpSupervisor,
               ref: input.actorRef,
             },
           )
@@ -334,6 +338,7 @@ const startQueuedPrompt = (
   target: OxpSessionControl.Target,
   input: OxpSessionControl.PromptInput,
   waitForExactTurn: boolean,
+  signal?: AbortSignal,
 ) =>
   enter<StartedPrompt>(
     target,
@@ -341,6 +346,10 @@ const startQueuedPrompt = (
       Effect.gen(function* () {
         const v1Sessions = yield* runtime.Session.Service
         const prompt = yield* runtime.SessionPrompt.Service
+        // Capture instance-owned services while AppRuntime provides them; the
+        // forked waiter runs in the longer-lived control scope.
+        const database = yield* Database.Service
+        const events = yield* EventV2.Service
         const sessionID = runtime.SessionID.make(target.sessionID)
         const before = yield* v1Sessions.get(sessionID)
         yield* assertOxpPromptable(runtime, before)
@@ -354,7 +363,7 @@ const startQueuedPrompt = (
             sessionID,
             content: { text: input.text },
             origin: runtime.SessionInput.SyntheticOrigin.make({
-              producer: runtime.SessionTurnProvenance.Source.OxpSupervisor,
+              producer: target.actorSource ?? runtime.SessionTurnProvenance.Source.OxpSupervisor,
               actor: { type: "host" },
               ref: input.actorRef,
             }),
@@ -386,33 +395,24 @@ const startQueuedPrompt = (
           }
         }
 
-        const exact = Effect.gen(function* () {
-          while (true) {
-            const completed = yield* v1Sessions.findMessage(
-              sessionID,
-              (message) =>
-                message.info.role === "assistant" &&
-                String(message.info.parentID) === admittedMessageID &&
-                (message.info.time.completed !== undefined || message.info.error !== undefined),
-            )
-            if (Option.isSome(completed)) {
-              return {
-                paused: false,
-                resultMessageID: String(completed.value.info.id),
-              } satisfies PromptWaitResult
-            }
-
-            const state = yield* v1Sessions.get(sessionID)
-            if (state.pausedAt !== undefined) {
-              return { paused: true } satisfies PromptWaitResult
-            }
-
-            // admitSynthetic already owns durable wake/recovery semantics. Poll
-            // only the exact assistant boundary so this waiter cannot accidentally
-            // settle on an older run or over-wait for later queued turns.
-            yield* Effect.sleep("50 millis")
-          }
-        })
+        const exact = SessionTurnCompletion.runTurnCompletionWait({
+          source: SessionTurnCompletion.makeLiveTurnCompletionSource(events, database),
+          sessionID: target.sessionID,
+          parentMessageID: admittedMessageID,
+          afterSeq: admitted.admittedSeq,
+          isPaused: v1Sessions
+            .get(sessionID)
+            .pipe(
+              Effect.map((state) => state.pausedAt !== undefined),
+              Effect.orDie,
+            ),
+          signal,
+        }).pipe(
+          Effect.map((result) => ({
+            paused: result.paused,
+            ...(result.messageID ? { resultMessageID: result.messageID } : {}),
+          })),
+        )
         const fiber = yield* exact.pipe(Effect.forkIn(scope, { startImmediately: true }))
         return {
           admittedMessageID,
@@ -424,7 +424,6 @@ const startQueuedPrompt = (
 
 async function waitForPrompt(
   started: StartedPrompt,
-  signal?: AbortSignal,
 ): Promise<OxpSessionControl.PromptResult> {
   if (started.paused || !started.fiber) {
     return {
@@ -433,37 +432,18 @@ async function waitForPrompt(
     }
   }
 
-  const wait = Effect.runPromise(Fiber.await(started.fiber))
-  if (!signal) {
-    const exit = await wait
-    if (Exit.isFailure(exit)) throw Cause.squash(exit.cause)
-    return {
-      admittedMessageID: started.admittedMessageID,
-      paused: exit.value.paused,
-      ...(exit.value.resultMessageID ? { resultMessageID: exit.value.resultMessageID } : {}),
+  const exit = await Effect.runPromise(Fiber.await(started.fiber))
+  if (Exit.isFailure(exit)) {
+    const cause = Cause.squash(exit.cause)
+    if (cause instanceof SessionTurnCompletion.TurnWaitCancelled) {
+      throw new OxpSessionControl.WaitCancelled(started.admittedMessageID)
     }
+    throw cause
   }
-
-  if (signal.aborted) {
-    throw new OxpSessionControl.WaitCancelled(started.admittedMessageID)
-  }
-
-  let onAbort: (() => void) | undefined
-  const aborted = new Promise<never>((_, reject) => {
-    onAbort = () =>
-      reject(new OxpSessionControl.WaitCancelled(started.admittedMessageID))
-    signal.addEventListener("abort", onAbort, { once: true })
-  })
-  try {
-    const exit = await Promise.race([wait, aborted])
-    if (Exit.isFailure(exit)) throw Cause.squash(exit.cause)
-    return {
-      admittedMessageID: started.admittedMessageID,
-      paused: exit.value.paused,
-      ...(exit.value.resultMessageID ? { resultMessageID: exit.value.resultMessageID } : {}),
-    }
-  } finally {
-    if (onAbort) signal.removeEventListener("abort", onAbort)
+  return {
+    admittedMessageID: started.admittedMessageID,
+    paused: exit.value.paused,
+    ...(exit.value.resultMessageID ? { resultMessageID: exit.value.resultMessageID } : {}),
   }
 }
 
@@ -547,6 +527,9 @@ function runBasic(
         yield* requireResumeReady(sessionID)
         yield* commitGuard(target)
         yield* sessions.setPaused({ sessionID, pausedAt: undefined })
+        // Resume removes the durable pause even when the conversation is
+        // settled. Do not invent a new execution attempt without pending work.
+        if (!(yield* prompt.resumeWakeNeeded(sessionID))) return
         // A quiescent Session needs an explicit wake to drain work admitted
         // while paused. A busy Session is benign contention: its current
         // generation promotes pending inbox work (or releaseIfDrained observes
@@ -596,16 +579,36 @@ export const layer = Layer.effect(
           })),
         ),
       turn: (target, input, signal) =>
-        startQueuedPrompt(scope, target, input, true).pipe(
-          Effect.flatMap((started) =>
-            Effect.tryPromise({
-              try: () => waitForPrompt(started, signal),
-              catch: (cause) =>
-                cause instanceof Error
-                  ? cause
-                  : new Error("Unable to wait for supervised Session turn"),
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            const controller = new AbortController()
+            let onAbort: (() => void) | undefined
+            if (signal) {
+              if (signal.aborted) controller.abort()
+              else {
+                onAbort = () => controller.abort()
+                signal.addEventListener("abort", onAbort, { once: true })
+              }
+            }
+            return { controller, onAbort }
+          }),
+          ({ controller }) =>
+            startQueuedPrompt(scope, target, input, true, controller.signal).pipe(
+              Effect.flatMap((started) =>
+                Effect.tryPromise({
+                  try: () => waitForPrompt(started),
+                  catch: (cause) =>
+                    cause instanceof Error
+                      ? cause
+                      : new Error("Unable to wait for supervised Session turn"),
+                }),
+              ),
+            ),
+          ({ controller, onAbort }) =>
+            Effect.sync(() => {
+              controller.abort()
+              if (onAbort && signal) signal.removeEventListener("abort", onAbort)
             }),
-          ),
         ),
       backgroundSubagents: (target) =>
         enter(
@@ -646,7 +649,10 @@ export const layer = Layer.effect(
               const todo = yield* runtime.Todo.Service
               const sessionID = runtime.SessionID.make(target.sessionID)
               yield* commitGuard(target)
-              yield* todo.update({ sessionID, todos })
+              yield* todo.update({
+                sessionID, todos,
+                ...(target.todoExpectedOwner ? { expectedOwner: target.todoExpectedOwner } : {}),
+              })
               return yield* todo.get(sessionID)
             }),
         ),
@@ -726,11 +732,63 @@ export const layer = Layer.effect(
                 return { action: input.action, goal: detail }
               }
 
-              // Deliberately omit TurnProvenance. Goal creation is user-owned and
-              // GoalAgent will fail closed without a trusted current human turn;
-              // all existing-Goal operations retain their native semantics.
+              // OXP Goal management: the authenticated supervisor is a distinct
+              // delegated authority, not a human turn. The transport has already
+              // proven supervision/approved-root authority for this exact Session
+              // (target/admission, commitGuard). Carry that proven actor as a
+              // delegated instruction so GoalAgent can create/focus/start/update
+              // without impersonating a human turn.
               yield* commitGuard(target)
-              return yield* goals.execute(sessionID, input)
+              const delegatedInstruction =
+                input.objective?.trim() || input.title?.trim() || `Create a Goal: ${input.action}`
+              const delegatedActorRef = target.actorRef ?? `${target.actorSource === "ofxp.supervisor" ? "ofxp-supervisor" : "oxp-supervisor"}:${target.sessionID}`
+              const delegatedTurn: import("@opencode-ai/core/goal/creation-policy").TurnProvenance = {
+                userMessageID: delegatedActorRef,
+                userText: delegatedInstruction,
+                delegated: {
+                  source: {
+                    kind: target.actorSource === "ofxp.supervisor" ? "ofxp.supervisor" : "oxp.supervisor",
+                    actorRef: delegatedActorRef,
+                  },
+                  instructionText: delegatedInstruction,
+                  ...(input.objective ? { objectiveHint: input.objective } : {}),
+                },
+              }
+              // Create/update amend the specification; resume explicitly
+              // reactivates a blocked/paused Goal. All three require the
+              // authenticated delegated supervisor turn. Other operations
+              // retain their native per-action semantics.
+              const turn =
+                input.action === "create" || input.action === "update" || input.action === "resume"
+                  ? delegatedTurn
+                  : undefined
+               const result = yield* goals.execute(
+                 sessionID, input, turn, undefined,
+                 input.action === "block" ? target.goalExpectedOwner : undefined,
+               )
+              if (input.action === "resume") {
+                // A blocked Goal has no pending worker reservation to wake.
+                // Materialize the authorized restart as a host-owned synthetic
+                // instruction, preserving OXP/OFXP provenance.
+                yield* commitGuard(target)
+                const prompt = yield* runtime.SessionPrompt.Service
+                yield* prompt.hostPrompt(
+                  {
+                    sessionID,
+                    parts: [{
+                      type: "text",
+                      text: "The authenticated supervisor explicitly resumed this blocked Goal. Continue within its existing objective and constraints; do not infer expanded authorization. If material progress still requires unavailable authorization, information, or external state, report that precisely.",
+                    }],
+                  },
+                  {
+                    source: target.actorSource === "ofxp.supervisor"
+                      ? runtime.SessionTurnProvenance.Source.OfxpSupervisor
+                      : runtime.SessionTurnProvenance.Source.OxpSupervisor,
+                    ref: delegatedActorRef,
+                  },
+                )
+              }
+              return result
             }),
         ),
     })

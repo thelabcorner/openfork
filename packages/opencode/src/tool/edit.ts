@@ -27,6 +27,8 @@ import { absorbDeletionNewline, healInput } from "./edit/heal"
 import * as Fingerprint from "./edit/fingerprint"
 import { commitPlan, resolveWithin, type CommitServices } from "./edit/commit"
 import { enforce as enforcePriorReadEffect, globalReadCache } from "./edit/prior-read"
+import { buildLineIndex, lineNumberAt } from "./edit/line-index"
+import type { LineRange } from "./edit/prior-read"
 
 // trimDiff is re-exported below (next to its original definition site) so
 // existing `from "./edit"` importers keep working.
@@ -560,7 +562,12 @@ const buildStrategyPlan = Effect.fn("EditTool.strategyPlan")(function* (input: P
   })
   warnings.push(...result.warnings)
 
-  const prior = yield* checkPriorRead(afs, ctx.sessionID, filePath, result.strategy)
+  const index = buildLineIndex(source.text)
+  const targets = result.spans.map((span) => ({
+    start: lineNumberAt(index, span.start),
+    end: lineNumberAt(index, Math.max(span.start, span.end - 1)),
+  }))
+  const prior = yield* checkPriorRead(afs, ctx.sessionID, filePath, result.strategy, targets)
   warnings.push(...prior)
 
   const plan = buildPlan({
@@ -590,8 +597,9 @@ const checkPriorRead = Effect.fn("EditTool.priorRead")(function* (
   sessionID: string,
   filePath: string,
   strategy: string,
+  targets?: readonly LineRange[],
 ) {
-  const outcome = yield* enforcePriorReadEffect(Option.some(globalReadCache), afs, sessionID, filePath, strategy)
+  const outcome = yield* enforcePriorReadEffect(Option.some(globalReadCache), afs, sessionID, filePath, strategy, targets)
   if (outcome.refusal) throw new Error(outcome.refusal)
   return outcome.warning ? [outcome.warning] : []
 })

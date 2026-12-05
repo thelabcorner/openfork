@@ -1,3 +1,4 @@
+import { createMediaQuery } from "@solid-primitives/media"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { batch, createEffect, createMemo, createSignal, onCleanup, onMount, type Accessor } from "solid-js"
 import { useLocation } from "@solidjs/router"
@@ -22,7 +23,15 @@ import { migrateLegacySessionStateKeys, ServerScope, SessionStateKey } from "@/u
 import { createSessionKeyReader, ensureSessionKey, pruneSessionKeys } from "./layout-helpers"
 import { type DraftTab, useTabs } from "./tabs"
 import { closeSessionTab, openSessionTab, previewSessionTab, type SessionTabs } from "./layout-tabs"
-import { planStartupSessionHydration } from "./startup-session-hydration"
+import {
+  createStartupBackgroundWindow,
+  createStartupChatLoadGuard,
+  createStartupSessionHydrationController,
+  hydrateStartupSessionLists,
+  planStartupSessionHydration,
+  startupChatVisible,
+  browserStartupResourceScheduler,
+} from "./startup-session-hydration"
 import { startupMark, startupSpan } from "@/utils/startup-perf"
 import { loadChatSidebarPane } from "@/pages/session/v2/chat-sidebar-preload"
 import { findChatProject } from "@/utils/chat-project"
@@ -71,19 +80,10 @@ const DEFAULT_CHATS_PANEL_OPENED = false
 // while queue depth/microtask churn stay lower during startup.
 const PROJECT_SESSION_LOAD_CONCURRENCY = 2
 const FOREGROUND_SESSION_LOAD_HEAD_START_MS = 120
+// Keep this in lockstep with pages/layout-new.tsx `isDesktop()`: the chat pane
+// (and therefore its startup demand) only exists at this breakpoint.
+const CHAT_SIDEBAR_DESKTOP_QUERY = "(min-width: 768px)"
 export type AvatarColorKey = (typeof AVATAR_COLOR_KEYS)[number]
-
-async function forEachLimited<T>(items: readonly T[], work: (item: T) => Promise<unknown>, concurrency: number) {
-  let next = 0
-  const workers = Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, async () => {
-    while (true) {
-      const index = next++
-      if (index >= items.length) return
-      await work(items[index]!)
-    }
-  })
-  await Promise.all(workers)
-}
 
 export function getAvatarColors(key?: string) {
   if (key && AVATAR_COLOR_KEYS.includes(key as AvatarColorKey)) {
@@ -668,142 +668,175 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
       }
     })
 
-    let sessionFrame: number | undefined
-    let sessionTimer: number | undefined
-    let sessionIdle: number | undefined
-    let startupChatRetryTimer: number | undefined
-    let sessionHydrationCancelled = false
-    let startupChatLoadedWorktree: string | undefined
-    let startupChatLoadingWorktree: string | undefined
+    const startupChatDesktop = createMediaQuery(CHAT_SIDEBAR_DESKTOP_QUERY)
+    const startupChatSurfaceVisible = () =>
+      startupChatVisible({ panelOpened: store.chats.panelOpened, desktop: startupChatDesktop() })
 
-    const loadStartupChat = (worktree: string, projectID?: string, attempt = 0) => {
-      const key = pathKey(worktree)
-      if (sessionHydrationCancelled) return
-      if (startupChatLoadedWorktree === key || startupChatLoadingWorktree === key) return
-      startupChatLoadingWorktree = key
-      const startedAt = performance.now()
-      startupMark("sidebar.chat-foreground-load-start", { worktree })
-      void serverSync()
-        .project.loadSessions(worktree, { priority: "critical", projectID })
-        .then(() => {
-          if (startupChatLoadingWorktree === key) startupChatLoadingWorktree = undefined
-          startupChatLoadedWorktree = key
-          startupSpan("sidebar.chat-foreground-load-complete", startedAt, { attempt })
-        })
-        .catch(() => {
-          if (startupChatLoadingWorktree === key) startupChatLoadingWorktree = undefined
-          if (sessionHydrationCancelled || attempt >= 2) return
-          if (startupChatRetryTimer !== undefined) window.clearTimeout(startupChatRetryTimer)
-          startupChatRetryTimer = window.setTimeout(() => {
-            startupChatRetryTimer = undefined
-            loadStartupChat(worktree, projectID, attempt + 1)
-          }, 250 * (attempt + 1))
-        })
-    }
+    let sessionHydrationCancelled = false
+    /** Per-generation ownership of scheduled background-window resources. */
+    const startupRunCancels = new Map<number, () => void>()
+
+    const chatLoadGuard = createStartupChatLoadGuard({
+      isVisible: () => !sessionHydrationCancelled && startupChatSurfaceVisible(),
+      currentTarget: () => {
+        const canonical = findChatProject(serverSync().data.project)
+        return canonical?.worktree ? { worktree: canonical.worktree, projectID: canonical.id } : undefined
+      },
+      scheduler: {
+        timeout: (cb, ms) => window.setTimeout(cb, ms),
+        cancelTimeout: (handle) => window.clearTimeout(handle),
+      },
+      load: ({ worktree, projectID, attempt }) => {
+        const startedAt = performance.now()
+        startupMark("sidebar.chat-foreground-load-start", { worktree })
+        return serverSync()
+          .project.loadSessions(worktree, { priority: "critical", projectID })
+          .then((value) => {
+            startupSpan("sidebar.chat-foreground-load-complete", startedAt, { attempt })
+            return value
+          })
+          .catch((error) => {
+            startupMark("sidebar.foreground-load-failed")
+            throw error
+          })
+      },
+    })
 
     createEffect(() => {
-      if (!ready() || !store.chats.panelOpened) return
+      if (!ready() || !startupChatSurfaceVisible()) return
       const canonical = findChatProject(serverSync().data.project)
       if (!canonical?.worktree) return
-      loadStartupChat(canonical.worktree, canonical.id)
+      chatLoadGuard.start({ worktree: canonical.worktree, projectID: canonical.id })
+    })
+
+    const startupProjectID = (worktree: string) => {
+      const key = pathKey(worktree)
+      return serverSync().data.project.find((project) => pathKey(project.worktree) === key)?.id
+    }
+
+    const waitForStartupBackgroundWindow = (token: number, isCurrent: () => boolean) => {
+      const window = createStartupBackgroundWindow({
+        isVisible: startupChatSurfaceVisible,
+        isCurrent,
+        scheduler: browserStartupResourceScheduler,
+      })
+      // The owner records this generation's cancel so release() settles ONLY
+      // its own handles; no shared mutable handle can be overwritten.
+      startupRunCancels.set(token, window.cancel)
+      return window.wait().finally(() => {
+        if (startupRunCancels.get(token) === window.cancel) startupRunCancels.delete(token)
+      })
+    }
+
+    // Persisted project state is asynchronous and the chat sidebar is its only
+    // startup consumer. Hydrate the foreground list and the speculative
+    // background lists only while that surface is actually mounted: the
+    // persisted panel intent AND the desktop breakpoint match layout-new.tsx
+    // `chatVisible`. A narrow resize or collapse invalidates the generation via
+    // `release()` without touching persisted panel state; widening/opening calls
+    // `request()` again. `loadSessions` remains the authoritative in-flight /
+    // materialization dedupe, so warm projects are synchronous no-ops while an
+    // evicted child store is refetched on the next open.
+    const startupHydration = createStartupSessionHydrationController({
+      isVisible: () => !sessionHydrationCancelled && startupChatSurfaceVisible(),
+      isReady: () => ready() && !sessionHydrationCancelled,
+      onRelease: (token) => {
+        // Settle only the released generation's owned resources. A stale
+        // generation can never cancel a newer one's handles.
+        const cancel = startupRunCancels.get(token)
+        if (cancel) {
+          startupRunCancels.delete(token)
+          cancel()
+        }
+      },
+      run: ({ isCurrent, isVisible, token }) =>
+        (server.ready.promise ?? Promise.resolve()).then(async () => {
+          if (!isCurrent()) return
+          startupMark("sidebar.persisted-projects-ready", { projects: server.projects.list().length })
+
+          // Read persisted projects only after the provider's actual ready
+          // contract. The old timing heuristic could observe the empty initial
+          // store and permanently miss startup hydration.
+          const plan = planStartupSessionHydration(server.projects.list(), server.projects.last())
+          if (!plan.foreground || !isCurrent()) return
+          startupMark("sidebar.foreground-load-start")
+          const foregroundStartedAt = performance.now()
+          await hydrateStartupSessionLists({
+            foreground: plan.foreground,
+            background: plan.background,
+            isVisible,
+            isCurrent,
+            projectID: (project) => startupProjectID(project.worktree),
+            headStartMs: FOREGROUND_SESSION_LOAD_HEAD_START_MS,
+            concurrency: PROJECT_SESSION_LOAD_CONCURRENCY,
+            load: (project, options) => {
+              const startedAt = options.priority === "critical" ? foregroundStartedAt : performance.now()
+              return serverSync()
+                .project.loadSessions(project.worktree, options)
+                .then((value) => {
+                  if (options.priority === "critical") {
+                    startupSpan("sidebar.foreground-load-complete", startedAt)
+                  } else {
+                    startupSpan("sidebar.background-load-complete", startedAt, { worktree: project.worktree })
+                  }
+                  return value
+                })
+                .catch((error) => {
+                  if (options.priority === "critical") startupMark("sidebar.foreground-load-failed")
+                  throw error
+                })
+            },
+            beforeBackground: async () => {
+              if (isVisible()) await loadChatSidebarPane().catch(() => undefined)
+              // A resize/project change during the module await invalidates this
+              // generation; never schedule background work for a hidden surface.
+              if (!isCurrent()) return
+              await waitForStartupBackgroundWindow(token, isCurrent)
+            },
+            onAbandon: (project, phase) => {
+              startupMark("sidebar.hydration-abandoned", {
+                worktree: project.worktree,
+                phase,
+                reason: "sidebar-hidden",
+              })
+            },
+          }).catch(() => undefined)
+        }),
+    })
+
+    createEffect(() => {
+      if (!ready()) return
+      if (!startupChatSurfaceVisible()) {
+        // Narrow/collapsed is an explicit abandon point: invalidate the current
+        // hydrator and canonical retry generation, settle ONLY this generation's
+        // handles. Never call chats.close() or write persisted panel state.
+        chatLoadGuard.invalidate()
+        startupHydration.release()
+        return
+      }
+      startupHydration.request()
     })
 
     onMount(() => {
       const layoutReady = ready.promise ?? Promise.resolve()
       void layoutReady.then(() => {
+        // The provider may be disposed while the async ready promise settles.
+        if (sessionHydrationCancelled) return
         startupMark("sidebar.layout-persist-ready", { open: store.chats.panelOpened })
-        if (!store.chats.panelOpened) return
+        if (!startupChatSurfaceVisible()) return
         startupMark("sidebar.module-preload-start")
-        void loadChatSidebarPane().then(() => startupMark("sidebar.module-preload-complete"))
-      })
-
-      const persistedReady = server.ready.promise ?? Promise.resolve()
-      void persistedReady.then(async () => {
-        if (sessionHydrationCancelled) return
-        startupMark("sidebar.persisted-projects-ready", { projects: server.projects.list().length })
-
-        // Persisted project state is asynchronous. Reading projects during the
-        // component's first onMount could observe the empty initial store and
-        // permanently miss startup hydration if storage completed after the
-        // old one-shot rAF/setTimeout retry. Use the provider's actual ready
-        // contract instead of timing heuristics.
-        const initial = planStartupSessionHydration(server.projects.list(), server.projects.last())
-        const foreground = initial.foreground
-        const foregroundStartedAt = performance.now()
-        if (foreground) startupMark("sidebar.foreground-load-start")
-        const foregroundLoad = foreground
-          ? serverSync().project.loadSessions(foreground.worktree, {
-              priority: "critical",
-            })
-          : Promise.resolve()
-        if (foreground) {
-          void foregroundLoad.then(() =>
-            startupSpan("sidebar.foreground-load-complete", foregroundStartedAt),
-          ).catch(() => startupMark("sidebar.foreground-load-failed"))
-        }
-
-        // Give the session list that can produce the first visible sidebar
-        // rows a small uncontended head start. Never let a slow/remote project
-        // serialize all background hydration indefinitely.
-        if (foreground) {
-          await Promise.race([
-            foregroundLoad.catch(() => undefined),
-            new Promise<void>((resolve) => window.setTimeout(resolve, FOREGROUND_SESSION_LOAD_HEAD_START_MS)),
-          ])
-        }
-        if (sessionHydrationCancelled) return
-
-        // Browser-idle is not equivalent to startup-idle: while the renderer
-        // is awaiting Vite transforms/network module fetches, requestIdleCallback
-        // can fire and start background HTTP work against the same sidecar. If
-        // the chat sidebar is restored open, its module is guaranteed startup
-        // work, so let that transform/evaluation frontier finish first. The
-        // memoized loader is shared with the render path and does not duplicate
-        // the request.
-        if (store.chats.panelOpened) {
-          await loadChatSidebarPane().catch(() => undefined)
-          if (sessionHydrationCancelled) return
-        }
-
-        const hydrateBackground = () => {
-          if (sessionHydrationCancelled) return
-          const plan = planStartupSessionHydration(server.projects.list(), foreground?.worktree)
-          void forEachLimited(
-            plan.background,
-            (project) =>
-              serverSync().project.loadSessions(project.worktree, {
-                priority: "background",
-              }),
-            PROJECT_SESSION_LOAD_CONCURRENCY,
-          )
-        }
-
-        sessionFrame = requestAnimationFrame(() => {
-          sessionFrame = undefined
-          if (typeof window.requestIdleCallback === "function") {
-            sessionIdle = window.requestIdleCallback(
-              () => {
-                sessionIdle = undefined
-                hydrateBackground()
-              },
-              { timeout: 900 },
-            )
-            return
-          }
-          sessionTimer = window.setTimeout(() => {
-            sessionTimer = undefined
-            hydrateBackground()
-          }, 120)
+        void loadChatSidebarPane().then(() => {
+          if (!sessionHydrationCancelled) startupMark("sidebar.module-preload-complete")
         })
       })
     })
 
     onCleanup(() => {
       sessionHydrationCancelled = true
-      if (sessionFrame !== undefined) cancelAnimationFrame(sessionFrame)
-      if (sessionTimer !== undefined) window.clearTimeout(sessionTimer)
-      if (sessionIdle !== undefined) window.cancelIdleCallback?.(sessionIdle)
-      if (startupChatRetryTimer !== undefined) window.clearTimeout(startupChatRetryTimer)
+      startupHydration.release()
+      chatLoadGuard.dispose()
+      for (const cancel of startupRunCancels.values()) cancel()
+      startupRunCancels.clear()
     })
 
     // Cross-tree resize coordination: the hosted browser panel lives outside

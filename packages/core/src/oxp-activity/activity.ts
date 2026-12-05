@@ -1,12 +1,13 @@
 export * as OxpActivity from "./activity"
 
 import { and, desc, eq, inArray, notInArray, sql } from "drizzle-orm"
-import { Cause, Context, Deferred, Effect, Layer, Scope, Semaphore } from "effect"
+import { Cause, Context, Deferred, Effect, Layer, Schema, Scope, Semaphore } from "effect"
 import { OxpActivity as OxpActivityContract } from "@opencode-ai/schema/oxp-activity"
 import { Database } from "../database/database"
 import { retrySqliteBusyCause } from "../database/sqlite-busy"
 import { makeGlobalNode } from "../effect/app-node"
 import { EventV2 } from "../event"
+import { phaseEventID } from "./history-event-id"
 import { EventTable } from "../event/sql"
 import { OxpAttributionRevision } from "../oxp-attribution/revision"
 import { runHistoricalContextBackfillLoop } from "../oxp-attribution/backfill"
@@ -18,6 +19,7 @@ import {
   OxpInvocationDetailTable,
   OxpInvocationLinkTable,
   OxpInvocationTable,
+  OxpHistoryPayloadTable,
   OxpParentActivityTable,
 } from "./sql"
 
@@ -109,11 +111,51 @@ export interface BeginUnattributedInput {
   readonly initialLinks?: readonly Omit<LinkInput, "invocationID">[]
 }
 
+/** Stable caller-owned identity and timestamp retained before admission. */
+export type ReservedBeginInput = BeginInput & {
+  readonly invocationID: OxpActivitySchema.InvocationID
+  readonly startedAt: number
+}
+export type ReservedBeginUnattributedInput = BeginUnattributedInput & {
+  readonly invocationID: OxpActivitySchema.InvocationID
+  readonly startedAt: number
+}
+export class ReservedInvocationExists extends Error {
+  readonly _tag = "OXP_RESERVED_INVOCATION_EXISTS"
+  constructor() {
+    super("OXP reserved invocation already exists; reconcile rather than redispatch")
+    this.name = "ReservedInvocationExists"
+  }
+}
+
 export interface BeginResult {
   readonly activityID: OxpActivitySchema.ActivityID
   readonly invocationID: OxpActivitySchema.InvocationID
   readonly activityCreated: boolean
 }
+
+/** Shared writer provided only while the original admission transaction is
+ * open. The ledger dispatch row can be written atomically with EventV2. */
+export type AtomicHistoryPublisher = (
+  handle: BeginResult,
+  writer: Pick<Database.DatabaseShape, "get" | "run">,
+) => Effect.Effect<{ readonly deliverAfterCommit: Effect.Effect<void> }, unknown>
+
+/** Ledger-only opt-in: the invocation's terminal status, original durable
+ * EventV2 settled phase and its pointer must share ONE writer COMMIT.
+ * Delivery is exclusively after the outer transaction's acknowledged COMMIT. */
+export type AtomicSettlementPublisher = (
+  handle: {
+    readonly activityID: OxpActivitySchema.ActivityID
+    readonly invocationID: OxpActivitySchema.InvocationID
+    readonly completedAt: number
+  },
+  writer: Pick<Database.DatabaseShape, "get" | "run">,
+) => Effect.Effect<{
+  readonly deliverAfterCommit: Effect.Effect<void>
+  /** EventV2's original publication, checked against terminal SQLite facts. */
+  readonly event?: { readonly id: string; readonly type: string; readonly data: unknown }
+}, unknown>
 
 export interface SettleInput {
   readonly invocationID: OxpActivitySchema.InvocationID
@@ -150,17 +192,65 @@ export interface RegisterSessionResult {
   readonly title: string | undefined
 }
 
+/** Mirrors the original GlobalHttpApi OXP activity PATCH fields. */
+export interface ActivityPatch {
+  readonly title?: string
+  readonly clearTitle?: boolean
+  readonly regenerateTitle?: boolean
+  readonly archived?: boolean
+}
+
 export interface Interface {
   readonly begin: (input: BeginInput) => Effect.Effect<BeginResult>
+  /**
+   * Opt-in atomic OXP admission. Canonical identity, links, counters, and
+   * durable history event commit or roll back in ONE writer transaction.
+   * The trusted Core publisher returns deferred delivery; this owner calls
+   * it only after the outermost SQLite COMMIT is acknowledged.
+   */
+  readonly beginWithHistory: (
+    input: BeginInput,
+    publish: AtomicHistoryPublisher,
+  ) => Effect.Effect<BeginResult>
+  /** The future ledger host MUST reserve the ID and timestamp before
+   * beginning the transaction. If the COMMIT ACK is lost, reconcile the
+   * immutable identity/event/pointer instead of repeating this call. */
+  readonly beginReservedWithHistory: (
+    input: ReservedBeginInput,
+    publish: AtomicHistoryPublisher,
+  ) => Effect.Effect<BeginResult>
   readonly beginUnattributed: (input: BeginUnattributedInput) => Effect.Effect<BeginResult>
+  /** Same original durable atomic admission without an attributed parent. */
+  readonly beginUnattributedWithHistory: (
+    input: BeginUnattributedInput,
+    publish: AtomicHistoryPublisher,
+  ) => Effect.Effect<BeginResult>
+  readonly beginReservedUnattributedWithHistory: (
+    input: ReservedBeginUnattributedInput,
+    publish: AtomicHistoryPublisher,
+  ) => Effect.Effect<BeginResult>
   /** Feature-detectable optimization for callers that require atomic link admission. */
   readonly beginWithLinks: (input: BeginInput & { readonly initialLinks: readonly Omit<LinkInput, "invocationID">[] }) => Effect.Effect<BeginResult>
   /** Only the real atomic Core implementation advertises this capability. */
   readonly atomicInitialLinks?: true
   readonly settle: (input: SettleInput) => Effect.Effect<boolean>
+  /** Feature-detectable ledger-only atomic terminal update + original history.
+   * A missing publisher, distinct connection, or uncertain COMMIT fails closed.
+   * Native Session hosts MUST retain the legacy method until coordinated P6. */
+  readonly settleWithHistory?: (
+    input: SettleInput & { readonly completedAt: number },
+    publish: AtomicSettlementPublisher,
+  ) => Effect.Effect<boolean>
   readonly link: (input: LinkInput) => Effect.Effect<void>
   /** Atomically insert one invocation's bounded causal links with one SQLite writer acquisition. */
   readonly linkMany: (inputs: readonly LinkInput[]) => Effect.Effect<void>
+  /** P8.6: post-dispatch causal links are committed under the same pinned
+   * private-ledger generation as their original invocation, never against a
+   * stale/fabricated native EventV2 owner. Native linkMany is unchanged. */
+  readonly linkManyGuarded?: (
+    inputs: readonly LinkInput[],
+    guard: (writer: Pick<Database.DatabaseShape, "get">) => Effect.Effect<void, unknown>,
+  ) => Effect.Effect<void>
   /** Distinct host generations that still own running historical spans. */
   readonly runningHostRuns: () => Effect.Effect<readonly string[]>
   /** Settle only still-running spans owned by one proven-dead/gracefully-stopping host generation. */
@@ -169,7 +259,29 @@ export interface Interface {
   /** Generate and persist a title from bounded OXP tool-call evidence. */
   readonly regenerateTitle: (id: OxpActivitySchema.ActivityID) => Effect.Effect<boolean>
   readonly archive: (id: OxpActivitySchema.ActivityID, archived: boolean) => Effect.Effect<boolean>
+  /**
+   * SOURCE-ONLY P6: apply the WHOLE original HTTP PATCH in one transaction,
+   * including generated title -> manual title -> archived order. The pinned
+   * migration generation is checked by the real SQLite mutation writer, not a
+   * prior preflight reader. Does not authorize callers or activate routing.
+   */
+  readonly patchGuarded?: (
+    id: OxpActivitySchema.ActivityID,
+    patch: ActivityPatch,
+    guard: (writer: Pick<Database.DatabaseShape, "get">) => Effect.Effect<void, unknown>,
+  ) => Effect.Effect<boolean>
   readonly deleteHistory: (id: OxpActivitySchema.ActivityID) => Effect.Effect<boolean>
+  /**
+   * SOURCE-ONLY P6: original OXP history deletion with a private-ledger
+   * generation/owner guard ON the EventV2-owned BEGIN IMMEDIATE writer.
+   * A prior read-only generation check cannot fence a later destructive COMMIT.
+   * The guard runs before either the parent delete or orphan reclamation.
+   * It does not authorize HTTP callers, select a database, or run migration.
+   */
+  readonly deleteHistoryGuarded?: (
+    id: OxpActivitySchema.ActivityID,
+    guard: (writer: Pick<Database.DatabaseShape, "get">) => Effect.Effect<void, unknown>,
+  ) => Effect.Effect<boolean>
   /**
    * Find-or-create the parent activity row keyed by one pseudonymized
    * correlation, and (re)stamp its display title. Idempotent: a repeated
@@ -177,6 +289,12 @@ export interface Interface {
    * Updated event. Cheap: one indexed read plus at most two writes.
    */
   readonly registerSession: (input: RegisterSessionInput) => Effect.Effect<RegisterSessionResult>
+  /** P8.6: handshake attribution is written through the SAME active private
+   * generation-fenced writer as its parent/correlation rows. */
+  readonly registerSessionGuarded?: (
+    input: RegisterSessionInput,
+    guard: (writer: Pick<Database.DatabaseShape, "get">) => Effect.Effect<void, unknown>,
+  ) => Effect.Effect<RegisterSessionResult>
   /** Indexed, read-only title lookup; never creates a session or changes recency. */
   readonly sessionTitle: (correlation: RegisterSessionInput["correlation"]) => Effect.Effect<string | undefined>
 }
@@ -187,21 +305,19 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const database = yield* Database.Service
-    // Optional telemetry never holds the foreground Session writer permit for
-    // its own long BEGIN retry. The activity writer has its own bounded lane.
+    // Optional telemetry never holds the foreground Session writer permit.
+    // Mandatory begin uses a separate lazy connection/admission gate.
     const db = database.activityDb ? yield* database.activityDb() : database.db
     const { filename } = database
     const events = yield* EventV2.Service
-    // The underlying SqlClient transaction acquirer owns one native activity
-    // connection and acquires it inside an uninterruptible Effect region. A
-    // caller queued behind another activity transaction therefore cannot be
-    // interrupted or timed out, even though OXP activity is optional
-    // observability with a bounded 650ms admission deadline. Serialize the
-    // activity writer on this interruptible FIFO gate first; once admitted, the
-    // native connection permit is free, so the optional deadline and caller
-    // cancellation can actually preempt queue wait instead of being stranded
-    // behind N x BEGIN retries.
+    // Each native SqlClient transaction acquires its connection permit inside
+    // an uninterruptible region. Queue on an interruptible gate first, so
+    // deadlines and cancellation can preempt queue wait. The two independent
+    // lanes prevent optional attribution from consuming mandatory admission's
+    // local connection budget. When both alias the same connection, share the
+    // gate as well.
     const writeAdmission = yield* Semaphore.make(1)
+    const beginAdmission = yield* Semaphore.make(1)
     const admittedWrite = <A, E, R>(effect: Effect.Effect<A, E, R>) => writeAdmission.withPermits(1)(effect)
     yield* Effect.forkScoped(runHistoricalContextBackfillLoop(filename))
     yield* Effect.forkScoped(runInvocationDetailRetentionLoop(filename))
@@ -345,10 +461,14 @@ const layer = Layer.effect(
     yield* Effect.addFinalizer(() => Effect.sync(closeBeginNotifications))
 
     const admittedBegin = (
-      transaction: Effect.Effect<BeginResult>,
+      transaction: (writer: Database.DatabaseShape) => Effect.Effect<BeginResult>,
       input: Pick<BeginInput, "hostRunID" | "observedEpoch">,
       hasInitialLinks: boolean,
-    ) => admittedWrite(Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
+    ) => Effect.gen(function* () {
+      const writer = database.activityAdmissionDb ? yield* database.activityAdmissionDb() : db
+      // In-memory and injected legacy services can alias the same connection.
+      const gate = writer === db ? writeAdmission : beginAdmission
+      return yield* gate.withPermits(1)(Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
       // Preserve routing references without acquiring any Location runtime.
       // Replace request Scope before retaining the context for the worker.
       const context = Context.add(yield* Effect.context(), Scope.Scope, notificationScope)
@@ -370,7 +490,7 @@ const layer = Layer.effect(
         if (beginNotificationsClosed || reservation.retired) {
           return Effect.die(new Error("OXP activity begin notifier is closed"))
         }
-        return transaction
+        return transaction(writer)
       })).pipe(Effect.onExit((exit) => Effect.sync(() => {
         try {
           if (exit._tag !== "Success") return
@@ -389,9 +509,16 @@ const layer = Layer.effect(
           if (!reservation.handedOff) retireBeginNotification(reservation)
         }
       })))
-    })))
+      })))
+    })
 
-    const begin = Effect.fn("OxpActivity.begin")(function* (input: BeginInput) {
+    const begin = Effect.fn("OxpActivity.begin")(function* (
+      input: BeginInput,
+      hooks?: {
+        readonly precommit: (handle: BeginResult, writer: Pick<Database.DatabaseShape, "get" | "run">) => Effect.Effect<void, unknown>
+        readonly reservedInvocationID?: OxpActivitySchema.InvocationID
+      },
+    ) {
       const now = input.startedAt ?? Date.now()
       const tool = bounded(input.tool, MAX_TOOL_BYTES, "tool")!
       const action = bounded(input.action, MAX_ACTION_BYTES, "action")
@@ -413,10 +540,20 @@ const layer = Layer.effect(
       bounded(input.hostRunID, 128, "host run ID")
 
       const result = yield* admittedBegin(
-        db
+        (writer) => writer
           .transaction(
           (tx) =>
             Effect.gen(function* () {
+              // One writer makes the reserved identity unique BEFORE any
+              // parent/counter/link modification. SQL PK remains the race
+              // fence across processes; a retry never becomes a new call.
+              if (hooks?.reservedInvocationID) {
+                const prior = yield* tx.select({ id: OxpInvocationTable.id })
+                  .from(OxpInvocationTable)
+                  .where(eq(OxpInvocationTable.id, hooks.reservedInvocationID))
+                  .get().pipe(Effect.orDie)
+                if (prior) return yield* Effect.die(new ReservedInvocationExists())
+              }
               // Existing-parent hot path: correlation identity is immutable after
               // first observation, while user-visible recency/counters live on the
               // parent aggregate below. Resolve the durable activity ID with an
@@ -487,7 +624,7 @@ const layer = Layer.effect(
                           .get()
                           .pipe(Effect.orDie)) === undefined
 
-              const invocationID = OxpActivitySchema.nextInvocationID()
+              const invocationID = hooks?.reservedInvocationID ?? OxpActivitySchema.nextInvocationID()
               yield* tx
                 .insert(OxpInvocationTable)
                 .values({
@@ -559,11 +696,17 @@ const layer = Layer.effect(
                 .run()
                 .pipe(Effect.orDie)
 
-              return {
+              const handle = {
                 activityID,
                 invocationID,
                 activityCreated,
               } satisfies BeginResult
+              // Authoritative identity/parent writer owns this insertion.
+              // A trusted EventV2 publisher may add the ORIGINAL durable
+              // admitted history in a nested savepoint before this commit.
+              // No live notification can escape while the writer is open.
+              if (hooks?.precommit) yield* hooks.precommit(handle, tx)
+              return handle
             }),
           { behavior: "immediate" },
         )
@@ -574,12 +717,71 @@ const layer = Layer.effect(
       return result
     })
 
-    const settle = Effect.fn("OxpActivity.settle")(function* (input: SettleInput) {
+    const beginWithHistory = Effect.fn("OxpActivity.beginWithHistory")(function* (
+      input: BeginInput,
+      publish: AtomicHistoryPublisher,
+      reservedInvocationID?: OxpActivitySchema.InvocationID,
+    ) {
+      // A native/full-storage host commonly assigns different SQLite worker
+      // connections to activityAdmissionDb and EventV2.db. Nesting EventV2
+      // under that writer would deadlock the physical WAL. This optimized
+      // path exists ONLY when the independently fenced ledger explicitly
+      // provides ONE shared writer connection to both Core producers.
+      const admissionWriter = database.activityAdmissionDb ? yield* database.activityAdmissionDb() : db
+      if (db !== database.db || admissionWriter !== db) {
+        return yield* Effect.die(new Error("Atomic OXP admission requires one shared ledger writer connection"))
+      }
+      let deliver: Effect.Effect<void> | undefined
+      const handle = yield* begin(input, {
+        ...(reservedInvocationID ? { reservedInvocationID } : {}),
+        precommit: (committing, writer) => Effect.gen(function* () {
+          const publication = yield* publish(committing, writer)
+          deliver = publication.deliverAfterCommit
+        }),
+      })
+      // The canonical begin already returned with an ACKNOWLEDGED outermost
+      // SQLite COMMIT. A failed observer is an optional projection error, not
+      // grounds to falsely report the durable invocation as unadmitted.
+      if (!deliver) return yield* Effect.die(new Error("Atomic OXP admission lacks a post-commit delivery receipt"))
+      yield* deliver.pipe(
+        Effect.catchCause((cause) => Effect.logWarning("OXP atomic history delivery failed after commit", { cause })),
+      )
+      return handle
+    })
+
+    const validateReservation = (id: OxpActivitySchema.InvocationID, startedAt: number) => {
+      Schema.decodeUnknownSync(OxpActivitySchema.InvocationID)(id)
+      bounded(id, 128, "reserved invocation ID")
+      if (!Number.isSafeInteger(startedAt) || startedAt <= 0) {
+        throw new Error("Reserved OXP admission requires a positive immutable integer startedAt")
+      }
+    }
+
+    const beginReservedWithHistory = Effect.fn("OxpActivity.beginReservedWithHistory")(function* (
+      input: ReservedBeginInput,
+      publish: AtomicHistoryPublisher,
+    ) {
+      validateReservation(input.invocationID, input.startedAt)
+      return yield* beginWithHistory(input, publish, input.invocationID)
+    })
+
+    const settleInternal = Effect.fn("OxpActivity.settleInternal")(function* (
+      input: SettleInput,
+      publish?: AtomicSettlementPublisher,
+    ) {
+      if (publish && (
+        !Number.isSafeInteger(input.completedAt) ||
+        input.completedAt! <= 0 ||
+        String(input.status) === "running"
+      )) {
+        return yield* Effect.die(new Error("Atomic OXP settlement requires immutable terminal status and completedAt"))
+      }
       const completedAt = input.completedAt ?? Date.now()
       const summary = safeSummary(input.summary)
       const detail = invocationDetail(input.detail, "outcome detail")
       const contextResult = contextMeasurement(input.contextResult, "result context")
       bounded(input.errorCode, 128, "error code")
+      let deliver: Effect.Effect<void> | undefined
       const settled = yield* admittedWrite(
         db
           .transaction(
@@ -606,10 +808,16 @@ const layer = Layer.effect(
                   time_completed: completedAt,
                 })
                 .where(and(eq(OxpInvocationTable.id, input.invocationID), eq(OxpInvocationTable.status, "running")))
-                .returning({ activityID: OxpInvocationTable.activity_id })
+                .returning({
+                  activityID: OxpInvocationTable.activity_id,
+                  startedAt: OxpInvocationTable.time_started,
+                })
                 .get()
                 .pipe(Effect.orDie)
-              if (!row) return undefined
+               if (!row) return undefined
+               if (publish && completedAt < row.startedAt) {
+                 return yield* Effect.die(new Error("Atomic OXP settlement completed before invocation started"))
+               }
 
               if (detail !== undefined) {
                 yield* tx
@@ -641,13 +849,89 @@ const layer = Layer.effect(
               // begin(). Avoid a second parent-row write on the success hot path;
               // terminal truth remains on the invocation row and failures still
               // advance both failure_count and parent recency.
-              return row.activityID
+               if (publish) {
+                 const publication = yield* publish({
+                   activityID: row.activityID,
+                   invocationID: input.invocationID,
+                   completedAt,
+                 }, tx)
+                 // A malformed/unsound publisher must not let the terminal
+                 // status COMMIT without the post-commit EventV2 delivery
+                 // receipt. Validate before leaving the SQLite transaction.
+                  if (!publication || !Effect.isEffect(publication.deliverAfterCommit)) {
+                    return yield* Effect.die(new Error("Atomic OXP settlement publisher lacks durable delivery receipt"))
+                  }
+                  const original = publication.event
+                  const originalData = original?.data
+                  const definition = OxpActivityContract.HistoryEvent.InvocationSettled
+                  if (
+                    !original ||
+                    original.id !== String(phaseEventID(input.invocationID, "settled")) ||
+                    original.type !== definition.type ||
+                    !originalData ||
+                    typeof originalData !== "object" ||
+                    Array.isArray(originalData) ||
+                    (originalData as Record<string, unknown>).activityID !== row.activityID ||
+                    (originalData as Record<string, unknown>).invocationID !== input.invocationID ||
+                    (originalData as Record<string, unknown>).status !== input.status ||
+                    (originalData as Record<string, unknown>).completedAt !== completedAt ||
+                    ((originalData as Record<string, unknown>).errorCode ?? null) !== (input.errorCode ?? null) ||
+                    ((originalData as Record<string, unknown>).mutationAttempted ?? false) !== (input.mutationAttempted ?? false) ||
+                    ((originalData as Record<string, unknown>).mutationCommitted ?? false) !== (input.mutationCommitted ?? false)
+                  ) {
+                    return yield* Effect.die(new Error("Atomic OXP settlement published facts disagree with terminal invocation"))
+                  }
+                  // A caller can return Effect.void and claim it represents a
+                  // durable EventV2 publication. Reject that BEFORE committing
+                  // the terminal invocation row. The canonical settled event
+                  // and its projector pointer MUST exist together on our
+                  // actual transaction writer, with the same activity owner.
+                  const proof = yield* tx.get<{
+                    pointer_activity_id: string
+                    settled_seq: number | null
+                    event_id: string | null
+                    event_type: string | null
+                    event_activity_id: string | null
+                    event_seq: number | null
+                  }>(sql`
+                    SELECT p.activity_id AS pointer_activity_id, p.settled_seq,
+                      e.id AS event_id, e.type AS event_type,
+                      e.aggregate_id AS event_activity_id, e.seq AS event_seq
+                    FROM ${OxpHistoryPayloadTable} p
+                    LEFT JOIN ${EventTable} e
+                      ON e.aggregate_id = p.activity_id AND e.seq = p.settled_seq
+                    WHERE p.invocation_id = ${input.invocationID}
+                  `).pipe(Effect.orDie)
+                  if (
+                    !proof ||
+                    proof.pointer_activity_id !== row.activityID ||
+                    proof.settled_seq === null ||
+                    proof.event_id !== String(phaseEventID(input.invocationID, "settled")) ||
+                    proof.event_activity_id !== row.activityID ||
+                    proof.event_seq !== proof.settled_seq ||
+                    (proof.event_type !== definition.type &&
+                      proof.event_type !== EventV2.versionedType(definition.type, definition.durable!.version))
+                  ) {
+                    return yield* Effect.die(new Error("Atomic OXP settlement did not persist canonical EventV2 phase and pointer"))
+                  }
+                  deliver = publication.deliverAfterCommit
+               }
+               return row.activityID
             }),
           { behavior: "immediate" },
         )
         .pipe(Effect.orDie),
       )
       if (!settled) return false
+      if (publish) {
+        // The SQL transaction has acknowledged COMMIT before any publication.
+        // Observer failure is not evidence that the terminal status/history
+        // failed to commit, so do not retry the original mutation.
+        if (!deliver) return yield* Effect.die(new Error("Atomic OXP settlement lacks post-commit delivery"))
+        yield* deliver.pipe(
+          Effect.catchCause((cause) => Effect.logWarning("OXP atomic settlement delivery failed after commit", { cause })),
+        )
+      }
       // Settlement always changes status/completion geometry read by the
       // attribution projection, regardless of whether result text was measured.
       OxpAttributionRevision.advance(settled)
@@ -665,6 +949,23 @@ const layer = Layer.effect(
         }),
       )
       return true
+    })
+
+    const settle = Effect.fn("OxpActivity.settle")(function* (input: SettleInput) {
+      return yield* settleInternal(input)
+    })
+
+    const settleWithHistory = Effect.fn("OxpActivity.settleWithHistory")(function* (
+      input: SettleInput & { readonly completedAt: number },
+      publish: AtomicSettlementPublisher,
+    ) {
+      // Fail BEFORE the writer transaction when the ordinary native host has
+      // separate Activity and EventV2 handles; nested publish would deadlock.
+      const writer = database.activityAdmissionDb ? yield* database.activityAdmissionDb() : db
+      if (db !== database.db || writer !== db) {
+        return yield* Effect.die(new Error("Atomic OXP settlement requires one shared ledger writer connection"))
+      }
+      return yield* settleInternal(input, publish)
     })
 
     const link = Effect.fn("OxpActivity.link")(function* (input: LinkInput) {
@@ -754,6 +1055,44 @@ const layer = Layer.effect(
         }))
       }
     })
+
+    const linkManyGuarded: NonNullable<Interface["linkManyGuarded"]> = Effect.fn("OxpActivity.linkManyGuarded")(
+      function* (inputs: readonly LinkInput[], guard) {
+        if (inputs.length > 64) throw new Error("OXP guarded activity link batch exceeds 64 links")
+        const values = inputs.map((input) => ({
+          invocation_id: input.invocationID,
+          kind: input.kind,
+          ref: bounded(input.ref, MAX_LINK_REF_BYTES, "link ref")!,
+          relation: bounded(input.relation, MAX_RELATION_BYTES, "link relation")!,
+          label: bounded(input.label, MAX_LINK_LABEL_BYTES, "link label"),
+        }))
+        const inserted = yield* admittedWrite(
+          db.transaction((tx) => Effect.gen(function* () {
+            // The mutation and ACTIVE-generation proof MUST share the exact
+            // BEGIN IMMEDIATE writer. A check on a separate reader does NOT
+            // fence a later link insert after a generation/owner handoff.
+            yield* guard(tx).pipe(Effect.orDie)
+            if (values.length === 0) return []
+            return yield* tx.insert(OxpInvocationLinkTable).values(values)
+              .onConflictDoNothing()
+              .returning({ invocationID: OxpInvocationLinkTable.invocation_id })
+              .all().pipe(Effect.orDie)
+          }), { behavior: "immediate" }).pipe(Effect.orDie),
+        )
+        // Deliver exactly one local invalidation for each invocation with a
+        // newly committed link. A rolled-back transaction never emits one.
+        for (const invocationID of new Set(inserted.map((row) => row.invocationID))) {
+          const row = yield* db.select({ activityID: OxpInvocationTable.activity_id })
+            .from(OxpInvocationTable).where(eq(OxpInvocationTable.id, invocationID))
+            .get().pipe(Effect.orDie)
+          if (!row) continue
+          yield* emit("link.added", events.publish(OxpActivityContract.Event.LinkAdded, {
+            activityID: row.activityID,
+            invocationID,
+          }))
+        }
+      },
+    )
 
     const runningHostRuns = Effect.fn("OxpActivity.runningHostRuns")(function* () {
       const rows = yield* db
@@ -954,8 +1293,9 @@ const layer = Layer.effect(
       return row?.title ?? undefined
     })
 
-    const registerSession = Effect.fn("OxpActivity.registerSession")(function* (
+    const registerSessionInternal = Effect.fn("OxpActivity.registerSession")(function* (
       input: RegisterSessionInput,
+      guard?: (writer: Pick<Database.DatabaseShape, "get">) => Effect.Effect<void, unknown>,
     ) {
       const now = Date.now()
       bounded(input.correlation.scheme, 128, "correlation scheme")
@@ -965,9 +1305,13 @@ const layer = Layer.effect(
         db
           .transaction(
           (tx) =>
-            Effect.gen(function* () {
-              const existing = yield* tx
-                .select({ activityID: OxpCorrelationRefTable.activity_id })
+             Effect.gen(function* () {
+               // Only the optional private candidate supplies a guard. The
+               // native registration path remains unchanged; private writes
+               // prove the pinned generation under this exact SQL writer.
+               if (guard) yield* guard(tx).pipe(Effect.orDie)
+               const existing = yield* tx
+                 .select({ activityID: OxpCorrelationRefTable.activity_id })
                 .from(OxpCorrelationRefTable)
                 .where(
                   and(
@@ -1096,7 +1440,13 @@ const layer = Layer.effect(
       return changed
     })
 
-    const beginUnattributed = Effect.fn("OxpActivity.beginUnattributed")(function* (input: BeginUnattributedInput) {
+    const beginUnattributed = Effect.fn("OxpActivity.beginUnattributed")(function* (
+      input: BeginUnattributedInput,
+      hooks?: {
+        readonly precommit: (handle: BeginResult, writer: Pick<Database.DatabaseShape, "get" | "run">) => Effect.Effect<void, unknown>
+        readonly reservedInvocationID?: OxpActivitySchema.InvocationID
+      },
+    ) {
       const now = input.startedAt ?? Date.now()
       const tool = bounded(input.tool, MAX_TOOL_BYTES, "tool")!
       const action = bounded(input.action, MAX_ACTION_BYTES, "action")
@@ -1116,10 +1466,17 @@ const layer = Layer.effect(
       bounded(input.hostRunID, 128, "host run ID")
       const activityID = OxpActivitySchema.ActivityID.make(`oxpa_unattributed_${input.hostRunID}`)
       const result = yield* admittedBegin(
-        db
+        (writer) => writer
           .transaction(
           (tx) =>
             Effect.gen(function* () {
+              if (hooks?.reservedInvocationID) {
+                const prior = yield* tx.select({ id: OxpInvocationTable.id })
+                  .from(OxpInvocationTable)
+                  .where(eq(OxpInvocationTable.id, hooks.reservedInvocationID))
+                  .get().pipe(Effect.orDie)
+                if (prior) return yield* Effect.die(new ReservedInvocationExists())
+              }
               const existing = yield* tx
                 .select({ id: OxpParentActivityTable.id })
                 .from(OxpParentActivityTable)
@@ -1162,7 +1519,7 @@ const layer = Layer.effect(
                           .limit(1)
                           .get()
                           .pipe(Effect.orDie)) === undefined
-              const invocationID = OxpActivitySchema.nextInvocationID()
+              const invocationID = hooks?.reservedInvocationID ?? OxpActivitySchema.nextInvocationID()
               yield* tx
                 .insert(OxpInvocationTable)
                 .values({
@@ -1230,11 +1587,13 @@ const layer = Layer.effect(
                 .where(eq(OxpParentActivityTable.id, activityID))
                 .run()
                 .pipe(Effect.orDie)
-              return {
+              const handle = {
                 activityID,
                 invocationID,
                 activityCreated,
               } satisfies BeginResult
+              if (hooks?.precommit) yield* hooks.precommit(handle, tx)
+              return handle
             }),
           { behavior: "immediate" },
         )
@@ -1245,13 +1604,51 @@ const layer = Layer.effect(
       return result
     })
 
-    const deleteHistory = Effect.fn("OxpActivity.deleteHistory")(function* (id: OxpActivitySchema.ActivityID) {
+    const beginUnattributedWithHistory = Effect.fn("OxpActivity.beginUnattributedWithHistory")(function* (
+      input: BeginUnattributedInput,
+      publish: AtomicHistoryPublisher,
+      reservedInvocationID?: OxpActivitySchema.InvocationID,
+    ) {
+      const admissionWriter = database.activityAdmissionDb ? yield* database.activityAdmissionDb() : db
+      if (db !== database.db || admissionWriter !== db) {
+        return yield* Effect.die(new Error("Atomic unattributed OXP admission requires one shared ledger writer connection"))
+      }
+      let deliver: Effect.Effect<void> | undefined
+      const handle = yield* beginUnattributed(input, {
+        ...(reservedInvocationID ? { reservedInvocationID } : {}),
+        precommit: (committing, writer) => Effect.gen(function* () {
+          const publication = yield* publish(committing, writer)
+          deliver = publication.deliverAfterCommit
+        }),
+      })
+      if (!deliver) return yield* Effect.die(new Error("Unattributed atomic OXP admission lacks delivery receipt"))
+      yield* deliver.pipe(
+        Effect.catchCause((cause) => Effect.logWarning("OXP atomic unattributed delivery failed after commit", { cause })),
+      )
+      return handle
+    })
+
+    const beginReservedUnattributedWithHistory = Effect.fn("OxpActivity.beginReservedUnattributedWithHistory")(function* (
+      input: ReservedBeginUnattributedInput,
+      publish: AtomicHistoryPublisher,
+    ) {
+      validateReservation(input.invocationID, input.startedAt)
+      return yield* beginUnattributedWithHistory(input, publish, input.invocationID)
+    })
+
+    const deleteHistoryInternal = Effect.fn("OxpActivity.deleteHistory")(function* (
+      id: OxpActivitySchema.ActivityID,
+      guard?: (writer: Pick<Database.DatabaseShape, "get">) => Effect.Effect<void, unknown>,
+    ) {
       // The parent and durable history share one SQLite file but normally
       // use different writer connections. Join both mutations through the
       // EventV2-owned BEGIN IMMEDIATE writer, never two independent commits.
       const deleted = yield* admittedWrite(
         events.removeWithDomain(id, (tx) =>
           Effect.gen(function* () {
+            // P6 guard MUST execute under THIS destructive EventV2 writer,
+            // including the orphan path. Never accept a stale preflight ACK.
+            if (guard) yield* guard(tx).pipe(Effect.orDie)
             const row = yield* tx
               .select({ id: OxpParentActivityTable.id })
               .from(OxpParentActivityTable)
@@ -1302,21 +1699,122 @@ const layer = Layer.effect(
       return deleted
     })
 
+    const patchGuarded: NonNullable<Interface["patchGuarded"]> = Effect.fn("OxpActivity.patchGuarded")(function* (
+      id: OxpActivitySchema.ActivityID,
+      patch: ActivityPatch,
+      guard: (writer: Pick<Database.DatabaseShape, "get">) => Effect.Effect<void, unknown>,
+    ) {
+      // Unlike the native sequential HTTP handler, a combined private PATCH
+      // must never commit only its first requested operation if ownership is
+      // revoked before its second one. One BEGIN IMMEDIATE owns all changes.
+      const outcome = yield* admittedWrite(
+        db.transaction((tx) => Effect.gen(function* () {
+          yield* guard(tx).pipe(Effect.orDie)
+          const row = yield* tx.select({
+            id: OxpParentActivityTable.id,
+            title: OxpParentActivityTable.title,
+            userSet: OxpParentActivityTable.title_user_set,
+          }).from(OxpParentActivityTable).where(eq(OxpParentActivityTable.id, id)).get().pipe(Effect.orDie)
+          const notifications: Array<"title.regenerated" | "renamed" | "archived"> = []
+          if (!row) return { changed: false, notifications }
+          let nextTitle = row.title
+          let nextUserSet = row.userSet
+          let titleChanged = false
+          if (patch.regenerateTitle === true) {
+            // Read bounded evidence INSIDE the same transaction as the update;
+            // no stale result can overwrite a concurrent manual rename.
+            const rows = yield* tx.select({
+              tool: OxpInvocationTable.tool,
+              action: OxpInvocationTable.action,
+              safeSummary: OxpInvocationTable.safe_summary,
+              request: OxpInvocationDetailTable.request,
+            }).from(OxpInvocationTable).leftJoin(
+              OxpInvocationDetailTable,
+              eq(OxpInvocationDetailTable.invocation_id, OxpInvocationTable.id),
+            ).where(eq(OxpInvocationTable.activity_id, id))
+              .orderBy(desc(OxpInvocationTable.time_started), desc(OxpInvocationTable.id))
+              .limit(100).all().pipe(Effect.orDie)
+            const generated = generateOxpActivityTitle(rows)
+            if (generated && (nextTitle !== generated || !nextUserSet)) {
+              nextTitle = generated
+              nextUserSet = true
+              titleChanged = true
+              notifications.push("title.regenerated")
+            }
+          }
+          if (patch.title !== undefined || patch.clearTitle === true) {
+            const manual = patch.clearTitle === true || !patch.title?.trim()
+              ? undefined : patch.title.trim()
+            const selected = manual === undefined ? null : (bounded(manual, 256, "title") ?? null)
+            if (nextTitle !== selected || nextUserSet !== (manual !== undefined)) {
+              nextTitle = selected
+              nextUserSet = manual !== undefined
+              titleChanged = true
+              notifications.push("renamed")
+            }
+          }
+          // The original archive operation reports a change whenever the
+          // parent exists, even if the Boolean matches its current value.
+          if (!titleChanged && patch.archived === undefined) return { changed: false, notifications }
+          const update: {
+            title?: string | null
+            title_user_set?: boolean
+            time_archived?: number | null
+          } = {}
+          if (titleChanged) {
+            update.title = nextTitle
+            update.title_user_set = nextUserSet
+          }
+          if (patch.archived !== undefined) {
+            update.time_archived = patch.archived ? Date.now() : null
+            notifications.push("archived")
+          }
+          yield* tx.update(OxpParentActivityTable).set(update)
+            .where(eq(OxpParentActivityTable.id, id)).run().pipe(Effect.orDie)
+          return { changed: true, notifications }
+        }), { behavior: "immediate" }).pipe(Effect.orDie),
+      )
+      // Preserve native per-operation event fanout in the original PATCH
+      // order, but publish ALL notifications only after the ONE acknowledged
+      // SQL commit. A rejected/rolled-back patch emits no phantom updates.
+      for (const kind of outcome.notifications) {
+        yield* emit(kind, events.publish(OxpActivityContract.Event.Updated, { activityID: id }))
+      }
+      return outcome.changed
+    })
+
+    const registerSession: Interface["registerSession"] = (input) => registerSessionInternal(input)
+    const registerSessionGuarded: NonNullable<Interface["registerSessionGuarded"]> =
+      (input, guard) => registerSessionInternal(input, guard)
+
+    const deleteHistory: Interface["deleteHistory"] = (id) => deleteHistoryInternal(id)
+    const deleteHistoryGuarded: NonNullable<Interface["deleteHistoryGuarded"]> =
+      (id, guard) => deleteHistoryInternal(id, guard)
+
     return Service.of({
       begin,
+      beginWithHistory,
+      beginReservedWithHistory,
       beginUnattributed,
+      beginUnattributedWithHistory,
+      beginReservedUnattributedWithHistory,
       beginWithLinks: begin,
       atomicInitialLinks: true,
       settle,
+      settleWithHistory,
       link,
       linkMany,
+      linkManyGuarded,
       runningHostRuns,
       interruptHostRun,
       rename,
       regenerateTitle,
       archive,
+      patchGuarded,
       deleteHistory,
+      deleteHistoryGuarded,
       registerSession,
+      registerSessionGuarded,
       sessionTitle,
     })
 

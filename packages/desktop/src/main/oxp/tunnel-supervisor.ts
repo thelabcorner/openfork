@@ -413,7 +413,28 @@ export async function startTunnelSupervisor(input: {
         const level = String(event.level ?? "").toUpperCase()
         const message = String(event.msg ?? "tunnel-client event")
         const error = event.error ? String(event.error) : ""
-        const diagnostic = redactTunnelText(`${message}${error ? `: ${error}` : ""}`, input.secrets)
+        const rpcMethod = typeof event.rpc_method === "string" &&
+          /^[a-z][a-z0-9_/-]{0,63}$/.test(event.rpc_method)
+          ? event.rpc_method
+          : ""
+        const statusCode = typeof event.status_code === "number" &&
+          Number.isInteger(event.status_code) && event.status_code >= 100 && event.status_code <= 599
+          ? event.status_code
+          : null
+        const forwardedUpstreamFailure = level === "WARN" &&
+          message === "dispatcher received MCP upstream error; posted error response to control plane"
+        const summary = forwardedUpstreamFailure
+          ? ` method=${rpcMethod || "unknown"}${statusCode === null ? "" : ` status=${statusCode}`}`
+          : ""
+        // Target-error strings can contain private loopback URLs and query
+        // parameters not represented in the supervisor's known secret list.
+        // For forwarded MCP failures, preserve only schema-validated method
+        // and numeric status; the raw request ID, headers and error remain out
+        // of persistent desktop logs.
+        const diagnostic = redactTunnelText(
+          `${message}${!forwardedUpstreamFailure && error ? `: ${error}` : ""}${summary}`,
+          input.secrets,
+        )
         if (
           level === "WARN" &&
           message === "harpoon host auto-registration failed" &&
@@ -421,15 +442,13 @@ export async function startTunnelSupervisor(input: {
         ) {
           return
         }
-        // The dispatcher emits this after the local MCP server intentionally
-        // returns a tools/call result with isError=true. Delivery to the control
-        // plane succeeded; this is application-level tool feedback, not a tunnel
-        // transport warning. Do not poison lastError or duplicate every rejected
-        // OXP call in the desktop console.
-        if (
-          level === "WARN" &&
-          message === "dispatcher received MCP upstream error; posted error response to control plane"
-        ) {
+        // Do not mistake a discovery/initialize HTTP error for ordinary
+        // application-level tools/call feedback. The upstream tunnel client
+        // includes rpc_method and status_code on this warning even after the
+        // response POST succeeded; suppressing all methods hid failures that
+        // can prevent ChatGPT from admitting any tools. Retain only bounded
+        // method/status metadata (no request IDs or credential-bearing headers).
+        if (forwardedUpstreamFailure && rpcMethod === "tools/call") {
           return
         }
         if (level === "ERROR" || level === "FATAL" || level === "WARN") {

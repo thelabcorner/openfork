@@ -4,6 +4,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { SessionTable } from "@opencode-ai/core/session/sql"
+import { SessionAttachment } from "@opencode-ai/core/session/attachment"
 import { SwarmV2 } from "@opencode-ai/core/swarm"
 import { Agent } from "@opencode-ai/schema/agent"
 import { Model } from "@opencode-ai/schema/model"
@@ -246,6 +247,66 @@ describe("tool.swarm", () => {
       }, context(coordinator, []))
       expect(repeated.metadata).toMatchObject({ count: 0, status: "complete" })
       expect((yield* swarms.get(SwarmV2.ID.make(created.metadata.swarmId))).tasks).toHaveLength(2)
+    }),
+  )
+
+  it.instance("hands pasted Markdown to later native task.batch workers by durable handle", () =>
+    Effect.gen(function* () {
+      const { createTool, tool, swarms, db, instance } = yield* toolAndServices
+      const coordinator = SessionID.make("ses_swarm_pasted_mission")
+      yield* db.insert(SessionTable).values(sessionRow(coordinator, instance.project.id, instance.directory))
+        .run().pipe(Effect.orDie)
+      const upload = yield* SessionAttachment.registerUpload(db, {
+        sessionID: coordinator,
+        messageID: "msg_swarm_mission",
+        partID: "prt_swarm_mission",
+        origin: "user-upload",
+        mime: "text/markdown",
+        filename: "pasted-mission.md",
+        bytes: new TextEncoder().encode("# Full mission\nAcceptance checklist"),
+      })
+      const created = yield* createTool.execute({
+        name: "native pasted mission", tasks: [{ key: "audit", title: "Audit" }],
+      }, context(coordinator, []))
+      const staged = yield* tool.execute({
+        action: "task.batch",
+        swarmId: created.metadata.swarmId,
+        tasks: [{ key: "review", title: "Review against original mission",
+          dependsOn: [{ key: "audit" }], attachments: [upload.handle] }],
+      }, context(coordinator, []))
+      expect(staged.metadata).toMatchObject({ count: 1, status: "complete" })
+      const review = (yield* swarms.get(SwarmV2.ID.make(created.metadata.swarmId))).tasks
+        .find((task) => task.title === "Review against original mission")
+      expect(review?.metadata?.attachments).toEqual({
+        sourceSessionID: coordinator,
+        handles: [upload.handle],
+      })
+      expect(review?.status).toBe("blocked")
+      const missing = yield* tool.execute({
+        action: "task.batch",
+        swarmId: created.metadata.swarmId,
+        tasks: [{ key: "missing", title: "Missing pasted context", attachments: ["upload-999"] }],
+      }, context(coordinator, []))
+      expect(missing.metadata).toMatchObject({ count: 0, status: "partial" })
+      expect((yield* swarms.get(SwarmV2.ID.make(created.metadata.swarmId))).tasks
+        .some((task) => task.title === "Missing pasted context")).toBe(false)
+      const oversized = yield* SessionAttachment.registerUpload(db, {
+        sessionID: coordinator,
+        messageID: "msg_swarm_oversized",
+        partID: "prt_swarm_oversized",
+        origin: "user-upload",
+        mime: "text/markdown",
+        filename: "massive-paste.md",
+        bytes: new Uint8Array(SessionAttachment.Policy.maxSwarmTextInlineBytes + 1).fill(65),
+      })
+      const refused = yield* tool.execute({
+        action: "task.batch",
+        swarmId: created.metadata.swarmId,
+        tasks: [{ key: "oversized", title: "Oversized mission text", attachments: [oversized.handle] }],
+      }, context(coordinator, []))
+      expect(refused.metadata).toMatchObject({ count: 0, status: "partial" })
+      expect((yield* swarms.get(SwarmV2.ID.make(created.metadata.swarmId))).tasks
+        .some((task) => task.title === "Oversized mission text")).toBe(false)
     }),
   )
 

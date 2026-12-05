@@ -46,4 +46,18 @@ describe("OFXP settings architecture", () => {
     expect(text).toContain("expectedRevision: peer.info.grantRevision")
     expect(text).toContain("ofxpSettingsRevokePayload: { expectedRevision: peer.info.grantRevision }")
   })
+
+  test("does not offer grants for OFXP planes with no executable dispatcher", async () => {
+    const text = await source()
+    expect(text).toContain('"settings.ofxp.capability.messaging.unavailable"')
+    expect(text).toContain('"settings.ofxp.capability.delegation.unavailable"')
+    expect(text).toContain('"settings.ofxp.capability.nested.unavailable"')
+    expect(text).toContain("const unavailableGrantRows = [")
+    expect(text).not.toContain('"settings.ofxp.capability.messaging.description"')
+    expect(text).not.toContain('"settings.ofxp.capability.delegation.description"')
+    expect(text).not.toContain('"settings.ofxp.capability.nested.description"')
+    expect(text).not.toContain('applyPreset(peer, "messaging")')
+    expect(text).not.toContain('applyPreset(peer, "collaborate")')
+    expect(text).toContain("return grant.integrations || grant.browser || (grant.code ?? false)")
+  })
 })

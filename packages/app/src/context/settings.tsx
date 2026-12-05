@@ -80,6 +80,11 @@ export interface SpadAuditorSettings {
   model?: { providerID: string; modelID: string }
 }
 
+export interface ContinuousSupervisionSettings {
+  enabled?: boolean
+  model?: { providerID: string; modelID: string }
+}
+
 export interface CompactionModelRef {
   providerID: string
   modelID: string
@@ -131,6 +136,7 @@ export interface Settings {
     autoUpdateModelSelectorOnGeneratingMismatch?: boolean
     auditor?: AuditorSettings
     spadAuditor?: SpadAuditorSettings
+    continuousSupervision?: ContinuousSupervisionSettings
     compaction?: CompactionSettings
   }
   appearance: {
@@ -630,6 +636,10 @@ export const { use: useSettings, provider: SettingsProvider } = createSimpleCont
         spadAuditor: withFallback(() => store.general?.spadAuditor, undefined),
         setSpadAuditor(value: SpadAuditorSettings | undefined) {
           setStore("general", "spadAuditor", value)
+        },
+        continuousSupervision: withFallback(() => store.general?.continuousSupervision, undefined),
+        setContinuousSupervision(value: ContinuousSupervisionSettings | undefined) {
+          setStore("general", "continuousSupervision", value)
         },
         compaction: withFallback(() => store.general?.compaction, undefined),
         setCompaction(value: CompactionSettings | undefined) {

@@ -2,9 +2,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionID } from "./schema"
 import { Effect, Layer, Context } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
-import { eq } from "drizzle-orm"
-import { asc } from "drizzle-orm"
-import { TodoTable } from "@opencode-ai/core/session/sql"
+import { SessionTodoRepository } from "@opencode-ai/core/session/todo-repository"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionTodo } from "@opencode-ai/schema/session-todo"
 
@@ -14,7 +12,11 @@ export type Info = SessionTodo.Info
 export const Event = SessionTodo.Event
 
 export interface Interface {
-  readonly update: (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) => Effect.Effect<void>
+  readonly update: (input: {
+    sessionID: SessionID
+    todos: ReadonlyArray<Info>
+    readonly expectedOwner?: SessionTodoRepository.ExpectedOwner
+  }) => Effect.Effect<void>
   readonly get: (sessionID: SessionID) => Effect.Effect<Info[]>
 }
 
@@ -26,43 +28,19 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const { db, readDb } = yield* Database.Service
 
-    const update = Effect.fn("Todo.update")(function* (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) {
-      yield* db
-        .transaction((tx) =>
-          Effect.gen(function* () {
-            yield* tx.delete(TodoTable).where(eq(TodoTable.session_id, input.sessionID)).run()
-            if (input.todos.length === 0) return
-            yield* tx
-              .insert(TodoTable)
-              .values(
-                input.todos.map((todo, position) => ({
-                  session_id: input.sessionID,
-                  content: todo.content,
-                  status: todo.status,
-                  priority: todo.priority,
-                  position,
-                })),
-              )
-              .run()
-          }),
-        )
-        .pipe(Effect.orDie)
-      yield* events.publish(Event.Updated, input)
+    const update = Effect.fn("Todo.update")(function* (input: {
+      sessionID: SessionID
+      todos: ReadonlyArray<Info>
+      readonly expectedOwner?: SessionTodoRepository.ExpectedOwner
+    }) {
+      yield* SessionTodoRepository.replace(db, input)
+      // Emit ONLY the unchanged public event grammar. The private native
+      // owner-fence snapshot is authority context, never user-visible payload.
+      yield* events.publish(Event.Updated, { sessionID: input.sessionID, todos: input.todos })
     })
 
     const get = Effect.fn("Todo.get")(function* (sessionID: SessionID) {
-      const rows = yield* readDb
-        .select()
-        .from(TodoTable)
-        .where(eq(TodoTable.session_id, sessionID))
-        .orderBy(asc(TodoTable.position))
-        .all()
-        .pipe(Effect.orDie)
-      return rows.map((row) => ({
-        content: row.content,
-        status: row.status,
-        priority: row.priority,
-      }))
+      return yield* SessionTodoRepository.read(readDb, sessionID)
     })
 
     return Service.of({ update, get })

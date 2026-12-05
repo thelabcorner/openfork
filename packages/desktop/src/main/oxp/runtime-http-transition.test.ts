@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { RuntimeHttpBackendOwner, type RuntimeHttpListener } from "./runtime-http-transition"
 import type { RuntimeBackendModule } from "./runtime-refresh"
+import { sanitizeSidecarMemoryOwners } from "../sidecar-memory"
 
 function module(name: string, events: string[], options: { listenError?: Error } = {}) {
   const value = {
@@ -34,6 +35,31 @@ const listenOptions = {
 } as const
 
 describe("RuntimeHttpBackendOwner", () => {
+  test("owner diagnostics follow the accepted backend generation and roll back without retaining stale counters", async () => {
+    const events: string[] = []
+    const previous = Object.assign(module("previous", events), {
+      residencyMemoryOwnerStats: () => ({ v1: { activeDrains: 1 }, secret: "old-runtime-payload" }),
+    })
+    const candidate = Object.assign(module("candidate", events), {
+      residencyMemoryOwnerStats: () => ({ v1: { activeDrains: 3 }, secret: "candidate-runtime-payload" }),
+    })
+    const owner = new RuntimeHttpBackendOwner(previous, listener("previous", events), listenOptions, async () => {})
+    const snapshot = () => sanitizeSidecarMemoryOwners(
+      (owner.current() as typeof previous | undefined)?.residencyMemoryOwnerStats?.(),
+    )
+    try {
+      expect(snapshot()?.v1ActiveDrains).toBe(1)
+      await owner.transition(previous, candidate)
+      expect(snapshot()?.v1ActiveDrains).toBe(3)
+      expect(JSON.stringify(snapshot())).not.toContain("runtime-payload")
+      await owner.transition(candidate, previous)
+      expect(snapshot()?.v1ActiveDrains).toBe(1)
+    } finally {
+      await owner.stop()
+    }
+    expect(snapshot()).toBeUndefined()
+  })
+
   test("rebinds a real loopback listener on the same port without changing the public URL", async () => {
     const reserve = Bun.serve({
       hostname: "127.0.0.1",

@@ -8,7 +8,7 @@ import { deepseek } from "../../src/quota/providers/deepseek"
 import { kimi } from "../../src/quota/providers/kimi"
 import { opencodeGo } from "../../src/quota/providers/opencode-go"
 import { openrouter } from "../../src/quota/providers/openrouter"
-import { claude, claudeQuotaStatusSummary, parseClaudeCredentials } from "../../src/quota/providers/claude"
+import { claude, claudeBackoffStale, claudeQuotaStatusSummary, parseClaudeCredentials } from "../../src/quota/providers/claude"
 import { codex } from "../../src/quota/providers/codex"
 import { nvidia } from "../../src/quota/providers/nvidia"
 import { resetNvidiaUsage, trackNvidiaRequest } from "../../src/quota/providers/nvidia-usage"
@@ -28,11 +28,14 @@ function credentialsWith(active: ForkCredentials.Info | undefined): ForkCredenti
   const unimplemented = () => Effect.die("not used in quota provider tests")
   return {
     list: unimplemented,
+    listForAttribution: unimplemented,
     active: () => Effect.succeed(active),
     add: unimplemented,
     select: unimplemented,
     rename: unimplemented,
     remove: unimplemented,
+    goPlans: unimplemented,
+    setGoPlan: unimplemented,
     recordUsage: unimplemented,
     credentialsForMessages: unimplemented,
     usageByCredential: unimplemented,
@@ -402,7 +405,7 @@ describe("QuotaProviders", () => {
     })
     expect((await run(adapter.fetch())).usage?.windows["5h"].usedPercent).toBe(3)
     expect(consoleCalls).toBe(0)
-    expect(urls).toEqual(["https://opencode.ai/zen/go/v1/usage"])
+    expect(urls).toEqual(["https://opencode.ai/inference/go/v1/usage"])
   })
 
   test("shared-pool quota reports its chosen account identity and label instead of credential secrets", async () => {
@@ -516,6 +519,118 @@ describe("ClaudeProvider", () => {
     }
   })
 
+  test("a 429 after a successful read keeps the last-good measurement on the card", async () => {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+    const auth = authWith({ claude: { type: "oauth", access: "cc" } } as unknown as Record<string, Auth.Info>)
+    let call = 0
+    const { client } = httpWith((request) =>
+      Effect.succeed(call++ === 0
+        ? jsonResponse(request, { limits: [{ kind: "session", percent: 42, reset_at: new Date(Date.now() + 3_600_000).toISOString() }] })
+        : jsonResponse(request, null, 429)),
+    )
+    const adapter = claude(client, auth)
+
+    const good = await run(adapter.fetch())
+    expect(good.ok).toBe(true)
+    const goodFetchedAt = good.fetchedAt
+    expect(good.usage?.windows["5h"].usedPercent).toBe(42)
+
+    // Push wall-clock past the 5-min freshness TTL so the next call performs a
+    // real re-fetch and hits the 429 branch. Claude uses Date.now() directly,
+    // so a temporary controlled clock is the only way to age its hand-rolled
+    // cache (persistent caching is disabled under test env).
+    const realNow = Date.now
+    let clock = Date.now() + 6 * 60_000
+    Date.now = () => clock
+    try {
+      const throttled = await run(adapter.fetch())
+      expect(call).toBe(2)
+      expect(throttled.ok).toBe(false)
+      expect(throttled.error).toMatch(/^Rate limited \(429\)/)
+      // The numbers survive, stamped with the ORIGINAL measurement time so the
+      // "Cached <age>" notice reflects the reading, not the failed poll.
+      expect(throttled.usage?.windows["5h"].usedPercent).toBe(42)
+      expect(throttled.fetchedAt).toBe(goodFetchedAt)
+      expect(throttled.nextRefreshAt).toBeGreaterThan(clock)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  test("a non-429 failure after a successful read keeps the limit and the error", async () => {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+    const auth = authWith({ claude: { type: "oauth", access: "cc" } } as unknown as Record<string, Auth.Info>)
+    let call = 0
+    const { client } = httpWith((request) =>
+      Effect.succeed(call++ === 0
+        ? jsonResponse(request, { limits: [{ kind: "session", percent: 42 }, { kind: "weekly_all", percent: 18 }] })
+        : jsonResponse(request, null, 500)),
+    )
+    const adapter = claude(client, auth)
+    const good = await run(adapter.fetch())
+    const realNow = Date.now
+    Date.now = () => good.fetchedAt + 6 * 60_000
+    try {
+      const failed = await run(adapter.fetch())
+      expect(failed.ok).toBe(false)
+      expect(failed.error).toBe("API error: 500")
+      expect(failed.usage?.windows["5h"].usedPercent).toBe(42)
+      expect(failed.usage?.windows.weekly.usedPercent).toBe(18)
+      expect(failed.fetchedAt).toBe(good.fetchedAt)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  test("an empty successful response does not erase the last-known limit", async () => {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+    const auth = authWith({ claude: { type: "oauth", access: "cc" } } as unknown as Record<string, Auth.Info>)
+    let call = 0
+    const { client } = httpWith((request) =>
+      Effect.succeed(call++ === 0
+        ? jsonResponse(request, { limits: [{ kind: "session", percent: 42 }] })
+        : jsonResponse(request, {})),
+    )
+    const adapter = claude(client, auth)
+    const good = await run(adapter.fetch())
+    const realNow = Date.now
+    Date.now = () => good.fetchedAt + 6 * 60_000
+    try {
+      const failed = await run(adapter.fetch())
+      expect(failed.ok).toBe(false)
+      expect(failed.error).toBe("No quota data in response")
+      expect(failed.usage?.windows["5h"].usedPercent).toBe(42)
+      expect(failed.fetchedAt).toBe(good.fetchedAt)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  test("changing Claude credentials never lends the previous account's limit", async () => {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+    let access = "account-a"
+    const auth = authWith({ claude: { type: "oauth", get access() { return access } } } as unknown as Record<string, Auth.Info>)
+    let call = 0
+    const { client } = httpWith((request) =>
+      Effect.succeed(call++ === 0
+        ? jsonResponse(request, { limits: [{ kind: "session", percent: 42 }] })
+        : jsonResponse(request, null, 429)),
+    )
+    const adapter = claude(client, auth)
+    const good = await run(adapter.fetch())
+    access = "account-b"
+    const realNow = Date.now
+    Date.now = () => good.fetchedAt + 6 * 60_000
+    try {
+      const failed = await run(adapter.fetch())
+      expect(failed.ok).toBe(false)
+      expect(failed.error).toMatch(/^Rate limited \(429\)/)
+      expect(failed.usage).toBeNull()
+    } finally {
+      Date.now = realNow
+    }
+  })
+
   test("caches usage checks for 5 minutes, including rate-limit responses", async () => {
     delete process.env.CLAUDE_CODE_OAUTH_TOKEN
     const auth = authWith({ claude: { type: "oauth", access: "cc" } } as unknown as Record<string, Auth.Info>)
@@ -525,9 +640,54 @@ describe("ClaudeProvider", () => {
     const first = await run(adapter.fetch())
     const second = await run(adapter.fetch())
 
-    expect(first.error).toBe("Rate limited (429) — Anthropic is throttling usage checks")
-    expect(second).toEqual(first)
+    expect(first.error).toMatch(/^Rate limited \(429\) — Anthropic is throttling usage checks, retrying at /)
+    expect(first.nextRefreshAt).toBeGreaterThan(Date.now())
+    // The re-served envelope is a fresh spread with a recomputed deadline,
+    // so compare payload equality with a tolerance on the clock-derived field.
+    const { nextRefreshAt: _firstNext, ...firstRest } = first
+    const { nextRefreshAt: _secondNext, ...secondRest } = second
+    expect(secondRest).toEqual(firstRest)
+    expect(Math.abs((second.nextRefreshAt ?? 0) - (first.nextRefreshAt ?? 0))).toBeLessThan(5000)
     expect(calls.length).toBe(1)
+  })
+
+  test("native sign-in marker is not treated as an OAuth usage credential", async () => {
+    const prevToken = process.env.CLAUDE_CODE_OAUTH_TOKEN
+    const prevUserProfile = process.env.USERPROFILE
+    const prevHome = process.env.HOME
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+    process.env.USERPROFILE = "Z:\\nonexistent-opencode-test-home"
+    process.env.HOME = "/nonexistent-opencode-test-home"
+    try {
+      const auth = authWith({ claude: { type: "api", key: "claude" } } as unknown as Record<string, Auth.Info>)
+      const { client, calls } = httpWith(() => Effect.die("must not be called"))
+      expect(await run(claude(client, auth).configured())).toBe(false)
+      const result = await run(claude(client, auth).fetch())
+      expect(result.configured).toBe(false)
+      expect(calls.length).toBe(0)
+    } finally {
+      if (prevToken !== undefined) process.env.CLAUDE_CODE_OAUTH_TOKEN = prevToken
+      else delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+      if (prevUserProfile !== undefined) process.env.USERPROFILE = prevUserProfile
+      else delete process.env.USERPROFILE
+      if (prevHome !== undefined) process.env.HOME = prevHome
+      else delete process.env.HOME
+    }
+  })
+
+  test("CLI OAuth token is used instead of a stored sign-in marker", async () => {
+    const prevToken = process.env.CLAUDE_CODE_OAUTH_TOKEN
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "cli-oauth-token"
+    try {
+      const auth = authWith({ claude: { type: "api", key: "claude" } } as unknown as Record<string, Auth.Info>)
+      const { client, calls } = httpWith((request) => Effect.succeed(jsonResponse(request, { limits: [] })))
+      await run(claude(client, auth).fetch())
+      expect(calls.length).toBe(1)
+      expect(calls[0].headers.authorization).toBe("Bearer cli-oauth-token")
+    } finally {
+      if (prevToken !== undefined) process.env.CLAUDE_CODE_OAUTH_TOKEN = prevToken
+      else delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+    }
   })
 
   test("unconfigured without alias or env token makes no network call", async () => {
@@ -552,6 +712,13 @@ describe("ClaudeProvider", () => {
     }
   })
 
+  test("stale persisted 429 backoffs are discarded instead of pinning the card", () => {
+    const now = Date.now()
+    expect(claudeBackoffStale(now - 30 * 60_000, now)).toBe(false)
+    expect(claudeBackoffStale(now - 3_600_000, now)).toBe(true)
+    expect(claudeBackoffStale(now - 2 * 3_600_000, now)).toBe(true)
+  })
+
   test("claudeQuotaStatusSummary is redacted/bounded and advisory-only", () => {
     const ok = { ok: true, configured: true, usage: { windows: { "5h": {} } }, fetchedAt: Date.now() } as any
     const s = claudeQuotaStatusSummary(ok)
@@ -560,7 +727,7 @@ describe("ClaudeProvider", () => {
     expect(s).not.toContain("token")
     expect(s.length).toBeLessThan(200)
 
-    const err = { ok: false, configured: true, error: "Rate limited (429) — Anthropic is throttling usage checks" } as any
+    const err = { ok: false, configured: true, error: "Rate limited (429) — Anthropic is throttling usage checks, retrying at 6:00 PM" } as any
     expect(claudeQuotaStatusSummary(err)).toContain("error=Rate limited")
   })
 })
@@ -598,6 +765,32 @@ describe("CodexProvider", () => {
     expect(result.usage?.windows.weekly.windowSeconds).toBe(604_800)
     expect(result.usage?.windows.credits.valueLabel).toContain("$4.50")
     expect(result.usage?.windows.credits_spend.usedPercent).toBeCloseTo(8.125)
+  })
+
+  test("a 429 after a successful read retains usage and the server cooldown", async () => {
+    const auth = authWith({ openai: { type: "oauth", access: "gpt" } } as unknown as Record<string, Auth.Info>)
+    let call = 0
+    const { client, calls } = httpWith((request) =>
+      Effect.succeed(call++ === 0
+        ? jsonResponse(request, { rate_limit: { primary_window: { limit_window_seconds: 18_000, used_percent: 61 } } })
+        : jsonResponse(request, null, 429)),
+    )
+    const adapter = codex(client, auth)
+    const good = await run(adapter.fetch())
+    const realNow = Date.now
+    const clock = good.fetchedAt + 6 * 60_000
+    Date.now = () => clock
+    try {
+      const throttled = await run(adapter.fetch())
+      expect(calls).toHaveLength(2)
+      expect(throttled.ok).toBe(false)
+      expect(throttled.error).toMatch(/^Rate limited \(429\)/)
+      expect(throttled.usage?.windows["5h"].usedPercent).toBe(61)
+      expect(throttled.fetchedAt).toBe(good.fetchedAt)
+      expect(throttled.nextRefreshAt).toBeGreaterThan(clock)
+    } finally {
+      Date.now = realNow
+    }
   })
 
   test("401 folds into a re-auth message and unlimited credits skip balance label", async () => {

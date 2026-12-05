@@ -140,6 +140,13 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
   callID: string
   ctx: Tool.Context
 }) {
+  // Code Mode MCP child calls bypass SessionTools.executeTracked and the
+  // CapabilityInvocationGateway. Revalidate host policy on every child RPC.
+  if (input.ctx.ensureSupervisionDispatch) {
+    yield* input.ctx.ensureSupervisionDispatch({
+      source: "code_mode_child", name: input.entry.key, callID: input.callID,
+    })
+  }
   yield* input.plugin.trigger(
     "tool.execute.before",
     { tool: input.entry.key, sessionID: input.ctx.sessionID, callID: input.callID },

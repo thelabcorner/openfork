@@ -10,6 +10,7 @@ import { Session } from "@/session/session"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { SessionProcessor } from "@/session/processor"
 import { SessionTools } from "@/session/tools"
+import { SupervisionDispatchRefused } from "@/supervision/dispatch-fence"
 import { Tool } from "@/tool/tool"
 import { ToolRegistry } from "@/tool/registry"
 import { ToolInterrupt } from "@/tool/interrupt"
@@ -22,6 +23,10 @@ import * as Capability from "@/tool/capability"
 import * as CodeService from "@/code/service"
 import { Cause, Deferred, Effect, Exit, Layer, Schema } from "effect"
 import { testEffect } from "../lib/effect"
+
+// Test-only permissive fence. The canonical production SessionPrompt always
+// supplies a durable repository-backed dispatch fence instead.
+const permissiveTestFence = { preflight: Effect.void, allow: () => Effect.void }
 
 const callID = "call-test"
 const sessionID = SessionID.make("ses_test")
@@ -196,6 +201,7 @@ const it = testEffect(layer)
 it.effect("provider tool execution fails closed without a tool-call ID", () =>
   Effect.gen(function* () {
     const tools = yield* SessionTools.resolve({
+      dispatchFence: permissiveTestFence,
       agent,
       model,
       session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -404,6 +410,7 @@ it.effect("extracts intentional tool mentions without treating email or npm scop
 canonicalFindIt.effect("marks SessionTools output only when builtin find remains the resolved find tool", () =>
   Effect.gen(function* () {
     const tools = yield* SessionTools.resolve({
+      dispatchFence: permissiveTestFence,
       agent,
       model,
       session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -438,6 +445,7 @@ canonicalFindIt.effect("marks SessionTools output only when builtin find remains
 shadowedFindIt.effect("does not mark SessionTools output when a custom find shadows builtin find", () =>
   Effect.gen(function* () {
     const tools = yield* SessionTools.resolve({
+      dispatchFence: permissiveTestFence,
       agent,
       model,
       session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -504,6 +512,7 @@ codePersistenceIt.effect("keeps 1-leaf and 100-leaf Code roots on one durable To
       >
 
       const tools = yield* SessionTools.resolve({
+      dispatchFence: permissiveTestFence,
         agent,
         model,
         session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -573,6 +582,7 @@ it.effect("provides compact routing for direct @tool mentions without duplicatin
 it.effect("resolves mentions against the actual native Session provider tool map", () =>
   Effect.gen(function* () {
     const providerTools = yield* SessionTools.resolve({
+      dispatchFence: permissiveTestFence,
       agent,
       model,
       session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -598,12 +608,23 @@ it.effect("does not advertise absent or permission-denied direct tools", () =>
       agent,
       text: "Use @timing @sqlite @general @missing",
       permission: [{ permission: "timing", pattern: "*", action: "deny" }],
-      providerTools: { timing: { description: "Read timing metadata" } },
+      providerTools: { timing: { description: "Read timing metadata" }, tool: {} },
     })
     expect(context).not.toContain("Tool: @timing")
     expect(context).not.toContain("Tool: @general")
     expect(context).not.toContain("Tool: @missing")
     expect(context).toContain("Tool: @sqlite")
+  }),
+)
+
+it.effect("does not pre-seed a lazy invocation if the provider has no broker", () =>
+  Effect.gen(function* () {
+    const context = yield* SessionTools.explicitToolMentionContext({
+      agent,
+      text: "Use @sqlite",
+      providerTools: { timing: { description: "Read timing metadata" } },
+    })
+    expect(context).toBeUndefined()
   }),
 )
 
@@ -623,7 +644,7 @@ it.effect("handles trailing punctuation while preserving registered dotted tool 
     const context = yield* SessionTools.explicitLazyToolContext({
       agent,
       text: "Use @sqlite. Then @vendor.inspect. Finally @vendor.inspect.",
-      providerTools: { "vendor.inspect": { description: "Inspect a remote provider." } },
+      providerTools: { tool: { description: "Lazy tool broker." }, "vendor.inspect": { description: "Inspect a remote provider." } },
     })
     expect(context).toContain("Tool: @sqlite")
     expect(context).toContain("Tool: @vendor.inspect")
@@ -670,6 +691,69 @@ it.effect("keeps direct tool routing even when the lazy broker itself is denied"
     })
     expect(context).toContain("Tool: @timing")
     expect(context).not.toContain("Tool: @sqlite")
+  }),
+)
+
+it.effect("omits mentions the model already invoked since the turn root", () =>
+  Effect.gen(function* () {
+    const partial = yield* SessionTools.explicitLazyToolContext({
+      agent,
+      text: "Use @timing and @sqlite for this task.",
+      providerTools: { tool: { description: "Lazy tool broker." }, timing: { description: "Read timing metadata." } },
+      invoked: new Set(["timing"]),
+    })
+    expect(partial).toContain("Tool: @sqlite")
+    expect(partial).not.toContain("Tool: @timing")
+
+    const satisfied = yield* SessionTools.explicitLazyToolContext({
+      agent,
+      text: "Use @timing for this task.",
+      providerTools: { timing: { description: "Read timing metadata." } },
+      invoked: new Set(["timing"]),
+    })
+    expect(satisfied).toBeUndefined()
+  }),
+)
+
+it.effect("does not hydrate the tool registry when every mention was already invoked", () =>
+  Effect.gen(function* () {
+    const current = yield* ToolRegistry.Service
+    const guarded = ToolRegistry.Service.of({
+      ...current,
+      all: () => Effect.die(new Error("unused registry enumeration")),
+    })
+    const context = yield* SessionTools.explicitLazyToolContext({
+      agent,
+      text: "Use @sqlite to inspect the database.",
+      providerTools: { tool: {} },
+      invoked: new Set(["sqlite"]),
+    }).pipe(Effect.provideService(ToolRegistry.Service, guarded))
+    expect(context).toBeUndefined()
+  }),
+)
+
+it.effect("invokedToolIds scans only from the turn root and unwraps broker calls", () =>
+  Effect.sync(() => {
+    const rootID = "msg_root"
+    const messages = [
+      { info: { id: "msg_before" }, parts: [{ type: "tool", tool: "bash", state: { status: "completed", input: {} } }] },
+      { info: { id: rootID }, parts: [{ type: "text", text: "Use @glob and @sqlite" }] },
+      {
+        info: { id: "msg_after" },
+        parts: [
+          { type: "tool", tool: "glob", state: { status: "completed", input: {} } },
+          { type: "tool", tool: "tool", state: { status: "completed", input: { action: "call", tool: "sqlite" } } },
+          { type: "tool", tool: "tool", state: { status: "completed", input: { action: "describe", tool: "refactor" } } },
+        ],
+      },
+    ]
+    const scoped = SessionTools.invokedToolIds(messages, rootID)
+    expect(scoped.has("glob")).toBe(true)
+    expect(scoped.has("sqlite")).toBe(true)
+    expect(scoped.has("bash")).toBe(false)
+    expect(scoped.has("refactor")).toBe(false)
+    const unscoped = SessionTools.invokedToolIds(messages)
+    expect(unscoped.has("bash")).toBe(true)
   }),
 )
 
@@ -798,6 +882,7 @@ it.effect("preserves running tool start time across metadata updates", () =>
     } satisfies Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall">
 
     const tools = yield* SessionTools.resolve({
+      dispatchFence: permissiveTestFence,
       agent,
       model,
       session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -868,6 +953,7 @@ it.effect("coalesces rapid tool progress metadata updates", () =>
     } satisfies Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall">
 
     const tools = yield* SessionTools.resolve({
+      dispatchFence: permissiveTestFence,
       agent,
       model,
       session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -923,6 +1009,7 @@ it.effect("propagates the parent tool AbortSignal into the detached Effect root"
 
     yield* Effect.gen(function* () {
       const tools = yield* SessionTools.resolve({
+      dispatchFence: permissiveTestFence,
         agent,
         model,
         session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -991,6 +1078,7 @@ it.effect("per-tool kill interrupts a pending permission wait without aborting t
 
     yield* Effect.gen(function* () {
       const tools = yield* SessionTools.resolve({
+      dispatchFence: permissiveTestFence,
         agent,
         model,
         session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -1024,3 +1112,105 @@ it.effect("per-tool kill interrupts a pending permission wait without aborting t
     }).pipe(Effect.provide(findLayer([permissionGateDef], { permission, interrupt })))
   }),
 )
+
+const dispatchProbeDef: Tool.Def = {
+  id: "csm_probe",
+  description: "Synthetic provider-visible tool with a nested side-effect counter",
+  parameters: Schema.Struct({}),
+  jsonSchema: { type: "object", properties: {} },
+  execute: () => Effect.succeed({ title: "probe", metadata: {}, output: "ok" }),
+}
+const dispatchProbeIt = testEffect(findLayer([dispatchProbeDef]))
+
+dispatchProbeIt.effect("CSM host refuses synthetic enforced policy before a provider manifest is built", () =>
+  Effect.gen(function* () {
+    const denied = yield* Effect.exit(SessionTools.resolve({
+      dispatchFence: {
+        preflight: Effect.fail(new SupervisionDispatchRefused({ reason: "enforcement_not_implemented_for_route" })),
+        allow: () => Effect.void,
+      },
+      agent, model, session: { id: sessionID, permission: [] } as unknown as Session.Info,
+      processor: processorStub(), authorizedAgentNames: new Set(), messages: [],
+      promptOps: {} as never,
+    }))
+    expect(Exit.isFailure(denied)).toBe(true)
+  }),
+)
+
+dispatchProbeIt.effect("CSM fresh provider tool policy denies a stale manifest before plugin or leaf execution", () =>
+  Effect.gen(function* () {
+    let denied = false
+    let checks = 0
+    let leafEffects = 0
+    const probe = { ...dispatchProbeDef,
+      execute: () => Effect.sync(() => {
+        leafEffects++
+        return { title: "probe", metadata: {}, output: "effect" }
+      }),
+    }
+    yield* Effect.gen(function* () {
+      const tools = yield* SessionTools.resolve({
+        dispatchFence: {
+          preflight: Effect.void,
+          allow: () => Effect.sync(() => {
+            checks++
+            if (denied) throw Error("enforcement_not_implemented_for_route")
+          }),
+        },
+        agent, model, session: { id: sessionID, permission: [] } as unknown as Session.Info,
+        processor: processorStub(), authorizedAgentNames: new Set(), messages: [],
+        promptOps: {} as never,
+      })
+      const execute = tools[probe.id]?.execute
+      if (!execute) throw Error("test probe missing")
+      denied = true
+      const exit = yield* Effect.exit(Effect.promise(() =>
+        execute({}, { toolCallId: "real-provider-call", messages: [], abortSignal: new AbortController().signal }),
+      ))
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(checks).toBe(1)
+      expect(leafEffects).toBe(0)
+    }).pipe(Effect.provide(findLayer([probe])))
+  }),
+)
+
+dispatchProbeIt.effect("CSM host nested dispatch fence remains attached after the initial root check", () =>
+  Effect.gen(function* () {
+    let stopNested = false
+    let rootEntered = 0
+    let leafEffects = 0
+    const probe: Tool.Def = { ...dispatchProbeDef,
+      execute: (_args, ctx) => Effect.gen(function* () {
+        rootEntered++
+        stopNested = true
+        if (!ctx.ensureSupervisionDispatch) throw Error("missing host nested fence")
+        yield* ctx.ensureSupervisionDispatch({
+          source: "nested_capability", name: "code.csm_probe", callID: "nested-1",
+        }).pipe(Effect.orDie)
+        leafEffects++
+        return { title: "probe", metadata: {}, output: "effect" }
+      }),
+    }
+    yield* Effect.gen(function* () {
+      const tools = yield* SessionTools.resolve({
+        dispatchFence: {
+          preflight: Effect.void,
+          allow: ({ source }) => source === "nested_capability" && stopNested
+            ? Effect.fail(new SupervisionDispatchRefused({ reason: "enforcement_not_implemented_for_route" })) : Effect.void,
+        },
+        agent, model, session: { id: sessionID, permission: [] } as unknown as Session.Info,
+        processor: processorStub(), authorizedAgentNames: new Set(), messages: [],
+        promptOps: {} as never,
+      })
+      const execute = tools[probe.id]?.execute
+      if (!execute) throw Error("test probe missing")
+      const exit = yield* Effect.exit(Effect.promise(() =>
+        execute({}, { toolCallId: "real-provider-call", messages: [], abortSignal: new AbortController().signal }),
+      ))
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(rootEntered).toBe(1)
+      expect(leafEffects).toBe(0)
+    }).pipe(Effect.provide(findLayer([probe])))
+  }),
+)
+

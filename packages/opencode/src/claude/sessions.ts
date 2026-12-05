@@ -11,6 +11,13 @@ import { SessionBindingError } from "./errors"
 export const TurnBoundary = Schema.Struct({
   count: Schema.Finite,
   hash: Schema.String,
+  /**
+   * Digest of every user-history fingerprint up to `count`. The final hash
+   * alone cannot tell whether the earlier prefix was replaced (for example by
+   * another provider's compaction checkpoint) while keeping the same last
+   * user message at the same count. Optional so older bindings keep working.
+   */
+  digest: Schema.optional(Schema.String),
   leafUuid: Schema.optional(Schema.String),
 })
 export type TurnBoundary = Schema.Schema.Type<typeof TurnBoundary>
@@ -172,6 +179,13 @@ export type ResumeDecision = {
   readonly reason?: string
   /** Pin the Agent SDK resume to this known main-chain transcript entry. */
   readonly resumeSessionAt?: string
+  /**
+   * Leading user-history fingerprints already represented by the resumed
+   * Claude transcript. A caller must forward the prior turns after this count:
+   * another provider may have answered them while this binding stayed at its
+   * last observed Claude leaf.
+   */
+  readonly seenUserCount?: number
   // bounded history-transfer payload (never includes Claude-owned files)
   readonly historyTransfer?: {
     readonly messages: ReadonlyArray<{ role: string; content: string }>
@@ -273,16 +287,48 @@ export function createBinding(input: {
   }
 }
 
-function sameBoundary(
+function sameBoundaryKey(
   a: Pick<TurnBoundary, "count" | "hash"> | undefined,
   b: Pick<TurnBoundary, "count" | "hash">,
 ): boolean {
   return !!a && a.count === b.count && a.hash === b.hash
 }
 
+function sameBoundary(
+  a: Pick<TurnBoundary, "count" | "hash" | "digest"> | undefined,
+  b: Pick<TurnBoundary, "count" | "hash" | "digest">,
+): boolean {
+  return sameBoundaryKey(a, b) && (a!.digest ?? undefined) === (b.digest ?? undefined)
+}
+
+function historyDigest(fingerprints: readonly string[], count: number): string | undefined {
+  if (count <= 0 || count > fingerprints.length) return undefined
+  return createHash("sha256").update(fingerprints.slice(0, count).join("\u0000")).digest("hex").slice(0, 16)
+}
+
+/**
+ * Whether the recorded boundary still describes the same surviving prefix.
+ * The final hash proves only the boundary's last user message; `digest` (when
+ * present) also proves the messages before it were not replaced.
+ */
+function boundaryMatches(
+  turn: Pick<TurnBoundary, "count" | "hash" | "digest">,
+  fingerprints: readonly string[],
+): boolean {
+  if (fingerprints.length < turn.count) return false
+  if (fingerprints[turn.count - 1] !== turn.hash) return false
+  if (!turn.digest) return true
+  return historyDigest(fingerprints, turn.count) === turn.digest
+}
+
 export function historyBoundary(fingerprints: readonly string[]): Omit<TurnBoundary, "leafUuid"> | undefined {
   const hash = fingerprints.at(-1)
-  return hash ? { count: fingerprints.length, hash } : undefined
+  if (!hash) return undefined
+  return {
+    count: fingerprints.length,
+    hash,
+    digest: historyDigest(fingerprints, fingerprints.length),
+  }
 }
 
 /**
@@ -300,7 +346,13 @@ export function recordTurnStart(
     turns.push({ ...before, ...(binding.leafUuid ? { leafUuid: binding.leafUuid } : {}) })
   }
   if (!sameBoundary(turns.at(-1), boundary)) {
-    turns.push({ ...boundary, ...(binding.leafUuid ? { leafUuid: binding.leafUuid } : {}) })
+    if (sameBoundaryKey(turns.at(-1), boundary) && boundary.digest) {
+      // Upgrade a boundary recorded before digests existed without adding a
+      // duplicate entry for the same history shape.
+      turns[turns.length - 1] = { ...turns.at(-1)!, digest: boundary.digest }
+    } else {
+      turns.push({ ...boundary, ...(binding.leafUuid ? { leafUuid: binding.leafUuid } : {}) })
+    }
   }
   const bounded = turns.slice(-MAX_TURN_BOUNDARIES)
   if (JSON.stringify(bounded) === JSON.stringify(binding.turns ?? [])) return binding
@@ -309,7 +361,7 @@ export function recordTurnStart(
 
 export type TurnHistoryMatch =
   | { readonly kind: "untracked" }
-  | { readonly kind: "latest" }
+  | { readonly kind: "latest"; readonly count: number }
   | { readonly kind: "rewind"; readonly index: number; readonly leafUuid?: string }
   | { readonly kind: "diverged" }
 
@@ -321,10 +373,12 @@ export function matchTurnHistory(turns: readonly TurnBoundary[], fingerprints: r
   const latest = turns.at(-1)
   if (!latest) return { kind: "untracked" }
   const count = fingerprints.length
-  if (count >= latest.count && fingerprints[latest.count - 1] === latest.hash) return { kind: "latest" }
+  if (count >= latest.count && boundaryMatches(latest, fingerprints)) {
+    return { kind: "latest", count: latest.count }
+  }
   for (let i = turns.length - 2; i >= 0; i--) {
     const turn = turns[i]!
-    if (turn.count === count && fingerprints[count - 1] === turn.hash) {
+    if (turn.count === count && boundaryMatches(turn, fingerprints)) {
       return { kind: "rewind", index: i, ...(turn.leafUuid ? { leafUuid: turn.leafUuid } : {}) }
     }
   }
@@ -525,53 +579,78 @@ export const resolveResumeEffect = (input: {
     if (decision.strategy === "resume" && decision.binding) {
       let active = decision.binding
       const prior = input.priorHistoryFingerprints
-      // An adapter/test may intentionally provide only the current user turn.
-      // With no prior history there is not enough evidence to call the binding
-      // divergent, so preserve legacy plain-resume behavior.
-      if (prior && prior.length > 0 && active.turns?.length) {
-        const match = matchTurnHistory(active.turns, prior)
-        if (match.kind === "rewind") {
-          if (!match.leafUuid) {
-            const stale = invalidate(active, "stale", "history rewind has no safe Claude resume leaf")
-            decision =
-              (input.historyMessages?.length ?? 0) > 0
-                ? {
-                    strategy: "historyTransfer",
-                    binding: stale,
-                    reason: "OpenFork history moved behind the tracked Claude transcript",
-                    historyTransfer: boundHistory(input.historyMessages!),
-                  }
-                : { strategy: "fresh", binding: stale, reason: "OpenFork history moved behind the tracked Claude transcript" }
-          } else {
-            const exists = input.transcriptHasEntry ? yield* input.transcriptHasEntry(active, match.leafUuid) : false
-            if (!exists) {
-              const stale = invalidate(active, "stale", "tracked Claude resume leaf is missing")
-              decision =
-                (input.historyMessages?.length ?? 0) > 0
-                  ? {
-                      strategy: "historyTransfer",
-                      binding: stale,
-                      reason: "Tracked Claude rewind point is no longer present",
-                      historyTransfer: boundHistory(input.historyMessages!),
-                    }
-                  : { strategy: "fresh", binding: stale, reason: "Tracked Claude rewind point is no longer present" }
-            } else {
-              active = rewindBinding(active, match.index)
-              decision = { strategy: "resume", binding: active, resumeSessionAt: match.leafUuid }
-            }
-          }
-        } else if (match.kind === "diverged") {
-          const stale = invalidate(active, "stale", "OpenFork history diverged from tracked Claude boundaries")
+      const full = input.historyFingerprints
+      // Compare the surviving OpenFork history with the tracked Claude turn
+      // boundaries. Prefer the history strictly before the current turn (a
+      // retry/continuation keeps its boundary), but fall back to the full
+      // request when there is no prior history. That fallback is what catches
+      // a history replaced outside this provider -- for example a checkpoint
+      // another provider's compaction model wrote -- when the checkpoint is
+      // the request's only user message. A retry whose full history still
+      // matches the newest boundary stays resumable because the current turn
+      // was merely excluded from `prior`.
+      //
+      // Only apply the full-history fallback when the caller supplied real
+      // transcript authority. Adapters that deliberately pass only the
+      // current user turn (and no probe) preserve their legacy plain-resume
+      // behavior; the production adapter always supplies both probes.
+      const fullIsAuthoritative = Boolean(input.transcriptExists || input.transcriptHasEntry)
+      const match =
+        active.turns && active.turns.length > 0
+          ? prior && prior.length > 0
+            ? matchTurnHistory(active.turns, prior)
+            : full && full.length > 0 && fullIsAuthoritative
+              ? matchTurnHistory(active.turns, full)
+              : undefined
+          : undefined
+      if (match?.kind === "rewind") {
+        if (!match.leafUuid) {
+          const stale = invalidate(active, "stale", "history rewind has no safe Claude resume leaf")
           decision =
             (input.historyMessages?.length ?? 0) > 0
               ? {
                   strategy: "historyTransfer",
                   binding: stale,
-                  reason: "OpenFork history no longer matches the Claude transcript",
+                  reason: "OpenFork history moved behind the tracked Claude transcript",
                   historyTransfer: boundHistory(input.historyMessages!),
                 }
-              : { strategy: "fresh", binding: stale, reason: "OpenFork history no longer matches the Claude transcript" }
+              : { strategy: "fresh", binding: stale, reason: "OpenFork history moved behind the tracked Claude transcript" }
+        } else {
+          const exists = input.transcriptHasEntry ? yield* input.transcriptHasEntry(active, match.leafUuid) : false
+          if (!exists) {
+            const stale = invalidate(active, "stale", "tracked Claude resume leaf is missing")
+            decision =
+              (input.historyMessages?.length ?? 0) > 0
+                ? {
+                    strategy: "historyTransfer",
+                    binding: stale,
+                    reason: "Tracked Claude rewind point is no longer present",
+                    historyTransfer: boundHistory(input.historyMessages!),
+                  }
+                : { strategy: "fresh", binding: stale, reason: "Tracked Claude rewind point is no longer present" }
+          } else {
+            active = rewindBinding(active, match.index)
+            decision = {
+              strategy: "resume",
+              binding: active,
+              resumeSessionAt: match.leafUuid,
+              seenUserCount: active.turns?.at(-1)?.count,
+            }
+          }
         }
+      } else if (match?.kind === "diverged") {
+        const stale = invalidate(active, "stale", "OpenFork history diverged from tracked Claude boundaries")
+        decision =
+          (input.historyMessages?.length ?? 0) > 0
+            ? {
+                strategy: "historyTransfer",
+                binding: stale,
+                reason: "OpenFork history no longer matches the Claude transcript",
+                historyTransfer: boundHistory(input.historyMessages!),
+              }
+            : { strategy: "fresh", binding: stale, reason: "OpenFork history no longer matches the Claude transcript" }
+      } else if (match?.kind === "latest") {
+        decision = { ...decision, seenUserCount: match.count }
       }
 
       if (decision.strategy === "resume" && decision.binding && !decision.resumeSessionAt && decision.binding.leafUuid) {

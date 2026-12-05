@@ -6,19 +6,19 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { $ } from "bun"
 
-const VERSION = "v0.0.14"
+const VERSION = "v0.0.21"
 const TARGETS = {
   darwin: {
-    x64: { upstreamArch: "amd64", sha256: "581c594632f907d250901e869025a504a2d031cca251133286dfce262fc3e821" },
-    arm64: { upstreamArch: "arm64", sha256: "dd0f7b4f5cb35dcb85c77814ed113abf05f9fcdc69c739d31facf74325b112d2" },
+    x64: { upstreamArch: "amd64", sha256: "8cf1d3f4abe799fac6132c9b627a2ed5a6b258721b309359748307d57ef41fec" },
+    arm64: { upstreamArch: "arm64", sha256: "fb8d555232ed2f935647ecfb0a01fd8207f0f5a980aab44007eb917beb7482ed" },
   },
   linux: {
-    x64: { upstreamArch: "amd64", sha256: "29d29cf860ada54e4d3c82c715f4fbfcff2abcdc2584c0fc26431308dfa2505b" },
-    arm64: { upstreamArch: "arm64", sha256: "7a4a6a4eb995c175aa0243434ff79ae9e4c2675d1c25e0d983622c48098159fb" },
+    x64: { upstreamArch: "amd64", sha256: "fa53182b766aeaceb652d86aee291c48daf7b90b5d73586dba370f4c1801325e" },
+    arm64: { upstreamArch: "arm64", sha256: "164b757ee0c0389508e6e17e129b0080f7733d8b3108e0bd1d7fe31e01016f97" },
   },
   win32: {
-    x64: { upstreamArch: "amd64", sha256: "c276db68609ac9771b07f078eac3dc23f8943a42f9dedd4c50a4001cb74df149" },
-    arm64: { upstreamArch: "arm64", sha256: "b42c6774efe63888bed2b2256d9dbf47a3f312845a9fd7b991555bbb80d1a810" },
+    x64: { upstreamArch: "amd64", sha256: "d991623bd171049e2100b402d72af7ebc8edf558051ae8fc924173373d1611a8" },
+    arm64: { upstreamArch: "arm64", sha256: "8a69df74b05d1ef64815b3ed21bb8d1fa49b10795ae4d32c369621d666ca3158" },
   },
 } as const
 

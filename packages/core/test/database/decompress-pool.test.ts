@@ -7,6 +7,8 @@ import {
   DECOMPRESS_POOL_MIN_BYTES,
   DecompressPool,
   DecompressPoolCapacityError,
+  DecompressPoolOwner,
+  DecompressWorkerUnavailableError,
   decompressPoolClose,
   decompressPoolStats,
   decompressValueAsync,
@@ -57,6 +59,61 @@ function fixture() {
 }
 
 describe("decompression pool settlement", () => {
+  test("owner never escapes an exhausted capacity budget via inline decoding", async () => {
+    const owner = new DecompressPoolOwner(() => new DecompressPool(1, () => new FakeWorker() as unknown as Worker, 8))
+    try {
+      await expect(owner.decode(frameFor(JSON.stringify({ text: "x".repeat(100_000) })))).rejects.toBeInstanceOf(DecompressPoolCapacityError)
+      expect(owner.stats()).toMatchObject({ workerCapacityErrors: 1, inlineFallbacks: 0, poolDisabled: 0 })
+    } finally { await owner.close() }
+  })
+
+  test("owner retries pure reads once on a replacement and preserves exact bytes", async () => {
+    const raw = JSON.stringify({ text: "x".repeat(100_000) })
+    let generation = 0
+    const owner = new DecompressPoolOwner(() => new DecompressPool(1, () => {
+      const worker = new FakeWorker()
+      const fails = ++generation === 1
+      worker.postMessage = (request) => {
+        worker.request = request
+        queueMicrotask(() => fails ? worker.emit("error", new SyntaxError("worker startup fault")) : worker.reply(raw))
+      }
+      return worker as unknown as Worker
+    }))
+    try {
+      const result = await owner.decode(frameFor(raw))
+      expect(result.value).toEqual(JSON.parse(raw))
+      expect(sha256(result.raw)).toBe(sha256(encoder.encode(raw)))
+      expect(owner.stats()).toMatchObject({ workerRetries: 1, workerInfrastructureErrors: 1, workerDataErrors: 0, inlineFallbacks: 0, poolDisabled: 0 })
+      expect(generation).toBe(2)
+    } finally { await owner.close() }
+  })
+
+  test("terminal construction failure is fenced until cooldown, then recovers on demand", async () => {
+    const raw = JSON.stringify({ text: "x".repeat(100_000) })
+    const frame = frameFor(raw)
+    let now = 0
+    let generations = 0
+    const owner = new DecompressPoolOwner(() => {
+      const fails = ++generations === 1
+      return new DecompressPool(1, () => {
+        if (fails) throw new Error("worker asset unavailable")
+        const worker = new FakeWorker()
+        worker.postMessage = (request) => { worker.request = request; queueMicrotask(() => worker.reply(raw)) }
+        return worker as unknown as Worker
+      })
+    }, () => now, 100)
+    try {
+      await expect(owner.decode(frame)).rejects.toBeInstanceOf(DecompressWorkerUnavailableError)
+      await expect(owner.decode(frame)).rejects.toBeInstanceOf(DecompressWorkerUnavailableError)
+      expect(generations).toBe(1)
+      expect(owner.stats()).toMatchObject({ poolDisabled: 1, inlineFallbacks: 0 })
+      now = 101
+      expect((await owner.decode(frame)).value).toEqual(JSON.parse(raw))
+      expect(generations).toBe(2)
+      expect(owner.stats().poolDisabled).toBe(0)
+    } finally { await owner.close() }
+  })
+
   test("owns one 64 KiB worker admission boundary for every caller", () => {
     expect(DECOMPRESS_POOL_MIN_BYTES).toBe(64 * 1024)
     expect(shouldUseDecompressPool(DECOMPRESS_POOL_MIN_BYTES - 1)).toBe(false)
@@ -155,6 +212,126 @@ describe("decompression pool settlement", () => {
     expect((await second).value).toEqual({ ok: true })
     await pool.close()
     expect(workers).toHaveLength(2)
+  })
+
+  test("a malformed success response settles its owner and releases its byte reservation", async () => {
+    const { pool, workers } = fixture()
+    const first = pool.submit(new Uint8Array([1])).catch((error: Error) => error.message)
+    const second = pool.submit(new Uint8Array([2]))
+    workers[0]!.emit("message", { id: workers[0]!.request!.id })
+    try {
+      const outcome = await Promise.race([first, new Promise<string>((resolve) => setTimeout(() => resolve("unsettled"), 100))])
+      expect(outcome).toContain("omitted raw bytes")
+      expect(pool.stats().retainedEstimatedBytes).toBe(2)
+      workers[1]!.reply()
+      await second
+      expect(pool.stats().retainedEstimatedBytes).toBe(0)
+    } finally {
+      // Attach a handler even if the assertion above fails before the reply.
+      void second.catch(() => {})
+      await pool.close()
+    }
+  })
+
+  test("a newly submitted small job cannot overtake an older capacity waiter", async () => {
+    const workers: FakeWorker[] = []
+    const pool = new DecompressPool(1, () => {
+      const worker = new FakeWorker()
+      workers.push(worker)
+      return worker as unknown as Worker
+    }, 8)
+    const active = pool.submit(new Uint8Array(3))
+    const older = pool.submit(new Uint8Array(3))
+    const newer = pool.submit(new Uint8Array(1))
+    try {
+      expect(pool.stats()).toMatchObject({ waitingJobs: 2, queuedJobs: 0, retainedEstimatedBytes: 6 })
+      workers[0]!.reply()
+      await active
+      expect(workers[0]!.request!.bytes.byteLength).toBe(3)
+      workers[0]!.reply()
+      await older
+      expect(workers[0]!.request!.bytes.byteLength).toBe(1)
+      workers[0]!.reply()
+      await newer
+      expect(pool.stats().retainedEstimatedBytes).toBe(0)
+    } finally {
+      for (const job of [active, older, newer]) void job.catch(() => {})
+      await pool.close()
+    }
+  })
+
+  test("waiting payload bytes are bounded separately from admitted work", async () => {
+    const worker = new FakeWorker()
+    const pool = new DecompressPool(1, () => worker as unknown as Worker, 8, undefined, 64, 1000, 3)
+    const active = pool.submit(new Uint8Array(4))
+    const waiter = pool.submit(new Uint8Array(3))
+    try {
+      await expect(pool.submit(new Uint8Array(1))).rejects.toBeInstanceOf(DecompressPoolCapacityError)
+      expect(pool.stats()).toMatchObject({ waitingJobs: 1, waitingInputBytes: 3, retainedEstimatedBytes: 8 })
+      worker.reply()
+      await active
+      expect(pool.stats()).toMatchObject({ waitingJobs: 0, waitingInputBytes: 0, retainedEstimatedBytes: 6 })
+      worker.reply()
+      await waiter
+      expect(pool.stats()).toMatchObject({ retainedEstimatedBytes: 0, waitingInputBytes: 0 })
+    } finally {
+      void active.catch(() => {})
+      void waiter.catch(() => {})
+      await pool.close()
+    }
+  })
+
+  test("oversized work is admitted exclusively without sacrificing FIFO followers", async () => {
+    const worker = new FakeWorker()
+    const pool = new DecompressPool(1, () => worker as unknown as Worker, 8, undefined, 64, 1000, 32, 16)
+    const active = pool.submit(new Uint8Array(2))
+    const oversized = pool.submit(new Uint8Array(6))
+    const follower = pool.submit(new Uint8Array(1))
+    try {
+      expect(pool.stats()).toMatchObject({ waitingJobs: 2, retainedEstimatedBytes: 4 })
+      worker.reply()
+      await active
+      expect(pool.stats()).toMatchObject({ waitingJobs: 1, retainedEstimatedBytes: 12 })
+      worker.reply()
+      await oversized
+      expect(pool.stats()).toMatchObject({ waitingJobs: 0, retainedEstimatedBytes: 2 })
+      worker.reply()
+      await follower
+      expect(pool.stats()).toMatchObject({ retainedEstimatedBytes: 0 })
+    } finally {
+      for (const job of [active, oversized, follower]) void job.catch(() => {})
+      await pool.close()
+    }
+  })
+
+  test("constructor failure rejects admission through the asynchronous contract", async () => {
+    const pool = new DecompressPool(1, () => { throw new Error("worker asset missing") })
+    try {
+      await expect(pool.submit(new Uint8Array([1]))).rejects.toThrow("worker asset missing")
+      expect(pool.stats()).toMatchObject({ retainedEstimatedBytes: 0, queuedJobs: 0, inFlightJobs: 0 })
+      await expect(pool.submit(new Uint8Array([2]))).rejects.toThrow("worker asset missing")
+    } finally {
+      await pool.close()
+    }
+  })
+
+  test("failed replacement settles active and queued owners without leaking reservations", async () => {
+    const worker = new FakeWorker()
+    let constructions = 0
+    const pool = new DecompressPool(1, () => {
+      if (++constructions > 1) throw new Error("replacement unavailable")
+      return worker as unknown as Worker
+    })
+    const active = pool.submit(new Uint8Array([1])).catch((error: Error) => error.message)
+    const queued = pool.submit(new Uint8Array([2])).catch((error: Error) => error.message)
+    try {
+      expect(() => worker.emit("error", new Error("worker crashed"))).not.toThrow()
+      expect(await active).toContain("worker crashed")
+      expect(await queued).toContain("replacement unavailable")
+      expect(pool.stats()).toMatchObject({ retainedEstimatedBytes: 0, queuedJobs: 0, inFlightJobs: 0 })
+    } finally {
+      await pool.close()
+    }
   })
 
   test("rejects malformed JSON without stranding the next job", async () => {

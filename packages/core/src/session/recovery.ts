@@ -118,7 +118,7 @@ export const recoverDeadOwnerIfQuiescent = Effect.fn("SessionRecovery.recoverDea
   // ownership first strands that message in a false generating state.
   // Use the exact recovery claim and its acquiredAt boundary before release.
   const transcript = yield* SessionRecoveryTurn.sealInterruptedGeneration(
-    db, events, sessionID, claim.snapshot.acquiredAt,
+    db, events, sessionID, claim.snapshot.acquiredAt, claim.token,
   )
   if (transcript.state !== "sealed") {
     yield* Effect.logWarning("Dead Session transcript cannot be proven sealed; execution remains fenced", {
@@ -127,7 +127,18 @@ export const recoverDeadOwnerIfQuiescent = Effect.fn("SessionRecovery.recoverDea
     return { state: "transcript-unverifiable" as const, token: claim.token, reason: transcript.reason }
   }
 
+  // A second probe avoids unnecessary CAS contention if the transcript
+  // publisher exposed a late tool. completeRecovery also checks hazards
+  // INSIDE its final IMMEDIATE transaction, closing the proof-to-CAS gap.
+  const late = yield* executionHazards(db, sessionID)
+  if (late.currentTool || late.legacyTool)
+    return { state: "effect-unknown" as const, token: claim.token, hazards: late }
+
   const completed = yield* ownership.completeRecovery(claim.token)
+  if (completed === "effect-unknown") return {
+    state: "effect-unknown" as const, token: claim.token,
+    hazards: yield* executionHazards(db, sessionID),
+  }
   if (completed === "released") return { state: "recovered" as const, token: claim.token }
   return { state: "raced" as const, snapshot: yield* ownership.snapshot(sessionID) }
   }))

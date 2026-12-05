@@ -119,6 +119,24 @@ export const ForkCredentialApi = HttpApi.make("fork-credential").add(
       }).annotateMerge(OpenApi.annotations({ identifier: "fork.usage.get", summary: "Get OpenCode Go usage" })),
     )
     .add(
+      HttpApiEndpoint.get("goPlans", "/fork/go-plan", {
+        success: Schema.Array(Schema.Struct({
+          accountID: Schema.String,
+          plan: Schema.Literals(["go", "go-plus", "go-teams"]),
+        })),
+      }).annotateMerge(OpenApi.annotations({ identifier: "fork.goPlan.list", summary: "List local Go plan overrides" })),
+    )
+    .add(
+      HttpApiEndpoint.patch("setGoPlan", "/fork/go-plan", {
+        payload: Schema.Struct({
+          accountID: Schema.String,
+          plan: Schema.NullOr(Schema.Literals(["go", "go-plus", "go-teams"])),
+        }),
+        success: Schema.Boolean,
+        error: HttpApiError.BadRequest,
+      }).annotateMerge(OpenApi.annotations({ identifier: "fork.goPlan.set", summary: "Set or clear a local Go plan override" })),
+    )
+    .add(
       HttpApiEndpoint.get("generalUsage", "/fork/general-usage", {
         success: described(GeneralUsage.Snapshot, "Generalized workload projection"),
       }).annotateMerge(

@@ -8,7 +8,8 @@ import type { ProviderResult } from "@/quota/schema"
 import { SessionUsage } from "@opencode-ai/core/session/usage"
 import { disposeInstance } from "@/effect/instance-registry"
 import { RootHttpApi } from "../api"
-import { bumpZenVaultPool } from "@/plugin/zen"
+import { bumpZenVaultPool, zenQuotaAccounts } from "@/plugin/zen"
+import { stableZenIdentity } from "@/plugin/zen-accounts"
 import { bumpUsageCache } from "@/fork/usage-cache"
 import { forkUsageSnapshot, officialUsedPercent } from "@/fork/usage"
 
@@ -83,6 +84,30 @@ export const forkCredentialHandlers = HttpApiBuilder.group(RootHttpApi, "fork-cr
       return yield* capacity.general()
     })
 
+    const goPlans = Effect.fn("ForkCredentialHttpApi.goPlans")(function* () {
+      return Array.from(yield* credentials.goPlans(), ([accountID, plan]) => ({ accountID, plan }))
+    })
+
+    const setGoPlan = Effect.fn("ForkCredentialHttpApi.setGoPlan")(function* (ctx: {
+      payload: { accountID: string; plan: "go" | "go-plus" | "go-teams" | null }
+    }) {
+      const { accountID, plan } = ctx.payload
+      if (plan !== null) {
+        const known = new Set(zenQuotaAccounts().map((entry) => entry.accountId))
+        for (const credential of yield* credentials.listForAttribution()) {
+          known.add(stableZenIdentity(credential.key))
+        }
+        const direct = yield* auth.get("opencode-go").pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+        const key = direct?.type === "api" ? direct.key : direct?.type === "oauth" ? direct.access : direct?.type === "wellknown" ? direct.token : undefined
+        if (key) known.add(stableZenIdentity(key))
+        if (!known.has(accountID)) return yield* Effect.fail(new HttpApiError.BadRequest())
+      }
+      if (!(yield* credentials.setGoPlan({ accountID, plan }))) {
+        return yield* Effect.fail(new HttpApiError.BadRequest())
+      }
+      return true
+    })
+
     const getCapacity = Effect.fn("ForkCredentialHttpApi.capacity")(function* () {
       const current = yield* getUsage()
       const accounts = current.byCredential.flatMap((entry) => {
@@ -133,7 +158,7 @@ export const forkCredentialHandlers = HttpApiBuilder.group(RootHttpApi, "fork-cr
 
       const go = yield* capacity.go({
         routedAccountID: current.routedAccountID,
-        accounts,
+        accounts: Capacity.withAccountPlans(accounts, yield* credentials.goPlans()),
       })
 
       const summaries = (yield* quota.providers()).providers
@@ -176,6 +201,8 @@ export const forkCredentialHandlers = HttpApiBuilder.group(RootHttpApi, "fork-cr
       .handle("rename", rename)
       .handle("remove", remove)
       .handle("usage", getUsage)
+      .handle("goPlans", goPlans)
+      .handle("setGoPlan", setGoPlan)
       .handle("generalUsage", getGeneralUsage)
       .handle("capacity", getCapacity)
   }),

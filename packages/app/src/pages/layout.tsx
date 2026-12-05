@@ -654,7 +654,10 @@ export default function LegacyLayout(props: ParentProps) {
     running: number
   }
 
-  const prefetchChunk = 200
+  // Prefetch only the initial timeline window. Eagerly hydrating 200 messages
+  // in every adjacent/background session competes with interactive reads under
+  // concurrent swarms; older history remains available through pagination.
+  const prefetchChunk = 20
   const prefetchConcurrency = 2
   const prefetchPendingLimit = 10
   const span = 2 // tighter warm (last-N via list order + hover; avoids over-prefetch on large lists)

@@ -11,10 +11,14 @@ const InterleavedField = Schema.Union([
   Schema.String,
 ])
 
-// Configured reasoning controls must retain mutable API shapes for model
-// overlay/variant generation: explicit configured values replace catalog defaults.
+// Keep configured reasoning controls in the same typed contract as models.dev.
+// Explicit options replace generated defaults instead of merely decorating
+// the catalog model; OpenCode v1.19.3 introduced this semantic distinction.
 const ReasoningOption = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("effort"), values: Schema.mutable(Schema.Array(Schema.NullOr(Schema.String))) }),
+  Schema.Struct({
+    type: Schema.Literal("effort"),
+    values: Schema.mutable(Schema.Array(Schema.NullOr(Schema.String))),
+  }),
   Schema.Struct({ type: Schema.Literal("toggle") }),
   Schema.Struct({
     type: Schema.Literal("budget_tokens"),

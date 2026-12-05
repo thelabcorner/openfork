@@ -66,13 +66,10 @@ import {
   promptRevisionArtifactIsApplied,
   promptRevisionUsablePath,
   promptRevisionFingerprint,
-  promptRevisionPrefix,
-  promptRevisionRevealBoundaries,
-  promptRevisionText,
   pollRevisionProgress,
+  pollRevisionRun,
   revisedPromptParts,
   cancelRevisionRun,
-  resumeRevisionRun,
   type RevisionFailedStatus,
 } from "@/components/prompt-input/prompt-revision"
 import { selectionFromLines, type SelectedLineRange, useFile } from "@/context/file"
@@ -84,6 +81,8 @@ import { usePermission } from "@/context/permission"
 import { type ImageAttachmentPart, type Prompt, usePrompt } from "@/context/prompt"
 import { usePlatform } from "@/context/platform"
 import { useSDK } from "@/context/sdk"
+import { type ServerSDK, useServerSDK } from "@/context/server-sdk"
+import { type PromptRevisionOperation, waitForPromptRevision } from "@/utils/prompt-revision-operations"
 import { useForkUsage } from "@/context/fork-usage"
 import { useSync } from "@/context/sync"
 import { useSettings } from "@/context/settings"
@@ -107,10 +106,10 @@ import {
   promptRevisionSourceFingerprint,
   revisionCanApplyNow,
   revisionRecoveryDecision,
-  type RevisionDraftTarget,
 } from "@/utils/revision-draft"
 import { PromptInputV2, type PromptInputV2Suggestion } from "@opencode-ai/session-ui/v2/prompt-input"
 import { GoalComposerLauncher } from "@/components/goal-composer-shelf"
+import { SupervisionComposerControl } from "@/components/supervision-composer-control"
 import { goalArmKey, useGoals } from "@/context/goals"
 import { SettingsModelPickerV2, type SettingsModelRef } from "@/components/settings-v2/parts/model-picker"
 import {
@@ -188,6 +187,8 @@ export type PromptInputV2ComposerController = PromptInputV2Interaction & {
     reviewCorrections: () => void
   }
   readonly questionActive: () => boolean
+  readonly draftReady: () => boolean
+  readonly draftIdentity: () => object
   readonly awaitDraftReady: () => Promise<void>
   readonly flushDraft: () => Promise<void>
 }
@@ -197,6 +198,7 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
   const command = useCommand()
   const language = useLanguage()
   const sdk = useSDK()
+  const prompt = usePrompt()
   const serverSync = useServerSync()
   const params = useParams<{ id?: string }>()
   const [search] = useSearchParams<{ draftId?: string }>()
@@ -254,6 +256,11 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
           />
         }
         goalControl={<GoalComposerLauncher sessionID={sessionID()} armKey={armKey()} promptText={() => props.controller.value()} />}
+        supervisionControl={
+          <Show when={sessionID()} keyed>
+            {(id) => <SupervisionComposerControl sessionID={id} prompt={prompt} />}
+          </Show>
+        }
         revisionControl={
           <PromptInputV2RevisionControl
             controller={props.controller}
@@ -289,17 +296,15 @@ export function PromptInputV2Composer(props: PromptInputV2ComposerProps) {
 type PromptRevisionFlow = {
   token: number
   intent: "review" | "send"
-  draft: string
+  draftIdentity: object
   before: ReturnType<PromptInputV2ComposerController["parts"]>
   beforeFingerprint: string
   restoreBefore: ReturnType<PromptInputV2ComposerController["parts"]>
   restoreDraft: string
-  guidance?: string
-  model?: { providerID: string; id: string; accountID?: string; variant?: string }
-  fallbackModel?: { providerID: string; id: string; accountID?: string; variant?: string }
   directory: string
+  server: ServerSDK
   sessionID?: string
-  target: RevisionDraftTarget
+  target: { key: string }
 }
 
 function promptRevisionModelRef(providerID: string, qualifiedModelID: string, variant?: string) {
@@ -420,10 +425,13 @@ function PromptInputV2RevisionControl(props: {
   draftID?: string
 }) {
   const sdk = useSDK()
+  const serverSDK = useServerSDK()
   const platform = usePlatform()
   const language = useLanguage()
   const settings = useSettings()
   const [busy, setBusy] = createSignal(false)
+  const [stoppingRevision, setStoppingRevision] = createSignal(false)
+  const [observationEpoch, setObservationEpoch] = createSignal(0)
   const [progress, setProgress] = createSignal<CompatibleRevisionProgress | undefined>()
   const [open, setOpen] = createSignal(false)
   const [guidance, setGuidance] = createSignal("")
@@ -435,14 +443,20 @@ function PromptInputV2RevisionControl(props: {
     artifactID?: string
     targetKey: string
     directory: string
+    server: ServerSDK
   }>()
   let guidanceTextarea: HTMLTextAreaElement | undefined
   let guidanceEditorArea: HTMLDivElement | undefined
   let request = 0
-  let abort: AbortController | undefined
-  let progressPoll: AbortController | undefined
+  let disposed = false
+  let viewAbort: AbortController | undefined
   let resumePoll: AbortController | undefined
-  let activeRun: { key: string; operationID?: string } | undefined
+  let activeRun: {
+    server: ServerSDK
+    key: string
+    operationID?: string
+    operation?: PromptRevisionOperation
+  } | undefined
   const questionReleaseWaiters = new Set<() => void>()
   const releaseQuestionWaiters = () => {
     for (const resolve of questionReleaseWaiters) resolve()
@@ -452,15 +466,20 @@ function PromptInputV2RevisionControl(props: {
     if (props.controller.questionActive()) return
     releaseQuestionWaiters()
   })
-  // Component teardown abandons local waiters only. With a durable target the
-  // run is owned by the server-side registry; explicit cancellation goes
-  // through `cancelRevision` and the cancel endpoint instead.
-  onCleanup(() => {
+  // The server SDK owns submission even before the sidecar admits the POST.
+  // A composer can abandon observation, never the actual revision.
+  const detachView = () => {
     request += 1
-    abort?.abort()
-    progressPoll?.abort()
+    viewAbort?.abort()
+    viewAbort = undefined
     resumePoll?.abort()
+    resumePoll = undefined
+    activeRun = undefined
     releaseQuestionWaiters()
+  }
+  onCleanup(() => {
+    disposed = true
+    detachView()
   })
 
   const awaitQuestionRelease = () =>
@@ -475,84 +494,104 @@ function PromptInputV2RevisionControl(props: {
       directory: sdk().directory,
       windowID: platform.windowID,
     })
-  let recoveredScope: string | undefined
+  const isOwner = (server: ServerSDK, directory: string, key: string) =>
+    !disposed && serverSDK() === server && sdk().directory === directory && targetKey() === key
+  const canApply = () => props.controller.state.mode === "normal" && !props.controller.questionActive()
 
-  const consumeArtifact = async (id: string | undefined) => {
+  const consumeArtifact = async (id: string | undefined, server: ServerSDK) => {
     if (!id) return false
     try {
-      await sdk().api.revisionDraft.consume({ id })
+      await server.api.revisionDraft.consume({ id })
       return true
     } catch {
       return false
     }
   }
 
-  const applyRecovered = async (artifact: CompatibleRevisionDraftArtifact, expectedFingerprint: string) => {
-    if (!artifact) return
-    if (artifact.key !== targetKey()) {
-      changedToast()
-      return
-    }
-    const currentFingerprint = await promptRevisionSourceFingerprint({
-      directory: sdk().directory,
-      promptFingerprint: promptRevisionFingerprint(props.controller.parts()),
-    })
-    if (artifact.key !== targetKey()) {
-      changedToast()
-      return
-    }
+  const applyRecovered = async (
+    artifact: CompatibleRevisionDraftArtifact,
+    expectedFingerprint: string,
+    server: ServerSDK,
+    directory: string,
+    signal?: AbortSignal,
+  ) => {
+    const epoch = request
+    const identity = props.controller.draftIdentity()
+    const current = () => !signal?.aborted && epoch === request &&
+      props.controller.draftIdentity() === identity && isOwner(server, directory, artifact.key) && canApply()
+    if (!current()) return false
+    const promptFingerprint = promptRevisionFingerprint(props.controller.parts())
+    const currentFingerprint = await promptRevisionSourceFingerprint({ directory, promptFingerprint })
+    const latest = await server.api.revisionDraft.recover({ kind: "prompt", key: artifact.key })
+    if (!current() || latest?.id !== artifact.id || server.promptRevisions.find(artifact.key)) return false
     if (
-      !revisionCanApplyNow({
-        expectedFingerprint,
-        currentFingerprint,
-      })
+      promptRevisionFingerprint(props.controller.parts()) !== promptFingerprint ||
+      !revisionCanApplyNow({ expectedFingerprint, currentFingerprint })
     ) {
       changedToast()
-      return
+      return false
     }
     const before = props.controller.parts().map((part) => ({ ...part })) as ReturnType<
       PromptInputV2ComposerController["parts"]
     >
     const next = revisedPromptParts(artifact.prompt, before, artifact.references)
+    const restored = {
+      before,
+      text: props.controller.value(),
+      afterFingerprint: promptRevisionFingerprint(next),
+      artifactID: artifact.id,
+      targetKey: artifact.key,
+      directory,
+      server,
+    }
     props.controller.addHistory(before, "normal")
     props.controller.onInput(artifact.prompt, next, artifact.prompt.length)
     props.controller.restoreFocus()
+    setRestoreState(restored)
     await props.controller.flushDraft()
-    await consumeArtifact(artifact.id)
-    showToast({
+    if (current() && promptRevisionFingerprint(props.controller.parts()) === restored.afterFingerprint)
+      await consumeArtifact(artifact.id, server)
+    if (current()) showToast({
       variant: "success",
       title: language.t("prompt.revision.recovery.restored"),
+      actions: [{ label: language.t("prompt.revision.restore"), onClick: () => void restoreOriginal(restored) }],
     })
+    return true
   }
 
   /**
-   * Recover one durable revision artifact for this composer target and report
-   * whether it was handled. Shared by the mount effect and the resumed-run
-   * supervisor, so both paths use the same fingerprint fences and conflict UI.
+   * Status is observed before mailbox recovery. An absent run means its
+   * commit has already settled, not that the editor's earlier read was fresh.
    */
   const recoverPendingArtifact = async (input: {
+    server: ServerSDK
     directory: string
     key: string
     signal?: AbortSignal
+    expectedArtifactID?: string
+    forceReview?: boolean
   }): Promise<boolean> => {
-    const { directory, key } = input
-    const artifact = await sdk()
-      .api.revisionDraft.recover({ kind: "prompt", key })
-      .catch(() => null)
-    if (input.signal?.aborted) return false
-    if (!artifact || artifact.kind !== "prompt" || artifact.key !== key || sdk().directory !== directory) return false
+    const { server, directory, key } = input
+    const epoch = request
+    const identity = props.controller.draftIdentity()
+    const currentOwner = () => !input.signal?.aborted && epoch === request &&
+      props.controller.draftIdentity() === identity && isOwner(server, directory, key) && canApply()
+    const artifact = await server.api.revisionDraft.recover({ kind: "prompt", key })
+    if (!currentOwner() || !artifact || artifact.kind !== "prompt" || artifact.key !== key) return false
+    if (input.expectedArtifactID !== undefined && artifact.id !== input.expectedArtifactID) return false
+    await awaitQuestionRelease()
+    if (!currentOwner() || props.controller.questionActive()) return false
     const current = props.controller.parts()
     const currentText = props.controller.value()
+    const promptFingerprint = promptRevisionFingerprint(current)
     const structurallyApplied = promptRevisionArtifactIsApplied(current, artifact.prompt, artifact.references)
-    const currentFingerprint = await promptRevisionSourceFingerprint({
-      directory,
-      promptFingerprint: promptRevisionFingerprint(current),
-    })
-    if (input.signal?.aborted) return false
-    if (targetKey() !== key || sdk().directory !== directory) return false
-    if (structurallyApplied) {
+    const currentFingerprint = await promptRevisionSourceFingerprint({ directory, promptFingerprint })
+    if (!currentOwner() || props.controller.questionActive()) return false
+    const unchanged = promptRevisionFingerprint(props.controller.parts()) === promptFingerprint
+    if (unchanged && structurallyApplied) {
       await props.controller.flushDraft()
-      await consumeArtifact(artifact.id)
+      if (currentOwner() && promptRevisionFingerprint(props.controller.parts()) === promptFingerprint)
+        await consumeArtifact(artifact.id, server)
       return true
     }
     const decision = revisionRecoveryDecision({
@@ -562,36 +601,50 @@ function PromptInputV2RevisionControl(props: {
       revisedText: artifact.prompt,
       consumeIfEqual: false,
     })
-    if (decision === "apply") {
-      await applyRecovered(artifact, artifact.sourceFingerprint)
-      return true
+    if (unchanged && !input.forceReview && decision === "apply") {
+      return applyRecovered(artifact, artifact.sourceFingerprint, server, directory, input.signal)
     }
+    const offeredFingerprint = promptRevisionFingerprint(props.controller.parts())
     showToast({
       title: language.t("prompt.revision.recovery.title"),
       description: language.t("prompt.revision.recovery.description"),
       actions: [
         {
           label: language.t("prompt.revision.recovery.apply"),
-          onClick: () => void applyRecovered(artifact, currentFingerprint),
+          onClick: () => {
+            if (epoch !== request || !isOwner(server, directory, key) || !canApply() ||
+                props.controller.draftIdentity() !== identity ||
+                promptRevisionFingerprint(props.controller.parts()) !== offeredFingerprint) return changedToast()
+            void promptRevisionSourceFingerprint({ directory, promptFingerprint: offeredFingerprint }).then((expected) => {
+              if (epoch === request && isOwner(server, directory, key) && props.controller.draftIdentity() === identity &&
+                  promptRevisionFingerprint(props.controller.parts()) === offeredFingerprint)
+                return applyRecovered(artifact, expected, server, directory)
+            }).catch((error) => {
+              if (epoch === request && isOwner(server, directory, key))
+                showToast({ variant: "error", title: language.t("prompt.revision.error.title"),
+                  description: error instanceof Error ? error.message : String(error) })
+            })
+          },
         },
-        { label: language.t("common.dismiss"), onClick: () => void consumeArtifact(artifact.id) },
+        { label: language.t("common.dismiss"), onClick: () => void consumeArtifact(artifact.id, server) },
       ],
     })
     return true
   }
 
-  /**
-   * A failed run that outlived its composer is surfaced once, and only while
-   * the visible draft is still the source that was being revised.
-   */
-  const surfaceRunFailure = async (failed: RevisionFailedStatus, directory: string, key: string) => {
-    if (!markRevisionFailureSurfaced(key, failed.at)) return
-    const currentFingerprint = await promptRevisionSourceFingerprint({
-      directory,
-      promptFingerprint: promptRevisionFingerprint(props.controller.parts()),
-    })
-    if (targetKey() !== key || sdk().directory !== directory) return
+  const surfaceRunFailure = async (
+    failed: RevisionFailedStatus,
+    server: ServerSDK,
+    directory: string,
+    key: string,
+    signal: AbortSignal,
+  ) => {
+    const promptFingerprint = promptRevisionFingerprint(props.controller.parts())
+    const currentFingerprint = await promptRevisionSourceFingerprint({ directory, promptFingerprint })
+    if (signal.aborted || !isOwner(server, directory, key)) return
+    if (promptRevisionFingerprint(props.controller.parts()) !== promptFingerprint) return
     if (currentFingerprint !== failed.sourceFingerprint) return
+    if (!markRevisionFailureSurfaced(server.scope + "\0" + key, failed.at)) return
     showToast({
       variant: "error",
       title: language.t("prompt.revision.error.title"),
@@ -599,62 +652,112 @@ function PromptInputV2RevisionControl(props: {
     })
   }
 
-  createEffect(() => {
-    const directory = sdk().directory
-    const key = targetKey()
-    const scope = `${directory}\0${key}`
-    if (scope === recoveredScope) return
-    recoveredScope = scope
-    const controller = new AbortController()
-    resumePoll?.abort()
-    resumePoll = controller
-    void (async () => {
-      await props.controller.awaitDraftReady()
-      if (controller.signal.aborted) return
-      if (await recoverPendingArtifact({ directory, key, signal: controller.signal })) return
-      if (controller.signal.aborted || targetKey() !== key || sdk().directory !== directory) return
-      const status = await sdk()
-        .api.promptRevisor.runStatus({ kind: "prompt", key, signal: controller.signal })
-        .catch(() => null)
-      if (controller.signal.aborted || targetKey() !== key || sdk().directory !== directory) return
-      if (status?.state === "failed") {
-        await surfaceRunFailure(status, directory, key)
-        return
-      }
-      if (!status || status.state !== "running") return
-      // The composer that started this run is gone (tab switch, reload), but
-      // the process-global registry still owns it. Show the in-flight state
-      // and keep the existing bounded progress poll under the correlation id
-      // the registry reports, then recover the committed artifact on settle.
-      setBusy(true)
-      activeRun = { key, operationID: status.operationID }
-      const run = resumeRevisionRun({
-        readStatus: (signal) => sdk().api.promptRevisor.runStatus({ kind: "prompt", key, signal }),
-        ...(status.operationID === undefined
-          ? {}
-          : {
-              readProgress: (operationID: string, signal: AbortSignal) =>
-                sdk().api.promptRevisor.progress({ operationID, signal }),
-            }),
-        recover: (signal) => recoverPendingArtifact({ directory, key, signal }),
-        onRunning: () => {},
-        onProgress: (next) => {
-          if (!controller.signal.aborted && targetKey() === key) setProgress(next)
-        },
-        onFailed: (failed) => void surfaceRunFailure(failed, directory, key),
-        isCurrent: () => !controller.signal.aborted && targetKey() === key && sdk().directory === directory,
-      })
-      await run.done
-      if (controller.signal.aborted) return
-      setProgress(undefined)
+  createEffect(on(
+    [serverSDK, () => sdk().directory, targetKey, () => props.controller.draftIdentity(), canApply, observationEpoch],
+    ([server, directory, key, identity, eligible]) => {
+      // Handles both destruction/remount and a reused composer whose target
+      // changes reactively. Old async continuations cannot own the new view.
+      detachView()
       setBusy(false)
-      if (activeRun?.key === key) activeRun = undefined
-    })()
-    onCleanup(() => controller.abort())
-  })
+      setStoppingRevision(false)
+      setProgress(undefined)
+      setOpen(false)
+      setRestoreState(undefined)
+      setGuidance("")
+      setModelOverride(undefined)
+      if (!eligible) return
+      const controller = new AbortController()
+      resumePoll = controller
+      const isCurrent = () => !controller.signal.aborted && props.controller.draftIdentity() === identity &&
+        isOwner(server, directory, key) && canApply()
+      const recover = (signal: AbortSignal) => recoverPendingArtifact({ server, directory, key, signal })
+      const showError = (error: unknown) => showToast({
+        variant: "error",
+        title: language.t("prompt.revision.error.title"),
+        description: error instanceof Error ? error.message : String(error),
+      })
+      const observe = async () => {
+        const pending = server.promptRevisions.find(key)
+        if (pending) {
+          activeRun = { server, key, operationID: pending.operationID, operation: pending }
+          setBusy(true)
+        }
+        await props.controller.awaitDraftReady()
+        if (!isCurrent()) return
+        // The locally owned request can be in fingerprinting or transport
+        // admission, before the sidecar's run registry knows about it.
+        const operation = server.promptRevisions.find(key)
+        if (operation) {
+          setBusy(true)
+          activeRun = { server, key, operationID: operation.operationID, operation }
+          void pollRevisionProgress({
+            operationID: operation.operationID,
+            read: (operationID, signal) => server.api.promptRevisor.progress({ operationID, signal }),
+            isCurrent: () => isCurrent() && server.promptRevisions.find(key) === operation,
+            onUpdate: (next) => {
+              if (activeRun?.operationID === next.operationID) setProgress(next)
+            },
+            signal: controller.signal,
+          })
+          const outcome = await waitForPromptRevision(operation, controller.signal)
+          if (!isCurrent() || !outcome) return
+          if (outcome.type === "error") {
+            if (
+              operation.directory === directory &&
+              operation.promptFingerprint === promptRevisionFingerprint(props.controller.parts())
+            ) showError(outcome.error)
+            return
+          }
+          if (outcome.type === "cancelled" || (outcome.type === "result" && outcome.result.type === "cancelled")) return
+          const artifactID = outcome.type === "recovered" ? outcome.artifactID :
+            outcome.result.type === "revision" ? outcome.result.artifactID : undefined
+          if (artifactID) {
+            await pollRevisionRun({
+              readStatus: async () => null,
+              recover: (signal) => recoverPendingArtifact({ server, directory, key, signal, expectedArtifactID: artifactID }),
+              onRunning: () => {}, onFailed: () => {},
+              isCurrent, signal: controller.signal, knownRunning: true,
+            })
+            return
+          }
+          // A returning observer never inherits an old view's auto-send
+          // authority. It recovers the durable, complete draft for review.
+        }
+        await pollRevisionRun({
+          readStatus: (signal) => server.api.promptRevisor.runStatus({ kind: "prompt", key, signal }),
+          readProgress: (operationID, signal) => server.api.promptRevisor.progress({ operationID, signal }),
+          recover,
+          onRunning: (status) => {
+            if (activeRun?.operationID !== status.operationID) setProgress(undefined)
+            activeRun = { server, key, operationID: status.operationID }
+            setBusy(true)
+          },
+          onProgress: (next) => {
+            if (isCurrent() && activeRun?.operationID === next.operationID) setProgress(next)
+          },
+          onFailed: (failed) => surfaceRunFailure(failed, server, directory, key, controller.signal),
+          isCurrent,
+          signal: controller.signal,
+          knownRunning: operation !== undefined,
+        })
+      }
+      void observe().catch((error) => {
+        if (isCurrent() && activeRun) showError(error)
+      }).finally(() => {
+        if (!isCurrent()) return
+        controller.abort()
+        if (resumePoll === controller) resumePoll = undefined
+        activeRun = undefined
+        setProgress(undefined)
+        setBusy(false)
+      })
+      onCleanup(() => controller.abort())
+    },
+  ))
 
   const targetChanged = (flow: PromptRevisionFlow) =>
-    sdk().directory !== flow.directory || targetKey() !== flow.target.key || props.sessionID !== flow.sessionID
+    !isOwner(flow.server, flow.directory, flow.target.key) || props.sessionID !== flow.sessionID ||
+    props.controller.draftIdentity() !== flow.draftIdentity
 
   const changed = (flow: PromptRevisionFlow) =>
     promptRevisionFingerprint(props.controller.parts()) !== flow.beforeFingerprint || targetChanged(flow)
@@ -667,15 +770,14 @@ function PromptInputV2RevisionControl(props: {
 
   const restorable = createMemo(() => {
     const state = restoreState()
-    if (!state) return undefined
-    if (state.targetKey !== targetKey() || state.directory !== sdk().directory) return undefined
+    if (!state || !isOwner(state.server, state.directory, state.targetKey)) return undefined
     return promptRevisionFingerprint(props.controller.parts()) === state.afterFingerprint ? state : undefined
   })
 
   createEffect(() => {
     const state = restoreState()
     if (!state || busy()) return
-    if (state.targetKey !== targetKey() || state.directory !== sdk().directory) {
+    if (!isOwner(state.server, state.directory, state.targetKey)) {
       setRestoreState(undefined)
       return
     }
@@ -684,10 +786,10 @@ function PromptInputV2RevisionControl(props: {
   })
 
   const restoreOriginal = async (state = restorable()) => {
-    if (!state || busy()) return
+    if (!state || state !== restoreState() || busy()) return
     if (
-      state.targetKey !== targetKey() ||
-      state.directory !== sdk().directory ||
+      !isOwner(state.server, state.directory, state.targetKey) ||
+      props.controller.questionActive() ||
       promptRevisionFingerprint(props.controller.parts()) !== state.afterFingerprint
     ) {
       setRestoreState(undefined)
@@ -701,74 +803,29 @@ function PromptInputV2RevisionControl(props: {
     props.controller.onInput(state.text, state.before, state.text.length)
     props.controller.restoreFocus()
     await props.controller.flushDraft()
-    await consumeArtifact(state.artifactID)
+    await consumeArtifact(state.artifactID, state.server)
   }
 
-  const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-
-  const apply = async (
+  const apply = (
     flow: PromptRevisionFlow,
     prompt: string,
     references: Parameters<typeof revisedPromptParts>[2] = [],
     artifactID?: string,
   ) => {
+    if (flow.token !== request || changed(flow) || !canApply()) return undefined
     const next = revisedPromptParts(prompt, flow.before, references)
     const appliedFingerprint = promptRevisionFingerprint(next)
     props.controller.addHistory(flow.before, "normal")
     setOpen(false)
-    props.controller.restoreFocus()
-
-    const reducedMotion =
-      typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true
-    if (reducedMotion) {
-      props.controller.onInput(prompt, next, prompt.length)
-    } else {
-      const boundaries = promptRevisionRevealBoundaries(next)
-      const empty = promptRevisionPrefix(next, 0)
-      let expectedFingerprint = flow.beforeFingerprint
-      if (
-        flow.token !== request ||
-        targetChanged(flow) ||
-        promptRevisionFingerprint(props.controller.parts()) !== expectedFingerprint
-      )
-        return false
-
-      props.controller.onInput("", empty, 0)
-      expectedFingerprint = promptRevisionFingerprint(empty)
-
-      const frameCount = Math.max(1, boundaries.length)
-      const targetDuration = Math.min(2600, Math.max(700, frameCount * 36))
-      const baseDelay = Math.min(70, Math.max(24, targetDuration / frameCount))
-      let previous = 0
-
-      for (const boundary of boundaries) {
-        const segment = prompt.slice(previous, boundary)
-        const punctuationPause = /\n\s*$/u.test(segment) ? 42 : /[.!?;:]\s*$/u.test(segment) ? 16 : 0
-        await wait(baseDelay + punctuationPause)
-        if (flow.token !== request) return false
-        if (targetChanged(flow)) return false
-        if (promptRevisionFingerprint(props.controller.parts()) !== expectedFingerprint) return false
-
-        const partial = promptRevisionPrefix(next, boundary)
-        const partialText = promptRevisionText(partial)
-        props.controller.onInput(partialText, partial, partialText.length)
-        expectedFingerprint = promptRevisionFingerprint(partial)
-        previous = boundary
-      }
-    }
-
-    if (
-      flow.token !== request ||
-      targetChanged(flow) ||
-      promptRevisionFingerprint(props.controller.parts()) !== appliedFingerprint
-    )
-      return false
+    // The editable, persisted draft is domain state, not animation frames.
+    // Publish the entire rich revision in one synchronous transaction.
+    props.controller.onInput(prompt, next, prompt.length)
     setGuidance("")
     setModelOverride(undefined)
     props.controller.restoreFocus()
     if (flow.intent === "send") {
       setRestoreState(undefined)
-      return true
+      return appliedFingerprint
     }
 
     const restored = {
@@ -778,6 +835,7 @@ function PromptInputV2RevisionControl(props: {
       artifactID,
       targetKey: flow.target.key,
       directory: flow.directory,
+      server: flow.server,
     }
     setRestoreState(restored)
     showToast({
@@ -791,57 +849,43 @@ function PromptInputV2RevisionControl(props: {
         },
       ],
     })
-    return true
+    return appliedFingerprint
   }
 
-  const send = async (flow: PromptRevisionFlow) => {
-    if (flow.token !== request) return
-    if (changed(flow)) {
-      changedToast()
-      setOpen(false)
-      return
-    }
+  const send = async (flow: PromptRevisionFlow, operation: PromptRevisionOperation) => {
+    if (flow.token !== request || targetChanged(flow)) return
     setBusy(true)
     const controller = new AbortController()
-    abort?.abort()
-    abort = controller
-    // One client-generated correlation id per revision: the host reports live
-    // advisory progress under exactly this id and clears it when the operation
-    // settles, so a superseded or finished flow never shows a stale number.
-    const operationID = createRevisionOperationID()
-    activeRun = { key: flow.target.key, operationID }
-    progressPoll?.abort()
-    const progressController = new AbortController()
-    progressPoll = progressController
+    viewAbort = controller
+    activeRun = { server: flow.server, key: flow.target.key, operationID: operation.operationID, operation }
+    const isCurrent = () => !controller.signal.aborted && flow.token === request && !targetChanged(flow) && canApply()
     setProgress(undefined)
     void pollRevisionProgress({
-      operationID,
-      read: (id, signal) => sdk().api.promptRevisor.progress({ operationID: id, signal }),
-      isCurrent: () => flow.token === request,
-      onUpdate: (next) => {
-        if (flow.token === request) setProgress(next)
-      },
-      signal: progressController.signal,
+      operationID: operation.operationID,
+      read: (id, signal) => flow.server.api.promptRevisor.progress({ operationID: id, signal }),
+      isCurrent,
+      onUpdate: setProgress,
+      signal: controller.signal,
     })
     try {
-      const result = await sdk().api.promptRevisor.revise({
-        prompt: flow.draft,
-        target: flow.target,
-        draft: promptRevisionDraftContext(flow.before),
-        sessionID: flow.sessionID,
-        guidance: flow.guidance,
-        model: flow.model,
-        fallbackModel: flow.fallbackModel,
-        operationID,
-        location: { directory: flow.directory },
-        signal: controller.signal,
-      })
-      if (flow.token !== request) return
+      const outcome = await waitForPromptRevision(operation, controller.signal)
+      if (!outcome || !isCurrent()) return
+      if (outcome.type === "error") throw outcome.error
+      if (outcome.type === "cancelled") return
+      if (outcome.type === "recovered") {
+        await recoverPendingArtifact({ server: flow.server, directory: flow.directory,
+          key: flow.target.key, signal: controller.signal, expectedArtifactID: outcome.artifactID, forceReview: true })
+        return
+      }
+      const result = outcome.result
       await awaitQuestionRelease()
-      if (flow.token !== request) return
+      if (!isCurrent()) return
       if (changed(flow)) {
         changedToast()
         setOpen(false)
+        if (result.type === "revision" && result.artifactID)
+          await recoverPendingArtifact({ server: flow.server, directory: flow.directory, key: flow.target.key,
+            signal: controller.signal, expectedArtifactID: result.artifactID, forceReview: true })
         return
       }
       if (result.type === "cancelled") {
@@ -851,117 +895,120 @@ function PromptInputV2RevisionControl(props: {
         })
         return
       }
-      const applied = await apply(flow, result.prompt, result.references ?? [], result.artifactID)
-      if (!applied) return
+      const appliedFingerprint = apply(flow, result.prompt, result.references ?? [], result.artifactID)
+      if (appliedFingerprint === undefined) return
       await props.controller.flushDraft()
+      if (!isCurrent() || !canApply() ||
+          promptRevisionFingerprint(props.controller.parts()) !== appliedFingerprint) return
       if (flow.intent === "send") {
-        // Revise-and-send remains recoverable while the optimistic composer clear
-        // is in flight. Acknowledgement happens only after server admission.
+        // Never auto-send through a composer which changed target while the
+        // durable flush was in flight. Its mailbox is still recoverable.
         const sent = await props.controller.revisionSend.sendWithoutRevision({ skipCorrection: true })
-        if (sent) await consumeArtifact(result.artifactID)
+        if (sent) await consumeArtifact(result.artifactID, flow.server)
         return
       }
-      await consumeArtifact(result.artifactID)
+      await consumeArtifact(result.artifactID, flow.server)
     } catch (error) {
-      if (flow.token !== request) return
-      if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) return
+      if (!isCurrent()) return
       showToast({
         variant: "error",
         title: language.t("prompt.revision.error.title"),
         description: error instanceof Error ? error.message : String(error),
       })
     } finally {
-      progressController.abort()
-      if (progressPoll === progressController) progressPoll = undefined
-      if (abort === controller) abort = undefined
-      if (activeRun?.operationID === operationID) activeRun = undefined
-      if (flow.token === request) {
+      const current = isCurrent()
+      controller.abort()
+      if (viewAbort === controller) viewAbort = undefined
+      if (current) {
+        activeRun = undefined
         setBusy(false)
         setProgress(undefined)
       }
     }
   }
 
-  const run = async (extra?: string, intent: PromptRevisionFlow["intent"] = "review") => {
+  const run = (extra?: string, intent: PromptRevisionFlow["intent"] = "review") => {
     const draft = props.controller.value()
-    if (busy() || props.controller.questionActive() || props.controller.state.mode !== "normal" || !draft.trim()) return
-    const token = ++request
-    const before = props.controller.parts().map((part) => ({ ...part })) as ReturnType<
-      PromptInputV2ComposerController["parts"]
-    >
+    if (disposed || busy() || !props.controller.draftReady() || props.controller.questionActive() ||
+        props.controller.state.mode !== "normal" || !draft.trim()) return
+    const before = snapshotPrompt(props.controller.parts())
     const beforeFingerprint = promptRevisionFingerprint(before)
     const directory = sdk().directory
     const key = targetKey()
-    const sourceFingerprint = await promptRevisionSourceFingerprint({
-      directory,
-      promptFingerprint: beforeFingerprint,
-    })
-    if (
-      token !== request ||
-      sdk().directory !== directory ||
-      targetKey() !== key ||
-      promptRevisionFingerprint(props.controller.parts()) !== beforeFingerprint
-    )
-      return
+    const server = serverSDK()
+    const sessionID = props.sessionID
     const priorRestore = restorable()
-    // Persistent Prompt Revisor model selection is owned by the canonical
-    // `prompt-revisor` agent configuration on the server. The request-level
-    // model is reserved for an explicit one-shot override from this control.
     const configured = modelOverride()
     const current = props.controller.model.selection.current()
     const variant = props.controller.model.selection.variant.current()
+    const model = configured ? promptRevisionModelRef(configured.providerID, configured.modelID) : undefined
+    const fallbackModel = current ? promptRevisionModelRef(current.provider.id, current.id, variant) : undefined
+    const operation = server.promptRevisions.start({
+      key,
+      directory,
+      operationID: createRevisionOperationID(),
+      promptFingerprint: beforeFingerprint,
+      prompt: draft,
+      draft: promptRevisionDraftContext(before),
+      sessionID,
+      guidance: extra?.trim() || undefined,
+      model,
+      fallbackModel,
+    })
+    if (!operation) return
+    // Admission is registered synchronously, before hashing or any other
+    // await. Subsequent tab changes can only detach the view.
+    detachView()
+    const token = request
     if (intent === "send") setOpen(false)
     void send({
       token,
       intent,
-      draft,
+      draftIdentity: props.controller.draftIdentity(),
       before,
       beforeFingerprint,
       restoreBefore: priorRestore?.before ?? before,
       restoreDraft: priorRestore?.text ?? draft,
-      guidance: extra?.trim() || undefined,
-      model: configured ? promptRevisionModelRef(configured.providerID, configured.modelID) : undefined,
-      fallbackModel: current ? promptRevisionModelRef(current.provider.id, current.id, variant) : undefined,
       directory,
-      sessionID: props.sessionID,
-      target: {
-        kind: "prompt",
-        key,
-        sourceFingerprint,
-      },
-    })
+      server,
+      sessionID,
+      target: { key },
+    }, operation)
   }
 
-  /**
-   * Explicit cancellation. A raw client abort no longer stops the detached
-   * run, so the server cancel endpoint is the only thing that actually ends
-   * it; the local waiters are torn down either way. `notify` is false when the
-   * cancellation is a side effect of sending without the Revisor.
-   */
   const cancelRevision = async (notify: boolean) => {
-    const active = activeRun
-    request += 1
-    abort?.abort()
-    abort = undefined
-    progressPoll?.abort()
-    progressPoll = undefined
-    resumePoll?.abort()
-    resumePoll = undefined
-    activeRun = undefined
+    if (stoppingRevision()) return false
+    const server = serverSDK()
+    const key = targetKey()
+    const operation = server.promptRevisions.find(key)
+    const active = activeRun?.server === server && activeRun.key === key
+      ? activeRun
+      : operation ? { server, key, operationID: operation.operationID, operation } : undefined
+    detachView()
+    const epoch = request
     setProgress(undefined)
-    releaseQuestionWaiters()
-    setBusy(false)
+    setBusy(notify && !!active)
+    setStoppingRevision(notify && !!active)
     setOpen(false)
     setModelOverride(undefined)
     props.controller.restoreFocus()
     if (!active) return false
-    const cancelled = await cancelRevisionRun({
-      kind: "prompt",
-      key: active.key,
-      operationID: active.operationID,
-      cancel: (input) => sdk().api.promptRevisor.cancel(input),
-    })
-    if (notify) {
+    const cancelled = active.operation
+      ? await active.operation.cancel()
+      : await cancelRevisionRun({
+          kind: "prompt",
+          key: active.key,
+          operationID: active.operationID,
+          cancel: (input) => active.server.api.promptRevisor.cancel(input),
+        })
+    if (epoch !== request || disposed || serverSDK() !== active.server || targetKey() !== active.key) return cancelled
+    setStoppingRevision(false)
+    setBusy(false)
+    if (notify && !cancelled) {
+      showToast({ title: language.t("prompt.revision.cancel.unconfirmed"), description: language.t("prompt.revision.cancel.unconfirmed.description") })
+      setObservationEpoch((value) => value + 1)
+    }
+    if (notify && cancelled) {
       showToast({
         title: language.t("prompt.revision.cancelled.title"),
         description: language.t("prompt.revision.cancelled.description"),
@@ -980,7 +1027,7 @@ function PromptInputV2RevisionControl(props: {
   onCleanup(unregisterRevisionSend)
 
   const hasDraft = () =>
-    props.controller.state.mode === "normal" &&
+    props.controller.draftReady() && props.controller.state.mode === "normal" &&
     !props.controller.questionActive() &&
     props.controller.value().trim().length > 0
 
@@ -1004,7 +1051,7 @@ function PromptInputV2RevisionControl(props: {
           size="large"
           variant="ghost-muted"
           class={`shrink-0 !rounded-r-[3px] ${busy() ? "!text-v2-icon-icon-accent !opacity-100" : ""}`}
-          disabled={!busy() && !hasDraft()}
+          disabled={stoppingRevision() || (!busy() && !hasDraft())}
           aria-label={busy() ? language.t("prompt.revision.cancel") : language.t("prompt.revision.title")}
           icon={
             <Show when={busy()} fallback={<Icon name="pencil-sparkles" size="small" />}>
@@ -2650,6 +2697,8 @@ export function usePromptInputV2Controller(props: PromptInputV2ControllerProps):
   Object.defineProperty(controller, "sessionID", { get: () => sessionID })
   Object.defineProperty(controller, "revisionSend", { get: () => revisionSend })
   Object.defineProperty(controller, "questionActive", { get: () => questionActive })
+  Object.defineProperty(controller, "draftReady", { value: () => prompt.ready() })
+  Object.defineProperty(controller, "draftIdentity", { value: () => prompt.capture() })
   Object.defineProperty(controller, "awaitDraftReady", {
     value: async () => {
       const pending = prompt.ready.promise

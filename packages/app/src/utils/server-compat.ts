@@ -46,7 +46,7 @@ type CompatibleSessionApi = Omit<
   resume: (input: { sessionID: string }) => Promise<void>
   regenerateTitle: (input: {
     sessionID: string
-    model?: { id: string; providerID: string; variant?: string }
+    model?: { id: string; providerID: string; variant?: string; accountID?: string; routeIntent?: import("@opencode-ai/schema/model-select/provider-route-intent").Info }
     prompt?: string
   }) => Promise<void>
 }
@@ -156,17 +156,18 @@ type CompatiblePromptRevisorApi = {
   /**
    * Process-global lifecycle read for a detached revision run. `null` means
    * untracked: never started, already settled and consumed, explicitly
-   * cancelled, or an older server without the route. Presentation must degrade
-   * to "no run info" in every one of those cases.
+   * cancelled, or an older server without the route. Transport errors reject;
+   * a missing observation is not evidence of a settled run.
    */
   runStatus: (input: {
     kind: CompatibleRevisionDraftArtifact["kind"]
     key: string
+    operationID?: string
     signal?: AbortSignal
   }) => Promise<CompatibleRevisionRunStatus | null>
   /**
-   * Explicit first-class cancellation of a detached run. Returns `false` when
-   * no run was in flight or an older server has no cancel route; callers may
+   * Explicit cancellation of a detached run or its exact pre-admission id.
+   * Returns `false` when no run was cancelled/fenced or the route is absent; callers may
    * then abandon the local request, which is cancellation on legacy
    * request-scoped servers.
    */
@@ -197,7 +198,21 @@ export type CompatibleRevisionRunStatus =
   | {
       state: "failed"
       sourceFingerprint: string
+      operationID?: string
       message: string
+      at: number
+    }
+  | {
+      state: "completed"
+      sourceFingerprint: string
+      operationID: string
+      artifactID?: string
+      at: number
+    }
+  | {
+      state: "cancelled"
+      sourceFingerprint: string
+      operationID: string
       at: number
     }
 export type CompatibleRevisionDraftArtifact = {
@@ -470,7 +485,12 @@ async function postJSON<T>(input: CompatibleInput, path: string, body?: unknown,
  * user-visible failure. Progress is display-only state for one in-flight
  * revision, so a failed poll simply lets the bounded cadence try again.
  */
-async function getJSON<T>(input: CompatibleInput, path: string, signal?: AbortSignal): Promise<T | null> {
+async function getJSON<T>(
+  input: CompatibleInput,
+  path: string,
+  signal?: AbortSignal,
+  lifecycle = false,
+): Promise<T | null> {
   const headers = new Headers()
   if (input.server.password) {
     headers.set(
@@ -485,7 +505,8 @@ async function getJSON<T>(input: CompatibleInput, path: string, signal?: AbortSi
       headers,
       signal,
     })
-  } catch {
+  } catch (error) {
+    if (lifecycle) throw error
     return null
   }
   if (!response.ok) {
@@ -494,11 +515,14 @@ async function getJSON<T>(input: CompatibleInput, path: string, signal?: AbortSi
     } catch {
       // Nothing else to release; an already-drained body is fine.
     }
+    if (lifecycle && response.status !== 404 && response.status !== 405)
+      throw new Error(`GET ${path} failed: ${response.status}`)
     return null
   }
   try {
     return (await response.json()) as T
-  } catch {
+  } catch (error) {
+    if (lifecycle) throw error
     return null
   }
 }
@@ -539,26 +563,41 @@ function revisionRunStatus(value: unknown): CompatibleRevisionRunStatus | null {
   if (record.state === "failed") {
     if (typeof record.sourceFingerprint !== "string") return null
     if (typeof record.message !== "string" || typeof record.at !== "number") return null
+    if (record.operationID !== undefined && typeof record.operationID !== "string") return null
     return {
       state: "failed",
       sourceFingerprint: record.sourceFingerprint,
       message: record.message,
       at: record.at,
+      ...(record.operationID === undefined ? {} : { operationID: record.operationID }),
     }
+  }
+  if (record.state === "completed" || record.state === "cancelled") {
+    if (typeof record.sourceFingerprint !== "string" || typeof record.operationID !== "string" ||
+        typeof record.at !== "number" || !Number.isFinite(record.at)) return null
+    const base = { sourceFingerprint: record.sourceFingerprint, operationID: record.operationID, at: record.at }
+    if (record.state === "cancelled") return { ...base, state: "cancelled" }
+    if (record.artifactID !== undefined && typeof record.artifactID !== "string") return null
+    return { ...base, state: "completed", ...(record.artifactID === undefined ? {} : { artifactID: record.artifactID }) }
   }
   return null
 }
 
 /**
- * Lifecycle reads are tolerant like progress reads: a missing route, dropped
- * connection, or malformed body is "no run info", never a user-visible failure.
+ * Unlike advisory progress, lifecycle absence is authoritative. A dropped
+ * connection or malformed response must not be confused with a settled run.
  */
 async function promptRevisorRunStatus(
   input: CompatibleInput,
-  value: { kind: CompatibleRevisionDraftArtifact["kind"]; key: string; signal?: AbortSignal },
+  value: Parameters<CompatiblePromptRevisorApi["runStatus"]>[0],
 ): Promise<CompatibleRevisionRunStatus | null> {
-  const query = `kind=${encodeURIComponent(value.kind)}&key=${encodeURIComponent(value.key)}`
-  return revisionRunStatus(await getJSON<unknown>(input, `/prompt/revise/run?${query}`, value.signal))
+  const query = `kind=${encodeURIComponent(value.kind)}&key=${encodeURIComponent(value.key)}` +
+    (value.operationID === undefined ? "" : `&operationID=${encodeURIComponent(value.operationID)}`)
+  const raw = await getJSON<unknown>(input, `/prompt/revise/run?${query}`, value.signal, true)
+  if (raw === null) return null
+  const status = revisionRunStatus(raw)
+  if (!status) throw new Error("Malformed prompt revision lifecycle response")
+  return status
 }
 
 async function promptRevisorCancel(
@@ -570,7 +609,7 @@ async function promptRevisorCancel(
       kind: value.kind,
       key: value.key,
       ...(value.operationID === undefined ? {} : { operationID: value.operationID }),
-    })
+    }, AbortSignal.timeout(10_000))
     return result === true
   } catch {
     // An older server has no first-class cancel route; there the run is

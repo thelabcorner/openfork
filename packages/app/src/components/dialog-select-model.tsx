@@ -70,7 +70,6 @@ import {
   type SelectorVirtualRow,
 } from "./dialog-select-model-navigation"
 import {
-  compareModelsForFirstPaint,
   createModelSearchOrderIndexCache,
   createDisplayModelProjector,
   fingerprintModelCatalog,
@@ -89,7 +88,7 @@ import { WorkBuddyFreeBadge, workBuddyFreeLabel } from "./workbuddy-free-badge"
 import { useLayout } from "@/context/layout"
 import { useServerSDK } from "@/context/server-sdk"
 import { useServerSync } from "@/context/server-sync"
-import { pickerHasWorkBuddy, refreshWorkBuddyCatalog, shouldSyncWorkBuddyProviderCatalog } from "@/utils/workbuddy-catalog-refresh"
+import { pickerHasWorkBuddy, refreshWorkBuddyCatalog, shouldSyncWorkBuddyProviderCatalog, useWorkBuddyPromotionClock, workBuddyPublishedRateFor } from "@/utils/workbuddy-catalog-refresh"
 import { usePersonalUsage } from "@/context/personal-usage"
 import { useLimits } from "@/hooks/use-limits"
 import { useNow } from "@/hooks/use-now"
@@ -102,9 +101,9 @@ import {
   groupForModelID,
   indexModelGroups,
   type ModelGroup,
-  variantForPolicy,
+  variantForAccount,
 } from "./dialog-select-model-accounts"
-import { MULTI_ACCOUNT_PROVIDERS, type AutoPolicy } from "@/utils/multi-account-providers"
+import { MULTI_ACCOUNT_PROVIDERS } from "@/utils/multi-account-providers"
 import { splitModelIDForProvider } from "@/utils/model-account-identity"
 import { AccountOptionList, accountLabelForVariant, type AccountOptionUsage } from "./model-account-submenu"
 import {
@@ -112,24 +111,35 @@ import {
   hostedAccountRosterRevision,
   hostedAccountStillVisible,
   hostedAccountRoutingStrategies,
+  isAccountRoutingProvider,
   isHostedAccountProvider,
   pinnedHostedAccount,
   showAccountSubmenu,
+  showsProviderDefaultRow,
 } from "./model-hosted-account-selection"
 import { ModelStretchBar, stretchTone } from "./model-stretch-bar"
 import {
   getUsageTables,
   collectThresholdPricingFromIndex,
   prepareThresholdIndex,
+  type PricingEntry,
 } from "@/utils/model-usage-profile"
-import { deepSeekRatePeriod, isDeepSeekPeakPricedModel } from "@/utils/model-peak-pricing"
+import {
+  deepSeekRatePeriod,
+  isDeepSeekPeakPricedModel,
+  officialPricingFor,
+  type OfficialModelPricing,
+  type TimeRegimePricing,
+} from "@/utils/model-peak-pricing"
 import { isUnlimitedModel, stripUnlimitedSuffix, hasPublishedPricing } from "@/utils/model-badges"
 import {
-  buildPersonalFallbackMap,
+  compareByCheapness,
   resolveEffectiveCost,
   sortByCheapness,
   isFreeModel,
 } from "@/utils/model-cost"
+import { rankingWorkloadKey, rankingWorkloadsFor } from "@/utils/model-ranking"
+import { fetchIntelligenceSnapshot, indexIntelligence, intelligenceForModel, resolveIntelligenceForModel, sortByIntelligence, type IntelligenceReferenceModel, type IntelligenceSnapshot, type ModelSortMode } from "@/utils/artificial-analysis-intelligence"
 import { buildStandardWorkloadCorpus, type CorpusBands } from "@/utils/model-usage-yield"
 import { evaluateGeneralUsageYield } from "@/utils/model-general-yield"
 import type { Strategy as ProviderRouteStrategy } from "@opencode-ai/schema/model-select/provider-route-intent"
@@ -180,6 +190,7 @@ type ModelUsage = {
   remainingPercent?: number
   capacityStatus?: "ready" | "learning" | "unavailable" | "unlimited"
   capacityReason?: string
+  economicsBasis?: "official-catalog"
   tone?: UsageTone
   /**
    * WorkBuddy-only: credits-per-request and the funding account behind the
@@ -192,8 +203,37 @@ type ModelUsage = {
 }
 
 const modelKey = (model: ModelItem) => `${model.provider.id}:${model.id}`
+
+/**
+ * Authoritative Go catalog prices keyed like `modelKey`. Only the Go provider is
+ * projected: these rows describe Go's meter, and the same catalog model on
+ * OpenCode Zen has its own flat rates that must not inherit Go's peak schedule.
+ * A model missing from the catalog keeps its existing value, never $0.
+ */
+function officialPricingByKey<T extends { id: string; name?: string; family?: string; provider: { id: string } }>(
+  entries: readonly PricingEntry[],
+  models: readonly T[],
+): Map<string, OfficialModelPricing> | undefined {
+  if (entries.length === 0) return undefined
+  const map = new Map<string, OfficialModelPricing>()
+  for (const model of models) {
+    if (model.provider.id !== "opencode-go") continue
+    const official = officialPricingFor(entries, model)
+    if (official) map.set(`opencode-go:${model.id}`, official)
+  }
+  return map.size > 0 ? map : undefined
+}
+
 const manageKey = "action:manage"
 let persistedModelSearch = ""
+const modelSortStorageKey = "openfork.modelPicker.sort"
+let persistedModelSort: ModelSortMode = (() => {
+  try {
+    return localStorage.getItem(modelSortStorageKey) === "intelligence" ? "intelligence" : "price"
+  } catch {
+    return "price"
+  }
+})()
 
 // OpenRouter's *quota-tracked* free models — the ones the FUT daily allowance
 // counts. Deliberately narrower than the shared free taxonomy
@@ -217,35 +257,20 @@ const favoritesRailKey = "favorites"
 const recentRailKey = "recent"
 
 // ---------------------------------------------------------------------------
-//  Cheapness V2: Usage Yield ranking (§5-6, §19, §31 of
-//  cheapness-v2-usage-yield-proposal). See utils/model-usage-yield.ts for the
-//  full derivation. Summary:
-//  - Every PAID model is priced against the SAME standardized workload corpus
-//    (16 deduped Go tuples, not its own idiosyncratic profile), via
-//    priceWorkload = (I·P_I + K·P_K + O·P_O)/1M (§5.2).
-//  - Primary cost is the median corpus cost (§6); Light/Typical/Heavy bands
-//    (§7) are derived from context quartiles for diagnostics.
-//  - Context-threshold tiers (§8: Qwen ≤/ >256K, Grok ≤/ >200K, GPT Luna ≤/ >272K)
-//    select the tier the workload actually activates — not just the cheapest row.
-//  - Time regimes (§9: DeepSeek Peak/Off-Peak) blend to expected yield with the
-//    documented 20.83% peak fraction (35/168 weekly hours).
-//  - Free taxonomy (§10, §19): quota-exempt (Unlimited) → free-limited-known →
-//    free-limited-unknown → paid-by-yield. Free models never divide by zero;
-//    their rank is tier-ordered (§19) and capacity is shown separately.
-//  - Personal measured yield (§31): your own $/request (averageCostPerRequest
-//    from buildModelCostIndex, ≥3 samples) is blended heavily — 70% personal
-//    vs 30% corpus, extrapolated across *all* providers (§32-33). Your history
-//    is more relevant than the generic workload, but the corpus remains a 30%
-//    prior to avoid overfitting early samples.
-//  - Cross-provider pricing fallback: same model id across providers is ~same
-//    price (except openrouter). If a model is unpriced on one provider but
-//    priced on another, borrow the sibling's published price instead of
-//    sorting as unpriced/last.
-//  - Cross-provider personal fallback: same model id shares your workload
-//    shape. If you used claude-sonnet via anthropic but not via openrouter,
-//    borrow that personal $/request (70% weight) to value the openrouter
-//    variant instead of falling back to the generic corpus.
-//  - Unpriced models with no sibling pricing (§25) sort last; §28 deterministic tiebreakers: yield → name → id.
+//  Ordering: cheapest first, on one request mix (see schema model-select/cost.ts)
+//  - Every model is priced on the user's own typical request, the same mix the
+//    row's "requests / $1" figure uses. Until the user has enough history, the
+//    standardized coding prior is used. One number per model, so the order always
+//    matches the figure on the row.
+//  - Free models come first, ordered by the value of their free deal. Then paid
+//    models, then unpriced ones. A model whose context window is smaller than the
+//    typical request sits after the models that can take it.
+//  - Price ties: recorded use > a complete published price list > listed (a price
+//    borrowed from another provider, or an assumed discounted re-read price).
+//  - Recorded per-model dollars never set a price. They reflect the request sizes
+//    sent to each model, so they are not comparable across models.
+//  - The order is pinned while the picker is open, and refreshes on the next open
+//    when the request mix or recorded use changes.
 // ---------------------------------------------------------------------------
 const providerDisplayName = (id: string, fallback: string) => {
   if (id === "claude") return "Claude Subscription"
@@ -271,17 +296,48 @@ const ModelList: Component<{
   onSelect: () => void
   action?: JSX.Element
   model?: ModelState
+  active?: () => boolean
 }> = (props) => {
   const model = props.model ?? useLocal().model
+  const serverSDK = useServerSDK()
+  let modelDirectory: (() => string | undefined) = () => undefined
+  try {
+    const local = useLocal()
+    modelDirectory = () => decode64(local.slug())
+  } catch { /* models-only embedding */ }
+  // Reuse the one global clock, active only while this picker is open.
+  // Promotions expire at the wall-clock boundary even with no network.
+  const workBuddyNow = useWorkBuddyPromotionClock(
+    () => serverSDK().server.http,
+    modelDirectory,
+    () => props.active?.() ?? true,
+  )
   // One server-owned Capacity projection for every provider. Row renderers
   // stay presentational; provider-specific quota math must never be created per row.
-  const workbuddy = useWorkBuddyUsage()
+  const workbuddy = useWorkBuddyUsage({
+    catalogRateFor: (id) => workBuddyPublishedRateFor(serverSDK().server.http, modelDirectory(), id, workBuddyNow()),
+  })
   const forkUsage = useForkUsage()
   const language = useLanguage()
   createEffect(() => {
     void forkUsage.ensureCapacity()
   })
 
+  let personal: ReturnType<typeof usePersonalUsage> | undefined
+  try {
+    personal = usePersonalUsage()
+  } catch {
+    personal = undefined
+  }
+  createEffect(() => {
+    void personal?.ensure()
+  })
+  // The same order as the picker: the user's own request mix, recorded use for ties.
+  const rankingBasis = createMemo(() => ({
+    workloads: rankingWorkloadsFor(forkUsage.commonGeneralUsage()?.workload),
+    pricingFallback: pricingFallbackForCatalog(model.list() as never),
+    recorded: personal?.personalCosts(),
+  }))
   const models = createMemo(() =>
     model
       .list()
@@ -306,7 +362,7 @@ const ModelList: Component<{
       items={models}
       current={model.current()}
       filterKeys={["provider.name", "name", "id"]}
-      sortBy={compareModelsForFirstPaint}
+      sortBy={(a, b) => compareByCheapness(a, b, rankingBasis())}
       groupBy={(x) => x.provider.name}
       sortGroupsBy={(a, b) => {
         const aProvider = a.items[0].provider.id
@@ -405,14 +461,14 @@ const ModelList: Component<{
   )
 }
 
-function ModelRowMeta(props: { item: ModelItem; usage?: ModelUsage; price: JSX.Element }) {
+function ModelRowMeta(props: { item: ModelItem; usage?: ModelUsage; price: JSX.Element; intelligence?: IntelligenceReferenceModel; indexVersion?: number | null }) {
   const language = useLanguage()
   return (
+    <div class="ml-auto flex shrink-0 items-center justify-end gap-1.5 tabular-nums">
     <Show
       when={props.usage?.estimatedRequests !== undefined || props.usage?.remainingPercent !== undefined}
       fallback={
         <div class="flex shrink-0 items-center gap-1.5 tabular-nums text-v2-text-text-faint">
-          {props.price}
           {/* Only reached when Capacity had no direct estimate for this model.
               Deliberately a $/request yield, never a fake "~N left": there is
               no quota denominator to divide by here. */}
@@ -466,6 +522,14 @@ function ModelRowMeta(props: { item: ModelItem; usage?: ModelUsage; price: JSX.E
         )}
       </Show>
     </Show>
+    <span data-slot="model-intelligence" class="shrink-0 rounded-sm border border-v2-border-border-muted px-1 text-[10px] font-[580] leading-[18px] text-v2-text-text-muted tabular-nums" title={`Artificial Analysis Intelligence Index${props.indexVersion ? ` v${props.indexVersion}` : ""} · ${props.intelligence ? `${props.intelligence.creator} / ${props.intelligence.name} · benchmark profile, not provider-specific or selected session effort` : "No verified benchmark match in the available snapshot"}`}>
+      <span class="mr-0.5 text-[9px] font-[450] text-v2-text-text-faint">AA</span>
+      {props.intelligence !== undefined ? Number(props.intelligence.intelligenceIndex.toFixed(1)) : "—"}
+    </span>
+    <span data-slot="model-price" class="shrink-0 text-[10px] font-[520] leading-5 text-v2-text-text-faint">
+      {props.price}
+    </span>
+    </div>
   )
 }
 
@@ -797,12 +861,15 @@ function OpenRouterRow(props: {
   pinned: string | undefined
   usage?: ModelUsage
   priceLabel: string
+  intelligence?: IntelligenceReferenceModel
+  indexVersion?: number | null
   /** WorkBuddy promotion badge label, resolved by the parent to keep rows pure. */
   freeLabel?: string
   rowRef: (element: HTMLElement | undefined) => void
   endpoints: OpenRouterEndpoint[] | undefined
   loading: boolean
   period?: ReturnType<typeof deepSeekRatePeriod>
+  timePricing?: TimeRegimePricing
   hitRate?: number
   thresholdPricing?: ThresholdPricing
   onActivate: () => void
@@ -864,7 +931,9 @@ function OpenRouterRow(props: {
         <ModelRowMeta
           item={props.item}
           usage={props.usage}
-          price={<span class="text-[10px] font-[520] leading-5">{props.priceLabel}</span>}
+          intelligence={props.intelligence}
+          indexVersion={props.indexVersion}
+          price={props.priceLabel}
         />
         <ModelFavoriteToggle favorited={props.favorited} onToggle={props.onToggleFavorite} />
       </MenuV2.SubTrigger>
@@ -882,6 +951,7 @@ function OpenRouterRow(props: {
               unlimited={isUnlimitedModel(props.item)}
               usage={props.usage}
               period={props.period}
+              timePricing={props.timePricing}
               hitRate={props.hitRate}
               thresholdPricing={props.thresholdPricing}
               v2
@@ -975,10 +1045,13 @@ function MultiAccountRow(props: {
   auto?: ModelItem
   selectedAuto?: boolean
   routingOptions?: readonly ProviderRouteStrategy[]
+  providerDefaultRow?: boolean
   selectedRoutingStrategy?: ProviderRouteStrategy
   favorited: boolean
   usage?: ModelUsage
   priceLabel: string
+  intelligence?: IntelligenceReferenceModel
+  indexVersion?: number | null
   freeLabel?: string
   /**
    * Cache hit rate for this row's model, resolved once by the view from the
@@ -987,6 +1060,7 @@ function MultiAccountRow(props: {
    * other source for this number.
    */
   hitRate?: number
+  timePricing?: TimeRegimePricing
   thresholdPricing?: ThresholdPricing
   accountLabels?: Readonly<Record<string, string>> | ReadonlyMap<string, string>
   rowRef: (element: HTMLElement | undefined) => void
@@ -1050,7 +1124,9 @@ function MultiAccountRow(props: {
         <ModelRowMeta
           item={props.item}
           usage={props.usage}
-          price={<span class="text-[10px] font-[520] leading-5">{props.priceLabel}</span>}
+          intelligence={props.intelligence}
+          indexVersion={props.indexVersion}
+          price={props.priceLabel}
         />
         <Show when={props.current}>
           <Icon name="check" size="small" class="shrink-0 text-v2-text-text-accent" />
@@ -1071,6 +1147,7 @@ function MultiAccountRow(props: {
               unlimited={isUnlimitedModel(props.item)}
               usage={props.usage}
               thresholdPricing={props.thresholdPricing}
+              timePricing={props.timePricing}
               hitRate={props.hitRate}
               v2
               embedded
@@ -1080,6 +1157,7 @@ function MultiAccountRow(props: {
               auto={props.auto}
               selectedAuto={props.selectedAuto}
               routingOptions={props.routingOptions}
+              providerDefaultRow={props.providerDefaultRow}
               selectedRoutingStrategy={props.selectedRoutingStrategy}
               selectedAccountID={props.selectedAccountID}
               usageForAccount={props.usageForAccount}
@@ -1177,10 +1255,13 @@ export function ModelSelectorPopover(props: {
   const serverSDK = useServerSDK()
   const serverSync = useServerSync()
   const directory = () => decode64(local.slug())
-  // Demand-only: this boolean tracks picker visibility/provider presence.
-  // Re-fetching provider rows does not recursively trigger another refresh.
+  // Depend on the *boolean* WorkBuddy presence, not an individual model
+  // object/list revision. If the picker opens before bootstrap finishes, the
+  // first WorkBuddy arrival triggers discovery; later list invalidations do not
+  // form a refresh -> provider refetch -> refresh loop.
   const hasWorkBuddy = createMemo(() =>
-    store.open && pickerHasWorkBuddy(props.provider, () => (props.model ?? local.model).list()),
+    store.open &&
+    (props.provider === "workbuddy" || pickerHasWorkBuddy(props.provider, () => (props.model ?? local.model).list())),
   )
   createEffect(() => {
     if (!store.open || !hasWorkBuddy()) return
@@ -1188,8 +1269,8 @@ export function ModelSelectorPopover(props: {
     if (!dir) return
     let active = true
     void refreshWorkBuddyCatalog(serverSDK().server.http, dir).then((result) => {
-      if (!active || !shouldSyncWorkBuddyProviderCatalog(result.status)) return
-      void serverSync().refreshProviders().catch(() => undefined)
+      if (!active) return
+      if (shouldSyncWorkBuddyProviderCatalog(result.status)) void serverSync().refreshProviders().catch(() => undefined)
     })
     onCleanup(() => { active = false })
   })
@@ -1250,6 +1331,7 @@ export function ModelSelectorPopover(props: {
           <ModelList
             provider={props.provider}
             model={props.model}
+            active={() => store.open}
             onSelect={() => close("select")}
             class="p-1"
             action={
@@ -1320,20 +1402,45 @@ export function ModelSelectorPopoverV2(props: {
   // are gated while the popover is closed — otherwise every `message.updated`
   // token during streaming re-sorts the full catalog idle.
   const [isOpen, setIsOpen] = createSignal(props.defaultOpen ?? false)
+  const workBuddyNow = useWorkBuddyPromotionClock(
+    () => serverSDK().server.http,
+    directory,
+    isOpen,
+  )
   const serverSDK = useServerSDK()
-  let serverSync: ReturnType<typeof useServerSync> | undefined
-  try { serverSync = useServerSync() } catch { /* model-only embedding */ }
+  const [sortMode, setSortMode] = createSignal<ModelSortMode>(persistedModelSort)
+  const changeSort = (mode: ModelSortMode) => {
+    persistedModelSort = mode
+    setSortMode(mode)
+    try { localStorage.setItem(modelSortStorageKey, mode) } catch { /* no storage in isolated embedding */ }
+  }
+  const [intelligence] = createResource(
+    () => isOpen() ? serverSDK().server.http : undefined,
+    fetchIntelligenceSnapshot,
+  )
+  let sync: ReturnType<typeof useServerSync> | undefined
+  try { sync = useServerSync() } catch { /* embedded/model-only surface without sync context */ }
+  const [workBuddyCatalogStatus, setWorkBuddyCatalogStatus] = createSignal<
+    "idle" | "loading" | "fresh" | "cached" | "degraded" | "failed" | "retry-after" | "unavailable"
+  >("idle")
+  // Prefer actual presence in the currently visible list (covers late bootstrap),
+  // but also demand a refresh when WorkBuddy is the selected provider context so a
+  // static/partial shell can be upgraded without requiring a prior visible row race.
   const hasWorkBuddy = createMemo(() =>
-    isOpen() && pickerHasWorkBuddy(props.provider, () => (props.model ?? local?.model)?.list()),
+    isOpen() &&
+    (props.provider === "workbuddy" ||
+      pickerHasWorkBuddy(props.provider, () => (props.model ?? local?.model)?.list())),
   )
   createEffect(() => {
     if (!isOpen() || !hasWorkBuddy()) return
     const dir = directory()
     if (!dir) return
     let active = true
+    setWorkBuddyCatalogStatus("loading")
     void refreshWorkBuddyCatalog(serverSDK().server.http, dir).then((result) => {
-      if (!active || !shouldSyncWorkBuddyProviderCatalog(result.status)) return
-      void serverSync?.().refreshProviders().catch(() => undefined)
+      if (!active) return
+      setWorkBuddyCatalogStatus(result.status)
+      if (shouldSyncWorkBuddyProviderCatalog(result.status)) void sync?.().refreshProviders().catch(() => undefined)
     })
     onCleanup(() => { active = false })
   })
@@ -1343,6 +1450,8 @@ export function ModelSelectorPopoverV2(props: {
     onSelect: () => props.onClose?.(),
     open: isOpen,
     lightweight: props.lightweight,
+    sortMode,
+    intelligence: () => intelligence.latest,
   })
 
   const handleCompare = () => {
@@ -1354,6 +1463,10 @@ export function ModelSelectorPopoverV2(props: {
       trigger={props.trigger}
       placement={props.placement}
       models={controller.models}
+      sortMode={sortMode}
+      onSortModeChange={changeSort}
+      intelligence={intelligence.latest}
+      intelligenceFor={controller.intelligenceFor}
       groups={controller.groups}
       sections={controller.sections}
       isFavorite={controller.isFavorite}
@@ -1368,6 +1481,7 @@ export function ModelSelectorPopoverV2(props: {
       selectVariant={controller.selectVariant}
       selectPinnedAccount={controller.selectPinnedAccount}
       select={controller.select}
+      selectProviderDefault={controller.selectProviderDefault}
       selectRoutingStrategy={controller.selectRoutingStrategy}
       subProviderGet={controller.subProviderGet}
       subProviderSet={controller.subProviderSet}
@@ -1378,6 +1492,8 @@ export function ModelSelectorPopoverV2(props: {
         props.onOpenChange?.(open)
       }}
       onCompare={handleCompare}
+      workBuddyCatalogStatus={workBuddyCatalogStatus}
+      workBuddyCatalogRateFor={(id) => workBuddyPublishedRateFor(serverSDK().server.http, directory(), id, workBuddyNow())}
       onManage={() => {
         void import("./dialog-manage-models").then((module) => {
           void dialog.show(() => <module.DialogManageModelsV2 />)
@@ -1405,6 +1521,8 @@ function createModelSelectorController(input: {
   onSelect: () => void
   open?: () => boolean
   lightweight?: boolean
+  sortMode?: () => ModelSortMode
+  intelligence?: () => IntelligenceSnapshot | undefined
 }) {
   const model = input.model ?? useLocal().model
   const lightweight = input.lightweight === true
@@ -1417,19 +1535,31 @@ function createModelSelectorController(input: {
   } catch {
     personal = undefined
   }
+  let forkUsage: ReturnType<typeof useForkUsage> | undefined
+  try {
+    forkUsage = useForkUsage()
+  } catch {
+    forkUsage = undefined
+  }
   const isOpen = () => input.open?.() ?? true
   createEffect(() => {
     if (lightweight || !isOpen()) return
     void personal?.ensure()
+    void forkUsage?.ensureGeneralUsage()
   })
-  const [rankReady, setRankReady] = createSignal(false)
+  // Ordering waits for the user's own request mix, so an answer that is still
+  // loading is never ranked on the wrong workload.
+  const generalReady = () => forkUsage?.generalUsageReady() ?? true
+  const rankingWorkloads = createMemo(() => rankingWorkloadsFor(forkUsage?.commonGeneralUsage()?.workload))
+  const [idleReady, setIdleReady] = createSignal(false)
+  const rankReady = () => idleReady() && generalReady()
   createEffect(() => {
     if (lightweight) {
-      setRankReady(false)
+      setIdleReady(false)
       return
     }
     if (!isOpen()) {
-      setRankReady(false)
+      setIdleReady(false)
       return
     }
     // Ranking/enrichment is deliberately NOT part of first useful paint.
@@ -1447,10 +1577,10 @@ function createModelSelectorController(input: {
       frame2 = requestAnimationFrame(() => {
         frame2 = 0
         if (typeof requestIdleCallback !== "undefined") {
-          idleHandle = requestIdleCallback(() => setRankReady(true), { timeout: 160 })
+          idleHandle = requestIdleCallback(() => setIdleReady(true), { timeout: 160 })
           return
         }
-        timeoutHandle = setTimeout(() => setRankReady(true), 0)
+        timeoutHandle = setTimeout(() => setIdleReady(true), 0)
       })
     })
     onCleanup(() => {
@@ -1498,16 +1628,16 @@ function createModelSelectorController(input: {
   // between opens invalidates the pin exactly once per open. Mid-open
   // recomputes never re-check (stability-within-open).
   let openEdgeUsageCheck = false
-  // Lightweight usage revision over the personal/hit-rate inputs that feed
-  // the sort. The retained pin must not override freshly accrued usage:
-  // personalCosts/hitRates refresh per open but are not part of the catalog
+  // Lightweight revision over the inputs that feed the order: the request mix and
+  // recorded use. The retained pin must not override freshly accrued usage:
+  // recorded costs refresh per open but are not part of the catalog
   // fingerprint, so without this a new usage sample would be sorted and then
   // re-pinned back to the stale order. Fallback maps derive deterministically
   // from the primaries, so hashing the primaries suffices. Costs use
   // toPrecision(10) — stable for identical doubles, sensitive to real change.
   function usageRevOf(
     pCosts: Map<string, { cost: number; count: number }> | undefined,
-    hr: Map<string, number> | undefined,
+    basisKey: string,
   ): string {
     let h = 0x811c9dc5
     const mix = (s: string) => {
@@ -1525,12 +1655,7 @@ function createModelSelectorController(input: {
         mix(`${k}=${e.cost.toPrecision(10)}:${e.count}`)
       }
     } else mix("p-")
-    if (hr) {
-      mix(`h${hr.size}`)
-      for (const k of [...hr.keys()].sort()) {
-        mix(`${k}=${hr.get(k)!.toPrecision(10)}`)
-      }
-    } else mix("h-")
+    mix(`basis:${basisKey}`)
     return (h >>> 0).toString(16).padStart(8, "0")
   }
   const mixFingerprint = (hash: number, value: string) => {
@@ -1633,6 +1758,17 @@ function createModelSelectorController(input: {
     return out
   })
 
+  // The official Go catalog replaces stale models.dev rates for Go rows before
+  // they enter ranking or display. Catalog rows are already time-blended for
+  // peak-priced models, so a single expected cost flows through the shared
+  // cheapness comparator without teaching it a second pricing source.
+  const officialPricing = createMemo(() => {
+    if (!isOpen() || !rankReady()) return undefined
+    const entries = tables.latest?.pricing
+    if (!entries?.length) return undefined
+    return officialPricingByKey(entries, model.list())
+  })
+
   const projectDisplayModel = createDisplayModelProjector<ModelItem>()
   const unsorted = createMemo(() => {
     // The old filter/filter/map pipeline allocated two intermediate arrays
@@ -1640,11 +1776,14 @@ function createModelSelectorController(input: {
     // Keep the exact row projection with a single pass and no intermediate
     // catalog-sized allocations.
     const provider = input.provider()
+    const official = officialPricing()
     const result: ModelItem[] = []
     for (const item of model.list()) {
       if (provider && item.provider.id !== provider) continue
       if (!model.visible({ modelID: item.id, providerID: item.provider.id })) continue
-      result.push(projectDisplayModel(item, providerDisplayName(item.provider.id, item.provider.name)))
+      const priced = official?.get(`opencode-go:${item.id}`)
+      const projected = priced ? ({ ...item, cost: priced.expected } as ModelItem) : item
+      result.push(projectDisplayModel(projected, providerDisplayName(item.provider.id, item.provider.name)))
     }
     return result
   })
@@ -1687,45 +1826,6 @@ function createModelSelectorController(input: {
       cachedMergedCatalogFp = cfp
     }
     return merged
-  })
-  // Personal fallback: same model across providers shares your workload shape.
-  // If you used claude-sonnet via anthropic (personal data exists) but not via
-  // openrouter, borrow that personal $/request to value the openrouter variant
-  // instead of falling back to the generic corpus.
-  const personalFallback = createMemo(() => {
-    if (!isOpen() || !rankReady()) return undefined
-    const p = personalCosts()
-    if (!p) return undefined
-    const map = buildPersonalFallbackMap(p)
-    return map.size > 0 ? map : undefined
-  })
-  // Hit rate: personal cache hit rate per provider:model, with cross-provider
-  // fallback by model id. When available (≥3 samples), the workload's prompt
-  // is re-split as K'=T*h, I'=T*(1-h) so a provider/model that actually hits
-  // cache 80% of the time is correctly seen as cheaper than one that hits 20%.
-  const hitRates = createMemo(() => {
-    if (!isOpen() || !rankReady()) return undefined
-    const durable = personal?.hitRates()
-    return durable && durable.size > 0 ? durable : undefined
-  })
-  const hitRateFallback = createMemo(() => {
-    if (!isOpen() || !rankReady()) return undefined
-    const h = hitRates()
-    if (!h) return undefined
-    const byModel = new Map<string, { sum: number; count: number }>()
-    for (const [key, hr] of h.entries()) {
-      const sep = key.indexOf(":")
-      const modelId = sep >= 0 ? key.slice(sep + 1) : key
-      const agg = byModel.get(modelId)
-      if (!agg) byModel.set(modelId, { sum: hr, count: 1 })
-      else {
-        agg.sum += hr
-        agg.count++
-      }
-    }
-    const out = new Map<string, number>()
-    for (const [modelId, agg] of byModel.entries()) out.set(modelId, agg.sum / agg.count)
-    return out.size > 0 ? out : undefined
   })
   let openOrder: string[] | undefined
   const clearOpenOrder = () => {
@@ -1783,7 +1883,7 @@ function createModelSelectorController(input: {
     }
 
     const pCosts = personalCosts()
-    const hr = hitRates()
+    const basisKey = rankingWorkloadKey(rankingWorkloads())
     let usageRev: string | undefined
     if (openOrder && structureMatches) {
       // Mid-open recomputes never rerank a proven list. On a reopen, prove only
@@ -1791,7 +1891,7 @@ function createModelSelectorController(input: {
       // pin before touching corpus/fallback/ranking machinery.
       if (!openEdgeUsageCheck) return applyOpenOrder(list)
       openEdgeUsageCheck = false
-      usageRev = usageRevOf(pCosts, hr)
+      usageRev = usageRevOf(pCosts, basisKey)
       if (usageRev === openOrderUsageRev) return applyOpenOrder(list)
     } else if (openOrder) {
       // A structural change discovered after the menu was already interactive
@@ -1804,24 +1904,36 @@ function createModelSelectorController(input: {
 
     const b = bands()
     const tmap = thresholdMap()
-    const pFallback = personalFallback()
     const priceFallback = mergedPricingFallback()
-    const hrFallback = hitRateFallback()
-    const sorted = sortByCheapness(
-      list as never,
-      b?.corpus,
-      tmap as never,
-      pCosts as never,
-      priceFallback as never,
-      pFallback as never,
-      hr as never,
-      hrFallback as never,
-    ) as unknown as typeof list
+    const sorted = sortByCheapness(list as never, {
+      workloads: rankingWorkloads() ?? b?.corpus,
+      thresholdPricing: tmap as never,
+      pricingFallback: priceFallback as never,
+      recorded: pCosts as never,
+    }) as unknown as typeof list
     openOrder = sorted.map(modelKey)
     openOrderStructureFp = structureFp || undefined
-    openOrderUsageRev = usageRev ?? usageRevOf(pCosts, hr)
+    openOrderUsageRev = usageRev ?? usageRevOf(pCosts, basisKey)
     openEdgeUsageCheck = false
     return sorted
+  })
+  const intelligenceIndex = createMemo(() => {
+    const snapshot = input.intelligence?.()
+    return snapshot && snapshot.models.length ? indexIntelligence(snapshot.models) : undefined
+  })
+  const intelligenceScores = createMemo(() => {
+    const index = intelligenceIndex()
+    const result = new Map<string, number>()
+    if (!index) return result
+    for (const item of canonicalModels()) {
+      const value = intelligenceForModel(item, index)
+      if (value !== undefined) result.set(modelKey(item), value)
+    }
+    return result
+  })
+  const rankedModels = createMemo(() => {
+    const priced = allModels()
+    return input.sortMode?.() === "intelligence" ? sortByIntelligence(priced, intelligenceScores()) : priced
   })
   const searchableFields = createMemo(() => prepareModelGroupSearchFields(collapsedGroups()))
   const searchOrderIndex = createModelSearchOrderIndexCache<ModelItem, ReturnType<typeof groupIndex>>(
@@ -1829,18 +1941,17 @@ function createModelSelectorController(input: {
   )
 
   const key = (item: ModelItem) => ({ modelID: item.id, providerID: item.provider.id })
-  // `model.current()` values are `{ id, providerID, ... }` — they carry NO
-  // `modelID` and NO `provider` object at runtime (see models.tsx:150,
-  // local.tsx:258), so `modelKey(value as ModelItem)` builds
-  // `"undefined:<id>"` and every groupIndex lookup misses. Build the index
-  // key from the flat fields instead: `${providerID}:${id}` matches the
-  // `modelKey(item)` keys the index is built with.
-  const currentKey = (value: { providerID: string; id: string }) => `${value.providerID}:${value.id}`
+  // LocalModelState.current() returns a resolved ModelItem from
+  // models.find(), with its provider identity on `value.provider.id`.
+  // A previous flat `value.providerID` assumption silently constructed
+  // "undefined:<model>", losing group/variant selection highlights after
+  // choosing an account-qualified WorkBuddy model.
+  const currentKey = (value: ModelItem) => modelKey(value)
   const currentGroup = (value: { providerID: string; modelID: string }) =>
     groupIndex().get(`${value.providerID}:${value.modelID}`) ??
     groupForModelID(collapsedGroups(), value.providerID, value.modelID)
-  const toCurrentRef = (value: { providerID: string; id: string }) => ({
-    providerID: value.providerID,
+  const toCurrentRef = (value: ModelItem) => ({
+    providerID: value.provider.id,
     modelID: value.id,
   })
   const current = createMemo(() => {
@@ -1863,11 +1974,11 @@ function createModelSelectorController(input: {
     const value = model.current()
     if (!value) return undefined
     const intent = model.routeIntent?.current()
-    if (intent?.kind === "account" && isHostedAccountProvider(value.providerID)) return intent.accountID
+    if (intent?.kind === "account" && isHostedAccountProvider(value.provider.id)) return intent.accountID
     const group = currentGroup(toCurrentRef(value))
     const byItem = group?.variants.find((variant) => variant.item.id === value.id)
     if (byItem) return byItem.accountID
-    return splitModelIDForProvider(value.id, value.providerID).accountID
+    return splitModelIDForProvider(value.id, value.provider.id).accountID
   })
 
   // A favorited account variant marks its whole group favorited; the row that
@@ -1892,16 +2003,17 @@ function createModelSelectorController(input: {
   }
 
   return {
+    intelligenceFor: (item: ModelItem) => resolveIntelligenceForModel(item, intelligenceIndex()),
     models: (search: string) => {
       const query = search.trim()
-      if (!query) return allModels()
+      if (!query) return rankedModels()
       const matched = filterPreparedModelGroupsForSearch(collapsedGroups(), query, searchableFields())
       if (matched.length <= 1) return matched
       // Preserve account-variant matches, but order by the same canonical
       // ranking as the unfiltered selector instead of raw catalog insertion.
       const index = groupIndex()
       const getGroup = (item: ModelItem) => index.get(modelKey(item))?.key ?? modelKey(item)
-      const ranked = allModels()
+      const ranked = rankedModels()
       // Sparse query: reuse the per-catalog rank map (O(M log M)).
       // Broad provider searches: linear scan remains better than sorting M≈N.
       return matched.length * 2 < ranked.length
@@ -1937,9 +2049,9 @@ function createModelSelectorController(input: {
     currentAccountID,
     groupOf: (item: ModelItem): ModelGroup<ModelItem> | undefined => groupIndex().get(modelKey(item)),
     variants: (item: ModelItem) => groupIndex().get(modelKey(item))?.variants ?? [],
-    selectVariant: (item: ModelItem, selection: string | AutoPolicy) => {
+    selectVariant: (item: ModelItem, selection: string) => {
       const group = groupIndex().get(modelKey(item))
-      const selected = group ? variantForPolicy(group, selection) : undefined
+      const selected = group ? variantForAccount(group, selection) : undefined
       if (selected) {
         model.set({ modelID: selected.id, providerID: selected.provider.id }, { recent: true })
         input.onSelect()
@@ -1957,8 +2069,18 @@ function createModelSelectorController(input: {
       model.set({ modelID: item.id, providerID: item.provider.id }, { recent: true })
       input.onSelect()
     },
+    selectProviderDefault: (item: ModelItem) => {
+      // Provider default is the bare model with no persisted strategy. Do not
+      // let route-intent inheritance silently turn it back into the previous
+      // Adaptive/Round Robin choice.
+      model.set(
+        { modelID: splitModelIDForProvider(item.id, item.provider.id).baseModelID, providerID: item.provider.id },
+        { recent: true, clearRouteIntent: true },
+      )
+      input.onSelect()
+    },
     selectRoutingStrategy: (item: ModelItem, strategy: ProviderRouteStrategy) => {
-      if (!model.routeIntent || !isHostedAccountProvider(item.provider.id)) return
+      if (!model.routeIntent || !isAccountRoutingProvider(item.provider.id)) return
       model.set(
         {
           modelID: splitModelIDForProvider(item.id, item.provider.id).baseModelID,
@@ -1983,6 +2105,10 @@ function ModelSelectorPopoverV2View(props: {
   trigger: ModelSelectorTrigger
   placement?: ComponentProps<typeof MenuV2>["placement"]
   models: (search: string) => ModelItem[]
+  sortMode?: () => ModelSortMode
+  onSortModeChange?: (mode: ModelSortMode) => void
+  intelligence?: IntelligenceSnapshot
+  intelligenceFor?: (item: ModelItem) => IntelligenceReferenceModel | undefined
   groups: (models: ModelItem[]) => { category: string; items: ModelItem[] }[]
   sections: (models: ModelItem[]) => ModelSectionSelection<ModelItem>
   isFavorite: (item: ModelItem) => boolean
@@ -1995,13 +2121,16 @@ function ModelSelectorPopoverV2View(props: {
   currentAccountID?: () => string | undefined
   groupOf: (item: ModelItem) => ModelGroup<ModelItem> | undefined
   variants: (item: ModelItem) => { accountID: string; item: ModelItem }[]
-  selectVariant: (item: ModelItem, selection: string | AutoPolicy) => void
+  selectVariant: (item: ModelItem, selection: string) => void
   selectPinnedAccount: (item: ModelItem, accountID: string) => boolean
   select: (item: ModelItem) => void
+  selectProviderDefault: (item: ModelItem) => void
   selectRoutingStrategy: (item: ModelItem, strategy: ProviderRouteStrategy) => void
   subProviderGet: (item: ModelItem) => string | undefined
   subProviderSet: (item: ModelItem, value: string | undefined) => void
   onCompare: () => void
+  workBuddyCatalogStatus?: () => "idle" | "loading" | "fresh" | "cached" | "degraded" | "failed" | "retry-after" | "unavailable"
+  workBuddyCatalogRateFor?: (modelID: string) => import("@/utils/workbuddy-catalog-refresh").WorkBuddyPublishedRate | undefined
   onManage: () => void
   onManageCredentials: () => void
   onClose: () => void
@@ -2078,11 +2207,20 @@ function ModelSelectorPopoverV2View(props: {
     ? ({
         accounts: () => [],
         forModel: () => undefined,
-        rateFor: () => undefined,
+        rateFor: (modelID: string) => {
+          const rate = props.workBuddyCatalogRateFor?.(modelID)
+          if (!rate || (!rate.creditsFree && rate.credits <= 0)) return undefined
+          return {
+            rate: rate.credits,
+            free: rate.creditsFree,
+            label: rate.creditsLabel,
+            ...(rate.promotionLabel ? { promotion: rate.promotionLabel } : {}),
+          }
+        },
         modelVariants: () => [],
         result: () => undefined,
       } as ReturnType<typeof useWorkBuddyUsage>)
-    : useWorkBuddyUsage({ limits })
+    : useWorkBuddyUsage({ limits, catalogRateFor: props.workBuddyCatalogRateFor })
   const genspark = props.lightweight
     ? ({
         remainingCredits: () => undefined,
@@ -2532,6 +2670,11 @@ function ModelSelectorPopoverV2View(props: {
   // prefetched model at a time; using that live cache here reordered the list
   // after every response and moved virtual rows underneath the pointer.
   const models = createMemo(() => props.models(store.search))
+  // Authoritative Go catalog rows for the rows currently in view, including the
+  // decoded peak/off-peak pair the tooltip renders. Lookup is O(1) by model key;
+  // the map is rebuilt only when the catalog table or visible list changes.
+  const officialPricing = createMemo(() => officialPricingByKey(pricingTable(), models()))
+  const officialPricingForItem = (item: ModelItem) => officialPricing()?.get(modelKey(item))
   // The provider rail is derived from the full (search-filtered) model list so
   // it never collapses when one provider is selected — filtering happens below.
   const railProviders = createMemo(() => {
@@ -2652,11 +2795,16 @@ function ModelSelectorPopoverV2View(props: {
    * "~N requests left". The row only shows it when Capacity has no direct
    * estimate, and the tooltip carries the full detail.
    */
-  const generalYieldPerDollar = (item: ModelItem, general: GeneralUsageView | undefined) => {
-    if (!general || !item.cost || isFreeModel(item as never) || isUnlimitedModel(item)) return undefined
+  const generalYieldPerDollar = (
+    item: ModelItem,
+    general: GeneralUsageView | undefined,
+    cost = officialPricingForItem(item)?.expected ?? item.cost,
+  ) => {
+    if (!general || !cost || isFreeModel({ id: item.id, name: item.name, provider: item.provider, cost }) || isUnlimitedModel(item))
+      return undefined
     const priced = evaluateGeneralUsageYield({
       model: { id: item.id, name: item.name, provider: { id: item.provider.id } },
-      cost: item.cost,
+      cost,
       general: general.workload,
       source: general.source,
       contextLimit: item.limit.context,
@@ -2671,7 +2819,7 @@ function ModelSelectorPopoverV2View(props: {
     return general.workload.contextTokens / limit
   }
   const usageFor = (item: ModelItem): ModelUsage | undefined => {
-    const general = forkUsage.generalFor(item.provider.id, item.id)
+    const general = forkUsage.commonGeneralUsage()
     const contextLoad = generalContextLoad(item, general)
     // OpenRouter's free-model allowance is a distinct provider-side quota pool,
     // not the paid model's monetary Capacity resource. Preserve that raw
@@ -2721,6 +2869,7 @@ function ModelSelectorPopoverV2View(props: {
       ...(estimate.capacityWindows ? { capacityWindows: estimate.capacityWindows } : {}),
       capacityStatus: estimate.status,
       ...(estimate.reason ? { capacityReason: estimate.reason } : {}),
+      ...(estimate.economicsBasis ? { economicsBasis: estimate.economicsBasis } : {}),
       tone:
         remainingPercent !== undefined
           ? (toneForRemaining(remainingPercent) as UsageTone)
@@ -2797,10 +2946,19 @@ function ModelSelectorPopoverV2View(props: {
   const tooltipPricing = createMemo(() => {
     const item = tooltipModel()
     if (!item) return undefined
+    const official = officialPricingForItem(item)
+    if (official) {
+      return {
+        model: { ...item, cost: official.expected } as never,
+        inferred: false,
+        timePricing: official.time,
+      }
+    }
     const effective = resolveEffectiveCost(item, mergedPricingFallbackForDisplay())
     return {
       model: effective.borrowed ? ({ ...item, cost: effective.cost } as never) : item,
       inferred: effective.borrowed,
+      timePricing: undefined as TimeRegimePricing | undefined,
     }
   })
   const updateTooltipPosition = () => {
@@ -2933,7 +3091,7 @@ function ModelSelectorPopoverV2View(props: {
       return renderRows().length
     },
     getScrollElement: () => scrollRoot() ?? null,
-    initialRect: { width: 316, height: 320 },
+    initialRect: { width: 380, height: 320 },
     get estimateSize() {
       const snapshot = renderRows()
       return (index: number) =>
@@ -3348,11 +3506,17 @@ function ModelSelectorPopoverV2View(props: {
 
   const renderRow = (item: ModelItem, navKey: string) => {
     const itemKey = modelKey(item)
+    const group = props.groupOf(item)
     const rowRef = setRowRef(navKey)
     // Ref callbacks do not necessarily receive undefined on virtual unmount.
     // Dispose explicitly to release detached DOM nodes retained in rowRefs.
     onCleanup(() => rowRef(undefined))
-    const current = () => props.current() === itemKey
+    // Recent/search sections can render a *qualified variant* as the row
+    // while controller.current() intentionally resolves to its canonical
+    // group key. Compare the same identity on both sides, otherwise a
+    // correctly pinned WorkBuddy account loses its selected checkmark and
+    // the submenu reports neither account as selected on reopen.
+    const current = () => props.current() === (group?.key ?? itemKey)
     const usage = () => usageMap().get(itemKey)
     // Cross-provider + fuzzy-name pricing fallback for display: if this
     // provider's variant is unpriced but a sibling provider offers the same
@@ -3360,11 +3524,20 @@ function ModelSelectorPopoverV2View(props: {
     // borrowed price (with "~" to hint it's inferred) instead of "—" so the
     // user sees why it's sorted where it is. Sorting already uses the same
     // fallback (see mergedPricingFallback in the controller).
-    const effective = createMemo(() => resolveEffectiveCost(item, mergedPricingFallbackForDisplay()))
+    // Official Go catalog pricing outranks both the stale models.dev row and any
+    // cross-provider inference: it is the same source Capacity settles against.
+    const official = createMemo(() => officialPricingForItem(item))
+    const timePricing = () => official()?.time
+    const effective = createMemo(() => {
+      const priced = official()
+      if (priced) return { cost: priced.expected as never, borrowed: false }
+      return resolveEffectiveCost(item, mergedPricingFallbackForDisplay())
+    })
     const effectiveCost = () => effective().cost
     const isBorrowed = () => effective().borrowed
-    const effectiveItem = createMemo(() => (isBorrowed() ? ({ ...item, cost: effectiveCost() } as ModelItem) : item))
-    const group = props.groupOf(item)
+    const effectiveItem = createMemo(() =>
+      isBorrowed() || official() ? ({ ...item, cost: effectiveCost() } as ModelItem) : item,
+    )
     const displayGroup = accountGroupFor(item)
     // Thin per-row wrapper over the view-level `selectAccountFor` (defined
     // once above): the full resolve chain must not be reallocated per mounted
@@ -3402,6 +3575,8 @@ function ModelSelectorPopoverV2View(props: {
           pinned={props.subProviderGet(item)}
           usage={usage()}
           priceLabel={price()}
+          intelligence={props.intelligenceFor?.(item)}
+          indexVersion={props.intelligence?.indexVersion}
           freeLabel={workBuddyFreeLabel(workbuddy.rateFor(item.id))}
           rowRef={rowRef}
           endpoints={cached()?.endpoints}
@@ -3424,6 +3599,11 @@ function ModelSelectorPopoverV2View(props: {
       )
     }
     if (displayGroup && showAccountSubmenu(item.provider.id, displayGroup.variants.length, props.supportsRouteIntent)) {
+      const routingOptions = hostedAccountRoutingStrategies(
+        item.provider.id,
+        props.supportsRouteIntent,
+        displayGroup.variants.length,
+      )
       return (
         <MultiAccountRow
           item={effectiveItem()}
@@ -3433,8 +3613,14 @@ function ModelSelectorPopoverV2View(props: {
           current={current()}
           selectedAccountID={current() ? (props.currentAccountID?.() ?? props.currentVariant()?.accountID) : undefined}
           auto={displayGroup.auto}
-          selectedAuto={current() && !props.currentVariant() && !props.currentAccountID?.()}
-           routingOptions={hostedAccountRoutingStrategies(item.provider.id, props.supportsRouteIntent, displayGroup.variants.length)}
+          selectedAuto={
+            current() &&
+            !props.currentVariant() &&
+            !props.currentAccountID?.() &&
+            props.currentRouteIntent()?.kind !== "strategy"
+          }
+          routingOptions={routingOptions}
+          providerDefaultRow={showsProviderDefaultRow(item.provider.id, routingOptions)}
           selectedRoutingStrategy={
             (() => {
               const intent = props.currentRouteIntent()
@@ -3447,12 +3633,18 @@ function ModelSelectorPopoverV2View(props: {
               ) {
                 return undefined
               }
-               return effectiveStrategy(intent)
+              // WorkBuddy has an explicit Provider-default row alongside the
+              // strategy rows: no persisted strategy means that default row is
+              // selected, not Adaptive.
+              if (item.provider.id === "workbuddy" && intent === undefined) return undefined
+              return effectiveStrategy(intent)
             })()
           }
           favorited={props.isFavorite(item)}
           usage={usage()}
           priceLabel={price()}
+          intelligence={props.intelligenceFor?.(item)}
+          indexVersion={props.intelligence?.indexVersion}
           freeLabel={workBuddyFreeLabel(workbuddy.rateFor(item.id))}
           hitRate={hitRateForItem(item)}
           thresholdPricing={thresholdPricingFor(item)}
@@ -3475,7 +3667,7 @@ function ModelSelectorPopoverV2View(props: {
              // Search can expand an account-specific variant into the row:
              // selecting "Provider default" must use the actual bare catalog
              // model, not the row's account-qualified search match.
-             closeWith(() => props.select(displayGroup.auto ?? item))
+             closeWith(() => props.selectProviderDefault(displayGroup.auto ?? item))
           }}
           onSelectRoutingStrategy={(strategy) => {
             dismiss.preventTriggerRestore()
@@ -3483,7 +3675,14 @@ function ModelSelectorPopoverV2View(props: {
           }}
           onSelectAccount={(accountID) => {
             dismiss.preventTriggerRestore()
-            closeWith(() => void selectAccount(accountID))
+            // Selecting a concrete catalog/account route is execution input:
+            // commit synchronously before the submenu unmounts. Deferring
+            // selectAccount through afterClose can be invalidated by
+            // closeGeneration/onCleanup, silently losing the pin.
+            // The stale-catalog retry branch remains asynchronous, and its
+            // own fail-closed checks prevent an unsupported account switch.
+            void selectAccount(accountID)
+            if (store.open) closeWith(props.onClose)
           }}
         />
       )
@@ -3529,7 +3728,9 @@ function ModelSelectorPopoverV2View(props: {
         <ModelRowMeta
           item={item}
           usage={usage()}
-          price={<span class="text-[10px] font-[520] leading-5">{price()}</span>}
+          intelligence={props.intelligenceFor?.(item)}
+          indexVersion={props.intelligence?.indexVersion}
+          price={price()}
         />
         <Show when={current()}>
           <Icon name="check" size="small" class="shrink-0 text-v2-text-text-accent" />
@@ -3556,7 +3757,7 @@ function ModelSelectorPopoverV2View(props: {
       <MenuV2.Portal>
         <MenuV2.Content
           ref={(element: HTMLDivElement) => (contentRef = element)}
-          class="w-[316px] max-w-[calc(100vw-16px)] overflow-hidden rounded-md border-0 bg-v2-background-bg-layer-01 !p-0 shadow-[var(--v2-elevation-floating)] focus:outline-none"
+          class="w-[380px] max-w-[calc(100vw-16px)] overflow-hidden rounded-md border-0 bg-v2-background-bg-layer-01 !p-0 shadow-[var(--v2-elevation-floating)] focus:outline-none"
           style={{ "max-height": "var(--kb-popper-content-available-height, calc(100dvh - 16px))" }}
           onPointerDownOutside={dismiss.preventTriggerRestore}
           onFocusOutside={dismiss.preventTriggerRestore}
@@ -3602,6 +3803,9 @@ function ModelSelectorPopoverV2View(props: {
                   }
                 }}
               />
+              <Show when={props.workBuddyCatalogStatus?.() === "loading"}>
+                <Spinner class="size-3.5 shrink-0" />
+              </Show>
               <Show when={store.search.trim()}>
                 <button
                   type="button"
@@ -3627,7 +3831,57 @@ function ModelSelectorPopoverV2View(props: {
               </button>
             </div>
           </div>
-          <div class="h-px bg-v2-border-border-muted" />
+           <div class="h-px bg-v2-border-border-muted" />
+           <div class="flex h-8 items-center justify-between gap-2 px-2" data-slot="model-sort-toolbar">
+             <div role="group" aria-label="Sort models within each provider" class="inline-flex items-center gap-0.5 rounded-md border border-v2-border-border-muted bg-v2-background-bg-layer-02 p-0.5">
+               <For each={[{ mode: "price" as const, label: "Price" }, { mode: "intelligence" as const, label: "Intelligence" }]}>
+                 {(option) => (
+                   <button
+                     type="button"
+                     data-slot="model-sort-option"
+                     data-active={props.sortMode?.() === option.mode ? true : undefined}
+                     aria-pressed={props.sortMode?.() === option.mode}
+                     class="h-5 rounded-[3px] px-2 text-[10px] font-[550] leading-5 transition-colors"
+                     classList={{
+                       "bg-v2-background-bg-layer-01 text-v2-text-text-base shadow-sm": props.sortMode?.() === option.mode,
+                       "text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover": props.sortMode?.() !== option.mode,
+                     }}
+                     onPointerDown={(event) => event.preventDefault()}
+                     onClick={(event) => {
+                       event.stopPropagation()
+                       props.onSortModeChange?.(option.mode)
+                     }}
+                   >{option.label}</button>
+                 )}
+               </For>
+             </div>
+              <a
+                data-slot="model-intelligence-status"
+                class="max-w-[148px] truncate text-right text-[9px] font-[480] text-v2-text-text-faint underline-offset-2 hover:text-v2-text-text-base hover:underline"
+                title="Artificial Analysis Intelligence Index — independent benchmark score, not a provider rate"
+                href="https://artificialanalysis.ai/"
+                target="_blank"
+                rel="noopener noreferrer"
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => event.stopPropagation()}
+              >
+                {props.intelligence?.indexVersion ? `Artificial Analysis v${props.intelligence.indexVersion}` :
+                  props.intelligence?.status === "unconfigured" ? "AA API key required" :
+                  props.intelligence?.status === "unavailable" ? "AA unavailable" : "Artificial Analysis"}
+                {props.intelligence?.status === "stale" ? " · cached" : ""}
+              </a>
+           </div>
+           <div class="h-px bg-v2-border-border-muted" />
+           <Show when={["failed", "retry-after", "unavailable"].includes(props.workBuddyCatalogStatus?.() ?? "")}>
+            <div role="status" class="px-3 py-1.5 text-[11px] leading-4 text-v2-text-text-faint">
+              WorkBuddy catalog unavailable; showing previously available models
+            </div>
+          </Show>
+          <Show when={props.workBuddyCatalogStatus?.() === "degraded"}>
+            <div role="status" class="px-3 py-1.5 text-[11px] leading-4 text-v2-text-text-faint">
+              WorkBuddy catalog partly refreshed; some models use last-known-good information
+            </div>
+          </Show>
           <div class="flex min-h-0 max-h-[320px] flex-1">
             <div class="flex min-h-0 max-h-full w-8 shrink-0 flex-col items-stretch gap-0.5 overflow-y-auto border-r border-v2-border-border-muted p-0.5 py-1 no-scrollbar">
               <TooltipV2

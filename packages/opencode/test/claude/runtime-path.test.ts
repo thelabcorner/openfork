@@ -4,7 +4,22 @@ import * as Stream from "effect/Stream"
 import type { ModelMessage, Tool } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
-import { ClaudeRuntimeAdapter, ClaudeToolDeadlineError, buildPrompt, historyTransferRows, resetSharedState, runClaudeToolBounded, userHistoryFingerprints } from "../../src/session/llm/claude-runtime"
+import {
+  ClaudeRuntimeAdapter,
+  ClaudeToolDeadlineError,
+  buildPrompt,
+  coerceClaudeToolArguments,
+  fitClaudeToolDescription,
+  historyTransferRows,
+  resetSharedState,
+  runClaudeToolBounded,
+  userHistoryFingerprints,
+} from "../../src/session/llm/claude-runtime"
+import {
+  FAST_MODEL_SUFFIX,
+  recordClaudeSubscriptionModels,
+  resetClaudeSubscriptionModelCacheForTest,
+} from "../../src/claude/models"
 import { markCanonicalFindToolMap } from "../../src/session/llm/tool-call-heal"
 import { ClaudeAgentRuntime } from "../../src/claude/runtime"
 import { BridgeStore } from "../../src/claude/bridge"
@@ -228,6 +243,41 @@ describe("claude runtime integration: fake SDK through the real adapter path", (
     expect(option.append).toContain("Agent specialization: review changes, never write files.")
     expect(option.append).toContain("For this request, produce only concise findings.")
     expect(option.append).not.toContain("Unrelated provider-compiled Claude default prompt")
+  })
+
+  test("host title policy reaches Claude instead of a fixed title template", async () => {
+    resetSharedState()
+    const script = new SdkScript()
+    const runtime = testRuntime({ loader: async () => fakeSdk(script) as never })
+    const policy = "Host title policy: use the conversation's language and the host's style."
+    const titleContext = '<title-generation-context>{"generationPurpose":"initial","conversation":"binary search trees"}</title-generation-context>'
+    const run = events(
+      ClaudeRuntimeAdapter.stream(
+        baseInput({
+          runtime,
+          tools: {},
+          continuity: "isolated",
+          agentPrompt: policy,
+          messages: [{ role: "user" as const, content: titleContext }],
+        }),
+      ),
+    )
+
+    await script.waitForRequest(1)
+    const first = await script.nextPromptMessage()
+    script.push({ type: "system", subtype: "init", session_id: "ext-title-policy" })
+    script.push({ type: "result", subtype: "success", is_error: false, session_id: "ext-title-policy", result: "title" })
+    script.end()
+    await run
+
+    const request = script.requests[0]!
+    const option = request.options.systemPrompt as { type: string; preset: string; append: string }
+    expect(option.type).toBe("preset")
+    expect(option.preset).toBe("claude_code")
+    expect(option.append).toContain(policy)
+    expect(request.options.persistSession).toBe(false)
+    expect(String(first.message.content)).toBe(titleContext)
+    expect(String(first.message.content)).not.toContain("3-7 word")
   })
 
   test("history fingerprints ignore Plan reminders and promoted tool media", () => {
@@ -577,6 +627,197 @@ describe("claude runtime integration: fake SDK through the real adapter path", (
     expect(list.at(-1)?.type).toBe("finish")
   })
 
+  test("fast catalog rows run the plain SDK model with fast mode enabled", async () => {
+    resetSharedState()
+    resetClaudeSubscriptionModelCacheForTest()
+    recordClaudeSubscriptionModels([
+      {
+        value: "opus",
+        resolvedModel: "claude-opus-5-5",
+        supportedEffortLevels: ["high"],
+        supportsFastMode: true,
+      },
+    ])
+    const script = new SdkScript()
+    const runtime = testRuntime({
+      loader: async () =>
+        ({
+          query: (request: any) => {
+            script.requests.push(request)
+            return { events: script.events, interrupt: async () => {}, close: () => script.end(), pid: 4242 }
+          },
+        }) as never,
+    })
+    const pending = events(
+      ClaudeRuntimeAdapter.stream(
+        baseInput({
+          runtime,
+          tools: {},
+          modelID: `claude-opus-5-5[1m]${FAST_MODEL_SUFFIX}`,
+        }),
+      ),
+    )
+
+    script.push({ type: "system", subtype: "init", session_id: "ext-fast-1" })
+    script.push({ type: "assistant", message: { content: [{ type: "text", text: "fast" }] } })
+    script.push({ type: "result", subtype: "success", is_error: false, result: "fast", session_id: "ext-fast-1" })
+    script.end()
+
+    const list = await pending
+    expect(script.requests[0]?.options.model).toBe("claude-opus-5-5")
+    expect(script.requests[0]?.options.settings).toEqual({ disableAllHooks: true, showThinkingSummaries: true, fastMode: true })
+    expect(list.at(-1)?.type).toBe("finish")
+    resetClaudeSubscriptionModelCacheForTest()
+  })
+
+  test("isolated maintenance turns do not enable fast mode", async () => {
+    resetSharedState()
+    resetClaudeSubscriptionModelCacheForTest()
+    recordClaudeSubscriptionModels([
+      {
+        value: "opus",
+        resolvedModel: "claude-opus-5-5",
+        supportedEffortLevels: ["high"],
+        supportsFastMode: true,
+      },
+    ])
+    const script = new SdkScript()
+    const runtime = testRuntime({
+      loader: async () =>
+        ({
+          query: (request: any) => {
+            script.requests.push(request)
+            return { events: script.events, interrupt: async () => {}, close: () => script.end(), pid: 4242 }
+          },
+        }) as never,
+    })
+    const pending = events(
+      ClaudeRuntimeAdapter.stream(
+        baseInput({
+          runtime,
+          tools: {},
+          continuity: "isolated",
+          modelID: `claude-opus-5-5[1m]${FAST_MODEL_SUFFIX}`,
+        }),
+      ),
+    )
+
+    script.push({ type: "system", subtype: "init", session_id: "ext-fast-isolated" })
+    script.push({ type: "result", subtype: "success", is_error: false, result: "title", session_id: "ext-fast-isolated" })
+    script.end()
+
+    const list = await pending
+    expect(script.requests[0]?.options.model).toBe("claude-opus-5-5")
+    expect(script.requests[0]?.options.settings).toEqual({ disableAllHooks: true, showThinkingSummaries: true })
+    expect(script.requests[0]?.options.persistSession).toBe(false)
+    expect(list.at(-1)?.type).toBe("finish")
+    resetClaudeSubscriptionModelCacheForTest()
+  })
+
+  test("string-encoded tool arguments are decoded only for incompatible declared types", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        limit: { type: "number" },
+        force: { type: "boolean" },
+        count: { type: "integer" },
+        tags: { type: "array", items: { type: "string" } },
+        options: { type: "object" },
+        label: { type: "string" },
+        either: { anyOf: [{ type: "number" }, { type: "null" }] },
+      },
+    }
+    expect(
+      coerceClaudeToolArguments(
+        {
+          limit: "300000",
+          force: "true",
+          count: "2.5",
+          tags: '["a","b"]',
+          options: '{"nested":1}',
+          label: "123",
+          either: "7",
+        },
+        schema,
+      ),
+    ).toEqual({
+      limit: 300000,
+      force: true,
+      count: "2.5",
+      tags: ["a", "b"],
+      options: { nested: 1 },
+      label: "123",
+      either: 7,
+    })
+    expect(coerceClaudeToolArguments({ path: "123" }, undefined)).toEqual({ path: "123" })
+  })
+
+  test("long tool descriptions keep the agent roster ahead of Claude Code's cut", () => {
+    const guidance = "guidance ".repeat(1_200)
+    const description = `${guidance}\nAvailable agent types and the tools they have access to:\n- writer`
+    const fitted = fitClaudeToolDescription(description)
+    expect(fitted.startsWith("Available agent types and the tools they have access to:")).toBe(true)
+    expect(fitted).toContain("- writer")
+    expect(fitClaudeToolDescription("short description")).toBe("short description")
+  })
+
+  test("MCP handler decodes string-encoded arguments before OpenFork tool execution", async () => {
+    resetSharedState()
+    const script = new SdkScript()
+    let mcpOptions: any
+    const typedTool = {
+      description: "typed echo fixture",
+      inputSchema: {
+        type: "object",
+        required: ["limit", "force", "tags"],
+        properties: {
+          limit: { type: "number" },
+          force: { type: "boolean" },
+          tags: { type: "array", items: { type: "string" } },
+          path: { type: "string" },
+        },
+      },
+      execute: async (args: unknown) => ({ title: "typed", metadata: {}, output: JSON.stringify(args) }),
+    } as unknown as Tool
+    const runtime = testRuntime({
+      loader: async () =>
+        ({
+          createSdkMcpServer: (options: any) => {
+            mcpOptions = options
+            return { type: "sdk", name: options.name, instance: {} }
+          },
+          query: (request: any) => {
+            script.requests.push(request)
+            return { events: script.events, interrupt: async () => {}, close: () => script.end(), pid: 4242 }
+          },
+        }) as never,
+    })
+    const pending = events(
+      ClaudeRuntimeAdapter.stream(baseInput({ runtime, store: new BridgeStore(), tools: { typed: typedTool } })),
+    )
+    const input = { limit: "300000", force: "true", tags: '["a","b"]', path: "123" }
+
+    script.push({ type: "system", subtype: "init", session_id: "ext-typed-1" })
+    script.push({
+      type: "assistant",
+      message: { content: [{ type: "tool_use", id: "call-typed-1", name: "mcp__openfork__typed", input }] },
+    })
+
+    await script.waitForRequest(1)
+    const toolResult = await mcpOptions.tools[0].handler(input, { signal: new AbortController().signal })
+    expect(JSON.parse(toolResult.content[0].text)).toEqual({
+      limit: 300000,
+      force: true,
+      tags: ["a", "b"],
+      path: "123",
+    })
+
+    script.push({ type: "assistant", message: { content: [{ type: "text", text: "done" }] } })
+    script.push({ type: "result", subtype: "success", is_error: false, result: "done", session_id: "ext-typed-1" })
+    script.end()
+    await pending
+  })
+
   test("static Code tool reaches Claude without dynamic catalog prose", async () => {
     resetSharedState()
     const script = new SdkScript()
@@ -866,7 +1107,7 @@ describe("claude runtime integration: fake SDK through the real adapter path", (
       event: "model_refusal_fallback",
       scope: "session",
       originalModelID: "claude-fable-5-1[1m]",
-      fallbackModelID: "claude-opus-5-5[1m]",
+      fallbackModelID: "claude-opus-5-5",
       category: "bio",
     })
     const note = list
@@ -1419,7 +1660,7 @@ describe("claude runtime integration: fake SDK through the real adapter path", (
     expect(saved?.turns?.map((boundary) => boundary.leafUuid)).toEqual(["L1", "L2b"])
   })
 
-  test("failed resumed turn keeps a compact-summary leaf as the next safe resume point", async () => {
+  test("unexpected Claude-side compaction fails closed and cannot become a resumable host checkpoint", async () => {
     resetSharedState()
     const script = new SdkScript()
     const runtime = testRuntime({ loader: async () => fakeSdk(script) as never })
@@ -1501,12 +1742,13 @@ describe("claude runtime integration: fake SDK through the real adapter path", (
       session_id: "ext-compact-1",
     })
     script.end()
-    await second
+    const secondEvents = await second
+    expect(secondEvents.some((event) => event.type === "provider-error" && event.message.includes("unexpectedly compacted"))).toBe(true)
 
     const afterFailure = bindings.map.get("claude/binding/claude/sess-opencode-1")
-    expect(afterFailure?.invalidationReason).toBeUndefined()
-    expect(afterFailure?.leafUuid).toBe("summary")
-    expect(afterFailure?.turns?.at(-1)?.leafUuid).toBe("summary")
+    expect(afterFailure).toBeUndefined()
+    // A legacy/rogue SDK-generated compact summary is never OpenFork's
+    // promoted special-agent checkpoint, even when followed by an API error.
 
     const third = events(
       ClaudeRuntimeAdapter.stream(
@@ -1523,8 +1765,8 @@ describe("claude runtime integration: fake SDK through the real adapter path", (
       ),
     )
     await script.waitForRequest(3)
-    expect(script.requests[2]?.options.resume).toBe("ext-compact-1")
-    expect(script.requests[2]?.options.resumeSessionAt).toBe("summary")
+    expect(script.requests[2]?.options.resume).toBeUndefined()
+    expect(script.requests[2]?.options.resumeSessionAt).toBeUndefined()
     script.push({ type: "result", subtype: "success", is_error: false, result: "ok", session_id: "ext-compact-1" })
     script.end()
     await third
@@ -1633,5 +1875,214 @@ describe("claude runtime integration: fake SDK through the real adapter path", (
     expect(other.type).toBe("unsupported")
     const on = ClaudeRuntimeAdapter.status({ providerID: "claude", enabled: () => true })
     expect(on.type).toBe("supported")
+  })
+})
+
+
+describe("Claude subscription context versus billing usage", () => {
+  test("real host adapter reports latest response input, not cumulative multi-call prompt tokens", async () => {
+    resetSharedState()
+    const script = new SdkScript()
+    const runtime = testRuntime({ loader: async () => fakeSdk(script) as never })
+    const done = events(ClaudeRuntimeAdapter.stream(baseInput({
+      runtime,
+      tools: {},
+      store: new BridgeStore(),
+      bindings: makeMemoryStorage() as BindingStorage,
+    })))
+
+    await script.waitForRequest(1)
+    script.push({ type: "system", subtype: "init", session_id: "ext-multi-call" })
+    script.push({
+      type: "assistant", session_id: "ext-multi-call",
+      message: {
+        id: "response-1", content: [{ type: "text", text: "First step." }],
+        usage: { input_tokens: 50, cache_read_input_tokens: 200_000, output_tokens: 10 },
+      },
+    })
+    script.push({
+      type: "assistant", session_id: "ext-multi-call",
+      message: {
+        id: "response-2", content: [{ type: "text", text: "Second step." }],
+        usage: { input_tokens: 9, cache_read_input_tokens: 240_100, cache_creation_input_tokens: 800, output_tokens: 7 },
+      },
+    })
+    script.push({
+      type: "result", subtype: "success", is_error: false,
+      session_id: "ext-multi-call", result: "Complete.",
+      usage: {
+        input_tokens: 59, cache_read_input_tokens: 440_100,
+        cache_creation_input_tokens: 800, output_tokens: 200,
+        output_tokens_details: { thinking_tokens: 50 },
+      },
+    })
+    script.end()
+
+    const list = await done
+    const finished = list.find(LLMEvent.is.finish)
+    expect(finished?.usage?.inputTokens).toBe(240_909)
+    expect(finished?.usage?.nonCachedInputTokens).toBe(9)
+    expect(finished?.usage?.cacheReadInputTokens).toBe(240_100)
+    expect(finished?.usage?.cacheWriteInputTokens).toBe(800)
+    expect(finished?.usage?.outputTokens).toBe(200)
+    expect(finished?.usage?.reasoningTokens).toBe(50)
+  })
+})
+
+
+describe("Claude Agent SDK snapshot-before-stop streaming order", () => {
+  test("does not duplicate streamed text and thinking when assistant snapshots arrive before block stop", async () => {
+    resetSharedState()
+    const script = new SdkScript()
+    const runtime = testRuntime({ loader: async () => fakeSdk(script) as never })
+    const done = events(ClaudeRuntimeAdapter.stream(baseInput({
+      runtime,
+      tools: {},
+      continuity: "isolated",
+      store: new BridgeStore(),
+      bindings: makeMemoryStorage() as BindingStorage,
+    })))
+
+    await script.waitForRequest(1)
+    script.push({ type: "system", subtype: "init", session_id: "ext-live-order" })
+    script.push({ type: "stream_event", event: {
+      type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
+    } })
+    script.push({ type: "stream_event", event: {
+      type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Checking" },
+    } })
+    script.push({ type: "assistant", message: {
+      id: "response-live", content: [{ type: "thinking", thinking: "Checking" }],
+    } })
+    script.push({ type: "stream_event", event: { type: "content_block_stop", index: 0 } })
+    script.push({ type: "stream_event", event: {
+      type: "content_block_start", index: 1, content_block: { type: "text", text: "" },
+    } })
+    script.push({ type: "stream_event", event: {
+      type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "OK" },
+    } })
+    script.push({ type: "assistant", message: {
+      id: "response-live", content: [{ type: "text", text: "OK" }],
+    } })
+    script.push({ type: "stream_event", event: { type: "content_block_stop", index: 1 } })
+    script.push({ type: "result", subtype: "success", is_error: false, result: "OK", session_id: "ext-live-order" })
+    script.end()
+
+    const list = await done
+    expect(list.filter((e) => e.type === "text-start")).toHaveLength(1)
+    expect(list.filter((e) => e.type === "text-end")).toHaveLength(1)
+    expect(list.filter((e) => e.type === "reasoning-start")).toHaveLength(1)
+    expect(list.filter((e) => e.type === "reasoning-end")).toHaveLength(1)
+    expect(list.filter((e) => e.type === "text-delta").map((e) => e.text).join("")).toBe("OK")
+    expect(list.filter((e) => e.type === "reasoning-delta").map((e) => e.text).join("")).toBe("Checking")
+    expect(list.find(LLMEvent.is.finish)?.reason).toBe("stop")
+  })
+})
+
+
+describe("Claude streaming reconciliation across model responses", () => {
+  test("identical text from a later response is not suppressed by an earlier streamed block", async () => {
+    resetSharedState()
+    const script = new SdkScript()
+    const runtime = testRuntime({ loader: async () => fakeSdk(script) as never })
+    const done = events(ClaudeRuntimeAdapter.stream(baseInput({
+      runtime,
+      tools: {},
+      continuity: "isolated",
+      store: new BridgeStore(),
+      bindings: makeMemoryStorage() as BindingStorage,
+    })))
+
+    await script.waitForRequest(1)
+    script.push({ type: "system", subtype: "init", session_id: "ext-repeated-responses" })
+    script.push({ type: "stream_event", event: { type: "message_start", message: { id: "response-1" } } })
+    script.push({ type: "stream_event", event: {
+      type: "content_block_start", index: 0, content_block: { type: "text", text: "" },
+    } })
+    script.push({ type: "stream_event", event: {
+      type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "OK" },
+    } })
+    script.push({ type: "stream_event", event: { type: "content_block_stop", index: 0 } })
+    script.push({ type: "assistant", message: {
+      id: "response-1", content: [{ type: "text", text: "OK" }],
+    } })
+    script.push({ type: "stream_event", event: { type: "message_stop" } })
+    script.push({ type: "stream_event", event: { type: "message_start", message: { id: "response-2" } } })
+    script.push({ type: "assistant", message: {
+      id: "response-2", content: [{ type: "text", text: "OK" }],
+    } })
+    script.push({ type: "result", subtype: "success", is_error: false, result: "OK", session_id: "ext-repeated-responses" })
+    script.end()
+
+    const list = await done
+    expect(list.filter((e) => e.type === "text-delta").map((e) => e.text)).toEqual(["OK", "OK"])
+    expect(list.filter((e) => e.type === "text-start")).toHaveLength(2)
+    expect(list.filter((e) => e.type === "text-end")).toHaveLength(2)
+  })
+})
+
+
+describe("OpenFork compaction summary fingerprint admission", () => {
+  test("a changed special-agent summary invalidates the old Claude transcript even with the same compaction marker", () => {
+    const original: ModelMessage[] = [
+      { role: "user", content: "What did we do so far?" },
+      { role: "assistant", content: "Verified baseline: 17 fixes are complete." },
+      { role: "user", content: "Continue the implementation." },
+    ]
+    const updated: ModelMessage[] = [
+      { role: "user", content: "What did we do so far?" },
+      { role: "assistant", content: "Verified baseline: 18 fixes are complete, plus one new regression." },
+      { role: "user", content: "Continue the implementation." },
+    ]
+    const oldFingerprints = userHistoryFingerprints(original)
+    const newFingerprints = userHistoryFingerprints(updated)
+    expect(oldFingerprints).toHaveLength(2)
+    expect(newFingerprints).toHaveLength(2)
+    expect(oldFingerprints[0]).not.toBe(newFingerprints[0])
+    expect(oldFingerprints[1]).toBe(newFingerprints[1])
+    expect(userHistoryFingerprints(original)).toEqual(oldFingerprints)
+    // Other assistant prose is deliberately excluded: only the host's
+    // synthetic compaction checkpoint must participate in this boundary.
+    expect(userHistoryFingerprints([
+      { role: "user", content: "Ordinary question" },
+      { role: "assistant", content: "Response A" },
+    ])).toEqual(userHistoryFingerprints([
+      { role: "user", content: "Ordinary question" },
+      { role: "assistant", content: "Response B" },
+    ]))
+  })
+})
+
+
+describe("Claude SDK quota metadata stays attached to host-owned turn events", () => {
+  test("a warning never fails a successful turn; reset data survives without OAuth credential reads", async () => {
+    resetSharedState()
+    const script = new SdkScript()
+    const runtime = testRuntime({ loader: async () => fakeSdk(script) as never })
+    const done = events(ClaudeRuntimeAdapter.stream(baseInput({
+      runtime,
+      tools: {},
+      continuity: "isolated",
+      store: new BridgeStore(),
+      bindings: makeMemoryStorage() as BindingStorage,
+    })))
+    await script.waitForRequest(1)
+    script.push({ type: "system", subtype: "init", session_id: "ext-quota-1" })
+    script.push({ type: "rate_limit_event", rate_limit_info: {
+      status: "allowed", rateLimitType: "five_hour", resetsAt: 1794080000,
+    } })
+    script.push({ type: "assistant", message: { content: [{ type: "text", text: "OK" }] } })
+    script.push({ type: "result", subtype: "success", is_error: false, result: "OK", session_id: "ext-quota-1" })
+    script.end()
+    const result = await done
+    const finish = result.find(LLMEvent.is.finish)
+    expect(finish?.reason).toBe("stop")
+    expect(finish?.providerMetadata?.claude?.rateLimit).toEqual({
+      status: "allowed", rateLimitType: "five_hour", resetsAt: 1794080000,
+    })
+    expect(result.find(LLMEvent.is.stepFinish)?.providerMetadata?.claude?.rateLimit).toEqual(
+      finish?.providerMetadata?.claude?.rateLimit,
+    )
+    expect(result.filter((event) => event.type === "provider-error")).toHaveLength(0)
   })
 })

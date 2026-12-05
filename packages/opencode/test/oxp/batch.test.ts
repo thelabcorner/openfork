@@ -89,6 +89,16 @@ describe("OXP first-class batch — pure whole-batch admission", () => {
 })
 
 describe("OXP first-class batch — concurrency and results", () => {
+  test("preserves a complete partial-line continuation without a skipping nextOffset", async () => {
+    const continuation = { offset: 1, columnOffset: 2001, limit: 1, expectedFingerprint: "1:3000" }
+    const { result } = run(requests(1), () => Effect.succeed({
+      output: "prefix (incomplete line)",
+      metadata: { offset: 1, truncated: true, continuation },
+    }))
+    const returned = (await result).structured as any
+    expect(returned.results[0]?.metadata).toMatchObject({ continuation, truncated: true })
+    expect(returned.results[0]?.metadata).not.toHaveProperty("nextOffset")
+  })
   test("overlaps 3 delayed reads, retains input order despite reverse completion", async () => {
     let active = 0,
       peak = 0
@@ -131,6 +141,41 @@ describe("OXP first-class batch — concurrency and results", () => {
     peak = 0
     await run(requests(5, 2), leaf).result
     expect(peak).toBe(2)
+  })
+
+  test("keeps the three-leaf default for find and mixed batches under the shared six-leaf cap", async () => {
+    let active = 0
+    let peak = 0
+    const leaf = () =>
+      Effect.promise(async () => {
+        active++
+        peak = Math.max(peak, active)
+        try {
+          await delay(25)
+          return read("needle")
+        } finally {
+          active--
+        }
+      })
+    const findCalls = Array.from({ length: 8 }, (_, index) => ({
+      id: `find_${index}`,
+      tool: "find" as const,
+      args: { grep: "needle", syntax: "literal" as const },
+    }))
+
+    const found = (await run({ rootID, calls: findCalls }, leaf).result).structured as any
+    expect(found.summary).toMatchObject({ requested: 8, started: 8, succeeded: 8 })
+    expect(peak).toBe(3)
+
+    active = 0
+    peak = 0
+    const mixedCalls = [
+      ...Array.from({ length: 4 }, (_, index) => location(index)),
+      ...findCalls.slice(0, 4),
+    ]
+    const mixed = (await run({ rootID, calls: mixedCalls }, leaf).result).structured as any
+    expect(mixed.summary).toMatchObject({ requested: 8, started: 8, succeeded: 8 })
+    expect(peak).toBe(3)
   })
 
   test("shares the six-leaf process budget with concurrent specialized multi-reads", async () => {
@@ -187,6 +232,42 @@ describe("OXP first-class batch — concurrency and results", () => {
     expect(item.metadata?.nextOffset).toBeUndefined()
     expect(item.retry.args.offset).toBe(1)
     expect(item.retry.args.limit).toBeLessThanOrEqual(40)
+  })
+
+  test("preserves a leaf's projected-window recovery even when the batch does not clip it again", async () => {
+    const response = (await run(requests(1), () => Effect.succeed({
+      output: "leaf projection",
+      metadata: { offset: 7, truncated: true, projectionTruncated: true, retryOffset: 7, recommendedLimit: 3 },
+    })).result).structured as any
+    const item = response.results[0]
+    expect(item.metadata).toMatchObject({ projectionTruncated: true, retryOffset: 7, recommendedLimit: 3 })
+    expect(item.metadata.nextOffset).toBeUndefined()
+    expect(item.retry.args).toMatchObject({ offset: 7, limit: 3 })
+  })
+
+  test("does not recommend expanding or repeating a minimum-size batch window", async () => {
+    const response = (await run({ rootID, calls: [{ ...location(0), args: { path: "file0.txt", offset: 1, limit: 1 } }] },
+      () => Effect.succeed(read("x".repeat(48000)))).result).structured as any
+    const item = response.results[0]
+    expect(item.truncated).toBe(true)
+    expect(item.metadata.nextOffset).toBeUndefined()
+    expect(item.retry.args.limit).toBe(1)
+    expect(item.retry.reason).toContain("direct")
+    expect(item.output).not.toContain("narrower window")
+  })
+
+  test("distinguishes normal continuation from a leaf that cannot recover by shrinking", async () => {
+    const response = (await run({ rootID, calls: [location(0), { ...location(1), args: { path: "file1.txt", offset: 7, limit: 1 } }] },
+      (_tool, args) => Effect.succeed(args.path === "file0.txt"
+        ? { output: "ordinary page", metadata: { offset: 1, nextOffset: 13, truncated: true } }
+        : { output: "leaf projection", metadata: { offset: 7, projectionTruncated: true, retryOffset: 7, recommendedLimit: 1 } })).result).structured as any
+    expect(response.results[0].metadata.nextOffset).toBe(13)
+    expect(response.results[0].retry).toBeUndefined()
+    expect(response.results[1].truncated).toBe(true)
+    expect(response.results[1].retry).toBeUndefined()
+    expect(response.results[1].metadata.recoveryUnavailable).toContain("one-entry")
+    expect(response.results[1].metadata.nextOffset).toBeUndefined()
+    expect(response.results[1].metadata.recommendedLimit).toBeUndefined()
   })
 
   test("eight large Unicode children respect an aggregate byte budget without skipping continuations", async () => {
@@ -248,6 +329,20 @@ describe("OXP first-class batch — concurrency and results", () => {
     expect(
       response.summary.succeeded + response.summary.failed + response.summary.skipped + response.summary.cancelled,
     ).toBe(8)
+  })
+
+  test("fail_fast distinguishes an already dispatched sibling from queued work", async () => {
+    let release!: () => void
+    const secondStarted = new Promise<void>((resolve) => { release = resolve })
+    const response = (await run({ ...requests(5, 2), failurePolicy: "fail_fast" }, (_tool, args) =>
+      args.path === "file0.txt"
+        ? Effect.promise(() => secondStarted).pipe(Effect.flatMap(() => Effect.fail(new OxpError.NotFound({ detail: "first failed" }))))
+        : Effect.sync(() => release()).pipe(Effect.andThen(Effect.never)),
+    ).result).structured as any
+    expect(response.results.map((item: any) => item.status)).toEqual(["error", "cancelled", "skipped", "skipped", "skipped"])
+    expect(response.results[1].durationMs).toBeGreaterThanOrEqual(0)
+    expect(response.results[2].durationMs).toBeUndefined()
+    expect(response.summary).toMatchObject({ started: 2, failed: 1, cancelled: 1, skipped: 3 })
   })
 
   test("parent cancellation prevents unstarted work", async () => {

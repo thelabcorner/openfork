@@ -8,7 +8,7 @@ import { evaluate } from "@/permission/evaluate"
 import { Config } from "@/config/config"
 import { ToolID } from "./schema"
 import { TRUNCATION_DIR } from "./truncation-dir"
-import { heldJobStems } from "@/background/shell-jobs"
+import { JobArtifacts } from "@/background/job-artifacts"
 import { ToolOutputProjection } from "@opencode-ai/core/tool-output-projection"
 import { ToolOutputRetention } from "@opencode-ai/core/tool-output-retention"
 import * as SessionToolOutput from "@opencode-ai/core/session/tool-output"
@@ -50,22 +50,20 @@ export interface Options {
    * result.
    */
   timelineRetained?: boolean
+  /** The producer itself capped or paged evidence before provider projection. */
+  producerTruncated?: boolean
+}
+
+/** Native archive is lazy. Never teach a direct call that is absent from the
+ * default tool manifest; the exact contract is supplied by the broker. */
+export function archiveRecoveryHint(): string {
+  return 'If permitted, tool({action:"describe",tool:"archive"}), then tool({action:"call",tool:"archive",contract:<returned contract>,args:{action:"read",path:<saved path>,offset:1,limit:200}}).'
 }
 
 export type TimelineOwner = {
   sessionID: SessionSchema.ID
   messageID: MessageID
   toolCallID: string
-}
-
-const JOB_PREFIX = "job_"
-
-// Extract the job file stem from a `job_<stem>.log`/`job_<stem>.json` name.
-function jobStemFromFile(name: string): string | undefined {
-  if (!name.startsWith(JOB_PREFIX)) return undefined
-  const base = name.slice(JOB_PREFIX.length)
-  if (!base.endsWith(".log") && !base.endsWith(".json")) return undefined
-  return base.slice(0, base.length - (base.endsWith(".log") ? 4 : 5))
 }
 
 function hasTaskTool(agent?: Agent.Info) {
@@ -130,7 +128,7 @@ export function mergeMetadata<T extends Record<string, unknown>>(metadata: T, pr
   const producerDeclared = metadata.truncated !== undefined
   const producerTruncated = metadata.truncated === true
   const existingOutputPath = typeof metadata.outputPath === "string" ? metadata.outputPath : undefined
-  return {
+  const merged: Record<string, unknown> = {
     ...metadata,
     truncated: producerTruncated || projected.truncated,
     ...(producerDeclared && { producerTruncated }),
@@ -151,7 +149,22 @@ export function mergeMetadata<T extends Record<string, unknown>>(metadata: T, pr
         segments: projected.segments,
       },
     }),
-  } as T & ProjectionMetadata
+  }
+  // Evidence cursors advance past the producer page, not merely its preview.
+  // Keep them conditional on recovering that page whenever the provider clipped it.
+  if (projected.truncated && metadata.continuationRequiresCompletePage === true) {
+    const afterRecovery: Record<string, unknown> = {}
+    for (const key of ["continuation", "nextOffset"]) {
+      if (metadata[key] !== undefined) afterRecovery[key] = metadata[key]
+      delete merged[key]
+    }
+    if (Object.keys(afterRecovery).length) {
+      merged.afterRecovery = afterRecovery
+      merged.recoveryRequired = "Recover the complete producer page or repeat a smaller window before advancing."
+    }
+  }
+  if (projected.truncated && typeof metadata.complete === "boolean") merged.complete = false
+  return merged as T & ProjectionMetadata
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Truncate") {}
@@ -196,22 +209,20 @@ const layer = Layer.effect(
 
     const cleanup = Effect.fn("Truncate.cleanup")(function* () {
       const cutoff = Date.now() - Duration.toMillis(RETENTION)
-      const held = heldJobStems()
       const entries = yield* fs.readDirectory(TRUNCATION_DIR).pipe(
-        Effect.map((all) => all.filter((name) => name.startsWith("tool_") || name.startsWith("job_"))),
+        Effect.map((all) => all.filter((name) => name.startsWith("tool_"))),
         Effect.catch(() => Effect.succeed([])),
       )
       for (const entry of entries) {
-        // Never sweep a live job's log/meta: a quiet long-running job could
-        // exceed the mtime cutoff without writing new output.
-        const stem = jobStemFromFile(entry)
-        if (stem !== undefined && held.has(stem)) continue
         const file = path.join(TRUNCATION_DIR, entry)
         const info = yield* fs.stat(file).pipe(Effect.catch(() => Effect.succeed(undefined)))
         const mtime = info && Option.getOrUndefined(info.mtime)
         if (!mtime || mtime.getTime() >= cutoff) continue
         yield* fs.remove(file).pipe(Effect.catch(() => Effect.void))
       }
+      yield* JobArtifacts.cleanupJobArtifacts(fs, Date.now(), Duration.toMillis(RETENTION)).pipe(
+        Effect.catchCause((cause) => Effect.logError("background artifact cleanup failed", { cause: Cause.pretty(cause) })),
+      )
     })
 
     const write = Effect.fn("Truncate.write")(function* (text: string) {
@@ -427,11 +438,17 @@ const layer = Layer.effect(
       const taskHint = hasTaskTool(agent)
         ? " You can delegate archive inspection to an explore agent with the Task tool to preserve your context."
         : ""
+      const retained = options.producerTruncated
+        ? "Full returned tool result (producer evidence was already capped or paged)"
+        : "Full output"
+      const coverageHint = options.producerTruncated
+        ? " Where available, use the producer's own continuation; this archive cannot recover producer omissions."
+        : ""
       const marker = outputPath
-        ? `... output truncated (original: ${analysis.originalLines} lines, ${analysis.originalBytes} bytes; showing ${direction === "balanced" ? "beginning + end" : direction}). Full output saved to ${outputPath} (brotli compressed). Use archive({action:"read", path:"${outputPath}"}) to inspect it.${taskHint} ...`
+        ? `... output truncated (original: ${analysis.originalLines} lines, ${analysis.originalBytes} bytes; showing ${direction === "balanced" ? "beginning + end" : direction}). ${retained} saved to ${outputPath} (brotli compressed). ${archiveRecoveryHint()}${coverageHint}${taskHint} ...`
         : timelineOutput
-          ? `... output truncated (original: ${analysis.originalLines} lines, ${analysis.originalBytes} bytes; showing ${direction === "balanced" ? "beginning + end" : direction}). Full output is retained in the durable session timeline; archive recovery is unavailable. ...`
-          : `... output truncated (original: ${analysis.originalLines} lines, ${analysis.originalBytes} bytes; showing ${direction === "balanced" ? "beginning + end" : direction}). Full-output retention failed; omitted content is unavailable from managed storage. ...`
+          ? `... output truncated (original: ${analysis.originalLines} lines, ${analysis.originalBytes} bytes; showing ${direction === "balanced" ? "beginning + end" : direction}). ${retained} is retained in the durable session timeline; archive recovery is unavailable.${coverageHint} ...`
+          : `... output truncated (original: ${analysis.originalLines} lines, ${analysis.originalBytes} bytes; showing ${direction === "balanced" ? "beginning + end" : direction}). Provider-output retention failed; omitted provider content is unavailable from managed storage.${coverageHint} ...`
       const projected = ToolOutputProjection.project(
         text,
         { maxLines, maxBytes, marker, strategy: direction },

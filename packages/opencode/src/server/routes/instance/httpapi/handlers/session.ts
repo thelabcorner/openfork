@@ -17,13 +17,18 @@ import { titleFailureMessage } from "@/session/title-failure"
 import { SessionRevert } from "@/session/revert"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
-import { requireResumeReady } from "@/session/resume-recovery"
+import { requireResumeReady, SessionResumeBlockedError } from "@/session/resume-recovery"
+import { Config } from "@/config/config"
+import { ConfigExperimental } from "@opencode-ai/core/config/experimental"
+import { Database } from "@opencode-ai/core/database/database"
+import { Supervision } from "@opencode-ai/schema/supervision"
+import * as SupervisionRepository from "@opencode-ai/core/supervision/repository"
 import { SessionSummary } from "@/session/summary"
 import { Provider } from "@/provider/provider"
 import { canonicalT3CodeModelRef, canonicalT3CodeModelSlug } from "@/compat/t3code"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { NamedError } from "@opencode-ai/core/util/error"
-import { Cause, Effect, Schema, Scope } from "effect"
+import { Cause, Effect, Option, Schema, Scope } from "effect"
 import * as Stream from "effect/Stream"
 import { InstanceState } from "@/effect/instance-state"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
@@ -42,8 +47,9 @@ import {
   ShellPayload,
   SummarizePayload,
   UpdatePayload,
+  WakeReviewedTaskPayload,
 } from "../groups/session"
-import { InvalidRequestError, ServiceUnavailableError, SessionBusyError } from "../errors"
+import { ConflictError, InvalidRequestError, ServiceUnavailableError, SessionBusyError } from "../errors"
 import * as SessionError from "./session-errors"
 
 const tryParseJson = (text: string) =>
@@ -51,6 +57,18 @@ const tryParseJson = (text: string) =>
     try: () => JSON.parse(text) as unknown,
     catch: () => new HttpApiError.BadRequest({}),
   })
+
+/**
+ * Latest eligible worker prompt for manual compaction.
+ *
+ * The Session owner searches newest-first in bounded history pages; this is the
+ * same predicate and ordering as the previous full-history findLast, without
+ * hydrating the whole timeline.
+ */
+export const findLatestWorkerPrompt = (
+  session: Pick<Session.Interface, "findMessage">,
+  sessionID: SessionID,
+) => session.findMessage(sessionID, SessionTurnProvenance.isWorkerPromptTurn)
 
 export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", (handlers) =>
   Effect.gen(function* () {
@@ -67,6 +85,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const summary = yield* SessionSummary.Service
     const events = yield* EventV2Bridge.Service
     const project = yield* Project.Service
+    const config = yield* Config.Service
+    const { readDb } = yield* Database.Service
     const scope = yield* Scope.Scope
 
     const list = Effect.fn("SessionHttpApi.list")(function* (ctx: { query: typeof ListQuery.Type }) {
@@ -273,6 +293,43 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return HttpApiSchema.NoContent.make()
     })
 
+    // Unlike ordinary Resume this is a conditional wake, never an unpause.
+    // An old backend does not implement this distinct endpoint and cannot
+    // silently reinterpret it as Resume.
+    const wakeReviewedTask = Effect.fn("SessionHttpApi.wakeReviewedTask")(function* (ctx: {
+      params: { sessionID: SessionID }
+      payload: typeof WakeReviewedTaskPayload.Type
+    }) {
+      const id = ctx.params.sessionID
+      const current = yield* SessionError.mapStorageNotFoundSession(id, session.get(id))
+      yield* authorizePublicMutableSession(current)
+      const target = Schema.decodeUnknownSync(Supervision.Scope)({
+        workerSessionID: id, projectID: current.projectID, workspaceID: current.workspaceID ?? null,
+        directory: current.directory,
+      })
+      const input = { scope: target, key: { workerSessionID: id,
+        supervisionID: ctx.payload.supervisionID, epoch: ctx.payload.epoch },
+        expectedRevision: ctx.payload.expectedRevision, rootMessageID: ctx.payload.rootMessageID }
+      const preflight = readDb.transaction(tx =>
+        SupervisionRepository.assertQueuedCompletionWakeFrom(tx, input)).pipe(
+           Effect.mapError(() => new HttpApiError.BadRequest({})),
+         )
+       if (!ConfigExperimental.continuousSupervisionAvailable(
+         (yield* config.getForLocation({ directory: current.directory })).experimental,
+       ))
+         return yield* new HttpApiError.BadRequest({})
+      yield* preflight
+      yield* requireResumeReady(id).pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
+      yield* preflight
+      yield* preflight.pipe(
+        Effect.andThen(promptSvc.loop({ sessionID: id })),
+        Effect.catchCause(cause => Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause)
+          : Effect.logInfo("reviewed task wake did not acquire/run", { sessionID: id })),
+        Effect.forkIn(scope, { startImmediately: true }),
+      )
+      return HttpApiSchema.NoContent.make()
+    })
+
     const resume = Effect.fn("SessionHttpApi.resume")(function* (ctx: { params: { sessionID: SessionID } }) {
       const current = yield* SessionError.mapStorageNotFoundSession(
         ctx.params.sessionID,
@@ -283,7 +340,15 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       }
       yield* requireResumeReady(ctx.params.sessionID).pipe(
         Effect.catch((error) => Effect.logWarning(error.message, { sessionID: ctx.params.sessionID }).pipe(
-          Effect.andThen(Effect.fail(new HttpApiError.BadRequest({}))),
+          Effect.andThen(Effect.fail(new ConflictError({
+            message: error.message,
+            resource: "session",
+            code: error instanceof SessionResumeBlockedError
+              ? error.reason === "uncontained" ? "SESSION_RECOVERY_UNCONTAINED"
+                : error.reason === "ownership_race" ? "SESSION_RECOVERY_RACE"
+                : "SESSION_RECOVERY_OWNED_ELSEWHERE"
+              : "SESSION_RECOVERY_BLOCKED",
+          }))),
         )),
       )
       yield* session.setPaused({ sessionID: ctx.params.sessionID, pausedAt: undefined })
@@ -449,11 +514,14 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       const current = yield* requirePublicMutableSession(ctx.params.sessionID)
       const wasRunning = (yield* statusSvc.get(ctx.params.sessionID)).type !== "idle"
       yield* revertSvc.cleanup(current)
-      const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
+      const currentPrompt = yield* SessionError.mapStorageNotFound(
+        findLatestWorkerPrompt(session, ctx.params.sessionID),
+      )
       const defaultAgent = yield* agentSvc.defaultAgent()
-      const currentPrompt = messages.findLast(SessionTurnProvenance.isWorkerPromptTurn)
-      if (!currentPrompt || currentPrompt.info.role !== "user") return yield* new HttpApiError.BadRequest({})
-      const currentAgent = currentPrompt.info.agent || defaultAgent
+      if (Option.isNone(currentPrompt) || currentPrompt.value.info.role !== "user") {
+        return yield* new HttpApiError.BadRequest({})
+      }
+      const currentAgent = currentPrompt.value.info.agent || defaultAgent
       const selectedModel = canonicalT3CodeModelRef({
         providerID: ctx.payload.providerID,
         modelID: ctx.payload.modelID,
@@ -463,12 +531,22 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       yield* compactSvc.create({
         sessionID: ctx.params.sessionID,
         agent: currentAgent,
-        sourceMessageID: currentPrompt.info.id,
+        sourceMessageID: currentPrompt.value.info.id,
         model: selectedModel,
         auto: ctx.payload.auto ?? false,
         continueAfter: wasRunning,
       })
-      yield* promptSvc.loop({ sessionID: ctx.params.sessionID })
+      // A concurrent owner already drains pending inbox/compaction work. The
+      // compaction row is durable, so a busy wake is benign coalescing rather
+      // than an endpoint failure.
+      yield* promptSvc.loop({ sessionID: ctx.params.sessionID }).pipe(
+        Effect.catchTag("SessionBusyError", (error) =>
+          Effect.logInfo("summarize wake coalesced with existing Session owner", {
+            sessionID: ctx.params.sessionID,
+            message: error.message,
+          }),
+        ),
+      )
       return true
     })
 
@@ -787,6 +865,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handleRaw("fork", forkRaw)
       .handle("pause", pause)
       .handle("resume", resume)
+      .handle("wakeReviewedTask", wakeReviewedTask)
       .handle("regenerateTitle", regenerateTitle)
       .handle("init", init)
       .handle("share", share)

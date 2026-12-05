@@ -104,6 +104,18 @@ describe("hosted qualified-only catalog normalization", () => {
     expect(projectHostedNeutralModels(original)).toBe(original)
   })
 
+  test("account-neutral projections preserve only unanimously agreed canonical release identity", () => {
+    const original = fixture()
+    const a = original.models["integration-probe@zen-account-a"]!
+    const b = original.models["integration-probe@zen-account-b"]!
+    a.canonicalModelID = "deepseek/deepseek-v4.1-flash-1017"
+    expect(projectHostedNeutralModels(original)).toBe(original)
+    b.canonicalModelID = "deepseek/deepseek-v4.1-flash-1020"
+    expect(projectHostedNeutralModels(original)).toBe(original)
+    b.canonicalModelID = a.canonicalModelID
+    expect(projectHostedNeutralModels(original).models["integration-probe"]?.canonicalModelID).toBe(a.canonicalModelID)
+  })
+
   test("rejects account-bound credentials and transport overrides in alias metadata", () => {
     for (const patch of [
       (model: ReturnType<typeof fixture>["models"][string]) => { model.options.apiKey = "secret" },

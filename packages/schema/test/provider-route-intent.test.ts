@@ -46,6 +46,10 @@ describe("ProviderRouteIntent", () => {
       strategy: "round-robin",
     })
     expect(decodeIntent({ kind: "auto" })).toEqual({ kind: "strategy" })
+    expect(ProviderRouteIntent.canonicalize({ kind: "auto", strategy: "round-robin" }))
+      .toEqual({ kind: "strategy", strategy: "round-robin" })
+    expect(ProviderRouteIntent.canonicalize({ kind: "public" })).toEqual({ kind: "public" })
+    expect(() => ProviderRouteIntent.canonicalize({ kind: "account", accountID: "" })).toThrow()
   })
 })
 

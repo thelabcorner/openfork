@@ -15,9 +15,11 @@ import { serviceRealmID } from "@/server/shared/instance-identity"
 import { withTransientReadRetry } from "@/util/effect-http-client"
 import { makeConsoleAccountExecutionResolver } from "./console-account-execution"
 import { projectHostedNeutralModels } from "./hosted-neutral-model"
+import { codexModels } from "./codex-models"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { EventV2 } from "@opencode-ai/core/event"
 import { ServerEvent } from "@opencode-ai/schema/server-event"
+import { getWorkBuddyLocalModels, hasWorkBuddyAccounts } from "@/plugin/workbuddy"
 import { Context, Effect, Layer, Scope, Stream } from "effect"
 import { HttpClient } from "effect/unstable/http"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -86,6 +88,65 @@ const layer = Layer.effect(
     const ACCOUNT_CATALOG_TTL_MS = 5 * 60_000
     let refreshStarted = false
     let refreshComplete = false
+
+    // ProviderCatalog.list is a read projection over the cached ModelsDev
+    // snapshot. Rebuilding the full provider/model graph and re-validating
+    // every model through toPublicInfo/defaultModelIDs on each request is
+    // redundant local CPU (the shipped catalog has 10k+ models). Cache only
+    // the pure derivation of the identity-stable ModelsDev base by source
+    // identity; WeakMaps make invalidation follow the authoritative snapshot
+    // replacement and keep retention bounded to live snapshots.
+    //
+    // Public DTO projections can contain credential-bearing model headers.
+    // Never cache config/contribution/account/WorkBuddy/T3 provider objects:
+    // their DTOs are dynamically owned and may carry secrets. Only the
+    // converted ModelsDev base, whose headers are constructed empty, is
+    // eligible for caching.
+    //
+    // The converted ModelsDev Info is internal shared state. fromConfigProvider
+    // appends configured model rows into the `models` record it receives, so
+    // the per-request provider path must pass a models copy, never the cached
+    // record.
+    const convertedProviders = new WeakMap<ModelsDev.Provider, Info>()
+    const cacheableProviders = new WeakSet<Info>()
+    const publicProviders = new WeakMap<Info, string>()
+    const defaultModels = new WeakMap<Info, { readonly key: string; readonly value: string | undefined }>()
+
+    const convertModelsDevProvider = (provider: ModelsDev.Provider): Info => {
+      const cached = convertedProviders.get(provider)
+      if (cached !== undefined) return cached
+      const converted = fromModelsDevProvider(provider)
+      convertedProviders.set(provider, converted)
+      cacheableProviders.add(converted)
+      return converted
+    }
+
+    // The T3 compatibility projection replaces every provider object on each
+    // request, and dynamic config/contribution/account/WorkBuddy providers are
+    // mutable and may carry credential-bearing headers. Only the immutable
+    // ModelsDev conversion is cached; every other provider keeps the exact
+    // legacy toPublicInfo behavior.
+    const publicProvider = (provider: Info, cache: boolean): Info => {
+      if (!cache || !cacheableProviders.has(provider)) return toPublicInfo(provider)
+      const cached = publicProviders.get(provider)
+      if (cached !== undefined) return JSON.parse(cached) as Info
+      const value = toPublicInfo(provider)
+      // Store a serialized immutable projection and hand the caller the fresh
+      // object. Callers cannot corrupt the cache by mutating their result.
+      publicProviders.set(provider, JSON.stringify(value))
+      return value
+    }
+
+    const defaultModelID = (key: string, provider: Info): string | undefined => {
+      // The cached value is only a model id, but keep the same boundary as the
+      // public projection: dynamic provider objects are never retained.
+      if (!cacheableProviders.has(provider)) return defaultModelIDs({ [key]: provider })[key]
+      const cached = defaultModels.get(provider)
+      if (cached?.key === key) return cached.value
+      const value = defaultModelIDs({ [key]: provider })[key]
+      defaultModels.set(provider, { key, value })
+      return value
+    }
 
     const publishRevision = (directory: string | undefined, status: Status) =>
       Effect.gen(function* () {
@@ -194,6 +255,7 @@ const layer = Layer.effect(
     return Service.of({
       list: Effect.fn("ProviderCatalog.list")(function* (input) {
         const directoryKey = input.directory ?? ""
+        const compatibility = isT3CodeCompatibilityProfile()
         knownDirectories.delete(directoryKey)
         knownDirectories.add(directoryKey)
         while (knownDirectories.size > MAX_ACCOUNT_CATALOG_LOCATIONS) {
@@ -204,7 +266,15 @@ const layer = Layer.effect(
           accountRetryAfter.delete(evicted)
         }
         const modelCatalog = yield* modelsDev.getCached().pipe(Effect.catchCause(() => Effect.succeed({})))
-        const credentialIDs = Object.keys(yield* auth.all().pipe(Effect.orDie))
+        const [legacyAuth, storedCredentials] = yield* Effect.all([auth.all(), credentials.all()], {
+          concurrency: 2,
+        }).pipe(Effect.orDie)
+        const credentialIDs = [
+          ...new Set([
+            ...Object.keys(legacyAuth),
+            ...storedCredentials.map((credential) => String(credential.integrationID)),
+          ]),
+        ]
         // Env.Service is instance-scoped even though its current value starts
         // from process.env. A bootstrap-free catalog must read only the
         // process-level environment here.
@@ -215,15 +285,57 @@ const layer = Layer.effect(
         const providers: Record<string, Info> = {}
         for (const [id, item] of Object.entries(modelCatalog)) {
           if ((enabled && !enabled.has(id)) || disabled.has(id)) continue
-          providers[id] = fromModelsDevProvider(item)
+          providers[id] = convertModelsDevProvider(item)
         }
         for (const [id, config] of Object.entries(providerConfig)) {
           if ((enabled && !enabled.has(id)) || disabled.has(id)) continue
-          providers[id] = fromConfigProvider(id, config, providers[id], modelCatalog)
+          const existing = providers[id]
+          // fromConfigProvider writes configured model rows into the models
+          // record it receives. Give it a per-request copy so the shared
+          // converted snapshot cannot be contaminated across locations/calls.
+          providers[id] = fromConfigProvider(
+            id,
+            config,
+            existing ? { ...existing, models: { ...existing.models } } : undefined,
+            modelCatalog,
+          )
         }
 
         const cached = contributions.get(input.directory ?? "")
         if (cached) Object.assign(providers, cached.providers)
+
+        // WorkBuddy is account-driven (global vault) and contributes via runtime
+        // catalogContributions only after a directory's Provider.currentState has run.
+        // For the light catalog (used by initial app provider queries and picker),
+        // ensure the provider + its local/static models are present whenever accounts
+        // exist. This makes the row appear in the model list without requiring a prior
+        // runtime init or the picker demand gate, while the on-demand live refresh
+        // upgrades to fresh data.
+        const allowWorkBuddy = (!enabled || enabled.has("workbuddy")) && !disabled.has("workbuddy")
+        const workBuddyAccounts = allowWorkBuddy && hasWorkBuddyAccounts()
+        if (workBuddyAccounts && !providers["workbuddy"]) {
+          try {
+            const models = yield* Effect.promise(() => getWorkBuddyLocalModels())
+            providers["workbuddy"] = {
+              id: "workbuddy",
+              name: "WorkBuddy",
+              source: "custom",
+              env: [],
+              options: {},
+              models: models as any,
+            } as any
+          } catch {
+            providers["workbuddy"] = {
+              id: "workbuddy",
+              name: "WorkBuddy",
+              source: "custom",
+              env: [],
+              options: {},
+              models: {},
+            } as any
+          }
+        }
+
         // Derive only safe account-neutral catalog metadata. The actual
         // account-specific transport is always authorized later by ProviderRoute.
         for (const [id, info] of Object.entries(providers)) {
@@ -235,7 +347,7 @@ const layer = Layer.effect(
         }
 
         let accountSnapshot = accountSnapshots.get(directoryKey)
-        if (isT3CodeCompatibilityProfile()) {
+        if (compatibility) {
           const storedCredentials = yield* credentials.list(opencodeIntegrationID)
           const fingerprint = Hash.fast(
             JSON.stringify({
@@ -290,7 +402,7 @@ const layer = Layer.effect(
         }
 
         let compatibilityConnected: ReadonlySet<string> | undefined
-        if (isT3CodeCompatibilityProfile() && accountSnapshot?.rows.length) {
+        if (compatibility && accountSnapshot?.rows.length) {
           const projection = projectT3CodeAccountModels(providers, accountSnapshot.rows)
           Object.assign(providers, projection.providers)
           // Account capability projection may have introduced the only
@@ -308,21 +420,40 @@ const layer = Layer.effect(
           compatibilityConnected = projection.connected
         }
 
+        const openai = providers["openai"]
+        if (openai && legacyAuth["openai"]?.type === "oauth") {
+          providers["openai"] = { ...openai, models: codexModels(openai.models) }
+        }
+
         const connected = new Set<string>(credentialIDs)
+        // The native Claude subscription is CLI-owned: its sign-in never creates
+        // an OpenFork credential row. A materialized first-party provider is the
+        // connection signal, so the model picker can see the CLI account.
+        if (providers[ProviderV2.ID.make("claude")]) connected.add("claude")
         for (const [id, provider] of Object.entries(providers)) {
           if (providerConfig[id]) connected.add(id)
           if (provider.env.some((name) => !!environment[name])) connected.add(id)
         }
+        if (workBuddyAccounts) {
+          connected.add("workbuddy")
+        }
         for (const providerID of compatibilityConnected ?? []) connected.add(providerID)
         const baselineAvailable =
           Object.keys(providers).length > 0 || credentialIDs.some((id) => id in providers)
+        const cacheProjection = !compatibility
+        const all = Object.values(providers).map((provider) => publicProvider(provider, cacheProjection))
+        const defaultModelsByProvider: Record<string, string> = {}
+        for (const [id, provider] of Object.entries(providers)) {
+          const modelID = defaultModelID(id, provider)
+          if (modelID !== undefined) defaultModelsByProvider[id] = modelID
+        }
         const result: Result = {
-          all: Object.values(providers).map((provider) => toPublicInfo(provider)),
-          default: defaultModelIDs(providers),
+          all,
+          default: defaultModelsByProvider,
           connected: [...connected].filter((id) => id in providers),
           catalog: {
             status:
-              cached?.status === "ready" && (!isT3CodeCompatibilityProfile() || accountSnapshot?.ready)
+              cached?.status === "ready" && (!compatibility || accountSnapshot?.ready)
                 ? "ready"
                 : baselineAvailable || refreshComplete || cached || accountSnapshot
                   ? "partial"

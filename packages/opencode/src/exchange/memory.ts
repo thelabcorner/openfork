@@ -6,6 +6,7 @@ import { MemorySchema } from "@opencode-ai/core/memory/schema"
 import { ExchangeError } from "./error"
 import { ExchangeRuntimeV1 } from "./runtime-v1"
 import { ExchangeMemorySession } from "./memory-session"
+import { MemorySearchOutputBudget } from "./memory-search-output-budget"
 import { ExchangeMemoryQuery } from "./memory-query"
 import { MemoryAnchors } from "@opencode-ai/core/memory/anchors"
 import { MemoryEvidence } from "./memory-evidence"
@@ -34,11 +35,11 @@ const EvidenceInput = Schema.Struct({
     "test_result",
     "session",
   ]).annotate({
-    description: "What this memory is grounded in. Required for the memory to be active rather than quarantined.",
+    description: "Evidence kind. Native Session calls can automatically resolve the active human turn or a unique tool result; historical/OXP/OFXP message evidence requires exact identifiers. Never relabel a claim as test_result without an actual test.",
   }),
-  session_id: Schema.optional(Schema.String),
-  message_id: Schema.optional(Schema.String),
-  part_id: Schema.optional(Schema.String),
+  session_id: Schema.optional(Schema.String).annotate({ description: "Real Session id. Native memory may infer it only from its own trusted Session context." }),
+  message_id: Schema.optional(Schema.String).annotate({ description: "Real message id for user_message, assistant_message or tool_output. Resolve historical citations through Session history." }),
+  part_id: Schema.optional(Schema.String).annotate({ description: "Exact durable tool part id for tool_output (or current-model tool call id), not the memory call's own id." }),
   commit_sha: Schema.optional(Schema.String),
   path: Schema.optional(Schema.String),
   line_start: Schema.optional(Schema.Number),
@@ -133,6 +134,8 @@ export interface Result {
 export interface Hooks {
   /** Host-side read-only invocation: bypass access-counter write side effects. */
   readonly trackAccess?: boolean
+  /** External supervisors retain their independent per-invocation identity. */
+  readonly discoverySurface?: "native-memory" | "oxp" | "ofxp"
   readonly beforeMutation?: () => Effect.Effect<void, Error>
   /** Optional host-owned referential-integrity guard; required for native/remote admission. */
   readonly verifySessionEvidence?: (
@@ -203,6 +206,7 @@ function cancelled(signal?: AbortSignal) {
 }
 
 function mapMemoryError(error: unknown, signal?: AbortSignal): Error {
+  if (error instanceof MemoryEvidence.InvalidEvidence) return new ExchangeError.InvalidArgument({ detail: error.message })
   if (
     error instanceof ExchangeError.InvalidArgument ||
     error instanceof ExchangeError.Cancelled ||
@@ -336,22 +340,30 @@ export function execute(
             return { ...hit, lexicalMemoryIds, newerThanMemoryIds }
           })
         : []
-      const renderedMemory = hits.length === 0
-        ? '<saved-memory results="0" />'
-        : ['<saved-memory>', ...hits.map(renderHit), '</saved-memory>'].join("\n")
-      const renderedSessions = sessionResult.status === "ok"
-        ? [
-            `<session-evidence results="${sessionHits.length}" unique-sessions="${new Set(sessionHits.map((hit) => hit.sessionId)).size}" ranking="${sessionRanking}" index-complete="${sessionResult.complete}"${sessionResult.indexCoverage ? ` v1-parts-ready="${sessionResult.indexCoverage.v1PartIndexReady}" v2-messages-ready="${sessionResult.indexCoverage.v2MessageIndexReady}"` : ""} truncated="${sessionResult.truncated}" query-used="${escapeXml(sessionResult.queryUsed)}" broadened="${sessionResult.broadened}">`,
-            ...sessionHits.map((hit) =>
-              `  <hit source="${hit.source}" session="${escapeXml(hit.sessionId)}"${hit.messageId ? ` message="${escapeXml(hit.messageId)}"` : ""} occurred="${hit.occurredAtIso}" basis="${hit.timeBasis}"${hit.lexicalMemoryIds.length ? ` lexical-memory-ids="${hit.lexicalMemoryIds.join(",")}"` : ""}${hit.newerThanMemoryIds.length ? ` newer-than-memory-ids="${hit.newerThanMemoryIds.join(",")}"` : ""}><title>${escapeXml(hit.title)}</title><summary>${escapeXml(hit.snippet)}</summary></hit>`),
-            '</session-evidence>',
-          ].join("\n")
-        : `<session-evidence status="${sessionResult.status}" />`
-      const output =
-        [
-          `<memory-search query="${escapeXml(params.query)}" saved="${hits.length}" saved-query-used="${escapeXml(savedQueryUsed)}" saved-broadened="${savedBroadened}" session-evidence="${sessionHits.length}" retrieved="${new Date().toISOString()}">`,
+      const retrievedAt = new Date().toISOString()
+      const renderSearch = (
+        deliveredSaved: readonly MemorySchema.SearchHit[],
+        deliveredSession: readonly (typeof sessionHits)[number][],
+        projection?: MemorySearchOutputBudget.Projection,
+      ) => {
+        const renderedMemory = deliveredSaved.length === 0
+          ? '<saved-memory results="0" />'
+          : ['<saved-memory>', ...deliveredSaved.map(renderHit), '</saved-memory>'].join("\n")
+        const renderedSessions = sessionResult.status === "ok"
+          ? [
+              `<session-evidence results="${deliveredSession.length}" unique-sessions="${new Set(deliveredSession.map((hit) => hit.sessionId)).size}" ranking="${sessionRanking}" index-complete="${sessionResult.complete}"${sessionResult.indexCoverage ? ` v1-parts-ready="${sessionResult.indexCoverage.v1PartIndexReady}" v2-messages-ready="${sessionResult.indexCoverage.v2MessageIndexReady}"` : ""} truncated="${sessionResult.truncated || deliveredSession.length < sessionHits.length}" query-used="${escapeXml(sessionResult.queryUsed)}" broadened="${sessionResult.broadened}">`,
+              ...deliveredSession.map((hit) =>
+                `  <hit source="${hit.source}" session="${escapeXml(hit.sessionId)}"${hit.messageId ? ` message="${escapeXml(hit.messageId)}"` : ""} occurred="${hit.occurredAtIso}" basis="${hit.timeBasis}"${hit.lexicalMemoryIds.length ? ` lexical-memory-ids="${hit.lexicalMemoryIds.join(",")}"` : ""}${hit.newerThanMemoryIds.length ? ` newer-than-memory-ids="${hit.newerThanMemoryIds.join(",")}"` : ""}><title>${escapeXml(hit.title)}</title><summary>${escapeXml(hit.snippet)}</summary></hit>`),
+              '</session-evidence>',
+            ].join("\n")
+          : `<session-evidence status="${sessionResult.status}" />`
+        return [
+          `<memory-search query="${escapeXml(params.query!)}" saved="${deliveredSaved.length}" saved-query-used="${escapeXml(savedQueryUsed)}" saved-broadened="${savedBroadened}" session-evidence="${deliveredSession.length}" retrieved="${retrievedAt}"${projection ? ' projection="byte-capped"' : ""}>`,
           renderedMemory,
           renderedSessions,
+          ...(projection ? [
+            `<projection status="byte-capped" limit-bytes="${projection.limitBytes}" saved-available="${projection.availableSaved}" saved-delivered="${projection.deliveredSaved}" session-available="${projection.availableSession}" session-delivered="${projection.deliveredSession}" />`,
+          ] : []),
           '</memory-search>',
           'Saved memories are curated but may be stale. Session hits are historical conversation evidence, NOT promoted memories or live state. Prefer newer event timestamps when reconstructing mutable work; verify against the live codebase.',
           'lexical-memory-ids is an exact anchor overlap hint only, NOT corroboration or proof.',
@@ -362,21 +374,53 @@ export function execute(
           sessionResult.status === "unavailable" || sessionResult.status === "not_connected" || sessionResult.status === "not_authorized"
             ? 'Session evidence was not available; this is NOT a combined-search negative.'
             : '',
+          ...(projection ? [projection.note] : []),
           HINTS.search,
         ].filter(Boolean).join("\n")
+      }
+      const selectedSessionFor = (deliveredSession: readonly (typeof sessionHits)[number][]) =>
+        sessionResult.status === "ok"
+          ? { ...sessionResult, hits: deliveredSession,
+              truncated: sessionResult.truncated || deliveredSession.length < sessionHits.length }
+          : sessionResult
+      const structuredFor = (
+        deliveredSaved: readonly MemorySchema.SearchHit[],
+        deliveredSession: readonly (typeof sessionHits)[number][],
+        byteCapped: boolean,
+      ) => ({
+        action, sources, hits: deliveredSaved, savedQueryUsed, savedBroadened,
+        sessionEvidence: selectedSessionFor(deliveredSession),
+        ...(byteCapped ? { projection: "byte-capped" } : {}),
+      })
+      const discoverySurface = hooks.discoverySurface ?? "native-memory"
+      const projected = MemorySearchOutputBudget.project({
+        saved: hits,
+        sessions: sessionHits,
+        surface: discoverySurface,
+        render: renderSearch,
+        // OXP emits this independent channel. The native Memory leaf and
+        // OFXP capability dispatcher intentionally return only text; avoid
+        // repeatedly building untransmitted JSON during prefix selection.
+        ...(discoverySurface === "oxp"
+          ? { serializeStructured: (saved: readonly MemorySchema.SearchHit[], sessions: readonly (typeof sessionHits)[number][], projection?: MemorySearchOutputBudget.Projection) =>
+              JSON.stringify(structuredFor(saved, sessions, !!projection)) }
+          : {}),
+      })
       return {
-        title: `memory search (${hits.length} saved, ${sessionHits.length} historical)`,
-        output,
+        title: `memory search (${projected.saved.length} saved, ${projected.sessions.length} historical)`,
+        output: projected.output,
         metadata: {
           action,
-          count: hits.length,
+          count: projected.saved.length,
           savedQueryUsed,
           savedBroadened,
-          sessionCount: sessionHits.length,
+          sessionCount: projected.sessions.length,
           ...("complete" in sessionResult ? { sessionCoverageComplete: sessionResult.complete } : {}),
-          truncated: "truncated" in sessionResult ? sessionResult.truncated : false,
+          truncated: projected.byteCapped || ("truncated" in sessionResult ? sessionResult.truncated : false),
         },
-        structured: { action, sources, hits, savedQueryUsed, savedBroadened, sessionEvidence: sessionResult },
+        structured: projected.refused
+          ? { action, status: "budget-exhausted", sourceEvidenceAvailable: hits.length + sessionHits.length > 0 }
+          : structuredFor(projected.saved, projected.sessions, projected.byteCapped),
         mutation: { attempted: false, committed: false },
       } satisfies Result
     }
@@ -472,10 +516,14 @@ export function execute(
           'remember requires content. Example: {"action":"remember","content":"Electron console-message emits two signatures; normalize both.","kind":"environment_constraint","evidence":[{"source_type":"file","path":"packages/desktop/src/main/windows.ts"}]}',
         )
       }
-      if (hooks.beforeMutation) yield* hooks.beforeMutation()
       yield* cancelled(signal)
       if (hooks.verifySessionEvidence)
         yield* hooks.verifySessionEvidence(params.evidence ?? [], params.scope ?? "project")
+      // Validate claims before preparing a non-replayable mutation receipt.
+      // The hook revalidates write authority immediately before the actual write.
+      yield* cancelled(signal)
+      if (hooks.beforeMutation) yield* hooks.beforeMutation()
+      yield* cancelled(signal)
       const entry = yield* memory.remember({
         context: scope,
         content: params.content,
@@ -522,6 +570,7 @@ export function execute(
     }
 
     const id = yield* resolveID(params.id)
+    yield* cancelled(signal)
     if (hooks.beforeMutation) yield* hooks.beforeMutation()
     yield* cancelled(signal)
     yield* memory.forget({ id, context: scope, reason: params.reason })
@@ -582,6 +631,7 @@ export function executeRuntimeLegacy(input: Input, context: RuntimeContext): Eff
         ) => Effect.flatMap(scanDb(), run))
         return yield* execute(memory, scope, input, {
           beforeMutation: context.beforeMutation,
+          discoverySurface: context.discoverySurface,
           verifySessionEvidence: (evidence, entryScope) => MemoryEvidence.verify(db, scope, evidence, entryScope),
           sessionSearchStatus: context.sessionSearchAuthorized ? undefined : "not_authorized",
           ...(context.sessionSearchAuthorized ? {

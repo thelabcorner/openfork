@@ -584,24 +584,29 @@ export async function bootstrapDirectory(input: {
     // Critical: only sessions are on the route hot path. Everything else is
     // deferred to idle and concurrency-limited to avoid the 90-request burst.
     const critical = [() => Promise.resolve(input.loadSessions(input.directory))]
-    // Deferred: agents/commands/vcs/references/permissions/questions/mcp.
+    // The composer needs the agent catalog to render Build/Plan. Fetch it
+    // independently of the serialized per-directory auxiliary wave: a slow
+    // VCS/config/permissions request in another directory must not leave the
+    // current prompt without an agent selector.
+    const loadAgents = () =>
+      input.queryClient
+        .ensureQueryData(
+          loadAgentsQuery(
+            input.scope,
+            input.directory,
+            input.api.agent,
+            input.sdk,
+            input.protocol,
+            input.requests,
+            "interactive",
+          ),
+        )
+        .then((data) => input.setStore("agent", data))
+
+    // Deferred: commands/vcs/references/permissions/questions/mcp.
     // These are not needed to paint the timeline; they populate side-bars,
     // command palette, permission prompts, and MCP tooling lazily.
     const deferred = [
-      () =>
-        input.queryClient
-          .ensureQueryData(
-            loadAgentsQuery(
-              input.scope,
-              input.directory,
-              input.api.agent,
-              input.sdk,
-              input.protocol,
-              input.requests,
-              "background",
-            ),
-          )
-          .then((data) => input.setStore("agent", data)),
       () =>
         retry(async () => {
           if ((await input.protocol) !== "v1") return
@@ -800,6 +805,12 @@ export async function bootstrapDirectory(input: {
     ].filter(Boolean) as (() => Promise<any>)[]
 
     await waitForPaint()
+    // Fire after paint, without awaiting it on the critical session path.
+    // Unlike the slow auxiliary wave, this must not queue behind a previous
+    // directory's runBackgroundBootstrap admission.
+    void loadAgents().catch((error) =>
+      console.error("Failed to load directory agent catalog", { directory: input.directory, error }),
+    )
     // Critical path: sessions only - keep route paint <120ms.
     const criticalErrs = errors(await runAllLimited(critical, 2))
     if (criticalErrs.length === 0 && loading) input.setStore("status", "complete")

@@ -206,6 +206,25 @@ describe("SessionExecutionOwner recovery", () => {
     }),
   )
 
+  it.effect("startup does not parse historical tool JSON for a transcript-bearing generation it cannot reclaim", () =>
+    Effect.gen(function* () {
+      const state = yield* setup
+      proof = "dead"
+      // The persisted transcript is already sufficient to forbid startup
+      // reclamation. This malformed historical part deliberately makes any
+      // eager JSON scan fail, proving recovery must not touch that slow path.
+      yield* state.db.run(sql`INSERT INTO message
+        (id, session_id, time_created, time_updated, data)
+        VALUES ('msg_startup_legacy_bad_json', ${sessionID}, 150, 150, '{"role":"assistant"}')`)
+      yield* state.db.run(sql`INSERT INTO part
+        (id, message_id, session_id, time_created, time_updated, data)
+        VALUES ('prt_startup_legacy_bad_json', 'msg_startup_legacy_bad_json', ${sessionID}, 150, 150, 'not-json')`)
+
+      expect(yield* reconcileAtStartup(state.db, state.readDb)).toBe(0)
+      expect(yield* row(state.db)).toMatchObject({ owner_id: oldOwnerID, generation: 7, acquired_at: 100 })
+    }),
+  )
+
   it.effect("startup never assumes timestamps alone prove the generation was transcript-empty", () =>
     Effect.gen(function* () {
       const state = yield* setup
@@ -373,6 +392,56 @@ describe("SessionExecutionOwner recovery", () => {
       expect(claim.token).toMatchObject({ sessionID, ownerID: recoveryOwnerID, generation: 7 })
       expect(yield* state.owner.completeRecovery(claim.token)).toBe("released")
       expect(yield* row(state.db)).toMatchObject({ owner_id: null, generation: 7 })
+    }),
+  )
+
+  it.effect("rechecks newly arrived tool effects inside exact release transaction", () =>
+    Effect.gen(function* () {
+      const state = yield* setup
+      proof = "dead"
+      const claim = yield* state.owner.tryClaimRecovery(sessionID, { verifyDeathNow: true })
+      expect(claim.state).toBe("claimed")
+      if (claim.state !== "claimed") return
+
+      // This tool can arrive AFTER a caller's earlier quiescence read, while
+      // the exact generation is held by recovery. A CAS-only release is unsafe.
+      yield* state.db.run(sql`INSERT INTO session_message
+        (id,session_id,type,seq,time_created,time_updated,data)
+        VALUES ('msg_late_tool',${sessionID},'assistant',1,150,150,'{}')`)
+      yield* state.db.run(sql`INSERT INTO session_message_tool_overlay
+        (message_id,call_id,progress_event_id,settlement_event_id)
+        VALUES ('msg_late_tool','call_late',NULL,NULL)`)
+
+      expect(yield* state.owner.completeRecovery(claim.token)).toBe("effect-unknown")
+      expect(yield* row(state.db)).toMatchObject({
+        owner_id: oldOwnerID, generation: 7, recovery_owner_id: recoveryOwnerID,
+      })
+      // Once the exact effect is visibly settled, a second CAS succeeds. No
+      // operator reset, no change of generation and no duplicate release.
+      yield* state.db.run(sql`UPDATE session_message_tool_overlay
+        SET settlement_event_id='evt_late_settled' WHERE call_id='call_late'`)
+
+      // The V1 sidecar is a separate source of unresolved effects. Its
+      // committed pending call must independently block this same final CAS.
+      yield* state.db.run(sql`INSERT INTO message (id,session_id,time_created,time_updated,data)
+        VALUES ('msg_late_v1',${sessionID},150,150,'{"role":"assistant","time":{"created":150}}')`)
+      yield* state.db.run(sql`INSERT INTO part
+        (id,message_id,session_id,time_created,time_updated,data,tool_identity_version)
+        VALUES ('part_late_v1','msg_late_v1',${sessionID},150,150,
+          '{"type":"tool","callID":"call_late_v1","state":{"status":"running"}}',1)`)
+      yield* state.db.run(sql`INSERT INTO session_v1_tool_call
+        (part_id,session_id,message_id,call_id,status)
+        VALUES ('part_late_v1',${sessionID},'msg_late_v1','call_late_v1','running')`)
+      expect(yield* state.owner.completeRecovery(claim.token)).toBe("effect-unknown")
+      expect(yield* row(state.db)).toMatchObject({
+        owner_id: oldOwnerID, generation: 7, recovery_owner_id: recoveryOwnerID,
+      })
+      yield* state.db.run(sql`UPDATE session_v1_tool_call SET status='error'
+        WHERE call_id='call_late_v1'`)
+      expect(yield* state.owner.completeRecovery(claim.token)).toBe("released")
+      expect(yield* row(state.db)).toMatchObject({
+        owner_id: null, generation: 7, recovery_owner_id: null,
+      })
     }),
   )
 

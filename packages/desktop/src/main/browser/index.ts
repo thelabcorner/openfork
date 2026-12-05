@@ -439,6 +439,9 @@ export class BrowserEngine {
       if (!this.tabLifecycle.isCurrent(runtimeTabId, lifecycleGeneration)) return { ok: true }
       const detached = this.registry.detach(runtimeTabId, webContentsId, generation)
       if (detached) {
+        void this.operations.invalidateObservation(runtimeTabId)
+        this.operations.invalidateRecording(runtimeTabId)
+        this.operations.forgetClosedTab(runtimeTabId)
         this.tabLifecycle.markDetached(runtimeTabId, lifecycleGeneration)
         if (webContentsId !== undefined) this.sessions.detach(webContentsId).catch(() => undefined)
         this.annotation.cancel(runtimeTabId)
@@ -634,6 +637,9 @@ export class BrowserEngine {
       return [tabId]
     }
     if (!this.tabLifecycle.beginClose(tabId, tab.lifecycleGeneration)) return []
+    void this.operations.invalidateObservation(tabId)
+    this.operations.invalidateRecording(tabId)
+    this.operations.forgetClosedTab(tabId)
     this.arbiter.preempt(tabId)
     this.annotationControlTokens.delete(tabId)
     this.sessions.detach(tab.webContentsId ?? -1).catch(() => undefined)

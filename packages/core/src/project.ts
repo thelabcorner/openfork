@@ -142,7 +142,16 @@ const layer = Layer.effect(
     })
 
     const commit = Effect.fn("Project.commit")(function* (input: { store: AbsolutePath; id: ID }) {
-      yield* fs.writeFileString(path.join(input.store, "opencode"), input.id).pipe(Effect.ignore)
+      const file = path.join(input.store, "opencode")
+      // Project.fromDirectory runs on every cold tab/project activation. An
+      // unconditional write to the Git control directory churns filesystem
+      // watchers and invalidates unrelated Git-derived caches even when the
+      // project identity has not changed. The ID is immutable once resolved;
+      // publish only on a real transition, preserving the previous best-effort
+      // behavior for inaccessible/bare repositories.
+      const current = yield* fs.readFileString(file).pipe(Effect.catch(() => Effect.succeed(undefined)))
+      if (current?.trim() === input.id) return
+      yield* fs.writeFileString(file, input.id).pipe(Effect.ignore)
     })
 
     return Service.of({ directories, resolve, commit })

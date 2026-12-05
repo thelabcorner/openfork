@@ -6,6 +6,8 @@ import {
   looksLikeInvalidCodeNotice,
   firstMeaningfulLine,
   stripAnsi,
+  claudeAccountFingerprint,
+  logoutCli,
   CliLoginRelay,
   installCli,
 } from "../../src/claude/auth"
@@ -24,10 +26,163 @@ describe("interpretAuthStatus", () => {
     expect(interpretAuthStatus({ loggedIn: true, authMethod: "none" }).loggedIn).toBe(false)
   })
 
+  test("cloud-routed OAuth logins are not Claude subscriptions", () => {
+    for (const provider of ["bedrock", "vertex", "foundry", "Bedrock", "enterpriseGateway"]) {
+      const status = interpretAuthStatus({
+        loggedIn: true,
+        authMethod: "oauth",
+        apiProvider: provider,
+        email: "user@example.com",
+        orgId: "org_123",
+      })
+      expect(status).toMatchObject({ loggedIn: false, detail: "third-party-provider" })
+      expect(status.account).toBeUndefined()
+      expect(status.accountFingerprint).toBeUndefined()
+    }
+    expect(interpretAuthStatus({ loggedIn: true, authMethod: "oauth", apiProvider: "firstParty" }).loggedIn).toBe(true)
+  })
+
   test("oauth/subscription methods are logged in with stable detail", () => {
     expect(interpretAuthStatus({ loggedIn: true, authMethod: "oauth" })).toMatchObject({ loggedIn: true, detail: "auth-status-oauth" })
     expect(interpretAuthStatus({ loggedIn: true, authMethod: "Claude Subscription" })).toMatchObject({ loggedIn: true, detail: "auth-status-oauth" })
     expect(interpretAuthStatus({ loggedIn: true })).toMatchObject({ loggedIn: false, detail: "api-key-only" })
+  })
+
+  test("malformed JSON booleans fail closed instead of authenticating", () => {
+    expect(interpretAuthStatus({ loggedIn: "true", authMethod: "claude.ai" })).toMatchObject({
+      loggedIn: false,
+      detail: "auth-status-logged-out",
+    })
+    expect(interpretAuthStatus({ loggedIn: 1, authMethod: "claude.ai" })).toMatchObject({
+      loggedIn: false,
+    })
+  })
+
+  test("reports the CLI account binding without copying credential-shaped fields", () => {
+    const status = interpretAuthStatus({
+      loggedIn: true,
+      authMethod: "claude.ai",
+      apiProvider: "firstParty",
+      email: "user@example.com",
+      orgId: "org_123",
+      orgName: "Example Org",
+      subscriptionType: "pro",
+      configDirectory: "/home/user/.claude",
+      accessToken: "sk-ant-fake-secret-token",
+    })
+    expect(status).toMatchObject({
+      loggedIn: true,
+      detail: "auth-status-oauth",
+      authMethod: "claude.ai",
+      account: {
+        email: "user@example.com",
+        orgId: "org_123",
+        orgName: "Example Org",
+        subscriptionType: "pro",
+        apiProvider: "firstParty",
+      },
+    })
+    expect(status.accountFingerprint).toBe(claudeAccountFingerprint(status.account))
+    expect(JSON.stringify(status)).not.toContain("sk-ant-fake-secret-token")
+  })
+
+  test("account fingerprints are stable for one account and change with identity", () => {
+    const base = {
+      loggedIn: true,
+      authMethod: "claude.ai",
+      apiProvider: "firstParty",
+      email: "a@example.com",
+      orgId: "org_a",
+      subscriptionType: "pro",
+    }
+    const reordered = {
+      subscriptionType: "pro",
+      orgId: "org_a",
+      email: "a@example.com",
+      apiProvider: "firstParty",
+      authMethod: "claude.ai",
+      loggedIn: true,
+    }
+    const first = interpretAuthStatus(base).accountFingerprint
+    expect(first).toBeDefined()
+    expect(interpretAuthStatus(reordered).accountFingerprint).toBe(first)
+    expect(interpretAuthStatus({ ...base, email: "b@example.com" }).accountFingerprint).not.toBe(first)
+    expect(interpretAuthStatus({ ...base, orgId: "org_b" }).accountFingerprint).not.toBe(first)
+    // Plan/provider metadata alone is not account identity.
+    expect(
+      interpretAuthStatus({ ...base, email: "", orgId: "", orgName: "" }).accountFingerprint,
+    ).toBeUndefined()
+    expect(claudeAccountFingerprint({ apiProvider: "firstParty", subscriptionType: "pro" })).toBeUndefined()
+  })
+
+  test("API-key-only status never exposes a subscription account binding", () => {
+    const status = interpretAuthStatus({
+      loggedIn: true,
+      authMethod: "api_key",
+      apiProvider: "firstParty",
+      email: "user@example.com",
+      orgId: "org_123",
+      subscriptionType: "pro",
+    })
+    expect(status).toMatchObject({ loggedIn: false, detail: "api-key-only" })
+    expect(status.account).toBeUndefined()
+    expect(status.accountFingerprint).toBeUndefined()
+  })
+})
+
+describe("logoutCli", () => {
+  test("runs the CLI's own logout with a credential-stripped env", async () => {
+    const calls: Array<{ file: string; args: readonly string[]; env?: Record<string, string | undefined> }> = []
+    const port: ClaudeProcessPort = {
+      async exec(file, args, options) {
+        calls.push({ file, args, env: options?.env })
+        return { code: 0, signal: null, stdout: "Successfully logged out\n", stderr: "" }
+      },
+      async spawn() {
+        throw new Error("not expected")
+      },
+    }
+    expect(await logoutCli("/usr/bin/claude", { process: port, env: { ANTHROPIC_API_KEY: "sk-ant-should-not-leak" } })).toEqual({
+      ok: true,
+    })
+    expect(calls.length).toBe(1)
+    expect(calls[0]!.file).toBe("/usr/bin/claude")
+    expect(calls[0]!.args).toEqual(["auth", "logout"])
+    expect(calls[0]!.env?.ANTHROPIC_API_KEY).toBeUndefined()
+  })
+
+  test("returns the CLI's sanitized failure and never leaks credential material", async () => {
+    const port: ClaudeProcessPort = {
+      async exec() {
+        return {
+          code: 1,
+          signal: null,
+          stdout: "",
+          stderr: "Error: not logged in (sk-ant-secret-value)",
+        }
+      },
+      async spawn() {
+        throw new Error("not expected")
+      },
+    }
+    const result = await logoutCli("/usr/bin/claude", { process: port })
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain("not logged in")
+    expect(result.message).not.toContain("sk-ant-secret-value")
+  })
+
+  test("spawn failure is reported without throwing", async () => {
+    const port: ClaudeProcessPort = {
+      async exec() {
+        return { code: null, signal: null, stdout: "", stderr: "", error: "spawn claude ENOENT" }
+      },
+      async spawn() {
+        throw new Error("not expected")
+      },
+    }
+    const result = await logoutCli("/missing/claude", { process: port })
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain("ENOENT")
   })
 })
 

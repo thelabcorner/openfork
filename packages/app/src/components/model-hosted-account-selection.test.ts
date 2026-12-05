@@ -5,9 +5,11 @@ import {
   hostedAccountRosterRevision,
   hostedAccountStillVisible,
   hostedAccountRoutingStrategies,
+  isAccountRoutingProvider,
   isHostedAccountProvider,
   pinnedHostedAccount,
   showAccountSubmenu,
+  showsProviderDefaultRow,
 } from "./model-hosted-account-selection"
 
 describe("hosted account model selection", () => {
@@ -123,10 +125,17 @@ describe("hosted account model selection", () => {
     expect(model).toEqual({ id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" })
   })
 
-  test("only hosted Zen and Go providers use explicit account-routing selection", () => {
+  test("only hosted Zen and Go providers use explicit route-intent account pins", () => {
     expect(isHostedAccountProvider("opencode-go")).toBe(true)
     expect(isHostedAccountProvider("opencode")).toBe(true)
     expect(isHostedAccountProvider("workbuddy")).toBe(false)
+  })
+  test("WorkBuddy is a strategy provider without becoming a hosted pin provider", () => {
+    expect(isAccountRoutingProvider("opencode")).toBe(true)
+    expect(isAccountRoutingProvider("opencode-go")).toBe(true)
+    expect(isAccountRoutingProvider("workbuddy")).toBe(true)
+    expect(isAccountRoutingProvider("anthropic")).toBe(false)
+    expect(pinnedHostedAccount({ id: "model@wb-a", provider: { id: "workbuddy" } }, "wb-b")).toBeUndefined()
   })
   test("a single hosted account remains independently pinnable without changing other providers", () => {
     expect(showAccountSubmenu("opencode-go", 1)).toBe(true)
@@ -145,17 +154,24 @@ describe("hosted account model selection", () => {
     }
     expect(showAccountSubmenu("workbuddy", 2, false)).toBe(true)
     expect(showAccountSubmenu("workbuddy", 1, false)).toBe(true)
-    expect(hostedAccountRoutingStrategies("workbuddy", true, 2)).toBeUndefined()
+    expect(hostedAccountRoutingStrategies("workbuddy", true, 2)).toEqual(["adaptive", "round-robin"])
+    expect(hostedAccountRoutingStrategies("workbuddy", false, 2)).toBeUndefined()
     expect(showAccountSubmenu("opencode-go", 0, true)).toBe(true)
     expect(hostedAccountRoutingStrategies("opencode-go", true, 0)).toBeUndefined()
   })
-  test("routing strategies require more than one live account for hosted providers", () => {
-    for (const provider of ["opencode", "opencode-go"]) {
+  test("routing strategies require more than one live account for every account-routing provider", () => {
+    for (const provider of ["opencode", "opencode-go", "workbuddy"]) {
       for (const count of [0, 1]) {
         expect(hostedAccountRoutingStrategies(provider, true, count)).toBeUndefined()
       }
       expect(hostedAccountRoutingStrategies(provider, true, 2)).toEqual(["adaptive", "round-robin"])
     }
+  })
+  test("WorkBuddy keeps an explicit Provider-default row beside strategy choices", () => {
+    expect(showsProviderDefaultRow("workbuddy", ["adaptive", "round-robin"])).toBe(true)
+    expect(showsProviderDefaultRow("workbuddy", undefined)).toBe(false)
+    expect(showsProviderDefaultRow("opencode", ["adaptive", "round-robin"])).toBe(false)
+    expect(showsProviderDefaultRow("opencode-go", undefined)).toBe(false)
   })
   test("missing unqualified catalog alias never creates a nonexistent third hosted routing option", () => {
     // The strategy policy intentionally takes provider/capability, not group.auto.

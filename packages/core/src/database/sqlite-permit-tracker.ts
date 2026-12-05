@@ -6,6 +6,7 @@ import { sqliteQueryShape } from "./sqlite-query-shape"
 import { sqliteFingerprint } from "./sqlite-query-forensics"
 import { boundedSqlitePermit } from "./sqlite-acquire-timeout"
 import { recordSqlitePermitWait, sqliteWorkerTimingEnabled } from "./sqlite-worker-timing"
+import { SqlitePermitObservations } from "./sqlite-permit-observations"
 
 /**
  * Connection-local contention diagnostics. A timed-out waiter cannot reveal
@@ -37,7 +38,7 @@ export function makeSqlitePermitTracker(
   let generation = 0
   let watching = false
   let statementGeneration = 0
-  const measureWait = sqliteWorkerTimingEnabled()
+  const recordWaitHistogram = sqliteWorkerTimingEnabled()
   // Bounded fingerprint-only cooldown: one pathological query can otherwise
   // flood production logs while many concurrent sessions run it.
   const slowReported = new Map<string, number>()
@@ -52,7 +53,56 @@ export function makeSqlitePermitTracker(
     inFlight: Map<number, { kind: string; startedAt: number; fingerprint: string; length: number; shape: string; origin: string }>
     lastStatement?: { kind: string; finishedAt: number; durationMs: number }
     statements: number
+    /** Only ACKED BEGIN IMMEDIATE/EXCLUSIVE grants positive local WAL writer evidence. */
+    writerState: SqlitePermitObservations.WriterState
+    writerAcquiredAt?: number
   } | undefined
+
+  // Capture the ACTUAL in-process connection owner for future OXP incident
+  // attribution, without issuing SQL/worker IPC while the connection is
+  // stalled. Only registered while owned or contended: released/closed
+  // handles are not retained by this process-scoped diagnostic registry.
+  let unwatch: (() => void) | undefined
+  const observation = (): SqlitePermitObservations.Raw => {
+    const now = performance.now()
+    const active = owner?.inFlight.values().next().value
+    let worker: string | undefined
+    // A crashed/closing worker can make its diagnostic probe throw. Preserve
+    // the actual in-process permit owner instead of dropping the entire
+    // observation at precisely the failure boundary we need to diagnose.
+    try { worker = monitor?.worker?.() } catch {}
+    return {
+      lane,
+      ...(owner
+        ? {
+            ownerGeneration: owner.generation,
+            ownerFiber: owner.fiberID,
+            heldMs: now - owner.acquiredAt,
+            permitWaitMs: owner.permitWaitMs,
+            idleMs: !active && owner.lastStatement ? now - owner.lastStatement.finishedAt : 0,
+            writerState: owner.writerState,
+            writerHeldMs: owner.writerAcquiredAt === undefined ? 0 : now - owner.writerAcquiredAt,
+          }
+        : {}),
+      pendingWaiters: waiting,
+      sqlClass: active?.kind ?? "OTHER",
+      sqlMs: active ? now - active.startedAt : 0,
+      sqlFingerprint: active?.fingerprint,
+      sqlOrigin: active?.origin,
+      sqlInFlight: owner?.inFlight.size ?? 0,
+      // The native worker returns only a fixed-size, already-sanitized
+      // scalar stage. The observation module STILL allowlists its fields.
+      worker,
+    }
+  }
+  const updateObservation = () => {
+    if (owner || waiting > 0) {
+      if (!unwatch) unwatch = SqlitePermitObservations.register(observation)
+    } else {
+      unwatch?.()
+      unwatch = undefined
+    }
+  }
 
 
   const diagnostic = () => {
@@ -63,7 +113,7 @@ export function makeSqlitePermitTracker(
     const heldMs = owner ? Math.max(0, Math.round(now - owner.acquiredAt)) : -1
     const sqlMs = active ? Math.max(0, Math.round(now - active.startedAt)) : -1
     const idleMs = active || !owner?.lastStatement ? -1 : Math.max(0, Math.round(now - owner.lastStatement.finishedAt))
-    return ` [permit lane=${lane} owner=${owner?.generation ?? "unknown"} ownerFiber=${owner?.fiberID ?? "unknown"} heldMs=${heldMs} permitWaitMs=${Math.round(owner?.permitWaitMs ?? 0)} pending=${waiting} sql=${active?.kind ?? "idle"} sqlMs=${sqlMs} sqlHash=${active?.fingerprint ?? "none"} sqlLen=${active?.length ?? 0} sqlShape=${active?.shape ?? "none"} sqlOrigin=${active?.origin ?? "unknown"} sqlInFlight=${owner?.inFlight.size ?? 0} lastSql=${owner?.lastStatement?.kind ?? "none"} lastSqlMs=${owner?.lastStatement?.durationMs ?? -1} idleMs=${idleMs} statements=${owner?.statements ?? 0}${monitor?.worker ? ` ${monitor.worker()}` : ""}]`
+    return ` [permit lane=${lane} owner=${owner?.generation ?? "unknown"} ownerFiber=${owner?.fiberID ?? "unknown"} heldMs=${heldMs} permitWaitMs=${Math.round(owner?.permitWaitMs ?? 0)} pending=${waiting} sql=${active?.kind ?? "idle"} sqlMs=${sqlMs} sqlHash=${active?.fingerprint ?? "none"} sqlLen=${active?.length ?? 0} sqlShape=${active?.shape ?? "none"} sqlOrigin=${active?.origin ?? "unknown"} sqlInFlight=${owner?.inFlight.size ?? 0} lastSql=${owner?.lastStatement?.kind ?? "none"} lastSqlMs=${owner?.lastStatement?.durationMs ?? -1} idleMs=${idleMs} statements=${owner?.statements ?? 0} writerState=${owner?.writerState ?? "none"} writerMs=${Math.round(owner?.writerAcquiredAt === undefined ? 0 : now - owner.writerAcquiredAt)}${monitor?.worker ? ` ${monitor.worker()}` : ""}]`
   }
 
   // An unbounded retained permit is otherwise silent for 30 seconds, after
@@ -72,15 +122,46 @@ export function makeSqlitePermitTracker(
   // Neither an uncontended acquisition nor an ordinary completed query forks.
   const firstWarningMs = Math.max(1, Math.floor(monitor?.firstWarningMs ?? 1_000))
   const report = monitor?.warn ?? ((snapshot: string) => Effect.logWarning("SQLite connection permit contention", snapshot))
-  const watchContention = (heldGeneration: number) =>
+  const watchContention = () =>
     Effect.gen(function* () {
-      // Absolute wait milestones relative to the first blocked taker.
-      let elapsed = 0
-      for (const target of [firstWarningMs, firstWarningMs * 5, firstWarningMs * 30]) {
-        yield* Effect.sleep(target - elapsed)
-        elapsed = target
-        if (!waiting || owner?.generation !== heldGeneration) return
-        yield* report(diagnostic())
+      // The older fixed-generation watcher STOPPED after the first owner
+      // released its permit. If an already-queued waiter became the next
+      // owner while other waiters remained blocked, no new take() was invoked
+      // to re-arm the watcher. A real second 30s stall then went silent.
+      //
+      // Follow handoffs with the SAME one watcher, reset the warning sequence
+      // per owner, and keep a bounded 30s heartbeat after the third milestone
+      // so the actual current holder never disappears from diagnostics.
+      // Check for an empty queue at most once per firstWarningMs so detached
+      // monitors retire quickly after all waiters cancel or acquire.
+      let trackedGeneration = -1
+      let stage = 0
+      let dueAt = performance.now()
+      while (waiting > 0) {
+        const currentGeneration = owner?.generation ?? -1
+        if (currentGeneration !== trackedGeneration) {
+          trackedGeneration = currentGeneration
+          stage = 0
+          dueAt = performance.now() + firstWarningMs
+        }
+        if (currentGeneration < 0) {
+          yield* Effect.sleep(firstWarningMs)
+          continue
+        }
+        const now = performance.now()
+        if (now < dueAt) {
+          yield* Effect.sleep(Math.max(1, Math.min(firstWarningMs, Math.ceil(dueAt - now))))
+          continue
+        }
+        // The generation may change during scheduling; never attribute a
+        // stalled successor's statement to its predecessor.
+        if (!waiting || owner?.generation !== currentGeneration) continue
+        yield* report(diagnostic()).pipe(Effect.catchCause(() => Effect.void))
+        stage++
+        const nextDelay = stage === 1 ? firstWarningMs * 4
+          : stage === 2 ? firstWarningMs * 25
+          : firstWarningMs * 30
+        dueAt = performance.now() + nextDelay
       }
     }).pipe(Effect.ensuring(Effect.sync(() => { watching = false })))
 
@@ -97,39 +178,67 @@ export function makeSqlitePermitTracker(
         ),
       }))
     }
-    const requestedAt = measureWait ? performance.now() : undefined
+    // Ownership diagnostics must remain truthful in the normal runtime.
+    // Only the detailed histogram is opt-in, not the scalar wall time.
+    const requestedAt = performance.now()
     waiting++
+    updateObservation()
     const monitorStart = owner && !watching
       ? Effect.sync(() => {
           watching = true
-          return owner!.generation
-        }).pipe(Effect.flatMap((heldGeneration) => watchContention(heldGeneration).pipe(Effect.forkDetach)), Effect.asVoid)
+        }).pipe(Effect.flatMap(() => watchContention().pipe(Effect.forkDetach)), Effect.asVoid)
       : Effect.void
     return monitorStart.pipe(Effect.andThen(boundedSqlitePermit(semaphore.take(1), timeoutMs, diagnostic)),
       Effect.tap(() => Effect.sync(() => {
         const acquiredAt = performance.now()
-        const permitWaitMs = requestedAt === undefined ? 0 : Math.max(0, acquiredAt - requestedAt)
-        owner = { generation: ++generation, fiberID: fiber.id, acquiredAt, permitWaitMs, statements: 0, inFlight: new Map() }
-        if (requestedAt !== undefined) recordSqlitePermitWait(lane, permitWaitMs)
+        const permitWaitMs = Math.max(0, acquiredAt - requestedAt)
+        owner = { generation: ++generation, fiberID: fiber.id, acquiredAt, permitWaitMs, statements: 0, inFlight: new Map(), writerState: "none" }
+        updateObservation()
+        if (recordWaitHistogram) recordSqlitePermitWait(lane, permitWaitMs)
       })),
-      Effect.ensuring(Effect.sync(() => { waiting-- })),
+      Effect.ensuring(Effect.sync(() => { waiting--; updateObservation() })),
     )
   }))
 
-  const release = Effect.sync(() => { owner = undefined }).pipe(
+  const release = Effect.sync(() => { owner = undefined; updateObservation() }).pipe(
     Effect.andThen(semaphore.release(1)),
   )
 
   const statement = (query: string, origin = "unknown") => {
     const held = owner
-    if (!held) return () => {}
+    if (!held) return (_acknowledged = false) => {}
     const id = ++statementGeneration
     const active = { kind: sqliteStatementClass(query), startedAt: performance.now(), fingerprint: sqliteFingerprint(query), length: query.length, shape: sqliteQueryShape(query), origin }
     held.inFlight.set(id, active)
     held.statements++
-    return () => {
+    // A successfully ACKED BEGIN IMMEDIATE/EXCLUSIVE is positive SQLite writer
+    // ownership evidence. A pending BEGIN merely WAITING in a native worker is
+    // NOT. Track the ownership on the connection permit's actual generation.
+    // DEFERRED transactions and autocommit writes are deliberately not inferred.
+    const immediate = /^\s*BEGIN\s+IMMEDIATE(?:\s+TRANSACTION)?\s*;?\s*$/i.test(query)
+    const exclusive = /^\s*BEGIN\s+EXCLUSIVE(?:\s+TRANSACTION)?\s*;?\s*$/i.test(query)
+    const terminal = /^\s*(?:COMMIT|END|ROLLBACK)(?:\s+TRANSACTION)?\s*;?\s*$/i.test(query)
+    let completed = false
+    return (acknowledged = false) => {
+      if (completed) return
+      completed = true
+      const finishedAt = performance.now()
+      if (acknowledged) {
+        if (immediate || exclusive) {
+          held.writerState = immediate ? "acked-immediate" : "acked-exclusive"
+          held.writerAcquiredAt = finishedAt
+        } else if (terminal) {
+          // Only an ACKED COMMIT/ROLLBACK proves that the transaction ended.
+          held.writerState = "none"
+          held.writerAcquiredAt = undefined
+        }
+      } else if (terminal && held.writerState !== "none") {
+        // The terminal SQL may have COMMITTED before its RPC ACK was lost.
+        // Its physical lock status is now UNKNOWN. Never report it as
+        // positively held, and never use this to authorize operation replay.
+        held.writerState = "terminal-unknown"
+      }
       if (held.inFlight.delete(id)) {
-        const finishedAt = performance.now()
         const durationMs = Math.round(finishedAt - active.startedAt)
         held.lastStatement = { kind: active.kind, finishedAt, durationMs }
         if (durationMs >= slowWarningMs) {

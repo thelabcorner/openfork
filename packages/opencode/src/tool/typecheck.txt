@@ -16,8 +16,10 @@ Scoped calls may set `compiler` to auto|bun|tsgo|tsc. `auto` is the default.
 `bun` fails explicitly when the current Bun runtime has no native type checker;
 `auto` safely falls back to tsgo/tsc.
 
-Every call prompts with the `typecheck` permission (patterns ["*"], always ["*"])
-— read-only analysis; no writes happen.
+Compiler actions request the `typecheck` permission (patterns ["*"], always ["*"]).
+Explain is a local error-code lookup without compiler execution or a permission prompt.
+Scoped analysis uses a temporary config and does not intentionally edit workspace
+files. Full mode executes the repository's script; its side effects depend on that script.
 
 Output is XML-ish: <scope>, <tsconfig>, <summary>, per-diagnostic triage
 (file/line/column/code/severity/category/suggestion), <clusters> grouped by

@@ -85,7 +85,19 @@ describe("OXP OpenAI tunnel contract", () => {
 
   test("treats credential/tunnel authorization failures as terminal and bounds restart backoff", () => {
     expect(isAuthFailure("control plane returned HTTP 401 Unauthorized")).toBe(true)
-    expect(isAuthFailure("HTTP 403 forbidden")).toBe(true)
+    expect(isAuthFailure("controlplane client: unexpected status 403: forbidden")).toBe(true)
+    expect(isAuthFailure("poll failed; backing off: controlplane client: unexpected status 401")).toBe(true)
+    // The newer client can record MCP/OAuth authentication probes as ordinary
+    // INFO/WARN events. Those are not proof of rejected control-plane keys.
+    expect(isAuthFailure("MCP upstream returned HTTP 401 Unauthorized")).toBe(false)
+    expect(isAuthFailure("MCP startup probe HTTP 403 Forbidden")).toBe(false)
+    expect(isAuthFailure('{"level":"INFO","msg":"MCP OAuth startup probe got HTTP 401 Unauthorized"}')).toBe(false)
+    expect(
+      isAuthFailure(
+        '{"level":"WARN","msg":"dispatcher received MCP upstream error; posted error response to control plane","error":"HTTP 403 Forbidden"}',
+      ),
+    ).toBe(false)
+    expect(isAuthFailure("HTTP 403 forbidden")).toBe(false)
     expect(isAuthFailure("poll failed: dial tcp: i/o timeout")).toBe(false)
     expect(restartBackoffMs(1)).toBe(2_000)
     expect(restartBackoffMs(2)).toBe(4_000)

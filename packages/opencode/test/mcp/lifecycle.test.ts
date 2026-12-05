@@ -216,6 +216,76 @@ function statusName(status: Record<string, MCPNS.Status> | MCPNS.Status, server:
 
 const remote = (url: string, timeout?: number) => ({ type: "remote" as const, url, oauth: false as const, timeout })
 
+it.instance("a failed same-authority MCP replacement retains the connected client and its catalog", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    const config = remote(server.url)
+    yield* mcp.add("stable-replacement", config)
+    const original = (yield* mcp.clients())["stable-replacement"]
+    expect(original).toBeDefined()
+    expect(Object.keys(yield* mcp.tools())).toEqual(["stable-replacement_test_tool"])
+
+    server.state.forceHTTPStatus = 503
+    const result = yield* mcp.add("stable-replacement", config)
+    expect(statusName(result.status, "stable-replacement")).toBe("connected")
+    expect((yield* mcp.clients())["stable-replacement"]).toBe(original)
+    expect(Object.keys(yield* mcp.tools())).toEqual(["stable-replacement_test_tool"])
+
+    delete server.state.forceHTTPStatus
+    yield* mcp.invokeTool({ server: "stable-replacement", tool: "test_tool", args: { retained: true } })
+    expect(server.state.toolCalls).toEqual([{ name: "test_tool", args: { retained: true } }])
+  }),
+)
+
+it.instance("a failed changed-authority MCP replacement revokes the old client and catalog", () =>
+  Effect.gen(function* () {
+    const first = yield* lifecycleServer()
+    const denied = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("changed-replacement", remote(first.url))
+    const original = (yield* mcp.clients())["changed-replacement"]
+    expect(original).toBeDefined()
+    denied.state.forceHTTPStatus = 503
+
+    const result = yield* mcp.add("changed-replacement", remote(denied.url))
+    expect(statusName(result.status, "changed-replacement")).toBe("failed")
+    expect((yield* mcp.clients())["changed-replacement"]).toBeUndefined()
+    expect(Object.keys(yield* mcp.tools())).not.toContain("changed-replacement_test_tool")
+    expect((yield* mcp.exactTools()).some((tool) => tool.server === "changed-replacement")).toBe(false)
+  }),
+)
+
+it.instance("same URL with rotated MCP credentials is a new authority and may not reuse the old connection", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    const original = { ...remote(server.url), headers: { Authorization: "Bearer old-test-credential" } }
+    yield* mcp.add("rotated-credential", original)
+    expect((yield* mcp.clients())["rotated-credential"]).toBeDefined()
+    server.state.forceHTTPStatus = 503
+
+    const rotated = { ...remote(server.url), headers: { Authorization: "Bearer new-test-credential" } }
+    const result = yield* mcp.add("rotated-credential", rotated)
+    expect(statusName(result.status, "rotated-credential")).toBe("failed")
+    expect((yield* mcp.clients())["rotated-credential"]).toBeUndefined()
+    expect((yield* mcp.exactTools()).some((tool) => tool.server === "rotated-credential")).toBe(false)
+  }),
+)
+
+it.instance("explicit MCP disable still revokes an otherwise healthy same-authority client", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("explicit-disabled-replacement", remote(server.url))
+    expect((yield* mcp.clients())["explicit-disabled-replacement"]).toBeDefined()
+    const result = yield* mcp.add("explicit-disabled-replacement", { ...remote(server.url), enabled: false })
+    expect(statusName(result.status, "explicit-disabled-replacement")).toBe("disabled")
+    expect((yield* mcp.clients())["explicit-disabled-replacement"]).toBeUndefined()
+    expect(Object.keys(yield* mcp.tools())).not.toContain("explicit-disabled-replacement_test_tool")
+  }),
+)
+
 it.instance("advertises and lists the instance directory as its root", () =>
   Effect.gen(function* () {
     const server = yield* lifecycleServer({ requestRoots: true })

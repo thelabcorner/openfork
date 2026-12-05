@@ -7,6 +7,7 @@ import DESCRIPTION from "./webfetch.txt"
 import { isImageAttachment } from "@/util/media"
 import { collectBoundedResponseBody } from "@opencode-ai/core/tool/http-body"
 import { githubFetchGuidance } from "./github-fetch-guidance"
+import { canRecommendNative } from "./guidance-availability"
 
 const MAX_RESPONSE_SIZE = 5 * 1024 * 1024 // 5MB
 const DEFAULT_TIMEOUT = 30 * 1000 // 30 seconds
@@ -127,7 +128,7 @@ export const WebFetchTool = Tool.define(
         Effect.gen(function* () {
           if (!params.forceWeb) {
             const guidance = githubFetchGuidance(params.url, params.format)
-            if (guidance) return guidance
+            if (guidance && (yield* canRecommendNative(ctx, "github"))) return guidance
           }
           yield* ctx.ask({
             permission: "webfetch",

@@ -6,19 +6,19 @@ Owner: `packages/core/src/goal/creation-policy.ts`. Bounded lexical preprocessin
 
 The user does not need to memorize `create a goal` or fill in a predefined acceptance-criteria list. Natural English instructions to establish a durable Goal, enter Goal Mode, track work as a Goal, or explicitly keep working autonomously until done can authorize creation. Natural requests to edit a focused Goal can authorize an update **in the current human turn**.
 
-This is **not** blanket agent autonomy. A trusted, active human provenance root is always required. Previous authorized human Goal creation intent is inherited only within the bounded human-turn history, and newer relevant rejection revokes older intent. Child/host/scheduled/assistant/tool-origin turns cannot supply this authority. An ambiguous discussion, hypothetical, quote, documentation request, or educational question is not permission to create durable state. Goal cancellation and bypassing completion/verification are not delegated to the agent.
+Goal creation is **agent-initiated**: a legitimate authorized Goal tool invocation in an eligible Session can create durable state without a human turn, explicit creation wording, or confirmation. Human/delegated provenance is optional and preserves explicit intent, refusal, draft behavior, and attribution. An ambiguous discussion, hypothetical, quote, documentation request, or educational question is not explicit human consent, but absence of consent is no longer a creation rejection. The agent must stay within assigned work. The normal Session ownership, permission, child Session, and focused-objective constraints remain; Goal cancellation and bypassing independent verification are not delegated to the agent.
 
 Acceptance criteria are recommended. With an authorized, nonempty title/objective and no criteria list, the Core GoalAgent creates one baseline verification criterion. It does not silently invent objective-specific requirements. Explicit draft/no-start wording overrides implicit start. This preserves the independent-audit lifecycle.
 
 ## Language pipeline
 
-1. **Trusted human boundary** — obtain the V1 current worker-root human turn and bounded human history before language evaluation.
+1. **Trusted optional provenance** — obtain the V1 current worker-root human turn and bounded human history if present; absence does not block an authorized creation invocation.
 2. **Instruction versus data** — strip Markdown code fences, inline code, blockquotes, and bounded quoted spans from *authorization evidence*; leave the original user text and persisted objective untouched.
 3. **Discourse segmentation** — analyze independently actionable clauses rather than suppressing a full message because one sentence starts with “how” or “what.” Respect explicit corrections and negation; keep newest relevant directive in a turn.
 4. **Conservative spoken-English cleanup** — normalize selected fillers (“uh”, “um”, “erm”, “you know”) and command punctuation without deleting negations or indiscriminately dropping semantically meaningful words such as “like.”
-5. **Explicit intent** — reviewed, bounded creation/update patterns and explanatory/nonaction exclusions. Distinguish a software-development request to *implement* `create a goal` from a request to *invoke* Goal creation.
-6. **Proposal confirmation** — affirmative replies authorize creation only after a concrete assistant proposal, not after any question merely mentioning Goal Mode. “Yes, but don't start it” creates a **draft**; “Yes, but don't create a Goal” does not grant creation.
-7. **Domain-owned execution** — Core resolves Session project/workspace ownership, prevents conflicting duplicate Goals, verifies the specification, preserves source human message ID, and uses the Goal state machine. Language matching does not bypass domain validation or permissions.
+5. **Explicit intent** — reviewed, bounded creation/update patterns and explanatory/nonaction exclusions identify explicit intent; `authorizeAgentCreation` accepts agent initiation in the absence of an explicit creation request. Updates remain current-turn or trusted-delegation scoped.
+6. **Proposal confirmation** — affirmative replies are attributed as human confirmation only after a concrete assistant proposal, not after any question merely mentioning Goal Mode. “Yes, but don't start it” creates a **draft**; “Yes, but don't create a Goal” denies creation.
+7. **Domain-owned execution** — Core resolves Session project/workspace ownership, prevents conflicting duplicate Goals, verifies the specification, records a recognized source instruction or the trusted invoking assistant message ID if available, and uses the Goal state machine. No synthetic human provenance is minted. Language matching does not bypass domain validation or permissions.
 
 The language layer is deterministic: no embedding service, paid API call, inference, or untrusted text being promoted into privileged provenance.
 

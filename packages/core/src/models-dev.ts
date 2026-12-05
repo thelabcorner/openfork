@@ -70,6 +70,7 @@ export const Model = Schema.Struct({
   type: Schema.optional(Schema.Literal("decision")),
   name: Schema.String,
   family: Schema.optional(Schema.String),
+  canonical_model_id: Schema.optional(Schema.String),
   primitive: Schema.optional(ModelContract.Primitive),
   release_date: Schema.String,
   attachment: Schema.Boolean,

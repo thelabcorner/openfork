@@ -1,8 +1,11 @@
-import { describe, it, expect } from "bun:test"
+import { describe, it, expect, test } from "bun:test"
 import {
   accountLabels,
   AccountRouter,
+  DEFAULT_ACCOUNT_ROUTING_STRATEGY,
+  normalizeAccountRoutingStrategy,
   stableAccountIdentity,
+  strategyFromRouteIntent,
   workBuddyProviderAccounts,
   type WorkBuddyAccount,
 } from "../workbuddy-accounts"
@@ -12,10 +15,11 @@ import type { AccountRegistry } from "../workbuddy-accounts"
 function fakeAccount(
   id: string,
   nickname: string,
-  opts?: { uid?: string; state?: EntitlementState; load?: number },
+  opts?: { uid?: string; state?: EntitlementState; load?: number; credits?: number | null },
 ): WorkBuddyAccount {
   const state = opts?.state ?? "READY"
   const load = opts?.load ?? 0
+  const credits = opts?.credits === undefined ? null : opts.credits
   return {
     id,
     uid: opts?.uid ?? id,
@@ -33,9 +37,9 @@ function fakeAccount(
       nickname,
     },
     governor: {
-      metrics: () => ({ state, active: load, queued: 0, cooldownUntil: 0 }),
+      metrics: () => ({ state, active: load, queued: 0, cooldownUntil: 0, packageCreditsRemaining: credits }),
       canAdmitModel: () => state !== "WINDOW_LIMITED",
-      hasKnownCredits: () => true,
+      hasKnownCredits: () => credits === null || credits > 0,
     } as unknown as WorkBuddyEntitlementGovernor,
     mtime: 0,
     source: "vault",
@@ -218,6 +222,153 @@ describe("AccountRouter.select", () => {
 
     expect(router.binding("ses_1")).toBe("wb-bbb-0002")
     expect(router.binding("ses_2")).toBe("wb-bbb-0002")
+  })
+})
+
+describe("account routing strategy parsing", () => {
+  test("only Adaptive and Round Robin are accepted", () => {
+    expect(normalizeAccountRoutingStrategy("adaptive")).toBe("adaptive")
+    expect(normalizeAccountRoutingStrategy("round-robin")).toBe("round-robin")
+    for (const invalid of [undefined, null, "", "auto", "sticky", "headroom", "spread", "round_robin"]) {
+      expect(normalizeAccountRoutingStrategy(invalid)).toBeUndefined()
+    }
+  })
+
+  test("route intents expose a strategy only for strategy-shaped intent", () => {
+    expect(strategyFromRouteIntent(undefined)).toBeUndefined()
+    expect(strategyFromRouteIntent({ kind: "public" })).toBeUndefined()
+    expect(strategyFromRouteIntent({ kind: "account", strategy: "round-robin" })).toBeUndefined()
+    expect(strategyFromRouteIntent({ kind: "strategy" })).toBe(DEFAULT_ACCOUNT_ROUTING_STRATEGY)
+    expect(strategyFromRouteIntent({ kind: "strategy", strategy: "round-robin" })).toBe("round-robin")
+    // Obsolete persisted discriminator: decoded to strategy by Schema, accepted
+    // defensively for already-hydrated messages.
+    expect(strategyFromRouteIntent({ kind: "auto", strategy: "round-robin" })).toBe("round-robin")
+    expect(strategyFromRouteIntent({ kind: "auto" })).toBe(DEFAULT_ACCOUNT_ROUTING_STRATEGY)
+  })
+})
+
+describe("AccountRouter strategies", () => {
+  test("Adaptive keeps a healthy session affinity even when another account ranks better", () => {
+    const bound = fakeAccount("wb-zzz-0001", "bound@example.com", { load: 5 })
+    const better = fakeAccount("wb-aaa-0002", "better@example.com", { load: 0, credits: 100 })
+    const router = new AccountRouter({ registry: fakeRegistry([bound, better]) })
+    router.bind("ses_1", bound.id)
+
+    const selection = router.select("ses_1", MODEL, undefined, undefined, "adaptive")
+    expect(selection?.account.id).toBe(bound.id)
+    expect(selection?.reason).toBe("affinity")
+  })
+
+  test("Adaptive ranks governor health before credit headroom and load", () => {
+    const degradedRich = fakeAccount("wb-aaa-0001", "degraded@example.com", {
+      state: "UPSTREAM_DEGRADED",
+      credits: 10_000,
+      load: 0,
+    })
+    const ready = fakeAccount("wb-zzz-0002", "ready@example.com", { credits: 1, load: 4 })
+    const router = new AccountRouter({ registry: fakeRegistry([degradedRich, ready]) })
+
+    expect(router.select("ses_1", MODEL, undefined, undefined, "adaptive")?.account.id).toBe(ready.id)
+  })
+
+  test("Adaptive prefers more known credit headroom, then lower load, then account id", () => {
+    const lowCredits = fakeAccount("wb-aaa-0001", "low@example.com", { credits: 5 })
+    const highCredits = fakeAccount("wb-zzz-0002", "high@example.com", { credits: 50 })
+    expect(
+      new AccountRouter({ registry: fakeRegistry([lowCredits, highCredits]) })
+        .select("ses_1", MODEL, undefined, undefined, "adaptive")?.account.id,
+    ).toBe(highCredits.id)
+
+    // Equal credit headroom falls through to live load.
+    const busy = fakeAccount("wb-zzz-0002", "busy@example.com", { credits: 50, load: 3 })
+    const idle = fakeAccount("wb-aaa-0001", "idle@example.com", { credits: 50, load: 0 })
+    expect(
+      new AccountRouter({ registry: fakeRegistry([busy, idle]) })
+        .select("ses_2", MODEL, undefined, undefined, "adaptive")?.account.id,
+    ).toBe(idle.id)
+
+    // Fully equal candidates use the stable account id.
+    const first = fakeAccount("wb-aaa-0001", "first@example.com", { credits: 5 })
+    const second = fakeAccount("wb-bbb-0002", "second@example.com", { credits: 5 })
+    expect(
+      new AccountRouter({ registry: fakeRegistry([second, first]) })
+        .select("ses_3", MODEL, undefined, undefined, "adaptive")?.account.id,
+    ).toBe(first.id)
+  })
+
+  test("Round Robin rotates fresh session affinities through a durable cursor", () => {
+    const a = fakeAccount("wb-aaa-0001", "a@example.com")
+    const b = fakeAccount("wb-bbb-0002", "b@example.com")
+    const c = fakeAccount("wb-ccc-0003", "c@example.com")
+    const router = new AccountRouter({ registry: fakeRegistry([c, a, b]) })
+
+    const first = router.select("ses_1", MODEL, undefined, undefined, "round-robin")
+    const second = router.select("ses_2", MODEL, undefined, undefined, "round-robin")
+    const third = router.select("ses_3", MODEL, undefined, undefined, "round-robin")
+    const fourth = router.select("ses_4", MODEL, undefined, undefined, "round-robin")
+
+    expect([first?.account.id, second?.account.id, third?.account.id, fourth?.account.id]).toEqual([
+      a.id,
+      b.id,
+      c.id,
+      a.id,
+    ])
+  })
+
+  test("Round Robin keeps each healthy session sticky on its assigned account", () => {
+    const a = fakeAccount("wb-aaa-0001", "a@example.com")
+    const b = fakeAccount("wb-bbb-0002", "b@example.com")
+    const router = new AccountRouter({ registry: fakeRegistry([a, b]) })
+
+    const first = router.select("ses_1", MODEL, undefined, undefined, "round-robin")
+    const again = router.select("ses_1", MODEL, undefined, undefined, "round-robin")
+    expect(first?.account.id).toBe(a.id)
+    expect(again?.account.id).toBe(a.id)
+    expect(again?.reason).toBe("affinity")
+  })
+
+  test("Round Robin failover advances past the excluded account without repeating it", () => {
+    const a = fakeAccount("wb-aaa-0001", "a@example.com")
+    const b = fakeAccount("wb-bbb-0002", "b@example.com")
+    const c = fakeAccount("wb-ccc-0003", "c@example.com")
+    const router = new AccountRouter({ registry: fakeRegistry([a, b, c]) })
+    router.select("ses_1", MODEL, undefined, undefined, "round-robin")
+
+    const next = router.select("ses_1", MODEL, undefined, new Set([a.id]), "round-robin")
+    expect(next?.account.id).toBe(b.id)
+    const final = router.select("ses_1", MODEL, undefined, new Set([a.id, b.id]), "round-robin")
+    expect(final?.account.id).toBe(c.id)
+  })
+
+  test("selecting a strategy releases a previous manual pin instead of silently keeping it", () => {
+    const a = fakeAccount("wb-aaa-0001", "a@example.com")
+    const b = fakeAccount("wb-bbb-0002", "b@example.com")
+    const router = new AccountRouter({ registry: fakeRegistry([a, b]) })
+
+    expect(router.select("ses_1", MODEL, a.id)?.reason).toBe("explicit")
+    const strategy = router.select("ses_1", MODEL, undefined, undefined, "round-robin")
+    expect(strategy?.account.id).toBe(b.id)
+    expect(strategy?.reason).toBe("automatic")
+    expect(router.binding("ses_1")).toBe(b.id)
+  })
+
+  test("an explicit pin still wins over a strategy", () => {
+    const a = fakeAccount("wb-aaa-0001", "a@example.com")
+    const b = fakeAccount("wb-bbb-0002", "b@example.com")
+    const router = new AccountRouter({ registry: fakeRegistry([a, b]) })
+
+    const pinned = router.select("ses_1", MODEL, b.id, undefined, "round-robin")
+    expect(pinned?.account.id).toBe(b.id)
+    expect(pinned?.reason).toBe("explicit")
+  })
+
+  test("strategies fail closed when no account is eligible", () => {
+    const exhausted = fakeAccount("wb-aaa-0001", "exhausted@example.com", { state: "QUOTA_EXHAUSTED" })
+    const forbidden = fakeAccount("wb-bbb-0002", "forbidden@example.com", { state: "ACCOUNT_FORBIDDEN" })
+    const router = new AccountRouter({ registry: fakeRegistry([exhausted, forbidden]) })
+
+    expect(router.select("ses_1", MODEL, undefined, undefined, "adaptive")).toBeUndefined()
+    expect(router.select("ses_2", MODEL, undefined, undefined, "round-robin")).toBeUndefined()
   })
 })
 

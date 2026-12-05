@@ -11,6 +11,10 @@ export const UI_PLURAL_KEYS = [
   "ui.messagePart.context.list",
   "ui.tool.visual.regions",
   "ui.tool.task.attachments",
+  "ui.tool.docker.project.files",
+  "ui.tool.docker.result.projects",
+  "ui.tool.docker.result.containers",
+  "ui.tool.docker.result.findings",
 ] as const
 export type UiI18nPluralKey = (typeof UI_PLURAL_KEYS)[number]
 export type UiPluralCategory = "zero" | "one" | "two" | "few" | "many" | "other"

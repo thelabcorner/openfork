@@ -10,6 +10,7 @@ import { classifyGitHubFetch, githubFetchGuidance } from "../../src/tool/github-
 import { classify as classifyGithub } from "../../src/tool/github"
 import { SessionID, MessageID } from "../../src/session/schema"
 import { Tool } from "@/tool/tool"
+import { nativeIdentity, type Registration } from "@/tool/capability"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(
@@ -27,6 +28,24 @@ const ctx = {
   messages: [],
   metadata: () => Effect.void,
   ask: () => Effect.void,
+}
+
+const githubRegistration: Registration = {
+  identity: nativeIdentity("github"),
+  kind: "lazy",
+  description: "test GitHub capability",
+  inputSchema: { type: "object" },
+  invokeSemantic: () => Effect.die(new Error("routing must not invoke another tool")),
+  authorize: () => Effect.void,
+  authorityBinding: "native:github",
+  classifyWorkspaceMutation: () => false,
+  codeCallable: true,
+  lifetime: "inline",
+}
+const githubContext: Tool.Context = {
+  ...ctx,
+  permissionRuleset: [{ permission: "*", pattern: "*", action: "allow" }],
+  captureCapabilities: () => Effect.succeed({ generation: "webfetch-routing-test", entries: [githubRegistration] }),
 }
 
 const withFetch = <A, E, R>(
@@ -208,12 +227,24 @@ describe("tool.webfetch github AX routing", () => {
     const cases: [string, string, string][] = [
       ["https://github.com/storytold/vectorcraft", "repository", '"repo","view"'],
       ["https://github.com/storytold/vectorcraft/", "repository", '"repo","view"'],
-      ["https://github.com/storytold/vectorcraft/blob/main/crates/geom/src/projective.rs", "file", '"endpoint":"repos/storytold/vectorcraft/contents/crates/geom/src/projective.rs"'],
-      ["https://github.com/storytold/vectorcraft/tree/main/crates/geom", "directory", '"endpoint":"repos/storytold/vectorcraft/contents/crates/geom"'],
+      [
+        "https://github.com/storytold/vectorcraft/blob/main/crates/geom/src/projective.rs",
+        "file",
+        '"endpoint":"repos/storytold/vectorcraft/contents/crates/geom/src/projective.rs"',
+      ],
+      [
+        "https://github.com/storytold/vectorcraft/tree/main/crates/geom",
+        "directory",
+        '"endpoint":"repos/storytold/vectorcraft/contents/crates/geom"',
+      ],
       ["https://github.com/storytold/vectorcraft/issues/17", "issue", '"issue","view","17"'],
       ["https://github.com/storytold/vectorcraft/pull/29", "pull", '"pr","view","29"'],
       ["https://github.com/storytold/vectorcraft/pull/29.diff", "pull", '"pr","diff","29"'],
-      ["https://api.github.com/repos/storytold/vectorcraft/issues/17", "api", '"repos/storytold/vectorcraft/issues/17"'],
+      [
+        "https://api.github.com/repos/storytold/vectorcraft/issues/17",
+        "api",
+        '"repos/storytold/vectorcraft/issues/17"',
+      ],
     ]
     for (const [url, kind, command] of cases) {
       const result = githubFetchGuidance(url, "text")
@@ -222,6 +253,153 @@ describe("tool.webfetch github AX routing", () => {
       const example = classifyGitHubFetch(url, "text")!.example
       const input = JSON.parse(example.slice("github(".length, -1))
       expect(classifyGithub(input).access).toBe("read")
+    }
+  })
+
+  test("resolves OpenWrt raw.githubusercontent.com release branches into actionable GitHub content lookups", () => {
+    const cases = [
+      [
+        "https://raw.githubusercontent.com/openwrt/openwrt/openwrt-22.03/target/linux/ipq40xx/base-files/lib/upgrade/linksys.sh",
+        "openwrt-22.03",
+        "repos/openwrt/openwrt/contents/target/linux/ipq40xx/base-files/lib/upgrade/linksys.sh",
+      ],
+      [
+        "https://raw.githubusercontent.com/openwrt/openwrt/openwrt-23.05/package/base-files/files/bin/config_generate",
+        "openwrt-23.05",
+        "repos/openwrt/openwrt/contents/package/base-files/files/bin/config_generate",
+      ],
+    ] as const
+    for (const [url, ref, endpoint] of cases) {
+      const route = classifyGitHubFetch(url, "markdown")!
+      const input = JSON.parse(route.example.slice("github(".length, -1))
+      expect(input).toEqual({
+        action: "api",
+        repo: "openwrt/openwrt",
+        endpoint,
+        params: { ref },
+        headers: { Accept: "application/vnd.github.raw+json" },
+      })
+      expect(classifyGithub(input).access).toBe("read")
+      const guidance = githubFetchGuidance(url, "markdown")!
+      expect(guidance.metadata.contentFetched).toBe(false)
+      expect(guidance.output).toContain("ref/path split")
+      expect(guidance.output).not.toContain('action":"catalog"')
+    }
+  })
+
+  test("supports versioned GitHub blob/raw paths and tags without redirecting other GitHubusercontent CDNs", () => {
+    for (const url of [
+      "https://github.com/openwrt/openwrt/blob/openwrt-22.03/target/linux/ipq40xx/base-files/lib/upgrade/linksys.sh",
+      "https://github.com/openwrt/openwrt/raw/openwrt-22.03/target/linux/ipq40xx/base-files/lib/upgrade/linksys.sh",
+      "https://raw.githubusercontent.com/example/repo/v1.2.3/src/index.ts",
+      "https://raw.githubusercontent.com/example/repo/23.05/src/index.ts",
+    ]) {
+      const route = classifyGitHubFetch(url, "text")!
+      expect(route.kind).toBe("file")
+      const input = JSON.parse(route.example.slice("github(".length, -1))
+      expect(classifyGithub(input).access).toBe("read")
+      expect(input.params.ref).not.toBe("main")
+    }
+    expect(
+      classifyGitHubFetch(
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/object",
+        "text",
+      ),
+    ).toBeUndefined()
+    expect(classifyGitHubFetch("https://avatars.githubusercontent.com/u/123?v=4", "text")).toBeUndefined()
+  })
+
+  test("understands raw links with GitHub's explicit refs/heads and refs/tags prefix", () => {
+    for (const [url, expectedRef, expectedFile] of [
+      [
+        "https://raw.githubusercontent.com/openwrt/openwrt/refs/heads/openwrt-23.05/package/base-files/files/bin/config_generate",
+        "openwrt-23.05",
+        "package/base-files/files/bin/config_generate",
+      ],
+      ["https://raw.githubusercontent.com/owner/repo/refs/heads/main/README.md", "main", "README.md"],
+      ["https://raw.githubusercontent.com/owner/repo/refs/tags/v1.2.3/docs/setup.md", "v1.2.3", "docs/setup.md"],
+      ["https://github.com/owner/repo/blob/refs/heads/main/src/index.ts", "main", "src/index.ts"],
+    ] as const) {
+      const route = classifyGitHubFetch(url, "text")!
+      const input = JSON.parse(route.example.slice("github(".length, -1))
+      expect(input.params.ref).toBe(expectedRef)
+      expect(input.endpoint).toBe(
+        `repos/${url.includes("openwrt") ? "openwrt/openwrt" : "owner/repo"}/contents/${expectedFile}`,
+      )
+      expect(classifyGithub(input).access).toBe("read")
+    }
+  })
+
+  test("routes GitHub Gist raw, page and REST URLs through a real read-only Gist endpoint", () => {
+    const revision = "0123456789abcdef0123456789abcdef01234567"
+    for (const [url, endpoint, filename] of [
+      [
+        `https://gist.githubusercontent.com/octocat/89abcdef12345678/raw/${revision}/hello.js`,
+        `gists/89abcdef12345678/${revision}`,
+        "hello.js",
+      ],
+      [
+        "https://gist.githubusercontent.com/octocat/89abcdef12345678/raw/hello.js",
+        "gists/89abcdef12345678",
+        "hello.js",
+      ],
+      ["https://gist.githubusercontent.com/octocat/89abcdef12345678/raw", "gists/89abcdef12345678", null],
+      ["https://gist.github.com/octocat/89abcdef12345678", "gists/89abcdef12345678", null],
+      ["https://gist.github.com/89abcdef12345678", "gists/89abcdef12345678", null],
+      ["https://api.github.com/gists/89abcdef12345678", "gists/89abcdef12345678", null],
+      [`https://api.github.com/gists/89abcdef12345678/${revision}`, `gists/89abcdef12345678/${revision}`, null],
+    ] as const) {
+      const route = classifyGitHubFetch(url, "markdown")!
+      expect(route.kind).toBe("gist")
+      const input = JSON.parse(route.example.slice("github(".length, -1))
+      expect(input).toEqual({ action: "api", endpoint })
+      expect(classifyGithub(input).access).toBe("read")
+      const result = githubFetchGuidance(url, "markdown")!
+      expect(result.metadata).toMatchObject({ recommendedTool: "github", kind: "gist", contentFetched: false })
+      expect(result.output).toContain("files map")
+      expect(result.output).toContain("truncated")
+      if (filename) expect(result.output).toContain(filename)
+    }
+  })
+
+  test("routes legacy raw.github.com and safe raw/pretty GitHub query links, not arbitrary query strings", () => {
+    for (const url of [
+      "https://raw.github.com/owner/repo/main/src/example.ts",
+      "https://github.com/owner/repo/blob/main/src/example.ts?raw=1",
+      "https://github.com/owner/repo/blob/main/src/example.ts?plain=1",
+      "https://github.com/owner/repo/raw/main/src/example.ts?raw=1",
+    ]) {
+      const route = classifyGitHubFetch(url, "markdown")!
+      expect(route.kind).toBe("file")
+      expect(route.example).toContain('"endpoint":"repos/owner/repo/contents/src/example.ts"')
+      expect(classifyGithub(JSON.parse(route.example.slice("github(".length, -1))).access).toBe("read")
+    }
+    for (const url of [
+      "https://github.com/owner/repo/blob/main/file.rs?raw=1&token=secret",
+      "https://github.com/owner/repo/blob/main/file.rs?raw=true",
+      "https://raw.githubusercontent.com/owner/repo/main/file.rs?plain=1",
+      "https://gist.githubusercontent.com/owner/89abcdef12345678/raw/code.ts?token=secret",
+    ])
+      expect(classifyGitHubFetch(url, "text")).toBeUndefined()
+  })
+
+  test("keeps CDN assets, binary raw files, and lookalike hosts on the HTTP fetch path", () => {
+    for (const url of [
+      "https://avatars.githubusercontent.com/u/12?v=4",
+      "https://user-images.githubusercontent.com/12/3456.png",
+      "https://camo.githubusercontent.com/abc012/def456",
+      "https://objects.githubusercontent.com/github-production-release-asset/123/asset?X-Amz-Signature=abc",
+      "https://media.githubusercontent.com/media/owner/repo/main/photo.png",
+      "https://github-production-user-asset-6210df.s3.amazonaws.com/123/image.png",
+      "https://github.com/owner/repo/releases/download/v1.2.3/release.tar.gz",
+      "https://github.com/owner/repo/archive/refs/heads/main.zip",
+      "https://raw.githubusercontent.com/owner/repo/main/photo.jpg",
+      "https://raw.githubusercontent.com/owner/repo/main/bundle.wasm",
+      "https://gist.githubusercontent.com/octocat/89abcdef12345678/raw/photo.png",
+      "https://raw.githubusercontent.com.evil.example/owner/repo/main/code.ts",
+      "https://gist.githubusercontent.com.evil.example/owner/89abcdef12345678/raw/code.ts",
+    ]) {
+      expect(classifyGitHubFetch(url, "text")).toBeUndefined()
     }
   })
 
@@ -235,7 +413,6 @@ describe("tool.webfetch github AX routing", () => {
       "https://patch-diff.githubusercontent.com/raw/storytold/vectorcraft/pull/123.diff",
       "https://github.com/marketplace",
       "http://raw.githubusercontent.com/storytold/vectorcraft/main/file.rs",
-      "https://github.com/owner/repo/blob/main/file.rs?plain=1",
       "https://raw.githubusercontent.com/owner/repo/main/file.rs?token=private",
       "https://raw.githubusercontent.com/owner/repo/main/dir%2ffile.rs",
       "not a url",
@@ -250,8 +427,11 @@ describe("tool.webfetch github AX routing", () => {
   test("ambiguous slash-bearing refs receive discovery guidance, not a guessed contents path", () => {
     const result = githubFetchGuidance("https://raw.githubusercontent.com/o/r/feature/big-change/src/mod.rs", "text")!
     expect(result.output).toContain("ref/path boundary")
-    expect(result.output).toContain('action":"catalog"')
+    expect(result.output).toContain('"endpoint":"repos/o/r/git/matching-refs/heads/feature"')
+    expect(result.output).toContain('"endpoint":"repos/o/r/git/matching-refs/tags/feature"')
     expect(result.output).not.toContain('"endpoint":"repos/o/r/contents/')
+    const route = classifyGitHubFetch("https://raw.githubusercontent.com/o/r/feature/big-change/src/mod.rs", "text")!
+    expect(classifyGithub(JSON.parse(route.example.slice("github(".length, -1))).access).toBe("read")
   })
 
   it.instance("returns successful guidance without permission or outbound fetch", () =>
@@ -259,14 +439,57 @@ describe("tool.webfetch github AX routing", () => {
       const info = yield* WebFetchTool
       const tool = yield* info.init()
       let asked = 0
-      const result = yield* tool.execute({ url: raw, format: "text" }, {
-        ...ctx,
-        ask: () => Effect.sync(() => { asked++ }),
-      })
+      const result = yield* tool.execute(
+        { url: raw, format: "text" },
+        {
+          ...githubContext,
+          ask: () =>
+            Effect.sync(() => {
+              asked++
+            }),
+        },
+      )
       expect(asked).toBe(0)
       expect("contentFetched" in result.metadata && result.metadata.contentFetched).toBe(false)
       expect(result.output).toContain("Recommended github arguments:")
       expect(result.attachments).toBeUndefined()
+    }),
+  )
+
+  it.instance("does not redirect a fetch toward absent or denied capabilities", () =>
+    Effect.gen(function* () {
+      const info = yield* WebFetchTool
+      const tool = yield* info.init()
+      const contexts: Tool.Context[] = [
+        ctx,
+        { ...githubContext, captureCapabilities: () => Effect.succeed({ generation: "missing", entries: [] }) },
+        {
+          ...githubContext,
+          permissionRuleset: [
+            { permission: "*", pattern: "*", action: "allow" },
+            { permission: "github", pattern: "*", action: "deny" },
+          ],
+        },
+        {
+          ...githubContext,
+          permissionRuleset: [
+            { permission: "*", pattern: "*", action: "allow" },
+            { permission: "tool", pattern: "*", action: "deny" },
+          ],
+        },
+      ]
+      for (const context of contexts) {
+        let asked = 0
+        const exit = yield* Effect.exit(tool.execute({ url: raw, format: "text" }, {
+          ...context,
+          ask: () => Effect.sync(() => {
+            asked++
+            throw new Error("test: permission gate reached")
+          }),
+        }))
+        expect(asked).toBe(1)
+        expect(Exit.isFailure(exit)).toBe(true)
+      }
     }),
   )
 
@@ -275,13 +498,19 @@ describe("tool.webfetch github AX routing", () => {
       const info = yield* WebFetchTool
       const tool = yield* info.init()
       let asked = 0
-      const exit = yield* Effect.exit(tool.execute({ url: raw, format: "text", forceWeb: true }, {
-        ...ctx,
-        ask: () => Effect.gen(function* () {
-          asked++
-          return yield* Effect.die(new Error("test: permission gate reached"))
-        }),
-      }))
+      const exit = yield* Effect.exit(
+        tool.execute(
+          { url: raw, format: "text", forceWeb: true },
+          {
+            ...githubContext,
+            ask: () =>
+              Effect.gen(function* () {
+                asked++
+                return yield* Effect.die(new Error("test: permission gate reached"))
+              }),
+          },
+        ),
+      )
       expect(asked).toBe(1)
       expect(Exit.isFailure(exit)).toBe(true)
     }),

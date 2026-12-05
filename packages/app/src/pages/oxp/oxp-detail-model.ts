@@ -1,6 +1,10 @@
 import type { OxpInvocationDetailInfo, OxpInvocationInfo } from "@opencode-ai/sdk/v2/client"
+import { capabilityOperation, safeCapabilityOperation } from "@opencode-ai/core/oxp-activity/capability-operation"
 import {
   asRecord,
+  batchFacts,
+  countBatchTools,
+  capabilityInfo,
   bool,
   effectiveTool,
   errorCodeLabel,
@@ -16,7 +20,9 @@ import {
   text,
   type OxpTextKey,
   type Phrase,
+  type ToolDetailHints,
 } from "./oxp-presentation"
+import { getFilename } from "@opencode-ai/core/util/path"
 
 /**
  * Detail payloads, parsed.
@@ -69,6 +75,7 @@ export type DetailSection =
   | { kind: "readWindow"; id: string; label: Phrase; output: string; trailing?: string }
   | { kind: "git"; id: string; label: Phrase; mode: string; output: string }
   | { kind: "rows"; id: string; label: Phrase; rows: DetailRow[]; limit?: number }
+  | { kind: "batch"; id: string; label: Phrase; children: BatchChild[] }
   | { kind: "prose"; id: string; label: Phrase; body: string }
   | { kind: "params"; id: string; label: Phrase; input: Record<string, unknown> }
   | { kind: "payload"; id: string; label: Phrase; value: unknown; summaryOnly?: boolean; note?: Phrase }
@@ -87,6 +94,48 @@ export type DetailModel = {
   query?: string
 }
 
+export type BatchChild = {
+  key: string
+  id: string
+  tool: string
+  args?: Record<string, unknown>
+  receipt?: Record<string, unknown>
+  status: string
+  target?: string
+  duration?: string
+  inputCaptured: boolean
+  outputCaptured: boolean
+  truncated: boolean
+}
+
+/** Match the native ContextToolGroup's compact filename + argument grammar.
+ * The expanded viewer still owns the exact paths and complete payload. */
+export function batchChildTrigger(child: BatchChild) {
+  const metadata = asRecord(child.receipt?.metadata)
+  const args = child.args
+  const path = str(args, "path") ?? str(metadata, "path")
+  const action = str(metadata, "action")
+  const isFind = child.tool === "find"
+  const isRead = child.tool === "read"
+  const isDirectory = isRead && metadata?.directory === true
+  const isGrep = isFind && (action === "grep" || (!action && !!str(args, "grep")))
+  const isGlob = isFind && (action === "glob" || (!action && !isGrep && !!str(args, "glob")))
+  const parameters: string[] = []
+  for (const key of isFind ? ["grep", "glob", "include", "syntax", "offset", "limit"] : ["offset", "limit"]) {
+    const value = args?.[key]
+    if (typeof value === "string" || (typeof value === "number" && Number.isFinite(value)))
+      parameters.push(key + "=" + value)
+  }
+  return {
+    icon: isFind ? "magnifying-glass-menu" as const : isRead ? (isDirectory ? "bullet-list" as const : "glasses" as const) : "mcp" as const,
+    label: isFind
+      ? isGrep ? "findText" as const : isGlob ? "findFiles" as const : "find" as const
+      : isRead ? isDirectory ? "list" as const : "read" as const : undefined,
+    subtitle: isRead && !isDirectory ? getFilename(path) || child.id : path ?? (isFind && args ? undefined : child.id),
+    args: parameters,
+  }
+}
+
 /* ── Primitives ──────────────────────────────────────────────────────────── */
 
 const SCALAR_LIMIT = 240
@@ -103,7 +152,7 @@ function stringList(value: unknown, limit = 12): string[] {
   return value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0).slice(0, limit)
 }
 
-function field(label: OxpTextKey, value: string | undefined, mono = false): Field[] {
+function field(label: OxpTextKey, value: string | Phrase | undefined, mono = false): Field[] {
   return value === undefined || value === "" ? [] : [{ label: t(label), value, mono }]
 }
 
@@ -193,6 +242,8 @@ function requestSections(build: Build) {
   if (!args) return
 
   switch (build.tool) {
+    case "openfork_batch":
+      return
     case "process": {
       const command = str(args, "command")
       if (command) {
@@ -380,6 +431,7 @@ function requestSections(build: Build) {
         ...field("oxpActivity.field.action", str(args, "action")),
         ...field("oxpActivity.field.namespace", str(args, "namespace")),
         ...field("oxpActivity.field.capability", str(args, "capability"), true),
+        ...field("oxpActivity.field.operation", capabilityOperation(args) ?? safeCapabilityOperation(str(args, "capability"), str(args, "capabilityOperation"))),
         ...field("oxpActivity.field.query", str(args, "query"), true),
       ]
       if (items.length) sections.push({ id: "req-fields", kind: "fields", label: t("oxpActivity.detail.section.request"), items })
@@ -451,8 +503,89 @@ function applyLabel(args: Record<string, unknown>) {
 
 /* ── Outcome sections ────────────────────────────────────────────────────── */
 
-function outcomeSections(build: Build) {
+type OxpDockerPlan = {
+  operation: "start" | "stop" | "restart"
+  disposition: "change" | "noop"
+  fingerprint: string
+  target: { project: string; service: string; container: string; id: string }
+  observed: { state: string; running: boolean; exitCode?: number }
+  desiredRunning: boolean
+}
+
+const DOCKER_PLAN_FINGERPRINT = /^[0-9a-f]{64}$/i
+
+/** Source-owned plan metadata only. Never infer a preview from output prose. */
+function dockerPlan(metadata: Record<string, unknown> | undefined): OxpDockerPlan | undefined {
+  const raw = asRecord(metadata?.plan)
+  if (!raw || raw.version !== 1) return undefined
+  const operation = str(raw, "operation")
+  const disposition = str(raw, "disposition")
+  const fingerprint = str(raw, "fingerprint")
+  const target = asRecord(raw.target)
+  const observed = asRecord(raw.observed)
+  if (operation !== "start" && operation !== "stop" && operation !== "restart") return undefined
+  if (disposition !== "change" && disposition !== "noop") return undefined
+  if (!fingerprint || !DOCKER_PLAN_FINGERPRINT.test(fingerprint)) return undefined
+  if (raw.approvalGranted !== false || raw.executionAvailable !== false) return undefined
+  const project = str(target, "project")
+  const service = str(target, "service")
+  const container = str(target, "container")
+  const id = str(target, "id")
+  const state = str(observed, "state")
+  const running = bool(observed, "running")
+  const desiredRunning = bool(raw, "desiredRunning")
+  if (!project || !service || !container || !id || !state || running === undefined || desiredRunning === undefined)
+    return undefined
+  const exitCode = num(observed, "exitCode")
+  return {
+    operation,
+    disposition,
+    fingerprint,
+    target: { project, service, container, id },
+    observed: { state, running, ...(exitCode !== undefined ? { exitCode } : {}) },
+    desiredRunning,
+  }
+}
+
+function dockerPlanOutcome(build: Build) {
+  const plan = dockerPlan(build.metadata)
+  if (!plan) return false
+  const yesNo = (value: boolean) => (value ? t("oxpActivity.docker.yes") : t("oxpActivity.docker.no"))
+  const items = [
+    ...field("oxpActivity.docker.operation", plan.operation),
+    ...field(
+      "oxpActivity.docker.disposition",
+      plan.disposition === "noop" ? t("oxpActivity.docker.noop") : t("oxpActivity.docker.change"),
+    ),
+    ...field("oxpActivity.docker.target", `${plan.target.project} / ${plan.target.service} / ${plan.target.container}`),
+    ...field("oxpActivity.docker.id", plan.target.id, true),
+    ...field("oxpActivity.field.state", plan.observed.state),
+    ...field("oxpActivity.docker.running", yesNo(plan.observed.running)),
+    ...(plan.observed.exitCode === undefined
+      ? []
+      : field("oxpActivity.field.exitCode", String(plan.observed.exitCode))),
+    ...field("oxpActivity.docker.desiredRunning", yesNo(plan.desiredRunning)),
+    ...field("oxpActivity.docker.approval", t("oxpActivity.docker.notGranted")),
+    ...field("oxpActivity.docker.execution", t("oxpActivity.docker.unavailable")),
+    ...field("oxpActivity.docker.fingerprint", plan.fingerprint, true),
+  ]
+  build.sections.push({ id: "docker-plan", kind: "fields", label: t("oxpActivity.docker.preview"), items })
+  build.sections.push({ id: "docker-plan-note", kind: "notice", message: t("oxpActivity.docker.note"), tone: "warning" })
+  return true
+}
+
+function genericOutcome(build: Build) {
   const { metadata, structured, output, sections } = build
+  const rows = genericRows(structured)
+  if (rows) sections.push(rows)
+  const items = fieldsFrom(structured, rows ? [rows.id.replace("res-", "")] : []).concat(fieldsFrom(metadata))
+  if (items.length)
+    sections.push({ id: "res-fields", kind: "fields", label: t("oxpActivity.detail.section.result"), items })
+  if (output && !rows) sections.push({ id: "res-output", kind: "prose", label: t("oxpActivity.detail.section.output"), body: output })
+}
+
+function outcomeSections(build: Build) {
+  const { output, sections } = build
 
   if (build.outcome?.error !== undefined) {
     const error = asRecord(build.outcome.error)
@@ -463,6 +596,13 @@ function outcomeSections(build: Build) {
     ]
     if (items.length) sections.push({ id: "err-fields", kind: "fields", label: t("oxpActivity.detail.section.error"), items })
     if (message) sections.push({ id: "err-body", kind: "error", body: message })
+    return
+  }
+  // MCP tools may return isError=true with only text content and no structured
+  // error object. Honor that authoritative result state rather than rendering
+  // the text as an ordinary successful process log.
+  if (build.outcome?.isError === true) {
+    if (output) sections.push({ id: "mcp-error-body", kind: "error", body: output })
     return
   }
 
@@ -483,14 +623,13 @@ function outcomeSections(build: Build) {
       return gitOutcome(build)
     case "openfork_worker":
       return workerOutcome(build)
-    default: {
-      const rows = genericRows(structured)
-      if (rows) sections.push(rows)
-      const items = fieldsFrom(structured, rows ? [rows.id.replace("res-", "")] : []).concat(fieldsFrom(metadata))
-      if (items.length)
-        sections.push({ id: "res-fields", kind: "fields", label: t("oxpActivity.detail.section.result"), items })
-      if (output && !rows) sections.push({ id: "res-output", kind: "prose", label: t("oxpActivity.detail.section.output"), body: output })
-    }
+    case "openfork_batch":
+      return
+    case "docker":
+      if (dockerPlanOutcome(build)) return
+      return genericOutcome(build)
+    default:
+      return genericOutcome(build)
   }
 }
 
@@ -877,6 +1016,160 @@ function humanizeKey(key: string) {
   return spaced.charAt(0).toUpperCase() + spaced.slice(1)
 }
 
+export function batchStatusPhrase(status: string): Phrase {
+  switch (status) {
+    case "success":
+    case "partial":
+    case "failed":
+    case "error":
+    case "cancelled":
+    case "skipped":
+    case "awaiting":
+    case "missing":
+      return t(`oxpActivity.batch.status.${status}`)
+    default:
+      return text(status)
+  }
+}
+
+function batchRecords(value: unknown) {
+  return Array.isArray(value)
+    ? value.flatMap((entry, index) => {
+        const row = asRecord(entry)
+        const id = str(row, "id")
+        const tool = str(row, "tool")
+        return row && id && tool ? [{ id, tool, row, index }] : []
+      })
+    : []
+}
+
+function batchSections(build: Build, request: Record<string, unknown> | undefined) {
+  const { args, structured, sections, item, outcome } = build
+  const summary = asRecord(structured?.summary)
+  const compact = summaryOf(item)
+  const facts = batchFacts(item, {
+    status: str(structured, "status"),
+    requested: num(summary, "requested") ?? (Array.isArray(args?.calls) ? args.calls.length : undefined),
+    succeeded: num(summary, "succeeded"),
+    failed: num(summary, "failed"),
+    cancelled: num(summary, "cancelled"),
+    skipped: num(summary, "skipped"),
+  })
+  const stats: Stat[] = []
+  if (facts.requested !== undefined) stats.push({ label: t("oxpActivity.batch.stat.requested"), value: String(facts.requested) })
+  for (const [key, tone] of [["succeeded", "success"], ["failed", "danger"], ["cancelled", "warning"], ["skipped", undefined]] as const) {
+    const count = facts[key]
+    if (count !== undefined && (count > 0 || key === "succeeded"))
+      stats.push({ label: t(`oxpActivity.batch.stat.${key}`), value: String(count), tone })
+  }
+  if (stats.length) sections.push({ kind: "stats", id: "batch-stats", items: stats })
+  const policy = str(args, "failurePolicy")
+  const fields: Field[] = [
+    ...(facts.status ? [{ label: t("oxpActivity.field.status"), value: batchStatusPhrase(facts.status) }] : []),
+    ...field("oxpActivity.batch.requestedConcurrency", args ? numberLabel(args, "maxConcurrency") : undefined),
+    ...(policy ? [{ label: t("oxpActivity.batch.failurePolicy"), value: policy === "fail_fast" || policy === "continue" ? t(`oxpActivity.batch.${policy}`) : policy }] : []),
+    ...field("oxpActivity.batch.started", String(num(summary, "started") ?? num(compact, "batchStarted") ?? "") || undefined),
+    ...field("oxpActivity.batch.peakConcurrency", structured ? numberLabel(structured, "peakActiveLeaves") : undefined),
+    ...field("oxpActivity.batch.globalCap", structured ? numberLabel(structured, "globalConcurrencyCap") : undefined),
+    ...field("oxpActivity.field.duration", num(structured, "elapsedMs") === undefined ? undefined : formatDuration(num(structured, "elapsedMs")!)),
+    ...field("oxpActivity.field.batchID", str(structured, "batchID"), true),
+  ]
+  if (fields.length) sections.push({ kind: "fields", id: "batch-fields", label: t("oxpActivity.detail.section.result"), items: fields })
+  // Match by unique ID AND tool, never by position. Do not silently pair
+  // missing, duplicate, or mismatched historical records with another call.
+  const calls = batchRecords(args?.calls ?? compact?.batchChildren)
+  const results = batchRecords(structured?.results)
+  const used = new Set<number>()
+  let ambiguous = false
+  const inputCaptured = request?.projection === "captured-request/v1"
+  const outputCaptured = outcome?.projection === "captured-mcp-result/v1"
+  const child = (
+    call: (typeof calls)[number] | undefined,
+    result: (typeof results)[number] | undefined,
+  ): BatchChild => {
+    const id = (call ?? result)!.id
+    const tool = (call ?? result)!.tool
+    const args = asRecord(call?.row.args)
+    const receipt = result?.row
+    const metadata = asRecord(receipt?.metadata)
+    const elapsed = num(receipt, "durationMs")
+    return {
+      key: call ? `request:${call.index}:${id}:${tool}` : `receipt:${result!.index}:${id}:${tool}`,
+      id, tool, args, receipt,
+      status: str(receipt, "status") ?? (item.status === "running" ? "awaiting" : "missing"),
+      target: tool === "find" ? str(args, "grep") ?? str(args, "glob") : str(args, "path") ?? str(metadata, "path"),
+      duration: elapsed === undefined || elapsed < 0 ? undefined : formatDuration(elapsed),
+      inputCaptured, outputCaptured,
+      truncated: receipt?.truncated === true || metadata?.truncated === true || metadata?.projectionTruncated === true || metadata?.batchProjectionTruncated === true,
+    }
+  }
+  const children = calls.map((call) => {
+    const candidates = results.filter((row) => row.id === call.id)
+    const unique = calls.filter((row) => row.id === call.id).length === 1
+    const result = unique && candidates.length === 1 && candidates[0]!.tool === call.tool ? candidates[0] : undefined
+    if (!unique || (candidates.length > 0 && !result)) ambiguous = true
+    if (result) used.add(result.index)
+    return child(call, result)
+  })
+  for (const result of results) {
+    if (used.has(result.index)) continue
+    children.push(child(undefined, result))
+  }
+  if (ambiguous) sections.push({ kind: "notice", id: "batch-correlation", message: t("oxpActivity.batch.correlation"), tone: "warning" })
+  if (children.length) sections.push({ kind: "batch", id: "batch-children", label: t("oxpActivity.batch.calls"), children })
+}
+
+/** Compute native child viewers only when that child is expanded. */
+export function buildBatchChildSections(item: OxpInvocationInfo, child: BatchChild): DetailSection[] {
+  const { args, receipt, tool } = child
+  const rawMetadata = asRecord(receipt?.metadata)
+  const searchAction = tool === "find" && args ? (str(args, "grep") ? "grep" : str(args, "glob") ? "glob" : undefined) : undefined
+  const metadata = searchAction && !str(rawMetadata, "action") ? { ...rawMetadata, action: searchAction } : rawMetadata
+  const output = typeof receipt?.output === "string" ? receipt.output : undefined
+  const build: Build = { item, tool, args, metadata, output, outcome: receipt, sections: [] }
+  const sections = build.sections
+  sections.push({ kind: "fields", id: "child-identity", items: [
+    ...field("oxpActivity.batch.childID", child.id, true),
+    { label: t("oxpActivity.field.status"), value: batchStatusPhrase(child.status) },
+    ...field("oxpActivity.field.duration", child.duration),
+  ] })
+  if (args) {
+    requestSections(build)
+    sections.push({
+      kind: "payload", id: "child-input",
+      label: t(child.inputCaptured ? "oxpActivity.detail.section.recordedInput" : "oxpActivity.detail.section.requestFields"),
+      value: args, summaryOnly: !child.inputCaptured,
+    })
+  } else {
+    sections.push({ kind: "notice", id: "child-input-missing", message: t("oxpActivity.batch.inputMissing") })
+  }
+  if (!receipt) {
+    sections.push({ kind: "notice", id: "child-receipt-missing", message: t(child.status === "awaiting" ? "oxpActivity.batch.awaiting" : "oxpActivity.batch.receiptMissing"), tone: child.status === "awaiting" ? undefined : "warning" })
+    return sections
+  }
+  if (receipt.error !== undefined) outcomeSections(build)
+  else if (tool === "find" && !str(metadata, "action") && output)
+    sections.push({ kind: "prose", id: "child-unclassified-output", label: t("oxpActivity.detail.section.output"), body: output })
+  else if (tool === "read" || tool === "find") outcomeSections(build)
+  else if (output)
+    sections.push({ kind: "prose", id: "child-output", label: t("oxpActivity.detail.section.output"), body: output })
+  const errorCode = str(receipt, "errorCode")
+  if (errorCode) sections.push({ kind: "fields", id: "child-error-code", items: field("oxpActivity.field.errorCode", errorCodeLabel(errorCode)) })
+  if (child.status === "success" && output === undefined)
+    sections.push({ kind: "notice", id: "child-output-missing", message: t("oxpActivity.batch.outputMissing") })
+  if (child.truncated)
+    sections.push({ kind: "notice", id: "child-truncated", message: t("oxpActivity.batch.truncated"), tone: "warning" })
+  const retry = asRecord(receipt.retry)
+  if (retry)
+    sections.push({ kind: "payload", id: "child-retry", label: t("oxpActivity.batch.retry"), value: retry })
+  sections.push({
+    kind: "payload", id: "child-receipt",
+    label: t(child.outputCaptured ? "oxpActivity.detail.section.recordedOutput" : "oxpActivity.detail.section.outcomeReceipt"),
+    value: receipt, summaryOnly: !child.outputCaptured,
+  })
+  return sections
+}
+
 /* ── Entry point ─────────────────────────────────────────────────────────── */
 
 /**
@@ -884,11 +1177,54 @@ function humanizeKey(key: string) {
  * to be cached. Kept separate from `buildDetail` so the row never has to build
  * (or hold) the whole section list to read them.
  */
-export function detailHints(item: OxpInvocationInfo, detail: OxpInvocationDetailInfo | undefined) {
-  const args = asRecord(asRecord(detail?.request)?.args)
+function detailRequest(item: OxpInvocationInfo, detail: OxpInvocationDetailInfo | undefined): Record<string, unknown> | undefined {
+  const request = asRecord(detail?.request)
+  // Older API builds returned the canonical Batch argument object directly.
+  // No replay or filesystem lookup is needed to recover those retained inputs.
+  if (item.tool === "openfork_batch" && request && Array.isArray(request.calls) && !request.projection)
+    return { projection: "captured-request/v1", args: request }
+  if (item.tool === "capability" && request && !request.projection && ["list", "describe", "call"].includes(str(request, "action") ?? ""))
+    return { projection: "captured-request/v1", args: request }
+  return request
+}
+
+export function detailHints(item: OxpInvocationInfo, detail: OxpInvocationDetailInfo | undefined): ToolDetailHints | undefined {
+  const args = asRecord(detailRequest(item, detail)?.args)
+  if (item.tool === "openfork_batch" && detail) {
+    const structured = asRecord(asRecord(detail.outcome)?.structured)
+    const counts = asRecord(structured?.summary)
+    const requested = num(counts, "requested") ?? (Array.isArray(args?.calls) ? args.calls.length : undefined)
+    return { composition: countBatchTools(args?.calls, requested) ??
+      (args?.calls === undefined && requested !== undefined ? countBatchTools(structured?.results, requested) : undefined), batch: {
+      status: str(structured, "status"),
+      requested,
+      succeeded: num(counts, "succeeded"),
+      failed: num(counts, "failed"),
+      cancelled: num(counts, "cancelled"),
+      skipped: num(counts, "skipped"),
+    } }
+  }
+  if (item.tool === "capability" && detail) {
+    const metadata = asRecord(asRecord(detail.outcome)?.metadata)
+    const summary = summaryOf(item)
+    const namespace = str(summary, "namespace") ?? str(metadata, "namespace") ?? str(args, "namespace") ?? (args ? "openfork" : undefined)
+    const action = item.action ?? str(summary, "action") ?? str(args, "action")
+    const recordedID = str(args, "capability")
+    const canonicalID = str(metadata, "namespace") === "mcp" ? str(metadata, "capability") : undefined
+    const id = str(summary, "capability") ?? (namespace === "mcp" ? canonicalID : recordedID)
+    const operation = namespace === "openfork" && id === recordedID
+      ? capabilityOperation(args) ?? safeCapabilityOperation(id, str(args, "capabilityOperation"))
+      : undefined
+    const nested = asRecord(args?.args)
+    const tool = effectiveTool(item.tool, id, namespace, action)
+    return {
+      capability: { namespace, id, action, operation },
+      ...(tool === "process" ? { command: str(nested, "command") } : {}),
+      ...(tool === "find" ? { query: str(nested, "grep") ?? str(nested, "glob") } : {}),
+    }
+  }
   if (!args) return undefined
-  const summary = summaryOf(item)
-  const tool = effectiveTool(item.tool, str(summary, "capability") ?? str(args, "capability"))
+  const tool = item.tool
   if (tool === "process") {
     const command = str(args, "command")
     return command ? { command } : undefined
@@ -901,18 +1237,20 @@ export function detailHints(item: OxpInvocationInfo, detail: OxpInvocationDetail
 }
 
 export function buildDetail(item: OxpInvocationInfo, detail: OxpInvocationDetailInfo | undefined): DetailModel {
-  const request = asRecord(detail?.request)
+  const request = detailRequest(item, detail)
   const outcome = asRecord(detail?.outcome)
   const args = asRecord(request?.args)
   const metadata = asRecord(outcome?.metadata)
   const structured = asRecord(outcome?.structured)
   const output = typeof outcome?.output === "string" ? outcome.output : undefined
   const summary = summaryOf(item)
+  const capability = item.tool === "capability" ? capabilityInfo(item, detailHints(item, detail)) : undefined
+  const tool = effectiveTool(item.tool, capability?.id, capability?.namespace, capability?.action)
 
   const build: Build = {
     item,
-    tool: effectiveTool(item.tool, str(summary, "capability") ?? str(args, "capability")),
-    args,
+    tool,
+    args: item.tool === "capability" && tool !== "capability" ? asRecord(args?.args) : args,
     outcome,
     metadata,
     structured,
@@ -920,23 +1258,63 @@ export function buildDetail(item: OxpInvocationInfo, detail: OxpInvocationDetail
     sections: [],
   }
 
+  if (build.tool === "openfork_batch") batchSections(build, request)
   if (detail && (request || outcome)) {
     requestSections(build)
     outcomeSections(build)
+  }
+
+  // The primary text block has already been rendered through the native
+  // Session-style tool viewer above. Additional MCP text blocks and embedded
+  // text resources are independently model-visible and deserve their own
+  // readable sections rather than being buried solely in a JSON tree.
+  if (outcome?.projection === "captured-mcp-result/v1" && Array.isArray(outcome.content)) {
+    let textIndex = 0
+    for (const [index, rawBlock] of outcome.content.entries()) {
+      const block = asRecord(rawBlock)
+      if (!block) continue
+      if (block.type === "text" && typeof block.text === "string") {
+        textIndex += 1
+        if (textIndex <= 1) continue
+        build.sections.push({
+          kind: "prose",
+          id: `mcp-text-${index}`,
+          label: text(`MCP response text ${textIndex}`),
+          body: block.text,
+        })
+      }
+      if (block.type === "resource") {
+        const resource = asRecord(block.resource)
+        if (typeof resource?.text !== "string") continue
+        build.sections.push({
+          kind: "code",
+          id: `mcp-resource-${index}`,
+          label: text("MCP embedded text resource"),
+          filename: typeof resource.uri === "string" ? resource.uri : "resource.txt",
+          body: resource.text,
+        })
+      }
+    }
   }
 
   // The specialized sections intentionally prioritize useful representations
   // (diffs, process logs, file windows), but must not become a lossy projection
   // of what was actually retained. Provide a lazy, inspectable field tree for
   // the complete sanitized payload, including nested objects and arrays.
+  const requestCaptured = request?.projection === "captured-request/v1"
+  const outcomeCaptured = outcome?.projection === "captured-mcp-result/v1"
+  const requestCapture = asRecord(request?.capture)
+  const outcomeCapture = asRecord(outcome?.capture)
   if (request?.args !== undefined)
     build.sections.push({
       id: "recorded-input",
       kind: "payload",
-      label: t("oxpActivity.detail.section.requestFields"),
+      label: t(requestCaptured
+        ? "oxpActivity.detail.section.recordedInput"
+        : "oxpActivity.detail.section.requestFields"),
       value: request.args,
-      summaryOnly: true,
-      note: t("oxpActivity.detail.requestFieldsHint"),
+      summaryOnly: !requestCaptured,
+      ...(!requestCaptured ? { note: t("oxpActivity.detail.requestFieldsHint") } : {}),
     })
   if (outcome)
     build.sections.push({
@@ -946,7 +1324,7 @@ export function buildDetail(item: OxpInvocationInfo, detail: OxpInvocationDetail
         ? "oxpActivity.detail.section.outcomeReceipt"
         : "oxpActivity.detail.section.recordedOutput"),
       value: outcome,
-      summaryOnly: outcome.projection === "safe-receipt/v1",
+      summaryOnly: !outcomeCaptured,
     })
   else if (item.status !== "running" && summary && Object.keys(summary).length > 0)
     build.sections.push({
@@ -957,9 +1335,45 @@ export function buildDetail(item: OxpInvocationInfo, detail: OxpInvocationDetail
       summaryOnly: true,
     })
 
+  if (requestCapture?.redacted === true || outcomeCapture?.redacted === true)
+    build.sections.push({
+      id: "capture-redacted", kind: "notice",
+      message: t("oxpActivity.detail.captureRedacted"),
+      tone: "warning",
+    })
+  if (typeof outcomeCapture?.mediaOmitted === "number" && outcomeCapture.mediaOmitted > 0)
+    build.sections.push({
+      id: "capture-media-omitted", kind: "notice",
+      message: t("oxpActivity.detail.captureMediaOmitted"),
+      tone: "warning",
+    })
+
+  // detail.migratedFrom carries the backfill source; fall back to embedded
+  // request/outcome provenance markers persisted on the event payload itself.
+  const detailRecord = detail as Record<string, unknown> | undefined
+  const migratedFrom =
+    detailRecord?.migratedFrom ??
+    detailRecord?.migrated_from ??
+    (asRecord(detail)?.request as Record<string, unknown> | undefined)?.migrated_from ??
+    (asRecord(detail)?.outcome as Record<string, unknown> | undefined)?.migrated_from
+  const provenance =
+    (typeof migratedFrom === "string" ? migratedFrom : undefined) ??
+    detailRecord?.provenance ??
+    (asRecord(detail)?.request as Record<string, unknown> | undefined)?.requestProvenance ??
+    (asRecord(detail)?.outcome as Record<string, unknown> | undefined)?.outcomeProvenance
+  const provenanceLabel =
+    provenance === "transcript-v1" || provenance === "legacy_transcript_v1" || provenance === "transcript_v1"
+      ? t("oxpActivity.detail.provenance.gzip") as unknown as string
+      : provenance === "sqlite-detail" || provenance === "legacy_sqlite_detail" || provenance === "sqlite_detail"
+        ? t("oxpActivity.detail.provenance.sqlite") as unknown as string
+        : provenance === "summary-only" || provenance === "summary_only"
+          ? t("oxpActivity.detail.provenance.summaryOnly") as unknown as string
+          : undefined
+
   const diagnostics: Field[] = [
-    { label: t("oxpActivity.field.status"), value: t(statusKey(item.status)) },
+    { label: t(build.tool === "openfork_batch" ? "oxpActivity.batch.invocationStatus" : "oxpActivity.field.status"), value: t(statusKey(item.status)) },
     { label: t("oxpActivity.field.plane"), value: t(`oxpActivity.plane.${item.plane}` as OxpTextKey) },
+    ...(provenanceLabel ? [{ label: text("Provenance") as never, value: provenanceLabel as never }] : []),
     ...field("oxpActivity.field.root", item.rootAlias, true),
     ...field("oxpActivity.field.started", new Date(numeric(item.startedAt)).toLocaleString()),
     ...field("oxpActivity.field.epoch", item.observedEpoch === undefined ? undefined : String(numeric(item.observedEpoch))),
@@ -971,7 +1385,8 @@ export function buildDetail(item: OxpInvocationInfo, detail: OxpInvocationDetail
     empty: !request && !outcome && (!summary || Object.keys(summary).length === 0),
     sections: build.sections,
     diagnostics,
-    truncated: request?.detailTruncated === true || outcome?.detailTruncated === true,
+    truncated: request?.detailTruncated === true || outcome?.detailTruncated === true ||
+      requestCapture?.truncated === true || outcomeCapture?.truncated === true,
     command: build.command,
     query: build.query,
   }

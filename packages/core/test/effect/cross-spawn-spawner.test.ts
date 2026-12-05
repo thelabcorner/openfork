@@ -602,5 +602,32 @@ describe("cross-spawn spawner", () => {
         expect(code).toBe(ChildProcessSpawner.ExitCode(0))
       }),
     )
+
+    fx.effect(
+      "preserves PATH-first git.cmd shim instead of selecting a later native git.exe",
+      Effect.gen(function* () {
+        if (process.platform !== "win32") return
+        const tmp = yield* Effect.acquireRelease(
+          Effect.promise(() => tmpdir()),
+          (item) => Effect.promise(() => item[Symbol.asyncDispose]()),
+        )
+        const dir = path.join(tmp.path, "with spaces")
+        yield* Effect.promise(() => fs.mkdir(dir, { recursive: true }))
+        yield* Effect.promise(() => fs.writeFile(
+          path.join(dir, "git.cmd"),
+          "@echo off\r\necho first-path-shim\r\n",
+        ))
+        const parentPathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path")
+        const parentPath = parentPathKey && process.env[parentPathKey]
+        if (!parentPath) throw new Error("Expected Windows PATH for the Git shim test")
+        const output = yield* ChildProcessSpawner.ChildProcessSpawner.use((svc) =>
+          svc.string(ChildProcess.make("git", ["--version"], {
+            extendEnv: true,
+            env: { Path: dir + path.delimiter + parentPath },
+          })),
+        )
+        expect(output.trim()).toBe("first-path-shim")
+      }),
+    )
   })
 })

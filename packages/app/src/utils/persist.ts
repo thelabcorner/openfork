@@ -79,25 +79,15 @@ function cacheGet(key: string) {
   return entry.value
 }
 
-const DRAFT_DEBOUNCE_MS = 500
-const pendingDraftWrites = new Map<string, { timer: ReturnType<typeof setTimeout>; value: string }>()
-let draftFlushListenersInstalled = false
-
-async function flushPendingDraftWrites(draft: NonNullable<Platform["draftStore"]>) {
-  const writes: Promise<unknown>[] = []
-  for (const [key, pending] of pendingDraftWrites) {
-    clearTimeout(pending.timer)
-    pendingDraftWrites.delete(key)
-    writes.push(Promise.resolve(draft.setItem(key, pending.value)))
-  }
-  await Promise.all(writes)
-  await draft.flush()
-}
+const draftFlushListenersInstalled = new WeakSet<NonNullable<Platform["draftStore"]>>()
 
 function ensureDraftFlushListeners(draft: NonNullable<Platform["draftStore"]>) {
-  if (draftFlushListenersInstalled) return
-  draftFlushListenersInstalled = true
-  const flush = () => void flushPendingDraftWrites(draft).catch(() => undefined)
+  if (draftFlushListenersInstalled.has(draft)) return
+  draftFlushListenersInstalled.add(draft)
+  const flush = () => {
+    flushPendingGeneralWrites()
+    void draft.flush().catch(() => undefined)
+  }
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") flush()
   })
@@ -114,27 +104,11 @@ function createDebouncedDraftStorage(
   ensureDraftFlushListeners(draft)
   return {
     getItem: (key) => draft.getItem(prefix + key),
-    setItem: (key, value) => {
-      const fullKey = prefix + key
-      const existing = pendingDraftWrites.get(fullKey)
-      if (existing) clearTimeout(existing.timer)
-      const timer = setTimeout(() => {
-        pendingDraftWrites.delete(fullKey)
-        void draft.setItem(fullKey, value)
-      }, DRAFT_DEBOUNCE_MS)
-      pendingDraftWrites.set(fullKey, { timer, value })
-      return Promise.resolve()
-    },
-    removeItem: (key) => {
-      const fullKey = prefix + key
-      const existing = pendingDraftWrites.get(fullKey)
-      if (existing) {
-        clearTimeout(existing.timer)
-        pendingDraftWrites.delete(fullKey)
-      }
-      return draft.removeItem(fullKey)
-    },
-    flush: () => flushPendingDraftWrites(draft),
+    // The store is the sole owner of per-key pending writes. A second queue
+    // here would hide newer drafts from reads and escape its flush barrier.
+    setItem: (key, value) => draft.setItem(prefix + key, value),
+    removeItem: (key) => draft.removeItem(prefix + key),
+    flush: () => draft.flush(),
   }
 }
 
@@ -684,12 +658,7 @@ export function removePersisted(
 ) {
   if (target.draft && platform?.draftStore) {
     const fullKey = `${target.storage ?? "default"}:${target.key}`
-    const pending = pendingDraftWrites.get(fullKey)
-    if (pending) {
-      clearTimeout(pending.timer)
-      pendingDraftWrites.delete(fullKey)
-    }
-    void platform.draftStore.removeItem(fullKey)
+    void Promise.resolve(platform.draftStore.removeItem(fullKey)).catch(() => undefined)
   }
   const isDesktop = platform?.platform === "desktop" && !!platform.storage
 
@@ -890,7 +859,12 @@ export function persisted<T>(
       const json = persistJson(unwrap(state as unknown as Store<unknown>))
       if (json === lastJson) return
       lastJson = json
-      void (storage as unknown as { setItem: (k: string, v: string) => unknown }).setItem(config.key, json)
+      void Promise.resolve((storage as unknown as { setItem: (k: string, v: string) => unknown }).setItem(config.key, json)).catch(() => {
+        if (lastJson === json) {
+          lastJson = undefined
+          dirty = true
+        }
+      })
     } catch {}
   }
 
@@ -906,9 +880,17 @@ export function persisted<T>(
       const json = persistJson(unwrap(state as unknown as Store<unknown>))
       if (json !== lastJson) {
         lastJson = json
-        await Promise.resolve(
-          (storage as unknown as { setItem: (k: string, v: string) => unknown }).setItem(config.key, json),
-        )
+        try {
+          await Promise.resolve(
+            (storage as unknown as { setItem: (k: string, v: string) => unknown }).setItem(config.key, json),
+          )
+        } catch (error) {
+          if (lastJson === json) {
+            lastJson = undefined
+            dirty = true
+          }
+          throw error
+        }
       }
     } else {
       cancelWrite()

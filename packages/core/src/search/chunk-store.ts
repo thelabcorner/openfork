@@ -1,12 +1,12 @@
 export * as ChunkStore from "./chunk-store"
 
-import { constants, zstdCompressSync } from "node:zlib"
+import { constants, crc32, zstdCompressSync } from "node:zlib"
 import fs from "fs"
 import path from "path"
 import { Context, Effect, Layer } from "effect"
 import { OCDBFrameError, decodeValueBytesRaw } from "../database/json-codec"
 import { Hash } from "../util/hash"
-import { FrontCodeError, appendVarint, crc32, decodeVarint, frontDecode, frontEncode } from "./front-code"
+import { FrontCodeError, appendVarint, decodeVarint, frontDecode, frontEncode } from "./front-code"
 
 /**
  * Persistent chunk store for the realtime search index: one SQLite file per
@@ -100,6 +100,13 @@ const VERSION = 3 // CRC over COMPRESSED bytes — verified before decompress
 const CODEC_ZSTD = 1
 const ZSTD_LEVEL = 3 // benchmark verdict
 const RAWLEN_PRE_CAP = 128 * 1024 * 1024
+// The installed Node 24 CPU profile sampled synchronous readRaw chunk
+// verification/decompression during startup. A long row array previously ran
+// through ONE Array.map (and one Effect), starving all other sessions until the
+// last zstd chunk returned. Yield after each ~8ms of decoding; preserve the
+// original one-statement SQLite result snapshot and ordered fail-closed rows.
+const DECODE_YIELD_BUDGET_MS = 8
+const DECODE_YIELD_CHUNKS = 8
 
 /**
  * Chunk payload layout: varint(entryCount) ++ front-coded entries. The count
@@ -221,13 +228,37 @@ export const layerFromPath = (filename: string) => {
         if (!data) throw new OCDBFrameError(`index chunk row has non-BLOB data (${typeof row.data})`)
         return { seq: Number(row.seq), ...verifyChunk(data, Number(row.crc), Number(row.raw_len)) }
       }
-      const wrapDecode = <A>(decode: () => A[]) =>
+      const wrapDecode = <A>(decode: () => A) =>
         Effect.try({
           try: decode,
           catch: (cause) =>
             cause instanceof OCDBFrameError || cause instanceof FrontCodeError
               ? cause
               : new OCDBFrameError(`chunk decode failed: ${String(cause)}`),
+        })
+      const decodeRowsCooperatively = <A>(
+        rows: Record<string, unknown>[],
+        decode: (row: Record<string, unknown>) => A,
+      ) =>
+        Effect.gen(function* () {
+          const result: A[] = []
+          let lastYieldAt = performance.now()
+          let decodedSinceYield = 0
+          for (const row of rows) {
+            result.push(yield* wrapDecode(() => decode(row)))
+            decodedSinceYield++
+            if (decodedSinceYield < DECODE_YIELD_CHUNKS &&
+                performance.now() - lastYieldAt < DECODE_YIELD_BUDGET_MS) continue
+            // A zero-duration Effect.sleep may resume on the Effect VM's
+            // microtask queue without letting Node/Bun timers or IO advance.
+            // Use a strictly positive 1ms timer so this is a REAL event-loop
+            // turn for OXP admission and other sessions between chunks.
+            // No event data or chunk bytes are copied just to yield.
+            yield* Effect.sleep(1)
+            lastYieldAt = performance.now()
+            decodedSinceYield = 0
+          }
+          return result
         })
 
       return Service.of({
@@ -253,11 +284,11 @@ export const layerFromPath = (filename: string) => {
           ).pipe(Effect.asVoid),
         readAll: (kind) =>
           sqlEffect("readAll", () => db.all("SELECT raw_len, crc, data FROM idx_chunk WHERE kind = ? ORDER BY seq", [kind])).pipe(
-            Effect.flatMap((rows) => wrapDecode(() => rows.map(decodeRow))),
+            Effect.flatMap((rows) => decodeRowsCooperatively(rows, decodeRow)),
           ),
         readRaw: (kind) =>
           sqlEffect("readRaw", () => db.all("SELECT seq, raw_len, crc, data FROM idx_chunk WHERE kind = ? ORDER BY seq", [kind])).pipe(
-            Effect.flatMap((rows) => wrapDecode(() => rows.map(decodeRowRaw))),
+            Effect.flatMap((rows) => decodeRowsCooperatively(rows, decodeRowRaw)),
           ),
         decodeChunk: (seq) =>
           sqlEffect("decodeChunk", () => db.all("SELECT raw_len, crc, data FROM idx_chunk WHERE seq = ?", [seq])).pipe(

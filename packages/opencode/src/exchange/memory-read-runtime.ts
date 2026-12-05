@@ -21,72 +21,125 @@ import { WorkspaceContext } from "@/control-plane/workspace-context"
 import { ExchangeMemory } from "./memory"
 import { ExchangeMemorySession } from "./memory-session"
 
-const runtime = ManagedRuntime.make(
-  AppNodeBuilder.build(LayerNode.group([Memory.node, ProjectV2.node, Database.node])),
-  { memoMap },
-)
+const createRuntime = () =>
+  ManagedRuntime.make(AppNodeBuilder.build(LayerNode.group([Memory.node, ProjectV2.node, Database.node])), { memoMap })
+type ReaderRuntime = ReturnType<typeof createRuntime>
 
-/** Allows isolated test hosts to close this scoped runtime before DB teardown. */
-export const dispose = () => runtime.dispose()
+// OXP and AppRuntime can deactivate/reactivate the Tier-1 reader in one
+// process. A disposed ManagedRuntime is terminal; own one generation at a
+// time, and prevent new leases while the former generation is closing.
+let runtime: ReaderRuntime | undefined
+let closing: Promise<void> | undefined
+let inFlight = 0
+const idleWaiters = new Set<() => void>()
+
+async function lease(): Promise<ReaderRuntime> {
+  while (closing) await closing
+  const current = runtime ?? (runtime = createRuntime())
+  inFlight++
+  return current
+}
+
+function release() {
+  inFlight--
+  if (inFlight === 0) {
+    for (const resolve of idleWaiters) resolve()
+    idleWaiters.clear()
+  }
+}
+
+/** Quiesce and close only the current generation. Later authorized reads
+ * acquire a fresh owner, never the permanently disposed former instance. */
+export async function dispose(): Promise<void> {
+  if (closing) return closing
+  const previous = runtime
+  runtime = undefined
+  const task = (async () => {
+    if (inFlight > 0) await new Promise<void>((resolve) => idleWaiters.add(resolve))
+    if (previous) await previous.dispose()
+  })()
+  closing = task
+  try {
+    await task
+  } finally {
+    if (closing === task) closing = undefined
+  }
+}
 
 export async function execute(
   input: ExchangeMemory.Input,
   context: ExchangeMemory.RuntimeContext,
 ): Promise<ExchangeMemory.Result> {
-  const result = await runtime.runPromise(
-    Effect.gen(function* () {
-      const started = performance.now()
-      const project = yield* ProjectV2.Service
-      const resolved = yield* project.resolve(AbsolutePath.make(context.rootPath))
-      const resolvedAt = performance.now()
+  const result = await (async () => {
+    const owner = await lease()
+    try {
+      return await owner.runPromise(
+        Effect.gen(function* () {
+          const started = performance.now()
+          const project = yield* ProjectV2.Service
+          const resolved = yield* project.resolve(AbsolutePath.make(context.rootPath))
+          const resolvedAt = performance.now()
 
-      // V1 owns legacy ID migration. A stale cached repo identity must go
-      // through its canonical path rather than silently returning no memories.
-      if (resolved.previous && resolved.previous !== resolved.id) {
-        return { kind: "legacy" as const }
-      }
+          // V1 owns legacy ID migration. A stale cached repo identity must go
+          // through its canonical path rather than silently returning no memories.
+          if (resolved.previous && resolved.previous !== resolved.id) {
+            return { kind: "legacy" as const }
+          }
 
-      const memory = yield* Memory.Service
-      const { scanDb, withScanDb } = yield* Database.Service
-      const readSearch = withScanDb ?? (<A, E, R>(
-        run: (reader: DatabaseShape) => Effect.Effect<A, E, R>,
-      ) => Effect.flatMap(scanDb(), run))
-      const scope = MemorySchema.Context.make({
-        projectID: resolved.id,
-        workspaceID: WorkspaceContext.workspaceID ?? null,
-      })
-      const data = yield* ExchangeMemory.execute(memory, scope, input, {
-        // A durable read must never enqueue background access-counter writes.
-        trackAccess: false,
-        sessionSearchStatus: context.sessionSearchAuthorized ? undefined : "not_authorized",
-        ...(context.sessionSearchAuthorized
-          ? {
-              searchSessions: (query: string, limit: number, ranking: "recent" | "relevance") =>
-                readSearch((reader) => ExchangeMemorySession.search(reader, {
-                  query,
-                  limit,
-                  ranking,
-                  directoryPrefixes: [context.rootPath],
-                })),
-            }
-          : {}),
-      }, context.signal)
-      return {
-        kind: "result" as const,
-        data: {
-          ...data,
-          metadata: {
-            ...data.metadata,
-            runtimeTimingMs: {
-              identity: Math.round(resolvedAt - started),
-              operation: Math.round(performance.now() - resolvedAt),
+          const memory = yield* Memory.Service
+          const { scanDb, withScanDb } = yield* Database.Service
+          const readSearch =
+            withScanDb ??
+            (<A, E, R>(run: (reader: DatabaseShape) => Effect.Effect<A, E, R>) => Effect.flatMap(scanDb(), run))
+          const scope = MemorySchema.Context.make({
+            projectID: resolved.id,
+            workspaceID: WorkspaceContext.workspaceID ?? null,
+          })
+          const data = yield* ExchangeMemory.execute(
+            memory,
+            scope,
+            input,
+            {
+              // A durable read must never enqueue background access-counter writes.
+              trackAccess: false,
+              discoverySurface: context.discoverySurface,
+              sessionSearchStatus: context.sessionSearchAuthorized ? undefined : "not_authorized",
+              ...(context.sessionSearchAuthorized
+                ? {
+                    searchSessions: (query: string, limit: number, ranking: "recent" | "relevance") =>
+                      readSearch((reader) =>
+                        ExchangeMemorySession.search(reader, {
+                          query,
+                          limit,
+                          ranking,
+                          directoryPrefixes: [context.rootPath],
+                        }),
+                      ),
+                  }
+                : {}),
             },
-          },
-        },
-      }
-    }),
-    context.signal ? { signal: context.signal } : undefined,
-  )
+            context.signal,
+          )
+          return {
+            kind: "result" as const,
+            data: {
+              ...data,
+              metadata: {
+                ...data.metadata,
+                runtimeTimingMs: {
+                  identity: Math.round(resolvedAt - started),
+                  operation: Math.round(performance.now() - resolvedAt),
+                },
+              },
+            },
+          }
+        }),
+        context.signal ? { signal: context.signal } : undefined,
+      )
+    } finally {
+      release()
+    }
+  })()
 
   if (result.kind === "result") return result.data
   // Read-only fallback on genuine identity drift. This is not a general

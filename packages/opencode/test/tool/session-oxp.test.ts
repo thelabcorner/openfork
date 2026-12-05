@@ -7,6 +7,7 @@ import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Database } from "@opencode-ai/core/database/database"
+import { TaskFeedback } from "@opencode-ai/core/session/task-feedback"
 import {
   OxpInvocationTable,
   OxpParentActivityTable,
@@ -15,6 +16,8 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Project } from "@/project/project"
 import { Question } from "@/question"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
+import { SessionTelemetry } from "@opencode-ai/core/session/telemetry"
+import { Usage } from "@/usage/usage"
 import { Session } from "@/session/session"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionRunState } from "@/session/run-state"
@@ -49,8 +52,11 @@ const layer = AppNodeBuilder.build(
     Truncate.node,
     ToolRegistry.node,
     Database.node,
+    TaskFeedback.node,
     RuntimeFlags.node,
     Ripgrep.node,
+    Usage.node,
+    SessionTelemetry.node,
   ]),
   [[Database.node, Database.layerFromPath(":memory:")]],
 )

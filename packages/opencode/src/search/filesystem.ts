@@ -26,6 +26,7 @@ export interface GlobResult {
   readonly kind: "glob"
   readonly rows: readonly string[]
   readonly truncated: boolean
+  readonly coverage: Ripgrep.Coverage
 }
 
 export interface GrepInput {
@@ -42,12 +43,38 @@ export interface GrepRow {
   readonly path: string
   readonly line: number
   readonly text: string
+  readonly previewColumn?: number
+  readonly previewTruncated?: boolean
 }
 
 export interface GrepResult {
   readonly kind: "grep"
   readonly rows: readonly GrepRow[]
   readonly truncated: boolean
+  readonly coverage: Ripgrep.Coverage
+}
+
+export function incomplete(coverage: Ripgrep.Coverage) {
+  return coverage.omittedRecords > 0 || coverage.processPartial || coverage.bounded === true
+}
+
+export function coverageNote(coverage: Ripgrep.Coverage) {
+  if (!incomplete(coverage)) return ""
+  const reasons = [
+    coverage.omittedRecords ? `${coverage.omittedRecords} oversized search record(s) omitted` : "",
+    coverage.processPartial ? "search process reported partial traversal" : "",
+    coverage.bounded ? "search stopped before the tree scan finished" : "",
+  ].filter(Boolean).join("; ")
+  const remedy = coverage.bounded
+    ? " Narrow the directory or pattern and search again. This page is not proof of absence and is not a stable continuation prefix."
+    : " Inspect the suspected file with Read, or narrow the search to accessible targets; an identical search may retain the same omissions."
+  return `Incomplete search coverage: ${reasons}. Absence is not established.${remedy}`
+}
+
+export function previewText(row: Pick<GrepRow, "text" | "previewColumn" | "previewTruncated">) {
+  return row.previewTruncated
+    ? `${row.text} [partial line preview from column ${row.previewColumn ?? 1}; Read for full evidence]`
+    : row.text
 }
 
 const limitOf = (value?: number) =>
@@ -60,6 +87,7 @@ export const glob = Effect.fn("FileSearch.glob")(function* (deps: Dependencies, 
   }
 
   const limit = limitOf(input.limit)
+  let coverage: Ripgrep.Coverage = { omittedRecords: 0, processPartial: false }
   const files = yield* deps.ripgrep.find({
     cwd: input.path,
     pattern: input.pattern,
@@ -67,12 +95,15 @@ export const glob = Effect.fn("FileSearch.glob")(function* (deps: Dependencies, 
     offset: input.offset,
     hidden: true,
     signal: input.signal,
+    stableOrder: true,
+    onCoverage: (value) => { coverage = value },
   })
   const truncated = files.length > limit
   return {
     kind: "glob" as const,
     rows: files.slice(0, limit).map((file) => path.resolve(input.path, file.path)),
     truncated,
+    coverage,
   }
 })
 
@@ -95,6 +126,7 @@ export const grep = Effect.fn("FileSearch.grep")(function* (deps: Dependencies, 
 
   const cwd = searchInfo.type === "Directory" ? search : path.dirname(search)
   const limit = limitOf(input.limit)
+  let coverage: Ripgrep.Coverage = { omittedRecords: 0, processPartial: false }
   const matches = yield* deps.ripgrep.grep({
     cwd,
     pattern: input.pattern,
@@ -104,17 +136,22 @@ export const grep = Effect.fn("FileSearch.grep")(function* (deps: Dependencies, 
     literal: input.literal,
     limit: limit + 1,
     signal: input.signal,
+    stableOrder: true,
+    onCoverage: (value) => { coverage = value },
   })
   const truncated = matches.length > limit
   const displayBase = requestedInfo.type === "Directory" ? input.path : path.dirname(input.path)
   return {
     kind: "grep" as const,
     rows: matches.slice(0, limit).map((item) => ({
-      path: path.resolve(displayBase, item.entry.path),
+      path: requestedInfo.type === "File" ? input.path : path.resolve(displayBase, item.entry.path),
       line: item.line,
       text: item.text,
+      previewColumn: item.previewColumn,
+      previewTruncated: item.previewTruncated,
     })),
     truncated,
+    coverage,
   }
 })
 

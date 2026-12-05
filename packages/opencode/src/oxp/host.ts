@@ -284,7 +284,8 @@ async function lazyExecute(
       const ready = await runActive(activeModule!.OxpServer.Service.use((server) => Effect.succeed(server)))
       if (!ready.validateManifest()) {
         throw new OxpError.DependencyUnavailable({
-          detail: "OXP static transport manifest no longer matches the executable schema; refresh the host before retrying",
+          detail:
+            "OXP build is inconsistent: its generated transport manifest does not match the executable schema. Rebuild and relaunch OpenFork; refreshing the client tool list cannot fix this.",
         })
       }
       executionService = ready

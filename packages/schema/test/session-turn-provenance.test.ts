@@ -59,6 +59,17 @@ describe("SessionTurnProvenance browser-safe info policy", () => {
     }
   })
 
+  test("completion correction is a correlated derived host input, never a new human or worker root", () => {
+    const source = SessionTurnProvenance.Source.SupervisionCompletionCorrection
+    const info = { role: "user", provenance: { owner: "host" as const, source,
+      sourceMessageID: "msg_root", ref: "csd_fixture" } }
+    expect(SessionTurnProvenance.semanticKindInfo(info)).toBe("synthetic")
+    expect(SessionTurnProvenance.isSemanticUserInfo(info)).toBe(false)
+    expect(SessionTurnProvenance.isWorkerPromptInfo(info)).toBe(false)
+    expect(SessionTurnProvenance.requiresCausalRoot(source)).toBe(true)
+    expect(SessionTurnProvenance.requiresCorrelation(source)).toBe(true)
+  })
+
   test("historical provenance preserves presentation while revoking live execution semantics", () => {
     const user = {
       role: "user",

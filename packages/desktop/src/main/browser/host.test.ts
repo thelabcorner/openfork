@@ -1,5 +1,8 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { createServer } from "node:http"
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { BrowserHost } from "./host"
 import type { BrokerResponse, BrowserDispatchContext, BrowserOperation, HostCapabilities } from "./contracts"
 
@@ -28,6 +31,7 @@ const makeHost = async (
     capabilities,
     sidecarProvider: () => null, // no sidecar in tests; hello just retries (unref'd)
     getGuestSnapshot: () => ({ attached: false, activeTabId: null, url: null }),
+    hostConfigPaths: [], // no test may touch the real Chrome/BrowserHost discovery files
     dispatch,
   })
   await h.start()
@@ -58,6 +62,42 @@ beforeAll(async () => {
 })
 afterAll(() => host.stop())
 
+test("browser-host discovery is owner-scoped, heals missing aliases, and never deletes a replacement host", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "openfork-browser-host-isolation-"))
+  const path = join(dir, "browser-host.json")
+  const make = (name: string) => new BrowserHost({
+    hostId: name,
+    hostEpoch: 1,
+    windowId: name,
+    capabilities,
+    sidecarProvider: () => null,
+    getGuestSnapshot: () => ({ attached: false, activeTabId: null, url: null }),
+    hostConfigPaths: [path],
+    dispatch: async () => ({ status: { ok: true } }),
+  })
+  const older = make("old-host")
+  const current = make("current-host")
+  try {
+    await older.start()
+    expect(JSON.parse(readFileSync(path, "utf8")).callbackUrl).toBe(older.callbackUrl)
+    await current.start()
+    expect(JSON.parse(readFileSync(path, "utf8")).callbackUrl).toBe(current.callbackUrl)
+    await older.stop()
+    // Stopping an older Desktop process must not remove current discovery.
+    expect(JSON.parse(readFileSync(path, "utf8")).callbackToken).toBe(current.callbackUrlToken)
+    unlinkSync(path)
+    current.reRegister()
+    // A missing discovery alias heals without a Desktop restart.
+    expect(JSON.parse(readFileSync(path, "utf8")).callbackToken).toBe(current.callbackUrlToken)
+    await current.stop()
+    expect(existsSync(path)).toBe(false)
+  } finally {
+    await older.stop().catch(() => {})
+    await current.stop().catch(() => {})
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("rejects requests without the bearer token", async () => {
   const response = await post(url, "/v1/browser/request", envelope())
   expect(response.status).toBe(401)
@@ -81,6 +121,44 @@ test("accepts a valid bearer token and dispatches the operation", async () => {
     expect(body.requestId).toBe("req-test")
     expect(body.result).toEqual({ status: { ok: true } })
     expect(typeof body.elapsedMs).toBe("number")
+  }
+})
+
+test("authenticated human-assignment envelope reaches only the requested tab without pretending to be a Session", async () => {
+  const calls: Array<{ tabId?: string; context: BrowserDispatchContext }> = []
+  const h = await makeHost(async (tabId, operation, context) => {
+    calls.push({ tabId, context })
+    return { assigned: { tabId, owner: (operation as { input: { owner: unknown } }).input.owner } }
+  })
+  const control = {
+    requestId: "confirmed-user-control",
+    control: { kind: "user-assignment" },
+    tabId: "chrome:12",
+    windowId: "test-window",
+    timeoutMs: 2000,
+    operation: { name: "set_tab_owner", input: {
+      tabId: "chrome:12", owner: { kind: "agent", sessionId: "sess-1" },
+    } },
+  }
+  try {
+    const unauthorized = await post(h.url, "/v1/browser/request", control)
+    expect(unauthorized.status).toBe(401)
+    const wrongTab = await post(h.url, "/v1/browser/request", {
+      ...control, tabId: "chrome:13",
+    }, { authorization: `Bearer ${h.host.callbackUrlToken}` })
+    expect((await wrongTab.json() as BrokerResponse).ok).toBe(false)
+    expect(calls).toHaveLength(0)
+    const response = await post(h.url, "/v1/browser/request", control, {
+      authorization: `Bearer ${h.host.callbackUrlToken}`,
+    })
+    expect((await response.json() as BrokerResponse).ok).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.tabId).toBe("chrome:12")
+    expect(calls[0]?.context.control).toEqual({ kind: "user-assignment" })
+    expect(calls[0]?.context.principal).toBeUndefined()
+    expect(calls[0]?.context.sessionId).toBeUndefined()
+  } finally {
+    await h.host.stop()
   }
 })
 
@@ -242,6 +320,7 @@ test("coalesces overlapping host hello registrations", async () => {
       password: "pass",
     }),
     getGuestSnapshot: () => ({ attached: false, activeTabId: null, url: null }),
+    hostConfigPaths: [], // no test may touch the real Chrome/BrowserHost discovery files
     dispatch: async () => ({ status: { ok: true } }),
   })
   try {
@@ -298,6 +377,7 @@ test("does not queue disconnected heartbeat while hello is in flight", async () 
       password: "pass",
     }),
     getGuestSnapshot: () => ({ attached: false, activeTabId: null, url: null }),
+    hostConfigPaths: [], // no test may touch the real Chrome/BrowserHost discovery files
     dispatch: async () => ({ status: { ok: true } }),
   })
   try {
@@ -373,6 +453,7 @@ const helloHost = (overrides: Partial<ConstructorParameters<typeof BrowserHost>[
     capabilities,
     sidecarProvider: () => null,
     getGuestSnapshot: () => ({ attached: false, activeTabId: null, url: null }),
+    hostConfigPaths: [], // no test may touch the real Chrome/BrowserHost discovery files
     dispatch: async () => ({ status: { ok: true } }),
     ...overrides,
   })
@@ -590,6 +671,7 @@ test("hello registration is session-agnostic (no sessionId/workspaceId/directory
       password: "pass",
     }),
     getGuestSnapshot: () => ({ attached: false, activeTabId: null, url: null }),
+    hostConfigPaths: [], // no test may touch the real Chrome/BrowserHost discovery files
     dispatch: async () => ({ status: { ok: true } }),
   })
   try {

@@ -6,6 +6,7 @@ import type {
   AgentConfig,
   AgentPartInput,
   AppAgentsResponses,
+  AppAgentSummariesResponses,
   AppLogErrors,
   AppLogResponses,
   AppSkillsErrors,
@@ -26,11 +27,20 @@ import type {
   ConfigUpdateResponses,
   DeviceListResponses,
   DeviceRemoveResponses,
+  DirectoryMetadataErrors,
+  DirectoryMetadataResponses,
   EventSubscribeResponses,
   EventTuiCommandExecute,
   EventTuiPromptAppend,
   EventTuiSessionSelect,
   EventTuiToastShow,
+  ExperimentalArtificialAnalysisCredentialRemoveErrors,
+  ExperimentalArtificialAnalysisCredentialRemoveResponses,
+  ExperimentalArtificialAnalysisCredentialSetErrors,
+  ExperimentalArtificialAnalysisCredentialSetResponses,
+  ExperimentalArtificialAnalysisCredentialStatusResponses,
+  ExperimentalArtificialAnalysisModelsGetErrors,
+  ExperimentalArtificialAnalysisModelsGetResponses,
   ExperimentalCapabilitiesGetErrors,
   ExperimentalCapabilitiesGetResponses,
   ExperimentalConsoleGetErrors,
@@ -149,6 +159,10 @@ import type {
   GlobalOxpActivityUpdateResponses,
   GlobalOxpAttributionErrors,
   GlobalOxpAttributionResponses,
+  GlobalOxpCaptureGetErrors,
+  GlobalOxpCaptureGetResponses,
+  GlobalOxpCaptureSetErrors,
+  GlobalOxpCaptureSetResponses,
   GlobalOxpInvocationDetailErrors,
   GlobalOxpInvocationDetailResponses,
   GlobalOxpInvocationsErrors,
@@ -202,9 +216,6 @@ import type {
   GoalListResponses,
   GoalPrepareErrors,
   GoalPrepareResponses,
-  GoalStepErrors,
-  GoalStepResponses,
-  GoalStepStatus,
   GoalTransitionErrors,
   GoalTransitionResponses,
   GoalUnfocusErrors,
@@ -270,6 +281,7 @@ import type {
   OfxpStateResponses,
   OutputFormat,
   OxpActivityLinkKind,
+  OxpCapturePatch,
   PairBeginResponses,
   PairClaimErrors,
   PairClaimResponses,
@@ -314,6 +326,8 @@ import type {
   PromptRevisionRunStatusResponses,
   ProviderAuthErrors,
   ProviderAuthResponses,
+  ProviderCatalogRefreshErrors,
+  ProviderCatalogRefreshResponses,
   ProviderListErrors,
   ProviderListResponses,
   ProviderOauthAuthorizeErrors,
@@ -536,6 +550,14 @@ import type {
   SessionStatusResponses,
   SessionSummarizeErrors,
   SessionSummarizeResponses,
+  SessionSupervisionDisableErrors,
+  SessionSupervisionDisableResponses,
+  SessionSupervisionEnableErrors,
+  SessionSupervisionEnableResponses,
+  SessionSupervisionGetErrors,
+  SessionSupervisionGetResponses,
+  SessionSupervisionRepairErrors,
+  SessionSupervisionRepairResponses,
   SessionSwitchModelErrors,
   SessionSwitchModelResponses,
   SessionTimelinePartsBatchErrors,
@@ -548,6 +570,8 @@ import type {
   SessionUnshareResponses,
   SessionUpdateErrors,
   SessionUpdateResponses,
+  SessionWakeReviewedTaskErrors,
+  SessionWakeReviewedTaskResponses,
   SubtaskPartInput,
   SwarmBlackboardErrors,
   SwarmBlackboardResponses,
@@ -664,6 +688,8 @@ import type {
   UsagePricingCatalogResponses,
   UsageSessionContextErrors,
   UsageSessionContextResponses,
+  UsageSessionUsageErrors,
+  UsageSessionUsageResponses,
   UsageSummaryErrors,
   UsageSummaryResponses,
   UsageWorkloadErrors,
@@ -1042,6 +1068,36 @@ export class App extends HeyApiClient {
   }
 
   /**
+   * List agents (picker projection)
+   *
+   * Narrow, producer-owned picker projection of the resolved OpenFork agent catalog for an explicit workspace location. Omits system prompts, request options, and permission rulesets; use /agent when full agent detail is required.
+   */
+  public agentSummaries<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<AppAgentSummariesResponses, unknown, ThrowOnError>({
+      url: "/agent/summary",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
    * List skills
    *
    * Get a list of all available skills in the OpenFork system.
@@ -1282,6 +1338,71 @@ export class OpenrouterTelemetry extends HeyApiClient {
       url: "/experimental/openrouter-telemetry",
       ...options,
       ...params,
+    })
+  }
+}
+
+export class ArtificialAnalysisModels extends HeyApiClient {
+  /**
+   * Get model Intelligence Index scores
+   *
+   * Bootstrap-free, read-only Artificial Analysis benchmark reference scores. Provider pricing and execution remain authoritative elsewhere.
+   */
+  public get<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
+    return (options?.client ?? this.client).get<
+      ExperimentalArtificialAnalysisModelsGetResponses,
+      ExperimentalArtificialAnalysisModelsGetErrors,
+      ThrowOnError
+    >({ url: "/experimental/artificial-analysis-models", ...options })
+  }
+}
+
+export class ArtificialAnalysisCredential extends HeyApiClient {
+  /**
+   * Remove saved Artificial Analysis API keys
+   */
+  public remove<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
+    return (options?.client ?? this.client).delete<
+      ExperimentalArtificialAnalysisCredentialRemoveResponses,
+      ExperimentalArtificialAnalysisCredentialRemoveErrors,
+      ThrowOnError
+    >({ url: "/experimental/artificial-analysis-credential", ...options })
+  }
+
+  /**
+   * Read Artificial Analysis credential status
+   */
+  public status<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
+    return (options?.client ?? this.client).get<
+      ExperimentalArtificialAnalysisCredentialStatusResponses,
+      unknown,
+      ThrowOnError
+    >({ url: "/experimental/artificial-analysis-credential", ...options })
+  }
+
+  /**
+   * Save Artificial Analysis API key without echoing secret material
+   */
+  public set<ThrowOnError extends boolean = false>(
+    parameters?: {
+      key?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams([parameters], [{ args: [{ in: "body", key: "key" }] }])
+    return (options?.client ?? this.client).put<
+      ExperimentalArtificialAnalysisCredentialSetResponses,
+      ExperimentalArtificialAnalysisCredentialSetErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/artificial-analysis-credential",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
     })
   }
 }
@@ -1928,6 +2049,16 @@ export class Experimental extends HeyApiClient {
   private _openrouterTelemetry?: OpenrouterTelemetry
   get openrouterTelemetry(): OpenrouterTelemetry {
     return (this._openrouterTelemetry ??= new OpenrouterTelemetry({ client: this.client }))
+  }
+
+  private _artificialAnalysisModels?: ArtificialAnalysisModels
+  get artificialAnalysisModels(): ArtificialAnalysisModels {
+    return (this._artificialAnalysisModels ??= new ArtificialAnalysisModels({ client: this.client }))
+  }
+
+  private _artificialAnalysisCredential?: ArtificialAnalysisCredential
+  get artificialAnalysisCredential(): ArtificialAnalysisCredential {
+    return (this._artificialAnalysisCredential ??= new ArtificialAnalysisCredential({ client: this.client }))
   }
 
   private _openrouterFreeUsage?: OpenrouterFreeUsage
@@ -2827,6 +2958,46 @@ export class Global extends HeyApiClient {
   }
 
   /**
+   * Read local OXP tool I/O capture state
+   *
+   * Bootstrap-free always-on local recording state and bounded storage statistics. No captured content is returned.
+   */
+  public oxpCaptureGet<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
+    return (options?.client ?? this.client).get<GlobalOxpCaptureGetResponses, GlobalOxpCaptureGetErrors, ThrowOnError>({
+      url: "/global/oxp/tool-capture",
+      ...options,
+    })
+  }
+
+  /**
+   * Legacy compatibility for enabling local OXP tool I/O capture
+   *
+   * Capture is always on; legacy enable requests are accepted, but disable requests are invalid. Content remains in a quota-bounded separate local store.
+   */
+  public oxpCaptureSet<ThrowOnError extends boolean = false>(
+    parameters?: {
+      oxpCapturePatch?: OxpCapturePatch
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams([parameters], [{ args: [{ key: "oxpCapturePatch", map: "body" }] }])
+    return (options?.client ?? this.client).patch<
+      GlobalOxpCaptureSetResponses,
+      GlobalOxpCaptureSetErrors,
+      ThrowOnError
+    >({
+      url: "/global/oxp/tool-capture",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
    * Find OXP provenance for a native resource
    *
    * Reverse lookup over durable OXP causal links. This is observability-only history and never grants authority over the referenced resource.
@@ -3042,6 +3213,168 @@ export class Global extends HeyApiClient {
   private _preferences?: Preferences
   get preferences(): Preferences {
     return (this._preferences ??= new Preferences({ client: this.client }))
+  }
+}
+
+export class Supervision extends HeyApiClient {
+  /**
+   * Get supervision status
+   *
+   * Read durable supervision pairing status and optional process-local live coverage. No workspace instance is bootstrapped and a durable child alone never implies active review.
+   */
+  public get<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams([parameters], [{ args: [{ in: "path", key: "sessionID" }] }])
+    return (options?.client ?? this.client).get<
+      SessionSupervisionGetResponses,
+      SessionSupervisionGetErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/supervision",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Enable supervision
+   *
+   * Opt a session into continuous supervision. Globally experimental: the config flag must be enabled and explicit consent supplied. Idempotent for identical policy.
+   */
+  public enable<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      policy?: {
+        tier: "guidance" | "enforced"
+        model: {
+          providerID: string
+          modelID: string
+          accountID?: string
+        }
+        allowCrossRoute: boolean
+      }
+      expectedRevision?: number
+      consent?: {
+        experimentalOptIn: boolean
+        dataSharing: boolean
+      }
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "body", key: "policy" },
+            { in: "body", key: "expectedRevision" },
+            { in: "body", key: "consent" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      SessionSupervisionEnableResponses,
+      SessionSupervisionEnableErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/supervision/enable",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Disable supervision
+   *
+   * Disable continuous supervision for a session. Cancels pending auditor scope; never stops the worker itself.
+   */
+  public disable<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      expectedRevision?: number
+      key?: {
+        supervisionID: string
+        epoch: number
+      }
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "body", key: "expectedRevision" },
+            { in: "body", key: "key" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      SessionSupervisionDisableResponses,
+      SessionSupervisionDisableErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/supervision/disable",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Retry supervision auditor setup
+   *
+   * Explicitly reconcile an existing enabled pair's host-owned auditor child, fenced to the current revision. Never makes a model request, changes consent, enables the pair, or starts an attempt.
+   */
+  public repair<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      expectedRevision?: number
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "body", key: "expectedRevision" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      SessionSupervisionRepairResponses,
+      SessionSupervisionRepairErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/supervision/repair",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
   }
 }
 
@@ -3868,6 +4201,55 @@ export class Session2 extends HeyApiClient {
   }
 
   /**
+   * Wake a confirmed reviewed task
+   *
+   * Wake already admitted reviewed work only while its exact root and supervision revision remain current. Never grants review consent or clears a durable pause.
+   */
+  public wakeReviewedTask<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      rootMessageID?: string
+      supervisionID?: string
+      epoch?: number
+      expectedRevision?: number
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "rootMessageID" },
+            { in: "body", key: "supervisionID" },
+            { in: "body", key: "epoch" },
+            { in: "body", key: "expectedRevision" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      SessionWakeReviewedTaskResponses,
+      SessionWakeReviewedTaskErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/wake-reviewed-task",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
    * Regenerate session title
    *
    * Generate a new title from the session's conversation and update the session.
@@ -4362,6 +4744,11 @@ export class Session2 extends HeyApiClient {
     })
   }
 
+  private _supervision?: Supervision
+  get supervision(): Supervision {
+    return (this._supervision ??= new Supervision({ client: this.client }))
+  }
+
   private _message?: Message
   get message2(): Message {
     return (this._message ??= new Message({ client: this.client }))
@@ -4792,6 +5179,25 @@ export class Usage2 extends HeyApiClient {
     const params = buildClientParams([parameters], [{ args: [{ in: "path", key: "sessionID" }] }])
     return (options?.client ?? this.client).get<UsageSessionContextResponses, UsageSessionContextErrors, ThrowOnError>({
       url: "/usage/session/{sessionID}/context",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Get compact session usage for ACP
+   *
+   * Return one exact cumulative session cost from the V1 producer aggregate plus the latest assistant identity/tokens resolved with bounded newest-first indexed message metadata. Never hydrates message Parts or conversation history.
+   */
+  public sessionUsage<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams([parameters], [{ args: [{ in: "path", key: "sessionID" }] }])
+    return (options?.client ?? this.client).get<UsageSessionUsageResponses, UsageSessionUsageErrors, ThrowOnError>({
+      url: "/usage/session/{sessionID}/usage",
       ...options,
       ...params,
     })
@@ -5337,12 +5743,13 @@ export class Prompt extends HeyApiClient {
   /**
    * Read a detached revision run's lifecycle state
    *
-   * Process-global running/failed lookup for one stable revision target. Null when no run is in flight and no bounded-TTL failure is retained. Never materializes a workspace Instance.
+   * Process-global lookup for a stable revision target. Supplying an operation ID returns only that operation, including bounded terminal receipts. Never materializes a workspace Instance.
    */
   public revisionRunStatus<ThrowOnError extends boolean = false>(
     parameters: {
       kind: "prompt" | "goal" | "scheduled_task"
       key: string
+      operationID?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -5353,6 +5760,7 @@ export class Prompt extends HeyApiClient {
           args: [
             { in: "query", key: "kind" },
             { in: "query", key: "key" },
+            { in: "query", key: "operationID" },
           ],
         },
       ],
@@ -5371,7 +5779,7 @@ export class Prompt extends HeyApiClient {
   /**
    * Cancel an in-flight revision run
    *
-   * Explicit first-class cancellation for a detached Prompt Revisor run. A client disconnect only abandons a waiter; this endpoint actually ends the run. When both sides know the correlation id, a mismatched cancel is refused. Never materializes a workspace Instance.
+   * Explicit first-class cancellation for a detached Prompt Revisor run. A client disconnect only abandons a waiter. A valid correlation id fences that exact operation even before admission; a mismatched id never cancels a different running operation. Never materializes a workspace Instance.
    */
   public cancelRevision<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -7012,6 +7420,76 @@ export class SessionAttachment extends HeyApiClient {
   }
 }
 
+export class Directory extends HeyApiClient {
+  /**
+   * Read Tier-2 directory picker metadata
+   *
+   * Resolve compact provider/model/agent/command/skill picker metadata for an explicit workspace without materializing the execution Instance.
+   */
+  public metadata<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<DirectoryMetadataResponses, DirectoryMetadataErrors, ThrowOnError>({
+      url: "/directory/metadata",
+      ...options,
+      ...params,
+    })
+  }
+}
+
+export class Catalog extends HeyApiClient {
+  /**
+   * Refresh one provider's model catalog on demand
+   *
+   * Tier-2 explicitly located, model-picker-driven discovery. Does not refresh unrelated providers.
+   */
+  public refresh<ThrowOnError extends boolean = false>(
+    parameters: {
+      providerID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "providerID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ProviderCatalogRefreshResponses,
+      ProviderCatalogRefreshErrors,
+      ThrowOnError
+    >({
+      url: "/provider/{providerID}/catalog/refresh",
+      ...options,
+      ...params,
+    })
+  }
+}
+
 export class Oauth2 extends HeyApiClient {
   /**
    * Start OAuth authorization
@@ -7165,6 +7643,11 @@ export class Provider extends HeyApiClient {
       ...options,
       ...params,
     })
+  }
+
+  private _catalog?: Catalog
+  get catalog(): Catalog {
+    return (this._catalog ??= new Catalog({ client: this.client }))
   }
 
   private _oauth?: Oauth2
@@ -10271,10 +10754,6 @@ export class Goal extends HeyApiClient {
       objective?: string
       constraints?: Array<string>
       criteria?: Array<string>
-      steps?: Array<{
-        title: string
-        description?: string
-      }>
       auditorPolicy?: GoalAuditorPolicy
     },
     options?: Options<never, ThrowOnError>,
@@ -10290,7 +10769,6 @@ export class Goal extends HeyApiClient {
             { in: "body", key: "objective" },
             { in: "body", key: "constraints" },
             { in: "body", key: "criteria" },
-            { in: "body", key: "steps" },
             { in: "body", key: "auditorPolicy" },
           ],
         },
@@ -10336,10 +10814,6 @@ export class Goal extends HeyApiClient {
       objective?: string
       constraints?: Array<string>
       criteria?: Array<string>
-      steps?: Array<{
-        title: string
-        description?: string
-      }>
       auditorPolicy?: GoalAuditorPolicy
     },
     options?: Options<never, ThrowOnError>,
@@ -10355,7 +10829,6 @@ export class Goal extends HeyApiClient {
             { in: "body", key: "objective" },
             { in: "body", key: "constraints" },
             { in: "body", key: "criteria" },
-            { in: "body", key: "steps" },
             { in: "body", key: "auditorPolicy" },
           ],
         },
@@ -10459,45 +10932,6 @@ export class Goal extends HeyApiClient {
   }
 
   /**
-   * Update or assign Goal step
-   */
-  public step<ThrowOnError extends boolean = false>(
-    parameters: {
-      goalID: string
-      stepID: string
-      expectedRevision?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-      status?: GoalStepStatus
-      assignedSessionID?: string
-    },
-    options?: Options<never, ThrowOnError>,
-  ) {
-    const params = buildClientParams(
-      [parameters],
-      [
-        {
-          args: [
-            { in: "path", key: "goalID" },
-            { in: "path", key: "stepID" },
-            { in: "body", key: "expectedRevision" },
-            { in: "body", key: "status" },
-            { in: "body", key: "assignedSessionID" },
-          ],
-        },
-      ],
-    )
-    return (options?.client ?? this.client).patch<GoalStepResponses, GoalStepErrors, ThrowOnError>({
-      url: "/goal/{goalID}/step/{stepID}",
-      ...options,
-      ...params,
-      headers: {
-        "Content-Type": "application/json",
-        ...options?.headers,
-        ...params.headers,
-      },
-    })
-  }
-
-  /**
    * List Goal evidence
    */
   public evidence<ThrowOnError extends boolean = false>(
@@ -10522,7 +10956,6 @@ export class Goal extends HeyApiClient {
       goalID: string
       expectedRevision?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
       criterionID?: string
-      stepID?: string
       type?: string
       sessionID?: string
       messageID?: string
@@ -10542,7 +10975,6 @@ export class Goal extends HeyApiClient {
             { in: "path", key: "goalID" },
             { in: "body", key: "expectedRevision" },
             { in: "body", key: "criterionID" },
-            { in: "body", key: "stepID" },
             { in: "body", key: "type" },
             { in: "body", key: "sessionID" },
             { in: "body", key: "messageID" },
@@ -10680,10 +11112,6 @@ export class Goal extends HeyApiClient {
       objective?: string
       constraints?: Array<string>
       criteria?: Array<string>
-      steps?: Array<{
-        title: string
-        description?: string
-      }>
       auditorPolicy?: GoalAuditorPolicy
       start?: boolean
     },
@@ -10699,7 +11127,6 @@ export class Goal extends HeyApiClient {
             { in: "body", key: "objective" },
             { in: "body", key: "constraints" },
             { in: "body", key: "criteria" },
-            { in: "body", key: "steps" },
             { in: "body", key: "auditorPolicy" },
             { in: "body", key: "start" },
           ],
@@ -12416,7 +12843,7 @@ export class Session3 extends HeyApiClient {
   /**
    * Get session messages
    *
-   * Retrieve byte-bounded timeline message projections for a session. Windowed messages include omission counts and remain available through the keyed full-message endpoint. Items keep the requested order across pages; use cursor.next or cursor.previous to move through the ordered timeline.
+   * Retrieve lossless timeline message pages for a session. The limit counts messages, not bytes; bytes is the UTF-8 byte length of the encoded JSON data array (excluding the envelope), and windowed is retained for compatibility. Items keep the requested order across pages; use cursor.next or cursor.previous to move through the ordered timeline.
    */
   public messages<ThrowOnError extends boolean = false>(
     parameters: {
@@ -14247,6 +14674,11 @@ export class OpencodeClient extends HeyApiClient {
   private _sessionAttachment?: SessionAttachment
   get sessionAttachment(): SessionAttachment {
     return (this._sessionAttachment ??= new SessionAttachment({ client: this.client }))
+  }
+
+  private _directory?: Directory
+  get directory(): Directory {
+    return (this._directory ??= new Directory({ client: this.client }))
   }
 
   private _provider?: Provider

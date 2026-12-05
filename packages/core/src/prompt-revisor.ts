@@ -410,6 +410,8 @@ export interface RuntimeGenerateInput {
 }
 
 export interface Runtime {
+  /** Host-owned final commit admission; never exposed to the model. */
+  readonly beginCommit?: () => boolean
   readonly resolveModel: (input: {
     readonly candidates: readonly ModelV2.Ref[]
     /**
@@ -649,6 +651,7 @@ const layer = Layer.effect(
       input: Input,
       result: RevisionResult,
       claimID?: string,
+      beginCommit?: () => boolean,
     ) {
       const target = input.target
       if (!target) return result
@@ -665,8 +668,11 @@ const layer = Layer.effect(
       // is part of the commit protocol, not best-effort telemetry. Keep the tiny
       // SQLite UPSERT uninterruptible so a renderer disconnect cannot create a
       // successful-but-unrecoverable revision.
-      const artifact = yield* revisionDrafts
-        .put({
+      const artifact = yield* Effect.suspend(() => {
+        if (beginCommit && !beginCommit()) {
+          return Effect.fail(new UnavailableError({ message: "Revision was cancelled or superseded before commit" }))
+        }
+        return revisionDrafts.put({
           claimID,
           directory: location.directory,
           target,
@@ -674,7 +680,7 @@ const layer = Layer.effect(
           prompt: result.prompt,
           references: result.references,
         })
-        .pipe(Effect.uninterruptible)
+      }).pipe(Effect.uninterruptible)
       if (!artifact) {
         return yield* new UnavailableError({
           message: "Revision was superseded by a newer request before it could be committed",
@@ -1734,7 +1740,7 @@ const layer = Layer.effect(
             references: revised.references,
             tools: usedTools,
             rounds: rounds + 1 + terminal.repairs,
-          } satisfies RevisionResult, revisionClaimID)
+          } satisfies RevisionResult, revisionClaimID, runtime.beginCommit)
         }
 
         // Reconnaissance rounds may also commit revised_prompt, so they get the
@@ -1788,7 +1794,7 @@ const layer = Layer.effect(
             tools: usedTools,
             // This round, the corrective turn, plus any further repairs inside it.
             rounds: rounds + 2 + terminal.repairs,
-          } satisfies RevisionResult, revisionClaimID)
+          } satisfies RevisionResult, revisionClaimID, runtime.beginCommit)
         })
 
         if (calls.length === 0) return yield* repairTerminal()
@@ -1829,7 +1835,7 @@ const layer = Layer.effect(
             references: validated.value.references,
             tools: usedTools,
             rounds: rounds + 1,
-          } satisfies RevisionResult, revisionClaimID)
+          } satisfies RevisionResult, revisionClaimID, runtime.beginCommit)
         }
 
         // Every malformed clarification interrupt below is recoverable: the user

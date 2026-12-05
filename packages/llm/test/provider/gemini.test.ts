@@ -668,3 +668,40 @@ describe("Gemini route", () => {
     }),
   )
 })
+
+describe("Gemini Console economics witness", () => {
+  it.effect("captures usageMetadata.opencode and strips it from google metadata", () =>
+    Effect.gen(function* () {
+      const body = sseEvents(
+        {
+          candidates: [
+            {
+              content: { role: "model", parts: [{ text: "Hi" }] },
+              finishReason: "STOP",
+            },
+          ],
+        },
+        {
+          usageMetadata: {
+            promptTokenCount: 5,
+            candidatesTokenCount: 1,
+            totalTokenCount: 6,
+            cost: 0,
+            opencode: { allowance: 3, list_cost: 0.75, billing_source: "go", estimated: false },
+          },
+        },
+      )
+      const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(body)))
+
+      expect(response.usage?.economics).toMatchObject({
+        allowance: 3,
+        listCost: 0.75,
+        cost: 0,
+        billingSource: "go",
+        estimated: false,
+      })
+      expect(response.usage?.providerMetadata?.google).not.toHaveProperty("cost")
+      expect(response.usage?.providerMetadata?.google).not.toHaveProperty("opencode")
+    }),
+  )
+})

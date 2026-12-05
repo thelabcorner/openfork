@@ -1,6 +1,12 @@
 import { Effect, Option } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/unstable/http"
-import { loadPersistentQuotaEntry, savePersistentQuotaEntry } from "../persistent-cache"
+import {
+  fingerprintQuotaCredential,
+  loadPersistentQuotaEntry,
+  persistentQuotaEntryMatchesCredential,
+  savePersistentQuotaEntry,
+  type PersistentQuotaEntry,
+} from "../persistent-cache"
 
 /**
  * Bounded GET-JSON seam for provider account endpoints. Adapters receive a
@@ -69,6 +75,54 @@ const COOLDOWN_MAX_MS = 3_600_000
 /** Epoch ms for "refresh now" — a provider with no cache is always re-readable. */
 export const NEXT_REFRESH_NOW = 0
 
+const RETAIN_KEYS = ["usage", "planLabel"] as const
+
+/**
+ * A failed poll must not erase the last real measurement from the card. A
+ * transient 429/network response carries no `usage`, so without this the pane
+ * shows only the error and loses the numbers. Keep the failure visible
+ * (`ok:false` + `error` + `nextRefreshAt`) but carry the last-good measurement
+ * forward so the UI's stale-while-error rendering has something truthful to
+ * layer. Mutating the just-built error envelope in place is deliberate: every
+ * adapter's coolDown call site returns that same object, so this covers all of
+ * them without a per-adapter patch that could be missed.
+ *
+ * WorkBuddy's per-account cache intentionally stays untouched: its aggregation
+ * treats any non-empty `packages` as a successful fetch, so retaining them
+ * would flip a throttled account to `ok:true` and hide the error. WorkBuddy's
+ * last-good display comes from its own durable consumption snapshot instead.
+ */
+export function layerErrorOntoLastGood<T>(error: T, lastGood: T | undefined): T {
+  if (!lastGood) return error
+  const current = error as Record<string, unknown>
+  const retained = lastGood as Record<string, unknown>
+  for (const key of RETAIN_KEYS) {
+    const value = current[key]
+    const previous = retained[key]
+    const empty = value === undefined || value === null || (Array.isArray(value) && value.length === 0)
+    if (empty && previous !== undefined && previous !== null) current[key] = previous
+  }
+  // `fetchedAt` describes when the retained NUMBERS were measured, not when
+  // the failed poll happened (buildResult stamps it with Date.now()). The UI's
+  // "Cached <age>" notice must reflect the numbers' age, so always carry the
+  // measurement timestamp forward. The backoff clock stays separate in
+  // `nextRefreshAt`.
+  if (retained.fetchedAt !== undefined) current.fetchedAt = retained.fetchedAt
+  return error
+}
+
+/** Whether a result actually carries a measurement worth retaining on a later failure. */
+export function hasMeasurement(result: unknown): boolean {
+  if (!result || typeof result !== "object") return false
+  const usage = (result as Record<string, unknown>).usage as Record<string, unknown> | undefined
+  if (!usage || typeof usage !== "object") return false
+  const windows = usage.windows
+  if (windows && typeof windows === "object" && Object.keys(windows).length > 0) return true
+  if (Array.isArray(usage.workbuddyAccounts) && usage.workbuddyAccounts.length > 0) return true
+  if (Array.isArray(usage.zenAccounts) && usage.zenAccounts.length > 0) return true
+  return false
+}
+
 /**
  * Shared in-memory cache + 429-cooldown for a single provider adapter
  * instance. Every provider hits its upstream usage endpoint on each
@@ -85,27 +139,44 @@ export function createQuotaCache<T>(key: string, options?: { ttlMs?: number; coo
   const cooldownMaxMs = options?.cooldownMaxMs ?? COOLDOWN_MAX_MS
   const persistentKey = options?.persistentKey
   let cached: { key: string; fetchedAt: number; result: T } | undefined
+  let lastGood: { key: string; result: T } | undefined
   let cooldownUntil = 0
-  // Hydrate from persistent file on first creation (survives restarts, instant stale)
+  let persisted: PersistentQuotaEntry<T> | undefined
   if (persistentKey) {
     try {
-      const persisted = loadPersistentQuotaEntry<T>(persistentKey)
-      if (persisted) {
-        cached = { key, fetchedAt: persisted.fetchedAt, result: persisted.result }
-        cooldownUntil = persisted.cooldownUntil
-      }
+      persisted = loadPersistentQuotaEntry<T>(persistentKey)
     } catch {}
   }
-  const persist = (fetchedAt: number, result: T, cdUntil: number) => {
+  const activate = (currentKey: string) => {
+    if (persisted) {
+      const entry = persisted
+      persisted = undefined
+      if (persistentQuotaEntryMatchesCredential(entry, currentKey)) {
+        cached = { key: currentKey, fetchedAt: entry.fetchedAt, result: entry.result }
+        if (hasMeasurement(entry.result)) lastGood = { key: currentKey, result: entry.result }
+        cooldownUntil = entry.cooldownUntil
+      }
+    }
+    if (cached && cached.key !== currentKey) {
+      cached = undefined
+      cooldownUntil = 0
+    }
+    if (lastGood && lastGood.key !== currentKey) lastGood = undefined
+  }
+  const persist = (fetchedAt: number, result: T, cdUntil: number, currentKey: string) => {
     if (!persistentKey) return
     try {
-      savePersistentQuotaEntry(persistentKey, fetchedAt, result, cdUntil)
+      const measuredAt: unknown = typeof result === "object" && result !== null ? Reflect.get(result, "fetchedAt") : undefined
+      savePersistentQuotaEntry(persistentKey, fetchedAt, result, cdUntil, {
+        credentialKey: fingerprintQuotaCredential(currentKey),
+        ...(hasMeasurement(result) && typeof measuredAt === "number" ? { measuredAt } : {}),
+      })
     } catch {}
   }
   return {
     fresh(currentKey = key): T | undefined {
+      activate(currentKey)
       if (cached && cached.key === currentKey && Date.now() - cached.fetchedAt < ttlMs) return cached.result
-      // Persistent stale is still served as fresh if within TTL - already above
       return undefined
     },
     isCoolingDown(): boolean {
@@ -134,22 +205,38 @@ export function createQuotaCache<T>(key: string, options?: { ttlMs?: number; coo
       return Math.max(cached.fetchedAt + ttlMs, cooldownUntil)
     },
     reset(): void {
+      persisted = undefined
       cached = undefined
+      lastGood = undefined
       cooldownUntil = 0
     },
     store(result: T, currentKey = key): void {
+      activate(currentKey)
       const now = Date.now()
       cached = { key: currentKey, fetchedAt: now, result }
+      if (hasMeasurement(result)) lastGood = { key: currentKey, result }
       cooldownUntil = 0
-      persist(now, result, 0)
+      persist(now, result, 0, currentKey)
     },
     /** Cache the error result and back off for `retryAfterMs` (capped), or a default window. */
-    coolDown(result: T, retryAfterMs: number | undefined, currentKey = key): void {
+    coolDown(result: T, retryAfterMs: number | undefined, currentKey = key): T {
+      activate(currentKey)
       const capped = retryAfterMs !== undefined ? Math.min(Math.max(retryAfterMs, 1000), cooldownMaxMs) : cooldownDefaultMs
       const now = Date.now()
       cooldownUntil = now + capped
-      cached = { key: currentKey, fetchedAt: now, result }
-      persist(now, result, cooldownUntil)
+      const layered = layerErrorOntoLastGood(result, lastGood?.result)
+      cached = { key: currentKey, fetchedAt: now, result: layered }
+      persist(now, layered, cooldownUntil, currentKey)
+      return layered
+    },
+    fail(result: T, currentKey = key): T {
+      activate(currentKey)
+      const now = Date.now()
+      cooldownUntil = 0
+      const layered = layerErrorOntoLastGood(result, lastGood?.result)
+      cached = { key: currentKey, fetchedAt: now, result: layered }
+      persist(now, layered, 0, currentKey)
+      return layered
     },
   }
 }

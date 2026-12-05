@@ -5,10 +5,11 @@ import { and, desc, eq, inArray, isNull, like, lt, or, sql } from "drizzle-orm"
 import { Database } from "../database/database"
 import { makeGlobalNode } from "../effect/app-node"
 import { SessionTurnProvenance } from "../v1/session-turn-provenance"
-import { MessageTable, PartTable, SessionTable } from "./sql"
+import { MessageTable, PartTable, SessionMessageTable, SessionTable } from "./sql"
 import { SessionSchema } from "./schema"
 import { SessionSearch } from "./search"
 import { SessionRecall } from "./recall"
+import { SessionSourceRead } from "./source-read"
 
 const MAX_LIST = 100
 const MAX_MESSAGES = 100
@@ -78,8 +79,17 @@ export interface ListInput {
   }
 }
 
+export interface ChildrenPageInput {
+  readonly parentID: SessionSchema.ID
+  readonly limit?: number
+  readonly order?: "recent" | "created"
+  /** Source-row keyset, never an authorization token; adapters own egress. */
+  readonly before?: { readonly key: number; readonly id: SessionSchema.ID }
+}
+
 export interface Interface {
   readonly list: (input?: ListInput) => Effect.Effect<readonly SessionRow[]>
+  readonly childrenPage: (input: ChildrenPageInput) => Effect.Effect<readonly SessionRow[]>
   readonly get: (sessionID: SessionSchema.ID) => Effect.Effect<SessionRow | undefined>
   readonly children: (parentID: SessionSchema.ID, limit?: number) => Effect.Effect<readonly SessionRow[]>
   readonly search: (
@@ -93,6 +103,14 @@ export interface Interface {
     readonly limit?: number
     readonly beforeMessageID?: string
   }) => Effect.Effect<MessagePage>
+  /**
+   * M2 original-source bounded read (AC-02/AC-03): exact-ID retrieval of
+   * persisted evidence with explicit fidelity labels and bounded memory.
+   * Never reconstructs text from summaries or index projections.
+   */
+  readonly read: (
+    input: SessionSourceRead.ReadSourceInput,
+  ) => Effect.Effect<SessionSourceRead.ReadSourceResult, SessionSearch.SearchError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/SessionInspection") {}
@@ -213,6 +231,23 @@ const layer = Layer.effect(
       return rows.map(project)
     })
 
+    const childrenPage = Effect.fn("SessionInspection.childrenPage")(function* (input: ChildrenPageInput) {
+      const order = input.order ?? "recent"
+      const key = order === "created" ? SessionTable.time_created : SessionTable.time_updated
+      const before = input.before
+        ? or(lt(key, input.before.key), and(eq(key, input.before.key), lt(SessionTable.id, input.before.id)))
+        : undefined
+      const rows = yield* readDb
+        .select()
+        .from(SessionTable)
+        .where(before ? and(eq(SessionTable.parent_id, input.parentID), before) : eq(SessionTable.parent_id, input.parentID))
+        .orderBy(desc(key), desc(SessionTable.id))
+        .limit(normalizeLimit(input.limit, MAX_LIST, 50))
+        .all()
+        .pipe(Effect.orDie)
+      return rows.map(project)
+    })
+
     const search: Interface["search"] = (input) =>
       withSearchReader((reader) => SessionSearch.search(reader, input))
     const recall: Interface["recall"] = (input) =>
@@ -224,6 +259,69 @@ const layer = Layer.effect(
       readonly beforeMessageID?: string
     }) {
       const limit = normalizeLimit(input.limit, MAX_MESSAGES, 20)
+      // V2 special agents persist no legacy message/part rows. Their direct
+      // inspection must use the canonical V2 transcript, not report an empty
+      // Session while search shows thousands of messages.
+      const legacy = yield* readDb.select({ id: MessageTable.id }).from(MessageTable)
+        .where(eq(MessageTable.session_id, input.sessionID)).limit(1).get().pipe(Effect.orDie)
+      if (!legacy) {
+        const anchor = input.beforeMessageID
+          ? yield* readDb.select({ id: SessionMessageTable.id, time: SessionMessageTable.time_created })
+              .from(SessionMessageTable)
+              .where(and(eq(SessionMessageTable.session_id, input.sessionID),
+                eq(SessionMessageTable.id, input.beforeMessageID as never)))
+              .get().pipe(Effect.orDie)
+          : undefined
+        if (input.beforeMessageID && !anchor) return { items: [], more: false } satisfies MessagePage
+        const before = anchor ? or(
+          lt(SessionMessageTable.time_created, anchor.time),
+          and(eq(SessionMessageTable.time_created, anchor.time), lt(SessionMessageTable.id, anchor.id)),
+        ) : undefined
+        // Page IDs first to avoid rehydrating unbounded large tool transcripts.
+        const heads = yield* readDb.select({ id: SessionMessageTable.id })
+          .from(SessionMessageTable)
+          .where(before ? and(eq(SessionMessageTable.session_id, input.sessionID), before)
+            : eq(SessionMessageTable.session_id, input.sessionID))
+          .orderBy(desc(SessionMessageTable.time_created), desc(SessionMessageTable.id))
+          .limit(limit + 1).all().pipe(Effect.orDie)
+        const more = heads.length > limit
+        const ids = (more ? heads.slice(0, limit) : heads).map((row) => row.id)
+        if (ids.length === 0) return { items: [], more: false } satisfies MessagePage
+        const records = yield* readDb.select().from(SessionMessageTable)
+          .where(inArray(SessionMessageTable.id, ids))
+          .orderBy(SessionMessageTable.time_created, SessionMessageTable.id)
+          .all().pipe(Effect.orDie)
+        const items = records.map((row) => {
+          const data = row.data as unknown as {
+            readonly text?: string
+            readonly time?: { readonly completed?: number }
+            readonly provenance?: { readonly owner?: "host" | "user"; readonly source?: string }
+            readonly content?: ReadonlyArray<{ readonly type?: string; readonly text?: string; readonly name?: string }>
+          }
+          const role = row.type === "synthetic" ? "user" : row.type
+          const text = data.text ?? (data.content ?? [])
+            .flatMap((part) => part.type === "text" && part.text ? [part.text]
+              : part.type === "tool" && part.name ? [`[tool: ${part.name}]`] : [])
+            .join("\n")
+          const compact = truncateUtf8(text, MAX_MESSAGE_TEXT_BYTES)
+          return {
+            id: row.id,
+            role,
+            kind: row.type === "assistant" ? "assistant" as const : "synthetic" as const,
+            ...(data.provenance?.owner ? { owner: data.provenance.owner } : {}),
+            ...(data.provenance?.source ? { source: data.provenance.source } : {}),
+            createdAt: row.time_created,
+            ...(data.time?.completed ? { completedAt: data.time.completed } : {}),
+            text: compact.text,
+            truncated: compact.truncated,
+          } satisfies MessageRow
+        })
+        return {
+          items,
+          more,
+          ...(more ? { beforeMessageID: items[0]!.id } : {}),
+        } satisfies MessagePage
+      }
       const anchor = input.beforeMessageID
         ? yield* readDb
             .select({ id: MessageTable.id, time: MessageTable.time_created })
@@ -232,6 +330,7 @@ const layer = Layer.effect(
             .get()
             .pipe(Effect.orDie)
         : undefined
+      if (input.beforeMessageID && !anchor) return { items: [], more: false } satisfies MessagePage
       const before = anchor
         ? or(
             lt(MessageTable.time_created, anchor.time),
@@ -310,9 +409,11 @@ const layer = Layer.effect(
       list,
       get,
       children,
+      childrenPage,
       search,
       recall,
       messages,
+      read: (input) => withSearchReader((reader) => SessionSourceRead.read(reader, input)),
     })
   }),
 )

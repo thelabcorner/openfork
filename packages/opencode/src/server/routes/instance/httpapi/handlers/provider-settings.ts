@@ -1,5 +1,6 @@
 import { Auth } from "@/auth"
 import { Config } from "@/config/config"
+import { shouldEnableClaudeFirstParty } from "@/plugin/shared"
 import { Credential } from "@opencode-ai/core/credential"
 import { EventV2 } from "@opencode-ai/core/event"
 import { GlobalIntegrationAuth } from "@opencode-ai/core/integration/global-auth"
@@ -9,6 +10,11 @@ import { Effect } from "effect"
 import { HttpApiBuilder, HttpApiSchema } from "effect/unstable/httpapi"
 import { RootHttpApi } from "../api"
 import { InvalidRequestError } from "../errors"
+
+// Native Claude subscription identity. Its account and credentials belong to
+// the official CLI, so this bootstrap-free projection must not turn a legacy
+// auth.json marker into a visible/keyed connection.
+const CLAUDE_NATIVE_ID = "claude"
 
 const configSource = (
   value: { npm?: string; models?: Record<string, unknown> } | undefined,
@@ -43,42 +49,58 @@ export const providerSettingsHandlers = HttpApiBuilder.group(RootHttpApi, "provi
       // a Models.dev or config row. Include those identities in this global,
       // bootstrap-free settings projection without initializing plugin runtime.
       const ids = new Set([...Object.keys(catalog), ...Object.keys(configured), ...Object.keys(legacyCredentials)])
+      if (shouldEnableClaudeFirstParty()) ids.add(CLAUDE_NATIVE_ID)
+      else ids.delete(CLAUDE_NATIVE_ID)
 
       return {
         providers: [...ids]
           .filter((id) => !disabled.has(id) && (!enabled || enabled.has(id)))
           .map((id) => {
+            const nativeClaude = id === CLAUDE_NATIVE_ID
             const modelProvider = catalog[id]
             const configuredProvider = configured[id]
             const env = configuredProvider?.env ?? modelProvider?.env ?? []
             const hasEnvironment = env.some((name) => !!process.env[name])
             const hasConfig = configuredProvider !== undefined
-            const hasLegacyAuth = legacyCredentials[id] !== undefined
-            const credentialConnections = (saved.get(id) ?? [])
-              .toReversed()
-              .map((item) => ({
-                type: "credential" as const,
-                id: item.id,
-                label: item.label,
-                ...(item.active ? { active: true as const } : {}),
-              }))
+            // The native Claude account is CLI-owned. A stored auth.json entry
+            // is never a visible connection and never contributes to keyed
+            // source/connected state.
+            const hasLegacyAuth = !nativeClaude && legacyCredentials[id] !== undefined
+            const credentialConnections = nativeClaude
+              ? []
+              : (saved.get(id) ?? [])
+                  .toReversed()
+                  .map((item) => ({
+                    type: "credential" as const,
+                    id: item.id,
+                    label: item.label,
+                    ...(item.active ? { active: true as const } : {}),
+                  }))
             const envConnections = env.filter((name) => !!process.env[name]).map((name) => ({ type: "env" as const, name }))
-            const connections = [...credentialConnections, ...envConnections]
-            const source = hasConfig
-              ? configSource(configuredProvider)
-              : hasEnvironment
-                ? ("env" as const)
-                : hasLegacyAuth
-                  ? ("custom" as const)
-                  : ("api" as const)
+            const connections = nativeClaude ? [] : [...credentialConnections, ...envConnections]
+            const source = nativeClaude
+              ? hasConfig
+                ? configSource(configuredProvider)
+                : ("custom" as const)
+              : hasConfig
+                ? configSource(configuredProvider)
+                : hasEnvironment
+                  ? ("env" as const)
+                  : hasLegacyAuth
+                    ? ("custom" as const)
+                    : ("api" as const)
             const hasPaidModels = Object.values(modelProvider?.models ?? {}).some(
               (model) => (model.cost?.input ?? 0) > 0 || (model.cost?.output ?? 0) > 0,
             )
             return {
               id,
-              name: configuredProvider?.name ?? modelProvider?.name ?? (id === "workbuddy" ? "WorkBuddy" : id),
+              name: nativeClaude
+                ? (configuredProvider?.name ?? "Claude Subscription")
+                : (configuredProvider?.name ?? modelProvider?.name ?? (id === "workbuddy" ? "WorkBuddy" : id)),
               source,
-              connected: connections.length > 0 || legacyCredentials[id] !== undefined || hasConfig,
+              // CLI login is not observable without spawning the CLI, so this
+              // Tier-0 projection fails closed instead of claiming a connection.
+              connected: nativeClaude ? false : connections.length > 0 || legacyCredentials[id] !== undefined || hasConfig,
               hasPaidModels,
               connections,
             }

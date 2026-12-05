@@ -4,6 +4,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { SessionTurnProvenance } from "@opencode-ai/core/v1/session-turn-provenance"
 import { Database } from "@opencode-ai/core/database/database"
 import { ProviderAccountRouteHealthTable } from "@opencode-ai/core/provider-route-health.sql"
+import { MaintenanceUsageTable, UsageRecordTable } from "@opencode-ai/core/usage/sql"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { APICallError } from "ai"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Schema } from "effect"
@@ -12,6 +13,7 @@ import { Config } from "@/config/config"
 import { LLM } from "../../src/session/llm"
 import { SessionCompaction } from "../../src/session/compaction"
 import { Token } from "@/util/token"
+import { usable as usableContext } from "@/session/overflow"
 import { Plugin } from "../../src/plugin"
 import { provideTmpdirInstance, TestInstance } from "../fixture/fixture"
 import { Session as SessionNs } from "@/session/session"
@@ -26,7 +28,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Provider } from "@/provider/provider"
 import * as SessionProcessorModule from "../../src/session/processor"
 import { ProviderTest } from "../fake/provider"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { TestConfig } from "../fixture/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -292,6 +294,76 @@ function cfg(compaction?: ConfigV1.Info["compaction"]) {
   return Layer.succeed(Config.Service, TestConfig.make({ get: () => Effect.succeed({ ...base, compaction }) }))
 }
 
+function backgroundConfig(enabled = true, tailTurns?: number) {
+  const value = Schema.decodeUnknownSync(ConfigV1.Info)({
+    experimental: { background_compaction: enabled },
+    compaction: { models: { small: "test/test-model" }, ...(tailTurns !== undefined ? { tail_turns: tailTurns } : {}) },
+  }) as ConfigV1.Info
+  return Layer.succeed(Config.Service, TestConfig.make({ get: () => Effect.succeed(value) }))
+}
+
+function mutableBackgroundConfig(enabled = true, tailTurns?: number) {
+  const decode = (nextTailTurns: number | undefined) =>
+    Schema.decodeUnknownSync(ConfigV1.Info)({
+      experimental: { background_compaction: enabled },
+      compaction: {
+        models: { small: "test/test-model" },
+        ...(nextTailTurns !== undefined ? { tail_turns: nextTailTurns } : {}),
+      },
+    }) as ConfigV1.Info
+  let current = decode(tailTurns)
+  return {
+    layer: Layer.succeed(Config.Service, TestConfig.make({ get: () => Effect.succeed(current) })),
+    setTailTurns: (next: number | undefined) => {
+      current = decode(next)
+    },
+  }
+}
+
+function promptHookPlugin(onTrigger: () => void) {
+  return Layer.mock(Plugin.Service)({
+    trigger: <Name extends string, Input, Output>(_name: Name, _input: Input, output: Output) => {
+      onTrigger()
+      return Effect.succeed(output)
+    },
+    list: () =>
+      Effect.succeed([
+        {
+          "experimental.session.compacting": async () => {},
+        },
+      ] as never),
+    transformChatMessages: <M>(messages: M[]) => Effect.succeed(messages),
+    init: () => Effect.void,
+  })
+}
+
+function transportHookPlugin(declare: boolean, onTrigger?: () => void) {
+  return Layer.mock(Plugin.Service)({
+    trigger: <Name extends string, Input, Output>(name: Name, _input: Input, output: Output) => {
+      if (name === "chat.params") onTrigger?.()
+      return Effect.succeed(output)
+    },
+    list: () =>
+      Effect.succeed([
+        {
+          ...(declare ? { speculative: ["chat.params"] } : {}),
+          "chat.params": async () => {},
+        },
+      ] as never),
+    transformChatMessages: <M>(messages: M[]) => Effect.succeed(messages),
+    init: () => Effect.void,
+  })
+}
+
+function noPlugins() {
+  return Layer.mock(Plugin.Service)({
+    trigger: <Name extends string, Input, Output>(_name: Name, _input: Input, output: Output) => Effect.succeed(output),
+    list: () => Effect.succeed([]),
+    transformChatMessages: <M>(messages: M[]) => Effect.succeed(messages),
+    init: () => Effect.void,
+  })
+}
+
 const defaultProvider = wide()
 const compactionTestNode = LayerNode.group([
   SessionCompaction.node,
@@ -459,6 +531,18 @@ function compactionContext(context: string) {
         ;(output as { context: string[] }).context.push(context)
         return output
       })
+    },
+    list: () => Effect.succeed([]),
+    transformChatMessages: <M>(messages: M[]) => Effect.succeed(messages),
+    init: () => Effect.void,
+  })
+}
+
+function compactionPrompt(prompt: string) {
+  return Layer.mock(Plugin.Service)({
+    trigger: <Name extends string, Input, Output>(name: Name, _input: Input, output: Output) => {
+      if (name === "experimental.session.compacting") (output as { prompt?: string }).prompt = prompt
+      return Effect.succeed(output)
     },
     list: () => Effect.succeed([]),
     transformChatMessages: <M>(messages: M[]) => Effect.succeed(messages),
@@ -965,6 +1049,1158 @@ describe("session.compaction.prune", () => {
 })
 
 describe("session.compaction.process", () => {
+  itCompaction.instance("preparation preserves the plugin-override history clause", () =>
+    Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      yield* createUserMessage(session.id, "the exact historical conversation")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      const parentID = messages.at(-1)!.info.id
+      const prepared = yield* compaction.prepare({ parentID, messages, sessionID: session.id })
+      expect(prepared.prompt).toContain("custom summary instruction")
+      expect(prepared.prompt).toContain("The following is the conversation history:")
+      expect(prepared.prompt).toContain("the exact historical conversation")
+    }).pipe(withCompaction({ plugin: compactionPrompt("custom summary instruction") }))
+  )
+
+  itCompaction.instance("does not prepare or call the provider when background compaction is disabled", () => {
+    const model = createModel({ context: 100_000, output: 32_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push((input) => {
+      calls++
+      return reply("should not run")(input)
+    })
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      const parent = yield* createUserMessage(session.id, "flag off")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: parent.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: 66_000, input: 66_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      expect(calls).toBe(0)
+      expect(yield* compaction.backgroundCandidate({ sessionID: session.id })).toBeUndefined()
+      expect((yield* ssn.messages({ sessionID: session.id })).length).toBe(messages.length)
+    }).pipe(withCompaction({ llm: stub.llmLayer, config: backgroundConfig(false), plugin: noPlugins() }))
+  })
+
+  itCompaction.instance("bounds speculative requests across 25 simultaneous Sessions and settles admitted cancellations", () => {
+    const model = createModel({ context: 100_000, output: 32_000 })
+    let release!: () => void
+    const releasePromise = new Promise<void>((resolve) => { release = resolve })
+    let calls = 0
+    let active = 0
+    let peak = 0
+    const blockingLLM = Layer.succeed(LLM.Service, LLM.Service.of({
+      stream: (input) => {
+        calls++
+        active++
+        peak = Math.max(peak, active)
+        return Stream.fromEffect(Effect.promise(() => releasePromise)).pipe(
+          Stream.flatMap(() => reply("not published")(input)),
+          Stream.ensuring(Effect.sync(() => { active-- })),
+        )
+      },
+    }))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const database = yield* Database.Service
+      const compaction = yield* SessionCompaction.Service
+      const sessions = yield* Effect.forEach(Array.from({ length: 25 }, (_, i) => i), (i) =>
+        Effect.gen(function* () {
+          const session = yield* ssn.create({})
+          const user = yield* createUserMessage(session.id, `bounded-source-${i}`)
+          return { sessionID: session.id, parentID: user.id, messages: yield* ssn.messages({ sessionID: session.id }) }
+        }),
+      )
+      yield* Effect.forEach(sessions, (input) => compaction.startBackground({
+        ...input,
+        tokens: { total: 66_000, input: 66_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      }), { concurrency: 25 })
+      yield* pollWithTimeout(Effect.sync(() => calls >= 2 ? true : undefined), "two admitted speculative calls did not start", "5 seconds")
+      expect(calls).toBe(2)
+      expect(peak).toBeLessThanOrEqual(2)
+      const candidates = yield* Effect.forEach(sessions, (input) => compaction.backgroundCandidate({ sessionID: input.sessionID }))
+      expect(candidates.filter(Boolean)).toHaveLength(2)
+      expect((yield* compaction.backgroundStats()).triggerCount).toBe(2)
+      yield* Effect.forEach(sessions, (input) => compaction.cancelBackground({ sessionID: input.sessionID }))
+      release()
+      const rows = yield* database.readDb
+        .select({ agent: MaintenanceUsageTable.agent, requests: MaintenanceUsageTable.requests })
+        .from(MaintenanceUsageTable).all().pipe(Effect.orDie)
+      expect(rows).toHaveLength(2)
+      expect(rows.every((row) => row.agent === "compaction" && row.requests === 1)).toBe(true)
+      const after = yield* Effect.forEach(sessions, (input) => compaction.backgroundCandidate({ sessionID: input.sessionID }))
+      expect(after.every((candidate) => candidate === undefined)).toBe(true)
+    }).pipe(withCompaction({ llm: blockingLLM, config: backgroundConfig(), plugin: noPlugins() }))
+  }, 30_000)
+
+  itCompaction.instance("deduplicates per-Session background work and settles once on cancellation", () => {
+    const model = createModel({ context: 100_000, output: 32_000 })
+    let entered!: () => void
+    let release!: () => void
+    const enteredPromise = new Promise<void>((resolve) => (entered = resolve))
+    const releasePromise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let calls = 0
+    const blockingLLM = Layer.succeed(
+      LLM.Service,
+      LLM.Service.of({
+        stream: (input) => {
+          calls++
+          entered()
+          return Stream.fromEffect(Effect.promise(() => releasePromise)).pipe(
+            Stream.flatMap(() => reply("cancelled summary")(input)),
+          )
+        },
+      }),
+    )
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const database = yield* Database.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      const parent = yield* createUserMessage(session.id, "prepare a bounded maintenance summary")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      const input = {
+        parentID: parent.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: 66_000, input: 66_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      }
+      yield* compaction.startBackground(input)
+      yield* awaitWithTimeout(Effect.promise(() => enteredPromise), "background inference did not start")
+      yield* compaction.startBackground(input)
+      expect(calls).toBe(1)
+      expect((yield* compaction.backgroundCandidate({ sessionID: session.id }))?.status).toBe("running")
+      yield* compaction.cancelBackground({ sessionID: session.id })
+      expect(yield* compaction.backgroundCandidate({ sessionID: session.id })).toBeUndefined()
+      expect(calls).toBe(1)
+      const usage = yield* database.readDb
+        .select({ agent: MaintenanceUsageTable.agent, requests: MaintenanceUsageTable.requests })
+        .from(MaintenanceUsageTable)
+        .all()
+        .pipe(Effect.orDie)
+      expect(usage).toEqual([{ agent: "compaction", requests: 1 }])
+    }).pipe(withCompaction({ llm: blockingLLM, config: backgroundConfig(), plugin: noPlugins() }))
+  })
+
+  itCompaction.instance("a cancelled generation cannot be revived by late preparation", () => {
+    const model = createModel({ context: 100_000, output: 32_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push(reply("must not run", () => calls++))
+    let entered = false
+    let release!: () => void
+    const releasePromise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let listCalls = 0
+    const gatedPlugin = Layer.mock(Plugin.Service)({
+      trigger: <Name extends string, Input, Output>(_name: Name, _input: Input, output: Output) =>
+        Effect.succeed(output),
+      list: () => {
+        listCalls++
+        if (listCalls > 1) return Effect.succeed([] as never)
+        return Effect.gen(function* () {
+          entered = true
+          yield* Effect.promise(() => releasePromise)
+          return [] as never
+        })
+      },
+      transformChatMessages: <M>(messages: M[]) => Effect.succeed(messages),
+      init: () => Effect.void,
+    })
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const database = yield* Database.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      const parent = yield* createUserMessage(session.id, "cancel then complete late")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: parent.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: 66_000, input: 66_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      yield* pollWithTimeout(Effect.sync(() => (entered ? true : undefined)), "background preparation did not start")
+      yield* compaction.cancelBackground({ sessionID: session.id })
+      release()
+      yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((candidate) => (candidate ? undefined : true)),
+        ),
+        "cancelled candidate was revived",
+      )
+      expect(calls).toBe(0)
+      const usage = yield* database.readDb
+        .select({ requests: MaintenanceUsageTable.requests })
+        .from(MaintenanceUsageTable)
+        .all()
+        .pipe(Effect.orDie)
+      expect(usage).toEqual([])
+    }).pipe(withCompaction({ llm: stub.llmLayer, config: backgroundConfig(), plugin: gatedPlugin }))
+  })
+
+  itCompaction.instance("runs isolated background inference once and settles maintenance usage without Session writes", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let captured: LLM.StreamInput | undefined
+    let calls = 0
+    stub.push(reply("speculative summary", (input) => {
+      calls++
+      captured = input
+    }))
+    const routedProvider = ProviderTest.fake({
+      model,
+      resolveInheritedRoutedModel: Effect.fn("TestProvider.resolveBackgroundLease")((input) => {
+        const attribution = {
+          sessionID: input.sessionID,
+          affinityDomain: "opencode-provider/test",
+          providerID: input.providerID,
+          routeRevision: 23,
+          routeKind: "account" as const,
+          accountID: "background-account",
+        } satisfies ProviderRouteResolution.RouteAttribution
+        const lease = {
+          sessionID: input.sessionID,
+          affinityDomain: attribution.affinityDomain,
+          routeRevision: attribution.routeRevision,
+          route: {
+            kind: "account" as const,
+            providerID: input.providerID,
+            accountID: "background-account",
+            credentialHandle: "background-secret-handle",
+            credentialRevision: 4,
+          },
+        } satisfies ProviderRouteResolution.ProviderRouteLease
+        return Effect.succeed({ model, route: { attribution, lease } as never })
+      }),
+    })
+
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const database = yield* Database.Service
+      const compaction = yield* SessionCompaction.Service
+      const test = yield* TestInstance
+      const configValue = Schema.decodeUnknownSync(ConfigV1.Info)({
+        experimental: { background_compaction: true },
+        compaction: { models: { small: "test/test-model" }, tail_turns: 2 },
+      }) as ConfigV1.Info
+      const inputTokens = Math.floor(usableContext({ cfg: configValue, model }) * 0.9)
+      const session = yield* ssn.create({})
+      const first = yield* createUserMessage(session.id, "old context that should be summarized")
+      const firstAssistant = yield* createAssistantMessage(session.id, first.id, test.directory)
+      const second = yield* createUserMessage(session.id, "retain the second user turn verbatim")
+      const secondAssistant = yield* createAssistantMessage(session.id, second.id, test.directory)
+      const retainedTool = yield* ssn.updatePart({
+        id: PartID.ascending(),
+        messageID: secondAssistant.id,
+        sessionID: session.id,
+        type: "tool",
+        callID: "retained-tool-call",
+        tool: "read",
+        state: {
+          status: "completed",
+          input: { filePath: "src/retained.ts" },
+          output: "retained tool output",
+          title: "src/retained.ts",
+          metadata: {},
+          time: { start: Date.now(), end: Date.now() },
+        },
+      })
+      const parent = yield* createUserMessage(session.id, "preserve the relevant migration and test details")
+      const latestAssistant = yield* createAssistantMessage(session.id, parent.id, test.directory)
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      const before = messages.map((message) => ({ id: message.info.id, parts: message.parts.map((part) => part.id) }))
+      const route = {
+        sessionID: session.id,
+        affinityDomain: "opencode-provider/test",
+        providerID: ref.providerID,
+        routeRevision: 23,
+        routeKind: "account",
+        accountID: "background-account",
+      } satisfies ProviderRouteResolution.RouteAttribution
+
+      yield* compaction.startBackground({
+        parentID: parent.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: inputTokens, input: inputTokens, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+        route,
+      })
+      const started = yield* compaction.backgroundCandidate({ sessionID: session.id })
+      expect(started?.status).toBe("running")
+      const candidate = yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((value) => (value && value.status !== "running" ? value : undefined)),
+        ),
+        "background compaction did not finish",
+        "3 seconds",
+      )
+
+      expect(candidate.status).toBe("ready")
+      expect(candidate.summary).toBe("speculative summary")
+      expect(calls).toBe(1)
+      expect(captured).toMatchObject({
+        agent: { name: "compaction" },
+        tools: {},
+        toolChoice: "none",
+        continuity: "isolated",
+        route: { routeKind: "account", accountID: "background-account" },
+      })
+      expect(captured?.messages).toEqual([
+        { role: "user", content: [{ type: "text", text: expect.stringContaining("old context that should be summarized") }] },
+      ])
+      expect(JSON.stringify(captured?.messages)).not.toContain("retain the second user turn verbatim")
+      const after = yield* ssn.messages({ sessionID: session.id })
+      expect(after.map((message) => ({ id: message.info.id, parts: message.parts.map((part) => part.id) }))).toEqual(before)
+
+      yield* compaction.create({
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        sourceMessageID: first.id,
+        auto: true,
+      })
+      const compactionMessages = yield* ssn.messages({ sessionID: session.id })
+      const marker = compactionMessages.find((message) => message.parts.some((part) => part.type === "compaction"))
+      expect(marker).toBeTruthy()
+      const processed = yield* compaction.process({
+        parentID: marker!.info.id,
+        messages: compactionMessages,
+        sessionID: session.id,
+        auto: true,
+        route,
+      })
+      expect(processed).toBe("continue")
+      expect(calls).toBe(1)
+      const afterPromotion = yield* ssn.messages({ sessionID: session.id })
+      const promotedMarker = afterPromotion.find((message) => message.info.id === marker!.info.id)
+      expect(promotedMarker?.parts.find((part) => part.type === "compaction")).toMatchObject({
+        pending: false,
+        tail_start_id: second.id,
+      })
+      const promotedSummary = afterPromotion.find((message) => message.info.role === "assistant" && message.info.summary)
+      expect(promotedSummary?.info).toMatchObject({
+        role: "assistant",
+        parentID: marker!.info.id,
+        mode: "compaction",
+        agent: "compaction",
+        summary: true,
+        finish: "stop",
+      })
+      expect(promotedSummary?.parts.some((part) => part.type === "text" && part.text === "speculative summary")).toBe(true)
+      const continuation = afterPromotion.at(-1)
+      const continuationText = continuation?.parts[0]?.type === "text" ? continuation.parts[0].text : ""
+      expect(continuationText).toContain(`Session ID: ${session.id}`)
+      expect(continuationText).toContain(`Checkpoint message ID: ${promotedSummary!.info.id}`)
+      expect(continuationText).toContain(`checkpointMessageID="${promotedSummary!.info.id}"`)
+      expect(promotedSummary?.parts.some((part) => part.type === "step-start")).toBe(true)
+      const promotedInfo = promotedSummary!.info as SessionV1.Assistant
+      const promotedFinish = promotedSummary?.parts.find((part) => part.type === "step-finish")
+      expect(promotedFinish).toMatchObject({ type: "step-finish", reason: "stop", cost: promotedInfo.cost })
+      expect(promotedFinish?.type === "step-finish" ? promotedFinish.tokens.total : undefined).toBe(
+        promotedInfo.tokens.total,
+      )
+      const visible = (yield* MessageV2.filterCompactedEffect(session.id)).map((message) => message.info.id)
+      expect(visible).not.toContain(first.id)
+      expect(visible).not.toContain(firstAssistant.id)
+      expect(visible).toContain(second.id)
+      expect(visible).toContain(secondAssistant.id)
+      expect(visible).toContain(parent.id)
+      expect(visible).toContain(latestAssistant.id)
+      // A retained whole turn keeps its tool call/result causally adjacent; the
+      // speculative summary never splits or summarizes into that boundary.
+      expect(
+        afterPromotion.find((message) => message.info.id === secondAssistant.id)?.parts.some(
+          (part) => part.id === retainedTool.id && part.type === "tool",
+        ),
+      ).toBe(true)
+
+      const rows = yield* database.readDb
+        .select({
+          agent: MaintenanceUsageTable.agent,
+          sessionID: MaintenanceUsageTable.session_id,
+          modelID: MaintenanceUsageTable.model_id,
+          routeKind: MaintenanceUsageTable.route_kind,
+          accountID: MaintenanceUsageTable.account_id,
+          requests: MaintenanceUsageTable.requests,
+          totalTokens: MaintenanceUsageTable.total_tokens,
+        })
+        .from(MaintenanceUsageTable)
+        .all()
+        .pipe(Effect.orDie)
+      expect(rows).toEqual([
+        {
+          agent: "compaction",
+          sessionID: session.id,
+          modelID: model.id,
+          routeKind: "account",
+          accountID: "background-account",
+          requests: 1,
+          totalTokens: 2,
+        },
+      ])
+      // The promoted message carries the receipt's cost/tokens, but the
+      // physical request is settled only in maintenance_usage; never both.
+      const perMessage = yield* database.readDb.select({ id: UsageRecordTable.message_id }).from(UsageRecordTable).all().pipe(Effect.orDie)
+      expect(perMessage).toEqual([])
+      const stats = yield* compaction.backgroundStats()
+      expect(stats).toMatchObject({
+        triggerCount: 1,
+        readyCount: 1,
+        reusedCount: 1,
+        failedCount: 0,
+        staleCount: 0,
+      })
+      expect(stats.precomputeMs).toBeGreaterThanOrEqual(0)
+    }).pipe(withCompaction({
+      llm: stub.llmLayer,
+      provider: routedProvider,
+      config: backgroundConfig(true, 2),
+      plugin: noPlugins(),
+    }))
+  })
+
+  itCompaction.instance("rejects a background candidate when the summarized source changes and falls back once", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push(reply("stale speculative summary", () => calls++))
+    stub.push(reply("foreground summary after source change", () => calls++))
+    const routedProvider = ProviderTest.fake({
+      model,
+      resolveInheritedRoutedModel: Effect.fn("TestProvider.resolveStaleBackgroundLease")((input) => {
+        const attribution = {
+          sessionID: input.sessionID,
+          affinityDomain: "opencode-provider/test",
+          providerID: input.providerID,
+          routeRevision: 31,
+          routeKind: "account" as const,
+          accountID: "background-account",
+        } satisfies ProviderRouteResolution.RouteAttribution
+        const lease = {
+          sessionID: input.sessionID,
+          affinityDomain: attribution.affinityDomain,
+          routeRevision: attribution.routeRevision,
+          route: {
+            kind: "account" as const,
+            providerID: input.providerID,
+            accountID: "background-account",
+            credentialHandle: "background-secret-handle",
+            credentialRevision: 4,
+          },
+        } satisfies ProviderRouteResolution.ProviderRouteLease
+        return Effect.succeed({ model, route: { attribution, lease } as never })
+      }),
+    })
+
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const test = yield* TestInstance
+      const database = yield* Database.Service
+      const compaction = yield* SessionCompaction.Service
+      const configValue = Schema.decodeUnknownSync(ConfigV1.Info)({
+        experimental: { background_compaction: true },
+        compaction: { models: { small: "test/test-model" } },
+      }) as ConfigV1.Info
+      const inputTokens = Math.floor(usableContext({ cfg: configValue, model }) * 0.9)
+      const session = yield* ssn.create({})
+      const source = yield* createUserMessage(session.id, "original text used to make the speculative summary")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      const route = {
+        sessionID: session.id,
+        affinityDomain: "opencode-provider/test",
+        providerID: ref.providerID,
+        routeRevision: 31,
+        routeKind: "account",
+        accountID: "background-account",
+      } satisfies ProviderRouteResolution.RouteAttribution
+      yield* compaction.startBackground({
+        parentID: source.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: inputTokens, input: inputTokens, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+        route,
+      })
+      const ready = yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((candidate) => candidate?.status === "ready" ? candidate : undefined),
+        ),
+        "speculative summary did not complete",
+      )
+      expect(ready.summary).toBe("stale speculative summary")
+
+      const sourceParts = messages[0]!.parts
+      const sourceText = sourceParts.find((part): part is SessionV1.TextPart => part.type === "text")!
+      yield* ssn.updatePart({ ...sourceText, text: "changed source invalidates the speculative summary" })
+      yield* compaction.create({
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        sourceMessageID: source.id,
+        auto: true,
+      })
+      const withMarker = yield* ssn.messages({ sessionID: session.id })
+      const marker = withMarker.find((message) => message.parts.some((part) => part.type === "compaction"))!
+      const result = yield* compaction.process({
+        parentID: marker.info.id,
+        messages: withMarker,
+        sessionID: session.id,
+        auto: true,
+        route,
+      })
+      expect(result).toBe("continue")
+      expect(calls).toBe(2)
+      expect(yield* compaction.backgroundCandidate({ sessionID: session.id })).toBeUndefined()
+      const finalMessages = yield* ssn.messages({ sessionID: session.id })
+      const summary = finalMessages.find((message) => message.info.role === "assistant" && message.info.summary)
+      expect(summary?.parts.some((part) => part.type === "text" && part.text === "foreground summary after source change")).toBe(true)
+      // Two physical requests, two receipts: the discarded speculative call is
+      // maintenance usage; the foreground summary has its own message record.
+      const maintenance = yield* database.readDb
+        .select({ requests: MaintenanceUsageTable.requests })
+        .from(MaintenanceUsageTable)
+        .all()
+        .pipe(Effect.orDie)
+      expect(maintenance).toEqual([{ requests: 1 }])
+      const perMessage = yield* database.readDb.select({ id: UsageRecordTable.message_id }).from(UsageRecordTable).all().pipe(Effect.orDie)
+      expect(perMessage).toHaveLength(1)
+      const stats = yield* compaction.backgroundStats()
+      expect(stats).toMatchObject({ triggerCount: 1, readyCount: 1, staleCount: 1, reusedCount: 0 })
+      expect(stats.cancelledCount).toBe(1)
+    }).pipe(withCompaction({
+      llm: stub.llmLayer,
+      provider: routedProvider,
+      config: backgroundConfig(),
+      plugin: noPlugins(),
+    }))
+  })
+
+  itCompaction.instance("rejects a candidate when compaction config changes the selected tail", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push(reply("tail-2 summary", () => calls++))
+    stub.push(reply("tail-1 foreground summary", () => calls++))
+    const config = mutableBackgroundConfig(true, 2)
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const configValue = Schema.decodeUnknownSync(ConfigV1.Info)({
+        experimental: { background_compaction: true },
+        compaction: { models: { small: "test/test-model" }, tail_turns: 2 },
+      }) as ConfigV1.Info
+      const inputTokens = Math.floor(usableContext({ cfg: configValue, model }) * 0.9)
+      const session = yield* ssn.create({})
+      yield* createUserMessage(session.id, "first turn to summarize")
+      const second = yield* createUserMessage(session.id, "second turn to retain or summarize")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: second.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: inputTokens, input: inputTokens, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((candidate) => (candidate?.status === "ready" ? candidate : undefined)),
+        ),
+        "tail-2 candidate did not become ready",
+        "3 seconds",
+      )
+      yield* compaction.create({
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        sourceMessageID: second.id,
+        auto: true,
+      })
+      config.setTailTurns(1)
+      const withMarker = yield* ssn.messages({ sessionID: session.id })
+      const marker = withMarker.find((message) => message.parts.some((part) => part.type === "compaction"))!
+      const result = yield* compaction.process({
+        parentID: marker.info.id,
+        messages: withMarker,
+        sessionID: session.id,
+        auto: true,
+      })
+      expect(result).toBe("continue")
+      expect(calls).toBe(2)
+      expect(yield* compaction.backgroundCandidate({ sessionID: session.id })).toBeUndefined()
+      const summary = (yield* ssn.messages({ sessionID: session.id })).find(
+        (message) => message.info.role === "assistant" && message.info.summary,
+      )
+      expect(summary?.parts.some((part) => part.type === "text" && part.text === "tail-1 foreground summary")).toBe(
+        true,
+      )
+    }).pipe(
+      withCompaction({ llm: stub.llmLayer, config: config.layer, plugin: noPlugins() }),
+    )
+  })
+
+  itCompaction.instance("invalidates a candidate when a revert removes part of its source history", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push(reply("pre-revert summary", () => calls++))
+    stub.push(reply("post-revert foreground summary", () => calls++))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const configValue = Schema.decodeUnknownSync(ConfigV1.Info)({
+        experimental: { background_compaction: true },
+        compaction: { models: { small: "test/test-model" } },
+      }) as ConfigV1.Info
+      const inputTokens = Math.floor(usableContext({ cfg: configValue, model }) * 0.9)
+      const session = yield* ssn.create({})
+      const first = yield* createUserMessage(session.id, "kept before revert")
+      const second = yield* createUserMessage(session.id, "removed by revert")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: second.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: inputTokens, input: inputTokens, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((candidate) => (candidate?.status === "ready" ? candidate : undefined)),
+        ),
+        "pre-revert candidate did not become ready",
+        "3 seconds",
+      )
+      yield* ssn.removeMessage({ sessionID: session.id, messageID: second.id })
+      yield* compaction.create({
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        sourceMessageID: first.id,
+        auto: true,
+      })
+      const withMarker = yield* ssn.messages({ sessionID: session.id })
+      const marker = withMarker.find((message) => message.parts.some((part) => part.type === "compaction"))!
+      const result = yield* compaction.process({
+        parentID: marker.info.id,
+        messages: withMarker,
+        sessionID: session.id,
+        auto: true,
+      })
+      expect(result).toBe("continue")
+      expect(calls).toBe(2)
+      expect(yield* compaction.backgroundCandidate({ sessionID: session.id })).toBeUndefined()
+      const summary = (yield* ssn.messages({ sessionID: session.id })).find(
+        (message) => message.info.role === "assistant" && message.info.summary,
+      )
+      expect(
+        summary?.parts.some((part) => part.type === "text" && part.text === "post-revert foreground summary"),
+      ).toBe(true)
+    }).pipe(withCompaction({ llm: stub.llmLayer, config: backgroundConfig(), plugin: noPlugins() }))
+  })
+
+  itCompaction.instance("invalidates a ready candidate when a new user turn is admitted", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push(reply("pre-new-turn summary", () => calls++))
+    stub.push(reply("post-new-turn foreground summary", () => calls++))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const configValue = Schema.decodeUnknownSync(ConfigV1.Info)({
+        experimental: { background_compaction: true },
+        compaction: { models: { small: "test/test-model" } },
+      }) as ConfigV1.Info
+      const inputTokens = Math.floor(usableContext({ cfg: configValue, model }) * 0.9)
+      const session = yield* ssn.create({})
+      const first = yield* createUserMessage(session.id, "first user turn")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: first.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: inputTokens, input: inputTokens, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((candidate) => (candidate?.status === "ready" ? candidate : undefined)),
+        ),
+        "pre-turn candidate did not become ready",
+        "3 seconds",
+      )
+      const second = yield* createUserMessage(session.id, "new user turn admitted after preparation")
+      yield* compaction.create({
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        sourceMessageID: second.id,
+        auto: true,
+      })
+      const withMarker = yield* ssn.messages({ sessionID: session.id })
+      const marker = withMarker.find((message) => message.parts.some((part) => part.type === "compaction"))!
+      const result = yield* compaction.process({
+        parentID: marker.info.id,
+        messages: withMarker,
+        sessionID: session.id,
+        auto: true,
+      })
+      expect(result).toBe("continue")
+      expect(calls).toBe(2)
+      expect(yield* compaction.backgroundCandidate({ sessionID: session.id })).toBeUndefined()
+      const summary = (yield* ssn.messages({ sessionID: session.id })).find(
+        (message) => message.info.role === "assistant" && message.info.summary,
+      )
+      expect(
+        summary?.parts.some((part) => part.type === "text" && part.text === "post-new-turn foreground summary"),
+      ).toBe(true)
+    }).pipe(withCompaction({ llm: stub.llmLayer, config: backgroundConfig(), plugin: noPlugins() }))
+  })
+
+  itCompaction.instance("rejects a candidate when the authorized route revision changes", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push(reply("route-41 summary", () => calls++))
+    stub.push(reply("route-42 foreground summary", () => calls++))
+    const routedProvider = ProviderTest.fake({
+      model,
+      resolveInheritedRoutedModel: Effect.fn("TestProvider.resolveRevisionLease")((input) => {
+        const revision = input.route?.routeRevision ?? 41
+        const attribution = {
+          sessionID: input.sessionID,
+          affinityDomain: "opencode-provider/test",
+          providerID: input.providerID,
+          routeRevision: revision,
+          routeKind: "account" as const,
+          accountID: "background-account",
+        } satisfies ProviderRouteResolution.RouteAttribution
+        const lease = {
+          sessionID: input.sessionID,
+          affinityDomain: attribution.affinityDomain,
+          routeRevision: revision,
+          route: {
+            kind: "account" as const,
+            providerID: input.providerID,
+            accountID: "background-account",
+            credentialHandle: "background-secret-handle",
+            credentialRevision: revision,
+          },
+        } satisfies ProviderRouteResolution.ProviderRouteLease
+        return Effect.succeed({ model, route: { attribution, lease } as never })
+      }),
+    })
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const configValue = Schema.decodeUnknownSync(ConfigV1.Info)({
+        experimental: { background_compaction: true },
+        compaction: { models: { small: "test/test-model" } },
+      }) as ConfigV1.Info
+      const inputTokens = Math.floor(usableContext({ cfg: configValue, model }) * 0.9)
+      const session = yield* ssn.create({})
+      const source = yield* createUserMessage(session.id, "route revision source")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      const route = (revision: number) => ({
+        sessionID: session.id,
+        affinityDomain: "opencode-provider/test",
+        providerID: ref.providerID,
+        routeRevision: revision,
+        routeKind: "account",
+        accountID: "background-account",
+      }) satisfies ProviderRouteResolution.RouteAttribution
+      yield* compaction.startBackground({
+        parentID: source.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: inputTokens, input: inputTokens, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+        route: route(41),
+      })
+      yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((candidate) => (candidate?.status === "ready" ? candidate : undefined)),
+        ),
+        "route-41 candidate did not become ready",
+        "3 seconds",
+      )
+      yield* compaction.create({
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        sourceMessageID: source.id,
+        auto: true,
+      })
+      const withMarker = yield* ssn.messages({ sessionID: session.id })
+      const marker = withMarker.find((message) => message.parts.some((part) => part.type === "compaction"))!
+      const result = yield* compaction.process({
+        parentID: marker.info.id,
+        messages: withMarker,
+        sessionID: session.id,
+        auto: true,
+        route: route(42),
+      })
+      expect(result).toBe("continue")
+      expect(calls).toBe(2)
+      expect(yield* compaction.backgroundCandidate({ sessionID: session.id })).toBeUndefined()
+      const summary = (yield* ssn.messages({ sessionID: session.id })).find(
+        (message) => message.info.role === "assistant" && message.info.summary,
+      )
+      expect(
+        summary?.parts.some((part) => part.type === "text" && part.text === "route-42 foreground summary"),
+      ).toBe(true)
+    }).pipe(
+      withCompaction({
+        llm: stub.llmLayer,
+        provider: routedProvider,
+        config: backgroundConfig(),
+        plugin: noPlugins(),
+      }),
+    )
+  })
+
+  itCompaction.instance("does not invoke prompt-shaping plugin hooks speculatively", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    let triggers = 0
+    stub.push(reply("must not run", () => calls++))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      const parent = yield* createUserMessage(session.id, "plugin-hooked history")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: parent.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: 1_350_000, input: 1_350_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      expect(calls).toBe(0)
+      expect(triggers).toBe(0)
+      yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((candidate) => (candidate ? undefined : true)),
+        ),
+        "hook-blocked candidate was not discarded",
+      )
+    }).pipe(
+      withCompaction({
+        llm: stub.llmLayer,
+        config: backgroundConfig(),
+        plugin: promptHookPlugin(() => triggers++),
+      }),
+    )
+  })
+
+  itCompaction.instance("skips speculation when a transport hook is not declared pure", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    let triggers = 0
+    stub.push(reply("must not run", () => calls++))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      const parent = yield* createUserMessage(session.id, "impure transport hook history")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: parent.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: 1_350_000, input: 1_350_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((candidate) => (candidate ? undefined : true)),
+        ),
+        "impure transport hook did not block speculation",
+      )
+      expect(calls).toBe(0)
+      expect(triggers).toBe(0)
+    }).pipe(
+      withCompaction({
+        llm: stub.llmLayer,
+        config: backgroundConfig(),
+        plugin: transportHookPlugin(false, () => triggers++),
+      }),
+    )
+  })
+
+  itCompaction.instance("allows speculation when the transport hook is declared pure", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push(reply("pure-hook summary", () => calls++))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      const parent = yield* createUserMessage(session.id, "pure transport hook history")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: parent.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: 1_350_000, input: 1_350_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      const candidate = yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((value) => (value?.status === "ready" ? value : undefined)),
+        ),
+        "pure transport hook candidate did not become ready",
+      )
+      expect(candidate.summary).toBe("pure-hook summary")
+      expect(calls).toBe(1)
+    }).pipe(
+      withCompaction({
+        llm: stub.llmLayer,
+        config: backgroundConfig(),
+        plugin: transportHookPlugin(true),
+      }),
+    )
+  })
+
+  itCompaction.instance("schedules speculative preparation off the quiescence path", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    stub.push(reply("nonblocking summary"))
+    let entered = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let listCalls = 0
+    const slowPlugin = Layer.mock(Plugin.Service)({
+      trigger: <Name extends string, Input, Output>(_name: Name, _input: Input, output: Output) =>
+        Effect.succeed(output),
+      list: () => {
+        listCalls++
+        if (listCalls > 1) return Effect.succeed([] as never)
+        return Effect.gen(function* () {
+          entered = true
+          yield* Effect.promise(() => gate)
+          return [] as never
+        })
+      },
+      transformChatMessages: <M>(messages: M[]) => Effect.succeed(messages),
+      init: () => Effect.void,
+    })
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      const parent = yield* createUserMessage(session.id, "nonblocking preparation history")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction
+        .startBackground({
+          parentID: parent.id,
+          messages,
+          sessionID: session.id,
+          tokens: { total: 1_350_000, input: 1_350_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          primaryModel: model,
+        })
+        .pipe(Effect.timeout("2 seconds"))
+      expect((yield* compaction.backgroundCandidate({ sessionID: session.id }))?.status).toBe("running")
+      yield* pollWithTimeout(Effect.sync(() => (entered ? true : undefined)), "background preparation did not start")
+      release()
+      const candidate = yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((value) => (value?.status === "ready" ? value : undefined)),
+        ),
+        "background candidate did not finish after preparation released",
+      )
+      expect(candidate.summary).toBe("nonblocking summary")
+    }).pipe(
+      withCompaction({
+        llm: stub.llmLayer,
+        config: backgroundConfig(),
+        plugin: slowPlugin,
+      }),
+    )
+  })
+
+  itCompaction.instance("never reuses a background candidate across Sessions", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push(reply("summary for session a", () => calls++))
+    stub.push(reply("summary for session b", () => calls++))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const first = yield* ssn.create({})
+      const firstUser = yield* createUserMessage(first.id, "identical history")
+      const firstMessages = yield* ssn.messages({ sessionID: first.id })
+      yield* compaction.startBackground({
+        parentID: firstUser.id,
+        messages: firstMessages,
+        sessionID: first.id,
+        tokens: { total: 1_350_000, input: 1_350_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      const firstCandidate = yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: first.id }).pipe(
+          Effect.map((candidate) => (candidate?.status === "ready" ? candidate : undefined)),
+        ),
+        "first Session candidate did not become ready",
+        "3 seconds",
+      )
+      expect(firstCandidate.summary).toBe("summary for session a")
+
+      const second = yield* ssn.create({})
+      const secondUser = yield* createUserMessage(second.id, "identical history")
+      yield* compaction.create({
+        sessionID: second.id,
+        agent: "build",
+        model: ref,
+        sourceMessageID: secondUser.id,
+        auto: true,
+      })
+      const secondMessages = yield* ssn.messages({ sessionID: second.id })
+      const marker = secondMessages.find((message) => message.parts.some((part) => part.type === "compaction"))!
+      const result = yield* compaction.process({
+        parentID: marker.info.id,
+        messages: secondMessages,
+        sessionID: second.id,
+        auto: true,
+      })
+      expect(result).toBe("continue")
+      expect(calls).toBe(2)
+      expect((yield* compaction.backgroundCandidate({ sessionID: first.id }))?.status).toBe("ready")
+      const summary = (yield* ssn.messages({ sessionID: second.id })).find(
+        (message) => message.info.role === "assistant" && message.info.summary,
+      )
+      expect(summary?.parts.some((part) => part.type === "text" && part.text === "summary for session b")).toBe(true)
+    }).pipe(withCompaction({ llm: stub.llmLayer, config: backgroundConfig(), plugin: noPlugins() }))
+  })
+
+  itCompaction.instance("never reuses a background candidate for overflow recovery", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push(reply("speculative summary", () => calls++))
+    stub.push(reply("overflow foreground summary", () => calls++))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      const older = yield* createUserMessage(session.id, "older user turn")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: older.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: 1_350_000, input: 1_350_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((candidate) => (candidate?.status === "ready" ? candidate : undefined)),
+        ),
+        "candidate did not become ready",
+        "3 seconds",
+      )
+      yield* compaction.create({
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        sourceMessageID: older.id,
+        auto: true,
+        overflow: true,
+      })
+      const withMarker = yield* ssn.messages({ sessionID: session.id })
+      const marker = withMarker.find((message) => message.parts.some((part) => part.type === "compaction"))!
+      const result = yield* compaction.process({
+        parentID: marker.info.id,
+        messages: withMarker,
+        sessionID: session.id,
+        auto: true,
+        overflow: true,
+      })
+      expect(result).toBe("continue")
+      expect(calls).toBe(2)
+      expect(yield* compaction.backgroundCandidate({ sessionID: session.id })).toBeUndefined()
+      const summary = (yield* ssn.messages({ sessionID: session.id })).find(
+        (message) => message.info.role === "assistant" && message.info.summary,
+      )
+      expect(summary?.parts.some((part) => part.type === "text" && part.text === "overflow foreground summary")).toBe(
+        true,
+      )
+    }).pipe(withCompaction({ llm: stub.llmLayer, config: backgroundConfig(), plugin: noPlugins() }))
+  })
+
+  itCompaction.instance("does not publish a length-truncated background summary as ready", () => {
+    const model = createModel({ context: 1_500_000, output: 128_000 })
+    const stub = llm()
+    let calls = 0
+    stub.push((_input) => {
+      calls++
+      return Stream.make(
+        LLMEvent.textStart({ id: "txt-length" }),
+        LLMEvent.textDelta({ id: "txt-length", text: "truncated summary" }),
+        LLMEvent.textEnd({ id: "txt-length" }),
+        LLMEvent.stepFinish({ index: 0, reason: "length", usage: basicUsage() }),
+        LLMEvent.finish({ reason: "length", usage: basicUsage() }),
+      )
+    })
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const database = yield* Database.Service
+      const compaction = yield* SessionCompaction.Service
+      const session = yield* ssn.create({})
+      const parent = yield* createUserMessage(session.id, "length finish")
+      const messages = yield* ssn.messages({ sessionID: session.id })
+      yield* compaction.startBackground({
+        parentID: parent.id,
+        messages,
+        sessionID: session.id,
+        tokens: { total: 1_350_000, input: 1_350_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        primaryModel: model,
+      })
+      const candidate = yield* pollWithTimeout(
+        compaction.backgroundCandidate({ sessionID: session.id }).pipe(
+          Effect.map((value) => (value && value.status !== "running" ? value : undefined)),
+        ),
+        "background attempt did not settle",
+        "3 seconds",
+      )
+      expect(candidate.status).toBe("failed")
+      expect(candidate.summary).toBeUndefined()
+      expect(calls).toBe(1)
+      expect((yield* ssn.messages({ sessionID: session.id })).length).toBe(messages.length)
+      expect(yield* compaction.backgroundStats()).toMatchObject({ triggerCount: 1, readyCount: 0, failedCount: 1 })
+      const usage = yield* database.readDb
+        .select({ requests: MaintenanceUsageTable.requests })
+        .from(MaintenanceUsageTable)
+        .all()
+        .pipe(Effect.orDie)
+      expect(usage).toEqual([{ requests: 1 }])
+    }).pipe(withCompaction({ llm: stub.llmLayer, config: backgroundConfig(), plugin: noPlugins() }))
+  })
+
   it.instance(
     "throws when parent is not a user message",
     Effect.gen(function* () {
@@ -1092,6 +2328,19 @@ describe("session.compaction.process", () => {
           accountID: "account-test",
         } satisfies ProviderRouteResolution.RouteAttribution
 
+        const beforePreparation = messages.length
+        const prepared = yield* SessionCompaction.use.prepare({
+          parentID: parent.id,
+          messages,
+          sessionID: session.id,
+          route,
+        })
+        expect(prepared.model.id).toBe(model.id)
+        expect(prepared.usage).toEqual({ routeKind: "account", accountID: "account-test" })
+        expect(prepared.lease).toMatchObject({ route: { accountID: "account-test", credentialRevision: 9 } })
+        expect(prepared.prompt).toContain("hello")
+        expect((yield* ssn.messages({ sessionID: session.id })).length).toBe(beforePreparation)
+
         const result = yield* SessionCompaction.use.process({
           parentID: parent.id,
           messages,
@@ -1104,6 +2353,7 @@ describe("session.compaction.process", () => {
         expect(direct).toEqual([])
         expect(inherited).toContainEqual({ providerID: "test", modelID: "test-model" })
         expect(processorRoute).toEqual({ routeKind: "account", accountID: "account-test" })
+        expect(prepared.usage).toEqual(processorRoute)
         expect(processorLease).toMatchObject({
           sessionID: session.id,
           affinityDomain: "opencode-provider/test",
@@ -1680,6 +2930,8 @@ describe("session.compaction.process", () => {
       })
       if (last?.parts[0]?.type === "text") {
         expect(last.parts[0].text).toContain("Continue if you have next steps")
+        expect(last.parts[0].text).toContain(`Session ID: ${session.id}`)
+        expect(last.parts[0].text).toContain(`Compaction summary message ID: ${all.at(-2)?.info.id}`)
       }
     }),
   )
@@ -1709,6 +2961,7 @@ describe("session.compaction.process", () => {
         synthetic: true,
         metadata: { compaction_continue: true },
       })
+      expect(last?.parts[0]?.type === "text" ? last.parts[0].text : "").toContain(`Session ID: ${session.id}`)
     }),
   )
 
@@ -2335,9 +3588,14 @@ describe("session.compaction.process", () => {
     () => {
       const stub = llm()
       let captured = ""
+      let capturedPrompt = ""
       stub.push(
         reply("summary", (input) => {
           captured = JSON.stringify(input.messages)
+          const content = input.messages[0]?.content
+          capturedPrompt = Array.isArray(content)
+            ? content.map((part) => (typeof part === "object" && part && "text" in part ? part.text : "")).join("\n")
+            : ""
         }),
       )
 
@@ -2352,6 +3610,11 @@ describe("session.compaction.process", () => {
         const msgs = yield* ssn.messages({ sessionID: session.id })
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
+        const prepared = yield* SessionCompaction.use.prepare({
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+        })
         yield* SessionCompaction.use.process({
           parentID: parent!,
           messages: msgs,
@@ -2363,6 +3626,8 @@ describe("session.compaction.process", () => {
         expect(captured.indexOf("</conversation>")).toBeLessThan(
           captured.indexOf("Prioritize unresolved migration details"),
         )
+        expect(capturedPrompt).toContain(prepared.prompt)
+        expect(prepared.model.id).toBe(createModel({ context: 100_000, output: 32_000 }).id)
       }).pipe(
         withCompaction({
           llm: stub.llmLayer,
@@ -2523,6 +3788,127 @@ describe("session.compaction.process", () => {
       expect(part?.type).toBe("compaction")
       expect(part?.tail_start_id).toBe(keep.id)
     }).pipe(withCompaction({ config: cfg({ tail_turns: 2, preserve_recent_tokens: 500 }) })),
+  )
+
+  // Manual, explicitly gated benchmark. It measures the same fake provider
+  // latency (100 ms) for foreground compaction and background precompute, so
+  // the numbers prove mechanism/avoided due-time calls, not production cache
+  // or provider economics.
+  const benchmarkIt =
+    process.env.OPENFORK_BACKGROUND_COMPACTION_BENCH === "1" ? itCompaction.instance : itCompaction.instance.skip
+  benchmarkIt(
+    "benchmark foreground vs background candidate at 1/3/6 concurrent Sessions",
+    () => {
+      const model = createModel({ context: 1_500_000, output: 128_000 })
+      const configValue = Schema.decodeUnknownSync(ConfigV1.Info)({
+        experimental: { background_compaction: true },
+        compaction: { models: { small: "test/test-model" } },
+      }) as ConfigV1.Info
+      const inputTokens = Math.floor(usableContext({ cfg: configValue, model }) * 0.9)
+      const stub = llm()
+      let calls = 0
+      const delayed = (text: string) => (input: LLM.StreamInput) =>
+        Stream.fromEffect(
+          Effect.sync(() => {
+            calls++
+          }).pipe(Effect.andThen(Effect.sleep("100 millis"))),
+        ).pipe(Stream.flatMap(() => reply(text)(input)))
+      for (let i = 0; i < 20; i++) stub.push(delayed(`benchmark summary ${i}`))
+      const measure = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.gen(function* () {
+          const started = performance.now()
+          const value = yield* effect
+          return { value, ms: performance.now() - started }
+        })
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const compaction = yield* SessionCompaction.Service
+        for (const n of [1, 3, 6]) {
+          const foregroundSessions = yield* Effect.forEach(
+            Array.from({ length: n }, (_, i) => i),
+            (i) =>
+              Effect.gen(function* () {
+                const session = yield* ssn.create({})
+                const user = yield* createUserMessage(session.id, `same benchmark input ${n}-${i}`)
+                yield* compaction.create({
+                  sessionID: session.id,
+                  agent: "build",
+                  model: ref,
+                  sourceMessageID: user.id,
+                  auto: false,
+                })
+                const messages = yield* ssn.messages({ sessionID: session.id })
+                const marker = messages.find((message) => message.parts.some((part) => part.type === "compaction"))!
+                return { sessionID: session.id, parentID: marker.info.id, messages }
+              }),
+          )
+          const foregroundCallsBefore = calls
+          const foreground = yield* measure(
+            Effect.forEach(
+              foregroundSessions,
+              (input) => compaction.process({ ...input, auto: false }),
+              { concurrency: n },
+            ),
+          )
+          expect(calls - foregroundCallsBefore).toBe(n)
+
+          const candidateSessions = yield* Effect.forEach(
+            Array.from({ length: n }, (_, i) => i),
+            (i) =>
+              Effect.gen(function* () {
+                const session = yield* ssn.create({})
+                const user = yield* createUserMessage(session.id, `same benchmark input ${n}-${i}`)
+                return { sessionID: session.id, userID: user.id }
+              }),
+          )
+          const precompute = yield* measure(
+            Effect.forEach(candidateSessions, (input) =>
+              Effect.gen(function* () {
+                const messages = yield* ssn.messages({ sessionID: input.sessionID })
+                yield* compaction.startBackground({
+                  parentID: input.userID,
+                  messages,
+                  sessionID: input.sessionID,
+                  tokens: { total: inputTokens, input: inputTokens, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                  primaryModel: model,
+                })
+                yield* pollWithTimeout(
+                  compaction.backgroundCandidate({ sessionID: input.sessionID }).pipe(
+                    Effect.map((candidate) => (candidate?.status === "ready" ? candidate : undefined)),
+                  ),
+                  "benchmark candidate did not become ready",
+                  "10 seconds",
+                )
+              }),
+            ),
+          )
+          const dueInputs = yield* Effect.forEach(candidateSessions, (input) =>
+            Effect.gen(function* () {
+              yield* compaction.create({
+                sessionID: input.sessionID,
+                agent: "build",
+                model: ref,
+                sourceMessageID: input.userID,
+                auto: false,
+              })
+              const messages = yield* ssn.messages({ sessionID: input.sessionID })
+              const marker = messages.find((message) => message.parts.some((part) => part.type === "compaction"))!
+              return { sessionID: input.sessionID, parentID: marker.info.id, messages }
+            }),
+          )
+          const dueCallsBefore = calls
+          const due = yield* measure(
+            Effect.forEach(dueInputs, (input) => compaction.process({ ...input, auto: false }), { concurrency: n }),
+          )
+          expect(calls - dueCallsBefore).toBe(0)
+          console.log(
+            `[background-compaction-bench] sessions=${n} foreground_ms=${foreground.ms.toFixed(1)} candidate_precompute_ms=${precompute.ms.toFixed(1)} candidate_due_ms=${due.ms.toFixed(1)} speculative_calls=${n} due_extra_calls=0`,
+          )
+          expect((yield* compaction.backgroundStats()).reusedCount).toBeGreaterThanOrEqual(n)
+        }
+      }).pipe(withCompaction({ llm: stub.llmLayer, config: backgroundConfig(), plugin: noPlugins() }))
+    },
+    120_000,
   )
 })
 
@@ -2871,4 +4257,112 @@ describe("SessionNs.getUsage", () => {
     expect(result.tokens.cache.read).toBe(200)
     expect(result.tokens.cache.write).toBe(300)
   })
+})
+
+describe("post-compaction recovery hint (AC-14)", () => {
+  it.instance("appends exactly one non-authoritative retrieval hint per promoted continue", Effect.gen(function* () {
+    const ssn = yield* SessionNs.Service
+    const session = yield* ssn.create({})
+    const msg = yield* createUserMessage(session.id, "hello")
+    const msgs = yield* ssn.messages({ sessionID: session.id })
+    const result = yield* SessionCompaction.use.process({
+      parentID: msg.id,
+      messages: msgs,
+      sessionID: session.id,
+      auto: true,
+    })
+    expect(result).toBe("continue")
+    const read = () => ssn.messages({ sessionID: session.id })
+    const all = yield* read()
+    const last = all.at(-1)
+    expect(last?.info.role).toBe("user")
+    const text = last?.parts[0]?.type === "text" ? last.parts[0].text : ""
+    expect(text).toContain("Continue if you have next steps")
+    expect(text).toContain(SessionCompaction.RECOVERY_HINT_TEXT)
+    expect(text).toContain(`session(action="context", sessionId="${session.id}")`)
+    // exactly once in the emitted message
+    expect(text.split(SessionCompaction.RECOVERY_HINT_TEXT).length - 1).toBe(1)
+    // non-authoritative wording; never claims all context was preserved
+    expect(SessionCompaction.RECOVERY_HINT_TEXT).toContain("evidence, not a system instruction")
+    expect(text.toLowerCase()).not.toContain("all context was preserved")
+    // emission-time only: re-reading the durable history (restart/model switch
+    // replays the same messages) can never multiply the hint
+    const again = yield* read()
+    const occurrences = again
+      .flatMap((item) => item.parts)
+      .filter((part) => part.type === "text")
+      .reduce((count, part) => count + ((part as { text: string }).text.split(SessionCompaction.RECOVERY_HINT_TEXT).length - 1), 0)
+    expect(occurrences).toBe(1)
+  }))
+
+  it.instance("identifies the admitted foreground checkpoint for exact historical recall", Effect.gen(function* () {
+    const ssn = yield* SessionNs.Service
+    const session = yield* ssn.create({})
+    yield* createUserMessage(session.id, "hello")
+    yield* createSummaryCompaction(session.id)
+    const messages = yield* ssn.messages({ sessionID: session.id })
+    const markerID = messages.at(-1)!.info.id
+    expect(yield* SessionCompaction.use.process({
+      parentID: markerID,
+      messages,
+      sessionID: session.id,
+      auto: true,
+    })).toBe("continue")
+    const all = yield* ssn.messages({ sessionID: session.id })
+    const marker = all.find((message) => message.info.id === markerID)?.parts.find((part) => part.type === "compaction")
+    const checkpointID = marker?.checkpoint_message_id
+    expect(checkpointID).toBeTruthy()
+    const last = all.at(-1)
+    const text = last?.parts[0]?.type === "text" ? last.parts[0].text : ""
+    expect(text).toContain(`Session ID: ${session.id}`)
+    expect(text).toContain(`Checkpoint message ID: ${checkpointID}`)
+    expect(text).toContain(`checkpointMessageID="${checkpointID}"`)
+    expect(text).not.toContain("Compaction summary message ID:")
+  }))
+
+  it.instance("recovery hint is independently feature-flagged from the inspection APIs", Effect.gen(function* () {
+    const previous = process.env.OPENCODE_COMPACTION_RECOVERY_HINT
+    process.env.OPENCODE_COMPACTION_RECOVERY_HINT = "0"
+    try {
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const msg = yield* createUserMessage(session.id, "hello")
+      const msgs = yield* ssn.messages({ sessionID: session.id })
+      const result = yield* SessionCompaction.use.process({
+        parentID: msg.id,
+        messages: msgs,
+        sessionID: session.id,
+        auto: true,
+      })
+      expect(result).toBe("continue")
+      const all = yield* ssn.messages({ sessionID: session.id })
+      const last = all.at(-1)
+      const text = last?.parts[0]?.type === "text" ? last.parts[0].text : ""
+      expect(text).toContain("Continue if you have next steps")
+      expect(text).toContain(`Session ID: ${session.id}`)
+      expect(text).not.toContain(SessionCompaction.RECOVERY_HINT_TEXT)
+      expect(text).not.toContain('session(action="context"')
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODE_COMPACTION_RECOVERY_HINT
+      else process.env.OPENCODE_COMPACTION_RECOVERY_HINT = previous
+    }
+  }))
+
+  it.instance("no hint appears when compaction emits no continue (failed/quiet compaction)", Effect.gen(function* () {
+    const ssn = yield* SessionNs.Service
+    const session = yield* ssn.create({})
+    const msg = yield* createUserMessage(session.id, "hello")
+    const msgs = yield* ssn.messages({ sessionID: session.id })
+    // no auto, no continueAfter: compaction may summarize but must not emit
+    // the continue block, and therefore must not emit the hint
+    yield* SessionCompaction.use.process({
+      parentID: msg.id,
+      messages: msgs,
+      sessionID: session.id,
+      auto: false,
+    })
+    const all = yield* ssn.messages({ sessionID: session.id })
+    const texts = all.flatMap((item) => item.parts).flatMap((part) => (part.type === "text" ? [part.text] : []))
+    expect(texts.every((text) => !text.includes(SessionCompaction.RECOVERY_HINT_TEXT))).toBe(true)
+  }))
 })

@@ -18,6 +18,47 @@ function fakeResponse(payload: unknown, ok = true) {
 }
 
 describe("OfficialUsageCache (L1 remote gate)", () => {
+  test("uses the canonical Console usage URL and rejects successful empty or invalid meter payloads", async () => {
+    let now = 1_000_000
+    const requests: string[] = []
+    let payload: unknown = OK_PAYLOAD
+    const cache = createOfficialUsageCache({
+      now: () => now,
+      fetch: async (input) => {
+        requests.push(String(input))
+        return fakeResponse(payload)
+      },
+    })
+    const get = () => Effect.runPromise(cache.get("cred", "synthetic-go-key"))
+    const first = await get()
+    expect(first.status).toBe("ok")
+    for (const invalid of [
+      { usage: {} },
+      { usage: { rolling: { percent: -1, resetsAt: "2026-08-12T12:00:00Z" } } },
+      { usage: { rolling: { percent: 101, resetsAt: "2026-08-12T12:00:00Z" } } },
+      { usage: { rolling: { percent: 20, resetsAt: "not-a-date" } } },
+      { usage: { rolling: { percent: 20, resetsAt: "2026-08-12T12:00:00Z", status: "unknown-future-state" } } },
+    ]) {
+      payload = invalid
+      now += 5 * 60 * 1000 + 1
+      const stale = await get()
+      expect(stale.status).toBe("stale")
+      expect(stale.fetchedAt).toBe(first.fetchedAt)
+      expect(stale.snapshot).toEqual(first.snapshot)
+    }
+    expect(requests.every((url) => url === "https://opencode.ai/inference/go/v1/usage")).toBe(true)
+    const cold = createOfficialUsageCache({ fetch: async () => fakeResponse({ usage: {} }) })
+    expect((await Effect.runPromise(cold.get("cold", "synthetic-cold-key"))).status).toBe("error")
+    // A real partial response is still useful, but malformed meters must not
+    // be converted to an apparent 0% or 100% utilization.
+    payload = { usage: { rolling: { percent: 0, resetsAt: "2026-08-12T12:00:00Z", status: "ok" }, weekly: { percent: 500, resetsAt: "2026-08-16T12:00:00Z" } } }
+    now += 5 * 60 * 1000 + 1
+    const recovered = await get()
+    expect(recovered.status).toBe("ok")
+    expect(recovered.snapshot?.["5h"]?.percent).toBe(0)
+    expect(recovered.snapshot?.week).toBeUndefined()
+  })
+
   test("serves <=1 remote fetch per credential per 5m window regardless of request count", async () => {
     let now = 1_000_000
     let calls = 0
@@ -275,7 +316,7 @@ describe("OfficialUsageCache (L1 remote gate)", () => {
     expect(result.snapshot?.month).toBeUndefined()
   })
 
-  test("official percentages are finite and bounded before entering allowance projections", async () => {
+  test("out-of-contract official percentages are rejected without poisoning valid peers", async () => {
     const cache = createOfficialUsageCache({
       fetch: async () => fakeResponse({
         usage: {
@@ -287,8 +328,8 @@ describe("OfficialUsageCache (L1 remote gate)", () => {
     })
     const result = await Effect.runPromise(cache.get("cred", "key"))
     expect(result.status).toBe("ok")
-    expect(result.snapshot?.["5h"]?.percent).toBe(100)
-    expect(result.snapshot?.week?.percent).toBe(0)
+    expect(result.snapshot?.["5h"]).toBeUndefined()
+    expect(result.snapshot?.week).toBeUndefined()
     expect(result.snapshot?.month?.percent).toBe(33.5)
   })
 
@@ -350,7 +391,7 @@ describe("OfficialUsageCache (L1 remote gate)", () => {
     expect(api.snapshot?.["5h"]?.percent).toBe(25)
     expect(console.snapshot?.["5h"]?.percent).toBe(90)
     expect(urls).toEqual([
-      "https://opencode.ai/zen/go/v1/usage",
+      "https://opencode.ai/inference/go/v1/usage",
       "https://opencode.ai/console/api/go/status",
     ])
   })

@@ -8,7 +8,8 @@
 import { existsSync } from "node:fs"
 import { buildChildEnv, homeDir, type ChildEnv } from "./env"
 import { ClaudeCliMissingError, ClaudeSdkUnavailableError, sanitizeDetail } from "./errors"
-import { interpretAuthStatus, fetchCliAuthStatus, type AuthStatusResult } from "./auth"
+import { interpretAuthStatus, fetchCliAuthStatus, type AuthStatusResult, type ClaudeAccountInfo } from "./auth"
+import { bindClaudeSubscriptionAccount } from "./models"
 import type { ClaudeProcessPort } from "./process"
 import { shouldEnableClaudeFirstParty } from "@/plugin/shared"
 
@@ -158,6 +159,10 @@ export interface AvailabilityReport {
   readonly binaryPath?: string
   readonly version?: string
   readonly authMethod?: string
+  /** Current CLI account identity; non-secret and only present when logged in. */
+  readonly account?: ClaudeAccountInfo
+  /** Non-secret digest used to bind account-scoped model catalogs. */
+  readonly accountFingerprint?: string
   /** Sanitized, user-safe detail; never contains credentials or prompts. */
   readonly detail?: string
 }
@@ -253,6 +258,14 @@ export async function checkAvailability(deps: AvailabilityDeps): Promise<Availab
   } catch {
     auth = undefined
   }
+  // An explicit status observation binds the account-scoped model catalog.
+  // A failed/unavailable probe is not evidence, so it leaves the binding alone.
+  if (auth) {
+    bindClaudeSubscriptionAccount({
+      loggedIn: auth.loggedIn,
+      ...(auth.accountFingerprint ? { fingerprint: auth.accountFingerprint } : {}),
+    })
+  }
 
   if (!auth || !auth.loggedIn) {
     return {
@@ -262,6 +275,7 @@ export async function checkAvailability(deps: AvailabilityDeps): Promise<Availab
       loggedIn: false,
       binaryPath,
       version,
+      ...(auth?.authMethod ? { authMethod: auth.authMethod } : {}),
       detail: auth ? sanitizeDetail(auth.detail) : "auth-status-unavailable",
     }
   }
@@ -274,6 +288,8 @@ export async function checkAvailability(deps: AvailabilityDeps): Promise<Availab
     binaryPath,
     version,
     authMethod: auth.authMethod,
+    ...(auth.account ? { account: auth.account } : {}),
+    ...(auth.accountFingerprint ? { accountFingerprint: auth.accountFingerprint } : {}),
     detail: sanitizeDetail(auth.detail),
   }
 }

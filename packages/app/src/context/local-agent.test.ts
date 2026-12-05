@@ -5,6 +5,7 @@ import {
   isPrimarySelectableAgent,
   isSubagentMentionableAgent,
   resolveAgent,
+  shouldShowAgentSelector,
 } from "./local-agent"
 
 describe("hasCustomAgent", () => {
@@ -14,6 +15,21 @@ describe("hasCustomAgent", () => {
 
   test("ignores built-in and unclassified agents", () => {
     expect(hasCustomAgent([{ native: true }, {}])).toBe(false)
+  })
+})
+
+describe("agent selector visibility", () => {
+  test("Build and Plan stay selectable with the custom-agent preference disabled", () => {
+    expect(shouldShowAgentSelector([{ native: true }, { native: true }], false)).toBe(true)
+  })
+
+  test("a single built-in agent does not need a chooser unless requested", () => {
+    expect(shouldShowAgentSelector([{ native: true }], false)).toBe(false)
+    expect(shouldShowAgentSelector([{ native: true }], true)).toBe(true)
+  })
+
+  test("custom agents keep the chooser available", () => {
+    expect(shouldShowAgentSelector([{ native: false }], false)).toBe(true)
   })
 })
 

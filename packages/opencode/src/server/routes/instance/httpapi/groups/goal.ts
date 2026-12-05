@@ -17,7 +17,6 @@ export const GoalPaths = {
   update: `${root}/:goalID`,
   transition: `${root}/:goalID/transition`,
   criterion: `${root}/:goalID/criterion/:criterionID`,
-  step: `${root}/:goalID/step/:stepID`,
   evidence: `${root}/:goalID/evidence`,
   audit: `${root}/:goalID/audit`,
   focuses: `${root}/:goalID/focus`,
@@ -31,11 +30,6 @@ export const ListQuery = Schema.Struct({
   workspaceID: Schema.optionalKey(WorkspaceV2.ID),
 })
 
-const StepDraft = Schema.Struct({
-  title: Schema.String,
-  description: Schema.optionalKey(Schema.String),
-})
-
 export const CreatePayload = Schema.Struct({
   projectID: ProjectV2.ID,
   workspaceID: Schema.optionalKey(WorkspaceV2.ID),
@@ -43,9 +37,8 @@ export const CreatePayload = Schema.Struct({
   objective: Schema.String,
   constraints: Schema.optionalKey(Schema.Array(Schema.String)),
   criteria: Schema.optionalKey(Schema.Array(Schema.String)),
-  steps: Schema.optionalKey(Schema.Array(StepDraft)),
   auditorPolicy: Schema.optionalKey(Goal.AuditorPolicy),
-})
+}).annotate({ parseOptions: { onExcessProperty: "error" } })
 
 export const UpdatePayload = Schema.Struct({
   expectedRevision: Schema.Number,
@@ -53,9 +46,8 @@ export const UpdatePayload = Schema.Struct({
   objective: Schema.optionalKey(Schema.String),
   constraints: Schema.optionalKey(Schema.Array(Schema.String)),
   criteria: Schema.optionalKey(Schema.Array(Schema.String)),
-  steps: Schema.optionalKey(Schema.Array(StepDraft)),
   auditorPolicy: Schema.optionalKey(Goal.AuditorPolicy),
-})
+}).annotate({ parseOptions: { onExcessProperty: "error" } })
 
 export const TransitionPayload = Schema.Struct({
   expectedRevision: Schema.Number,
@@ -80,16 +72,9 @@ export const CriterionPayload = Schema.Struct({
   status: Goal.CriterionStatus,
 })
 
-export const StepPayload = Schema.Struct({
-  expectedRevision: Schema.Number,
-  status: Schema.optionalKey(Goal.StepStatus),
-  assignedSessionID: Schema.optionalKey(Schema.NullOr(SessionSchema.ID)),
-})
-
 export const EvidencePayload = Schema.Struct({
   expectedRevision: Schema.Number,
   criterionID: Schema.optionalKey(Goal.CriterionID),
-  stepID: Schema.optionalKey(Goal.StepID),
   type: Schema.String,
   sessionID: Schema.optionalKey(SessionSchema.ID),
   messageID: Schema.optionalKey(Schema.String),
@@ -98,7 +83,7 @@ export const EvidencePayload = Schema.Struct({
   commitSHA: Schema.optionalKey(Schema.String),
   summary: Schema.String,
   verdict: Schema.optionalKey(Schema.String),
-})
+}).annotate({ parseOptions: { onExcessProperty: "error" } })
 
 export const FocusPayload = Schema.Struct({
   goalID: Goal.ID,
@@ -110,10 +95,9 @@ export const PreparePayload = Schema.Struct({
   objective: Schema.String,
   constraints: Schema.optionalKey(Schema.Array(Schema.String)),
   criteria: Schema.optionalKey(Schema.Array(Schema.String)),
-  steps: Schema.optionalKey(Schema.Array(StepDraft)),
   auditorPolicy: Schema.optionalKey(Goal.AuditorPolicy),
   start: Schema.optionalKey(Schema.Boolean),
-})
+}).annotate({ parseOptions: { onExcessProperty: "error" } })
 
 export const DispatchPayload = Schema.Struct({
   goalID: Goal.ID,
@@ -160,12 +144,6 @@ export const GoalApi = HttpApi.make("goal")
           success: described(Goal.Detail, "Updated acceptance criterion"),
           error: errors,
         }).annotateMerge(OpenApi.annotations({ identifier: "goal.criterion", summary: "Update Goal criterion" })),
-        HttpApiEndpoint.patch("step", GoalPaths.step, {
-          params: { goalID: Goal.ID, stepID: Goal.StepID },
-          payload: StepPayload,
-          success: described(Goal.Detail, "Updated Goal step"),
-          error: errors,
-        }).annotateMerge(OpenApi.annotations({ identifier: "goal.step", summary: "Update or assign Goal step" })),
         HttpApiEndpoint.get("evidence", GoalPaths.evidence, {
           params: { goalID: Goal.ID },
           success: described(Schema.Array(Goal.Evidence), "Goal evidence"),

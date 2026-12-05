@@ -51,6 +51,13 @@ export namespace Flock {
     /** For process slots only: an expired heartbeat must not evict a live
      * same-host process. Other locks retain their existing recovery policy. */
     protectLiveProcess?: boolean
+    /**
+     * Optional immediate recovery of a crashed same-host owner. Only a
+     * COMPLETE metadata record whose PID is provably absent can be reclaimed
+     * before the heartbeat reaches staleMs. Never use without
+     * protectLiveProcess. All existing callers retain age-based recovery.
+     */
+    recoverDeadOwnerImmediately?: boolean
   }
 
   type Opts = {
@@ -59,6 +66,7 @@ export namespace Flock {
     baseDelayMs: number
     maxDelayMs: number
     protectLiveProcess: boolean
+    recoverDeadOwnerImmediately: boolean
   }
 
   type Owned = {
@@ -200,17 +208,21 @@ export namespace Flock {
     // Stale detection allows automatic recovery after crashed owners.
     const now = wall()
     const heartbeat = await stats(heartbeatPath)
+    let expired: boolean
     if (heartbeat) {
-      if (now - heartbeat.mtimeMs <= opts.staleMs) return false
+      expired = now - heartbeat.mtimeMs > opts.staleMs
     } else {
       const meta = await stats(metaPath)
       if (meta) {
-        if (now - meta.mtimeMs <= opts.staleMs) return false
+        expired = now - meta.mtimeMs > opts.staleMs
       } else {
         const dir = await stats(lockDir)
-        if (!dir || now - dir.mtimeMs <= opts.staleMs) return false
+        if (!dir) return false
+        expired = now - dir.mtimeMs > opts.staleMs
       }
     }
+
+    if (!expired && !opts.recoverDeadOwnerImmediately) return false
 
     if (opts.protectLiveProcess) {
       const owner = await readFile(metaPath, "utf8").then((raw) => JSON.parse(raw) as {
@@ -218,6 +230,28 @@ export namespace Flock {
         hostname?: unknown
         createdAt?: unknown
       }).catch(() => undefined)
+      if (!expired) {
+        // Only a COMPLETE same-host identity and a provably dead process
+        // permit immediate recovery; protect partial lock creation.
+        const created = typeof owner?.createdAt === "string" ? Date.parse(owner.createdAt) : NaN
+        if (
+          owner?.hostname !== os.hostname() ||
+          typeof owner?.pid !== "number" ||
+          !Number.isSafeInteger(owner.pid) ||
+          owner.pid <= 0 ||
+          !Number.isFinite(created) ||
+          created > now + 3_000
+        ) return false
+        if (!locallyAlive(owner.pid)) return true
+        // A crashed owner's numeric PID can be recycled before the 60-second
+        // heartbeat expiry. Liveness by PID alone then protects the unrelated
+        // NEW process forever (until age-based recovery). The existing strict
+        // creation-time proof is valid for fresh locks too: reclaim only when
+        // the live process provably started AFTER the recorded old owner.
+        // Failure/ambiguity in the OS birth probe remains fail-closed.
+        const startedAt = await processBornAt(owner.pid)
+        return provablyReusedPID(owner.createdAt, startedAt)
+      }
       // Even when heartbeat renewal is delayed by synchronous workload, its
       // owner can still be executing. Fail closed if that PID remains live.
       if (
@@ -231,7 +265,7 @@ export namespace Flock {
         if (!provablyReusedPID(owner.createdAt, startedAt)) return false
       }
     }
-    return true
+    return expired
   }
 
   async function tryAcquireLockDir(lockDir: string, opts: Opts): Promise<Owned | { acquired: false }> {
@@ -398,12 +432,15 @@ export namespace Flock {
 
   export async function acquire(key: string, input: Options = {}): Promise<Lease> {
     input.signal?.throwIfAborted()
+    if (input.recoverDeadOwnerImmediately && !input.protectLiveProcess)
+      throw new Error("immediate dead-owner recovery requires live-process protection")
     const cfg: Opts = {
       staleMs: input.staleMs ?? defaultOpts.staleMs,
       timeoutMs: input.timeoutMs ?? defaultOpts.timeoutMs,
       baseDelayMs: input.baseDelayMs ?? defaultOpts.baseDelayMs,
       maxDelayMs: input.maxDelayMs ?? defaultOpts.maxDelayMs,
       protectLiveProcess: input.protectLiveProcess ?? false,
+      recoverDeadOwnerImmediately: input.recoverDeadOwnerImmediately ?? false,
     }
     const dir = input.dir ?? root()
 
@@ -429,12 +466,15 @@ export namespace Flock {
    */
   export async function tryAcquire(key: string, input: Options = {}): Promise<Lease | undefined> {
     input.signal?.throwIfAborted()
+    if (input.recoverDeadOwnerImmediately && !input.protectLiveProcess)
+      throw new Error("immediate dead-owner recovery requires live-process protection")
     const cfg: Opts = {
       staleMs: input.staleMs ?? defaultOpts.staleMs,
       timeoutMs: input.timeoutMs ?? defaultOpts.timeoutMs,
       baseDelayMs: input.baseDelayMs ?? defaultOpts.baseDelayMs,
       maxDelayMs: input.maxDelayMs ?? defaultOpts.maxDelayMs,
       protectLiveProcess: input.protectLiveProcess ?? false,
+      recoverDeadOwnerImmediately: input.recoverDeadOwnerImmediately ?? false,
     }
     const dir = input.dir ?? root()
     await mkdir(dir, { recursive: true })

@@ -313,7 +313,6 @@ const goalMock = Layer.mock(Goal.Service, {
           time: { created: DateTime.makeUnsafe(T0), updated: DateTime.makeUnsafe(T0) },
         }),
         criteria: [],
-        steps: [],
       })
       const next: Goal.Focused = {
         focus: Goal.Focus.make({

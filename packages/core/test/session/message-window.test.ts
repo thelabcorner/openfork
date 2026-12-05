@@ -15,6 +15,19 @@ const assistant = (content: SessionMessage.Assistant["content"]): SessionMessage
   }) as unknown as SessionMessage.Assistant
 
 describe("SessionMessageWindow", () => {
+  test("lossless projection does not serialize content before the legacy metric is read", () => {
+    let calls = 0
+    const source = assistant([{ id: "prt_text", type: "text", text: "hello" }])
+    Object.assign(source, { metadata: { witness: { toJSON: () => { calls++; return "witness" } } } })
+    const page = projectTimelineMessagePage([source])
+    expect(page.data[0]).toBe(source)
+    expect(calls).toBe(0)
+    const bytes = page.bytes
+    expect(calls).toBe(1)
+    expect(page.bytes).toBe(bytes)
+    expect(calls).toBe(1)
+  })
+
   test("preserves every pathological content item and string", () => {
     const source = assistant(
       Array.from({ length: 80_000 }, (_, index) => ({

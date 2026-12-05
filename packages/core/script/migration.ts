@@ -298,7 +298,9 @@ async function trackedCreateObjects() {
   const result = new Set<string>()
   for (const migration of await typescriptMigrations()) {
     const source = await Bun.file(path.join(tsDir, `${migration}.ts`)).text()
-    for (const object of createObjects(source)) result.add(objectKey(object))
+    // Generated migrations embed SQL in TypeScript template literals; identifier
+    // backticks are escaped in source but are plain SQL delimiters at runtime.
+    for (const object of createObjects(source.replaceAll("\\`", "`"))) result.add(objectKey(object))
   }
   return result
 }
@@ -534,16 +536,26 @@ async function formatTypescript(input: string) {
 }
 
 async function renderRegistry(names: string[], sourceOverrides = new Map<string, string>()) {
+  const sources = await Promise.all(names.map(async (name) =>
+    sourceOverrides.get(name) ?? (await Bun.file(path.join(tsDir, `${name}.ts`)).text()),
+  ))
   const checksums = await Promise.all(
-    names.map(async (name) =>
+    sources.map(async (source) =>
       createHash("sha256")
-        .update(sourceOverrides.get(name) ?? (await Bun.file(path.join(tsDir, `${name}.ts`)).text()))
+        .update(source)
         .digest("hex"),
     ),
   )
+  const alternateChecksums = sources.map((source) => {
+    const lf = source.replace(/\r\n/g, "\n")
+    const alternate = source === lf ? lf.replace(/\n/g, "\r\n") : lf
+    return createHash("sha256").update(alternate).digest("hex")
+  })
   return `import type { DatabaseMigration } from "./migration"
 
 const checksums = ${JSON.stringify(checksums, null, 2)} as const
+
+const alternateChecksums = ${JSON.stringify(alternateChecksums, null, 2)} as const
 
 export const migrations = (
   await Promise.all([
@@ -552,6 +564,7 @@ ${names.map((name) => `    import("./migration/${name}"),`).join("\n")}
 ).map((module, index) => ({
   ...module.default,
   checksum: checksums[index]!,
+  alternateChecksum: alternateChecksums[index]!,
 })) satisfies DatabaseMigration.Migration[]
 `
 }

@@ -8,6 +8,7 @@ import { EventV2 } from "@opencode-ai/core/event"
 import { Integration } from "@opencode-ai/core/integration"
 import { provideInstance, TestInstance, tmpdirScoped } from "../fixture/fixture"
 import { ProviderAuth } from "@/provider/auth"
+import { Auth } from "@/auth"
 
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { TestConfig } from "../fixture/config"
@@ -19,7 +20,7 @@ import { Config } from "@/config/config"
 const it = testEffect(LayerNode.compile(LayerNode.group([CrossSpawnSpawner.node, FSUtil.node])))
 
 function providerAuthLayer(directory: string, plugins: string[]) {
-  return LayerNode.compile(LayerNode.group([ProviderAuth.node, EventV2.node]), [
+  return LayerNode.compile(LayerNode.group([ProviderAuth.node, EventV2.node, Auth.node]), [
     [
       Config.node,
       TestConfig.layer({
@@ -136,6 +137,94 @@ describe("plugin.auth-override", () => {
         expect(update.integrationID).toBe(Integration.ID.make("provider-oauth"))
       }),
     { git: true },
+  )
+
+  it.instance(
+    "CLI-owned keyless success does not persist a provider credential",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const fs = yield* FSUtil.Service
+        const pluginDir = path.join(tmp.directory, ".opencode", "plugin")
+        const plugin = pathToFileURL(path.join(pluginDir, "cli-owned-oauth.ts")).href
+        const providerID = ProviderV2.ID.make("cli-owned-oauth")
+
+        yield* fs.writeWithDirs(
+          path.join(pluginDir, "cli-owned-oauth.ts"),
+          [
+            "export default {",
+            '  id: "demo.cli-owned-oauth",',
+            "  server: async () => ({",
+            "    auth: {",
+            '      provider: "cli-owned-oauth",',
+            "      methods: [{",
+            '        type: "oauth", label: "CLI sign-in",',
+            '        async authorize() { return { url: "", instructions: "", method: "auto", callback: async () => ({ type: "success", keyless: true }) } },',
+            "      }],",
+            "    },",
+            "  }),",
+            "}",
+            "",
+          ].join("\n"),
+        )
+
+        const stored = yield* Effect.gen(function* () {
+          const auth = yield* Auth.Service
+          const providerAuth = yield* ProviderAuth.Service
+          yield* providerAuth.authorize({ providerID, method: 0 })
+          yield* providerAuth.callback({ providerID, method: 0 })
+          return yield* auth.all()
+        }).pipe(Effect.provide(providerAuthLayer(tmp.directory, [plugin])))
+
+        expect(stored[providerID]).toBeUndefined()
+      }),
+    { git: true },
+    30000,
+  )
+
+  it.instance(
+    "a keyed provider success still stores only its own credential",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const fs = yield* FSUtil.Service
+        const pluginDir = path.join(tmp.directory, ".opencode", "plugin")
+        const plugin = pathToFileURL(path.join(pluginDir, "keyed-oauth.ts")).href
+        const providerID = ProviderV2.ID.make("keyed-oauth")
+
+        yield* fs.writeWithDirs(
+          path.join(pluginDir, "keyed-oauth.ts"),
+          [
+            "export default {",
+            '  id: "demo.keyed-oauth",',
+            "  server: async () => ({",
+            "    auth: {",
+            '      provider: "keyed-oauth",',
+            "      methods: [{",
+            '        type: "oauth", label: "Key sign-in",',
+            '        async authorize() { return { url: "", instructions: "", method: "auto", callback: async () => ({ type: "success", key: "only-this-provider" }) } },',
+            "      }],",
+            "    },",
+            "  }),",
+            "}",
+            "",
+          ].join("\n"),
+        )
+
+        const stored = yield* Effect.gen(function* () {
+          const auth = yield* Auth.Service
+          const providerAuth = yield* ProviderAuth.Service
+          yield* providerAuth.authorize({ providerID, method: 0 })
+          yield* providerAuth.callback({ providerID, method: 0 })
+          return yield* auth.all()
+        }).pipe(Effect.provide(providerAuthLayer(tmp.directory, [plugin])))
+
+        expect(stored[providerID]).toEqual({ type: "api", key: "only-this-provider" })
+        expect(stored[ProviderV2.ID.make("claude")]).toBeUndefined()
+        expect(stored[ProviderV2.ID.make("claude-api")]).toBeUndefined()
+      }),
+    { git: true },
+    30000,
   )
 })
 

@@ -4,6 +4,7 @@ import type { OpenCodeEvent, SessionApi } from "@opencode-ai/client/promise"
 import type { SessionMessageInfo } from "@/utils/session-message-info"
 import type { Message, OpencodeClient, Part, Session } from "@opencode-ai/sdk/v2/client"
 import { createServerSession } from "./server-session"
+import { estimateSessionCacheBytes } from "./global-sync/session-cache"
 import type { ServerApi } from "@/utils/server"
 import { createServerRequestScheduler } from "@/utils/server-request-scheduler"
 
@@ -1232,7 +1233,9 @@ describe("server session", () => {
     await store.sync("root")
     const hydration = store.retryTimelineContent("root")
     await store.sync("root", { force: true })
-    older.resolve({ data: { data: [{ messageID: message.id, part: { ...initial, text: "stale complete content" } }], completeMessageIDs: [message.id] } })
+    // The obsolete owner set has another server page. Never request it once
+    // the replacement bootstrap has installed a new authoritative window.
+    older.resolve({ data: { data: [{ messageID: message.id, part: { ...initial, text: "stale complete content" } }], nextCursor: "obsolete-cursor", completeMessageIDs: [] } })
     await hydration
     expect(store.data.part[message.id]?.[0]).not.toMatchObject({ text: "stale complete content" })
     for (let index = 0; index < 100 && store.timelineContentStatus("root").pendingCount; index++) await Promise.resolve()
@@ -1288,6 +1291,79 @@ describe("server session", () => {
     expect(store.timelineContentStatus("root").error).toBeTruthy()
     expect(store.data.message_window[first.id]?.error).toBeTruthy()
     expect(store.data.message_window[second.id]?.error).toBeTruthy()
+  })
+
+  test("queued recovery remains background work and is removed on release before dispatch", async () => {
+    const message = userMessage("msg_queued_recovery", { sessionID: "root" })
+    const client = messageClient({
+      data: [{ info: message, parts: [] }],
+      response: { headers: new Headers({ "x-windowed-messages": JSON.stringify([{ messageID: message.id, omittedParts: 1 }]) }) },
+    })
+    let requested = 0
+    Object.assign(client, { sessionRead: { timelinePartsBatch: async () => {
+      requested++
+      return { data: { data: [], completeMessageIDs: [message.id] } }
+    } } })
+    const scheduler = createServerRequestScheduler({ concurrency: 3, backgroundConcurrency: 1 })
+    const held = Promise.withResolvers<void>()
+    const blocker = scheduler.schedule("background", () => held.promise)
+    const store = createServerSession(client, { retry: retryImmediately, requests: scheduler })
+    try {
+      store.remember(session("root"))
+      store.resume("root")
+      await store.sync("root")
+      const hydration = store.retryTimelineContent("root")
+      expect(scheduler.snapshot().queuedByKind["session-timeline-content"]).toBe(1)
+      expect(scheduler.promote("session:root", "critical")).toBe(false)
+      store.release("root")
+      expect(scheduler.snapshot().queuedByKind["session-timeline-content"] ?? 0).toBe(0)
+      await hydration
+      expect(requested).toBe(0)
+      expect(store.timelineContentStatus("root")).toEqual({ pendingCount: 1, error: undefined })
+    } finally {
+      held.resolve()
+      await blocker
+      store.release("root")
+    }
+  })
+
+  test("release and immediate reactivation fence an admitted recovery even if transport ignores abort", async () => {
+    const message = userMessage("msg_reactivated_recovery", { sessionID: "root" })
+    const client = messageClient({
+      data: [{ info: message, parts: [] }],
+      response: { headers: new Headers({ "x-windowed-messages": JSON.stringify([{ messageID: message.id, omittedParts: 1 }]) }) },
+    })
+    const old = Promise.withResolvers<any>()
+    const fresh = Promise.withResolvers<any>()
+    const started = Promise.withResolvers<void>()
+    const restarted = Promise.withResolvers<void>()
+    const signals: Array<AbortSignal | undefined> = []
+    Object.assign(client, { sessionRead: { timelinePartsBatch: (_input: unknown, options?: { signal?: AbortSignal }) => {
+      signals.push(options?.signal)
+      if (signals.length === 1) { started.resolve(); return old.promise }
+      restarted.resolve()
+      return fresh.promise
+    } } })
+    const store = createServerSession(client, { retry: retryImmediately })
+    store.remember(session("root"))
+    store.resume("root")
+    await store.sync("root")
+    const hydration = store.retryTimelineContent("root")
+    await started.promise
+    store.release("root")
+    store.resume("root")
+    expect(signals[0]?.aborted).toBe(true)
+    expect(signals).toHaveLength(1)
+    old.resolve({ data: { data: [{ messageID: message.id, part: textPart(message.id, { sessionID: "root", id: "prt_obsolete", text: "obsolete" }) }], completeMessageIDs: [message.id] } })
+    await hydration
+    expect(store.data.part[message.id]?.some((part) => part.id === "prt_obsolete") ?? false).toBe(false)
+    await restarted.promise
+    expect(signals[1]?.aborted).toBe(false)
+    fresh.resolve({ data: { data: [{ messageID: message.id, part: textPart(message.id, { sessionID: "root", id: "prt_fresh", text: "fresh" }) }], completeMessageIDs: [message.id] } })
+    await store.retryTimelineContent("root")
+    expect(store.data.part[message.id]?.map((part) => part.id)).toEqual(["prt_fresh"])
+    expect(store.timelineContentStatus("root")).toEqual({ pendingCount: 0, error: undefined })
+    store.release("root")
   })
 
   test("discards a recovery page after the session generation changes", async () => {
@@ -2679,6 +2755,60 @@ describe("server session", () => {
     expect(store.data.message.child).toEqual([older, latest, fresh])
   })
 
+  test("bounds an automatic forced refresh after older history was loaded", async () => {
+    const messages = Array.from({ length: 25 }, (_, index) =>
+      userMessage(`message-${index.toString().padStart(2, "0")}`, { time: { created: 1_700_000_000_000 + index } }),
+    )
+    const older = messages.slice(0, 5)
+    const latest = messages.slice(5)
+    const client = messageClient(
+      response(latest.map((info) => ({ info, parts: [] })), "older"),
+      response(older.map((info) => ({ info, parts: [] }))),
+      response(latest.map((info) => ({ info, parts: [] })), "older"),
+    )
+    const store = createServerSession(client)
+    await store.sync("child")
+    await store.history.loadMore("child")
+    expect(store.data.message.child).toEqual(messages)
+    expect(store.history.more("child")).toBe(false)
+
+    await store.sync("child", { force: true })
+
+    expect(client.requests).toEqual([
+      { sessionID: "child", limit: 20, before: undefined },
+      { sessionID: "child", limit: 200, before: "older" },
+      { sessionID: "child", limit: 20, before: undefined },
+    ])
+    expect(store.data.message.child).toEqual(messages)
+    expect(store.history.more("child")).toBe(false)
+  })
+
+  test("preserves the oldest pagination cursor across an overlapping bounded refresh", async () => {
+    const messages = Array.from({ length: 25 }, (_, index) =>
+      userMessage(`message-${index.toString().padStart(2, "0")}`, { time: { created: 1_700_000_000_000 + index } }),
+    )
+    const older = messages.slice(0, 5)
+    const latest = messages.slice(5)
+    const client = messageClient(
+      response(latest.map((info) => ({ info, parts: [] })), "initial-frontier"),
+      response(older.map((info) => ({ info, parts: [] })), "oldest-frontier"),
+      response(latest.map((info) => ({ info, parts: [] })), "newest-frontier"),
+      response(),
+    )
+    const store = createServerSession(client)
+    await store.sync("child")
+    await store.history.loadMore("child")
+    await store.sync("child", { force: true })
+    await store.history.loadMore("child")
+
+    expect(client.requests.at(-1)).toEqual({
+      sessionID: "child",
+      limit: 200,
+      before: "oldest-frontier",
+    })
+    expect(store.data.message.child).toEqual(messages)
+  })
+
   test("drops stale recent messages omitted by an incomplete refresh", async () => {
     const third = userMessage("message-3", { time: { created: 3 } })
     const fourth = userMessage("message-4", { time: { created: 4 } })
@@ -2883,5 +3013,299 @@ describe("server session", () => {
 
     expect(ctx.store.data.message.active?.map((message) => message.id)).toEqual(["message"])
     expect(ctx.store.data.session_status["session-0"]).toBeUndefined()
+  })
+
+  test("maintains an exact incremental cache-byte aggregate across hydration, status and eviction", async () => {
+    const parent = userMessage("message-1")
+    const part = textPart(parent.id, { text: "x".repeat(4096) })
+    const page = response([{ info: parent, parts: [part] }])
+    const store = createServerSession(messageClient(page, page))
+    const exact = () => estimateSessionCacheBytes(store.data, "child")
+    const aggregate = () => store.cache.order().reduce((sum, id) => sum + store.cache.bytes(id), 0)
+
+    await store.sync("child")
+    expect(store.cache.bytes("child")).toBe(exact())
+    expect(store.cache.retainedBytes()).toBe(aggregate())
+
+    // A known weight is patched by the status record delta rather than rescanned.
+    store.apply({ type: "session.status", properties: { sessionID: "child", status: { type: "busy" } } })
+    expect(store.cache.bytes("child")).toBe(exact())
+    store.apply({ type: "session.status", properties: { sessionID: "child", status: { type: "idle" } } })
+    expect(store.cache.bytes("child")).toBe(exact())
+
+    await store.sync("child", { force: true })
+    expect(store.cache.bytes("child")).toBe(exact())
+    expect(store.cache.retainedBytes()).toBe(aggregate())
+
+    store.evict("child")
+    expect(store.cache.bytes("child")).toBe(0)
+    expect(store.cache.retainedBytes()).toBe(0)
+    expect(store.data.message.child).toBeUndefined()
+  })
+
+  test("discarded unknown part events do not churn the LRU while message seeding still touches", () => {
+    const store = createServerSession(messageClient(response()))
+    for (let index = 0; index < 40; index++) {
+      const sessionID = `session-${index}`
+      store.set("message", sessionID, [])
+      store.apply({ type: "session.status", properties: { sessionID, status: { type: "idle" } } })
+    }
+    expect(store.cache.retainedSessions()).toBe(40)
+
+    for (let index = 0; index < 100; index++) {
+      store.apply({
+        type: "message.part.delta",
+        properties: {
+          sessionID: "ghost",
+          messageID: "ghost-message",
+          partID: "ghost-part",
+          field: "text",
+          delta: "x",
+        },
+      })
+    }
+    expect(store.cache.retainedSessions()).toBe(40)
+    expect(store.data.message.ghost).toBeUndefined()
+    expect(store.data.message["session-0"]).toEqual([])
+
+    // message.updated is the intentional first-message seed: it still touches
+    // and may evict the oldest real cache entry.
+    store.apply({
+      type: "message.updated",
+      properties: { info: userMessage("ghost-message", { sessionID: "ghost" }) },
+    })
+    expect(store.data.message.ghost?.map((message) => message.id)).toEqual(["ghost-message"])
+    expect(store.cache.retainedSessions()).toBe(40)
+    expect(store.data.message["session-0"]).toBeUndefined()
+  })
+
+  test("suspended content events mark stale without refreshing LRU order", () => {
+    const store = createServerSession(messageClient(response()))
+    for (let index = 0; index < 40; index++) {
+      const sessionID = `session-${index}`
+      store.set("message", sessionID, [])
+      store.apply({ type: "session.status", properties: { sessionID, status: { type: "idle" } } })
+    }
+    store.release("session-0")
+    store.apply({ type: "session.status", properties: { sessionID: "session-1", status: { type: "busy" } } })
+    const order = store.cache.order()
+
+    store.apply({
+      type: "message.part.delta",
+      properties: {
+        sessionID: "session-0",
+        messageID: "message-0",
+        partID: "part-0",
+        field: "text",
+        delta: "x",
+      },
+    })
+
+    expect(store.needsRepair("session-0")).toBe(true)
+    expect(store.cache.order()).toEqual(order)
+
+    // A non-content lifecycle event still refreshes recency.
+    store.apply({ type: "session.status", properties: { sessionID: "session-0", status: { type: "busy" } } })
+    expect(store.cache.order().at(-1)).toBe("session-0")
+  })
+
+  test("an in-flight hydration is protected from cache pressure", async () => {
+    const deferred = deferredResponse()
+    const store = createServerSession(messageClient(deferred.promise))
+    const loading = store.sync("child")
+
+    for (let index = 0; index < 50; index++) {
+      const sessionID = `bulk-${index}`
+      store.set("message", sessionID, [])
+      store.apply({ type: "session.status", properties: { sessionID, status: { type: "idle" } } })
+    }
+
+    deferred.resolve(response([{ info: userMessage("message-1"), parts: [] }]))
+    await loading
+
+    expect(store.data.message.child?.map((message) => message.id)).toEqual(["message-1"])
+    expect(store.cache.retainedBytes()).toBe(
+      store.cache.order().reduce((sum, id) => sum + store.cache.bytes(id), 0),
+    )
+  })
+
+  test("a boundary re-estimate corrects bytes written outside the cache owner", async () => {
+    const parent = userMessage("message-1")
+    const store = createServerSession(messageClient(response([{ info: parent, parts: [] }])))
+    await store.sync("child")
+    const before = store.cache.bytes("child")
+
+    store.set("part", parent.id, [textPart(parent.id, { text: "x".repeat(64 * 1024) })])
+    expect(store.cache.bytes("child")).toBe(before)
+
+    store.release("child")
+    expect(store.cache.bytes("child")).toBe(estimateSessionCacheBytes(store.data, "child"))
+    expect(store.cache.bytes("child")).toBeGreaterThan(before + 100_000)
+  })
+
+  test("a history prepend keeps the retained weight exact without rescanning cached messages", async () => {
+    const latest = userMessage("message-2", { time: { created: 2 } })
+    const older = userMessage("message-1", { time: { created: 1 } })
+    const store = createServerSession(
+      messageClient(
+        response([{ info: latest, parts: [textPart(latest.id, { text: "latest" })] }], "older"),
+        response([{ info: older, parts: [textPart(older.id, { text: "older" })] }]),
+      ),
+    )
+    await store.sync("child")
+    const before = store.cache.bytes("child")
+
+    await store.history.loadMore("child")
+
+    expect(store.data.message.child?.map((message) => message.id)).toEqual(["message-1", "message-2"])
+    expect(store.cache.bytes("child")).toBeGreaterThan(before)
+    expect(store.cache.bytes("child")).toBe(estimateSessionCacheBytes(store.data, "child"))
+  })
+
+  test("establishes and corrects the weight for a status-only cache", () => {
+    const store = createServerSession(messageClient(response()))
+    const exact = () => estimateSessionCacheBytes(store.data, "status-only")
+
+    store.apply({ type: "session.status", properties: { sessionID: "status-only", status: { type: "busy" } } })
+    expect(store.cache.bytes("status-only")).toBe(exact())
+    store.apply({
+      type: "session.status",
+      properties: { sessionID: "status-only", status: { type: "retry", attempt: 2, message: "waiting", next: 100 } },
+    })
+    expect(store.cache.bytes("status-only")).toBe(exact())
+    store.apply({ type: "session.status", properties: { sessionID: "status-only", status: { type: "idle" } } })
+    expect(store.cache.bytes("status-only")).toBe(exact())
+  })
+
+  test("retained byte aggregate stays exact under randomized cache mutations", () => {
+    const store = createServerSession(messageClient(response()))
+    let seed = 17
+    const random = () => {
+      seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff
+      return seed / 0x7fffffff
+    }
+    const ids = Array.from({ length: 12 }, (_, index) => `random-${index}`)
+    const pins = new Map<string, number>()
+    const check = () => {
+      expect(store.cache.retainedBytes()).toBeGreaterThanOrEqual(0)
+      expect(store.cache.retainedBytes()).toBe(
+        store.cache.order().reduce((sum, id) => sum + store.cache.bytes(id), 0),
+      )
+    }
+
+    for (let step = 0; step < 250; step++) {
+      const id = ids[Math.floor(random() * ids.length)]
+      const messageID = `msg-${id}`
+      const action = Math.floor(random() * 6)
+      if (action === 0 || action === 5) {
+        const count = 1 + Math.floor(random() * 3)
+        const messages = Array.from({ length: count }, (_, index) =>
+          userMessage(`${messageID}-${index}`, { sessionID: id, time: { created: index + 1 } }),
+        )
+        store.set("message", id, messages)
+        for (const message of messages) {
+          store.set(
+            "part",
+            message.id,
+            [textPart(message.id, { sessionID: id, text: "x".repeat(Math.floor(random() * 4096)) })],
+          )
+        }
+      } else if (action === 1) {
+        store.apply({
+          type: "session.status",
+          properties: { sessionID: id, status: random() < 0.5 ? { type: "busy" } : { type: "idle" } },
+        })
+      } else if (action === 2) {
+        if (random() < 0.5) {
+          pins.set(id, (pins.get(id) ?? 0) + 1)
+          store.pin(id)
+        } else if ((pins.get(id) ?? 0) > 0) {
+          pins.set(id, pins.get(id)! - 1)
+          store.unpin(id)
+        }
+      } else if (action === 3) {
+        store.release(id)
+      } else {
+        store.evict(id)
+      }
+      check()
+    }
+  })
+
+  test("token-rate events on many protected sessions do not repeat a budget scan", () => {
+    const store = createServerSession(messageClient(response()))
+    for (let index = 0; index < 1_000; index++) {
+      const sessionID = `pinned-${index}`
+      store.pin(sessionID)
+      store.set("message", sessionID, [])
+    }
+    expect(store.cache.retainedSessions()).toBe(1_000)
+    const passes = store.cache.pressurePasses()
+
+    for (let index = 0; index < 2_000; index++) {
+      const sessionID = `pinned-${index % 1_000}`
+      store.apply({
+        type: "message.part.delta",
+        properties: {
+          sessionID,
+          messageID: `msg-${sessionID}`,
+          partID: `part-${sessionID}`,
+          field: "text",
+          delta: "x",
+        },
+      })
+    }
+
+    expect(store.cache.retainedSessions()).toBe(1_000)
+    expect(store.cache.pressurePasses()).toBe(passes)
+    expect(store.cache.retainedBytes()).toBe(
+      store.cache.order().reduce((sum, id) => sum + store.cache.bytes(id), 0),
+    )
+  })
+
+  test("bounds and accounts the cache at 1, 10 and 1,000 sessions", () => {
+    for (const total of [1, 10, 1_000]) {
+      const store = createServerSession(messageClient(response()))
+      for (let index = 0; index < total; index++) {
+        const sessionID = `scale-${index}`
+        store.set("message", sessionID, [])
+        store.apply({ type: "session.status", properties: { sessionID, status: { type: "idle" } } })
+      }
+
+      expect(store.cache.retainedSessions()).toBe(Math.min(total, 40))
+      expect(store.cache.retainedBytes()).toBe(
+        store.cache.order().reduce((sum, id) => sum + store.cache.bytes(id), 0),
+      )
+      expect(store.cache.retainedBytes()).toBeLessThanOrEqual(128 * 1024 * 1024)
+      if (total > 40) expect(store.data.message["scale-0"]).toBeUndefined()
+    }
+  })
+
+  test("removing protection converges the cache without leaving hidden weight or content", () => {
+    const store = createServerSession(messageClient(response()))
+    for (let index = 0; index < 200; index++) {
+      const sessionID = `pin-${index}`
+      store.pin(sessionID)
+      store.set("message", sessionID, [userMessage(`message-${index}`, { sessionID })])
+    }
+    expect(store.cache.retainedSessions()).toBe(200)
+    const before = store.cache.retainedBytes()
+    expect(before).toBe(store.cache.order().reduce((sum, id) => sum + store.cache.bytes(id), 0))
+
+    for (let index = 0; index < 200; index++) store.unpin(`pin-${index}`)
+
+    expect(store.cache.retainedSessions()).toBe(40)
+    expect(store.cache.retainedBytes()).toBeLessThanOrEqual(before)
+    expect(store.cache.retainedBytes()).toBe(
+      store.cache.order().reduce((sum, id) => sum + store.cache.bytes(id), 0),
+    )
+    // The oldest 160 entries were evicted; the remaining 40 are still retained.
+    for (let index = 0; index < 160; index++) {
+      expect(store.cache.bytes(`pin-${index}`)).toBe(0)
+      expect(store.data.message[`pin-${index}`]).toBeUndefined()
+    }
+    for (let index = 160; index < 200; index++) {
+      expect(store.data.message[`pin-${index}`]?.map((message) => message.id)).toEqual([`message-${index}`])
+    }
   })
 })

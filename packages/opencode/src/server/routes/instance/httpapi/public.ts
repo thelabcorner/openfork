@@ -174,6 +174,13 @@ function matchLegacyOpenApi(input: Record<string, unknown>) {
         const success = operation.responses?.["200"]?.content?.["application/json"]?.schema
         if (success) applyCapacityEstimateNullability(success, spec)
       }
+      if (
+        (path === "/session/{sessionID}/supervision" && method === "get") ||
+        (method === "post" && ["/session/{sessionID}/supervision/enable", "/session/{sessionID}/supervision/disable"].includes(path))
+      ) {
+        const success = operation.responses?.["200"]?.content?.["application/json"]?.schema
+        if (success) applySupervisionNullability(success, spec, method === "get")
+      }
       if (!isV2Api) {
         // Auth is still runtime middleware outside the legacy public OpenAPI
         // metadata, so the legacy SDK should not expose auth schemes or
@@ -341,6 +348,26 @@ function makePropertiesNullable(properties: Record<string, OpenApiSchema>) {
 function nullable(schema: OpenApiSchema): OpenApiSchema {
   if (flattenOptions(schema.anyOf ?? schema.oneOf)?.some((item) => item.type === "null")) return schema
   return { anyOf: [schema, { type: "null" }] }
+}
+
+/** Restore actual required NullOr fields, not the optional completion object. */
+function applySupervisionNullability(schema: OpenApiSchema, spec: OpenApiSpec, status: boolean) {
+  const deref = (value: OpenApiSchema | undefined) =>
+    value?.$ref ? spec.components?.schemas?.[value.$ref.replace("#/components/schemas/", "")] : value
+  const restore = (properties: OpenApiSchema["properties"], fields: readonly string[]) => {
+    for (const field of fields) {
+      if (properties?.[field]) properties[field] = nullable(properties[field])
+    }
+  }
+  const properties = deref(schema)?.properties
+  if (!properties) return
+  if (!status) {
+    restore(properties, ["auditorSessionID"])
+    return
+  }
+  restore(deref(properties.pair)?.properties, ["auditorSessionID"])
+  restore(deref(properties.completion)?.properties, ["rootMessageID", "assistantMessageID", "decisionID", "reason"])
+  restore(properties, ["latestDisposition", "coverage", "blocked", "cursor", "pair"])
 }
 
 /** Required `Estimate` fields that are genuinely nullable on the wire. */

@@ -19,6 +19,31 @@ test("opt-in read leases preserve WAL snapshots, cancellation, write progress an
       yield* db.run(sql`CREATE TABLE leased_probe (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)`)
       yield* db.run(sql`INSERT INTO leased_probe VALUES (1, 7)`)
       yield* db.run(sql`CREATE TABLE writer_probe (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL)`)
+      // Exercise the actual Database factory's admission policy, not just
+      // the generic pool. Saturating the bulk class cannot block navigation.
+      const bulkEntered = yield* Deferred.make<void>()
+      const bulkRelease = yield* Deferred.make<void>()
+      const bulk = yield* Effect.forkScoped(withScanDb((conn) => Effect.gen(function* () {
+        const row = yield* conn.get<{ value: number }>(sql`SELECT value FROM leased_probe WHERE id = 1`)
+        yield* Deferred.succeed(bulkEntered, undefined)
+        yield* Deferred.await(bulkRelease)
+        return row
+      }), { workload: "analytics" }))
+      yield* Deferred.await(bulkEntered)
+      let recoveryStarted = false
+      const recovery = yield* Effect.forkScoped(withScanDb(() => Effect.sync(() => { recoveryStarted = true }), {
+        workload: "context-recovery", admissionTimeoutMs: 1000,
+      }))
+      yield* Effect.sleep(20)
+      const navigation = yield* withScanDb((conn) => conn.get<{ value: number }>(
+        sql`SELECT value FROM leased_probe WHERE id = 1`,
+      ), { workload: "interactive-timeline", admissionTimeoutMs: 500 })
+      expect(navigation).toEqual({ value: 7 })
+      expect(recoveryStarted).toBe(false)
+      yield* Deferred.succeed(bulkRelease, undefined)
+      expect(yield* Fiber.join(bulk)).toEqual({ value: 7 })
+      yield* Fiber.join(recovery)
+      expect(recoveryStarted).toBe(true)
       const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
       const release = yield* Deferred.make<void>()
       const hold = (index: number) => withScanDb((conn) =>
@@ -29,6 +54,7 @@ test("opt-in read leases preserve WAL snapshots, cancellation, write progress an
           const after = yield* tx.get<{ value: number }>(sql`SELECT value FROM leased_probe WHERE id = 1`)
           return { connection: conn, before: before?.value, after: after?.value }
         }), { behavior: "deferred" }),
+        { workload: index === 0 ? "analytics" : "interactive-timeline" },
       )
       const first = yield* hold(0).pipe(Effect.forkScoped)
       const second = yield* hold(1).pipe(Effect.forkScoped)

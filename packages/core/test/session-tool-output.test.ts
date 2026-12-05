@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Effect, Exit } from "effect"
+import { and, eq } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -7,7 +8,7 @@ import { Project } from "@opencode-ai/core/project"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { SessionSchema } from "@opencode-ai/core/session/schema"
-import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, PartTable, SessionTable, SessionToolOutputTable } from "@opencode-ai/core/session/sql"
 import * as SessionToolOutput from "@opencode-ai/core/session/tool-output"
 import { MessageID, PartID } from "@opencode-ai/core/v1/session"
 import { testEffect } from "./lib/effect"
@@ -159,6 +160,98 @@ describe("SessionToolOutput", () => {
       if (!after) throw new Error("expected a retained page after the late writer")
       expect(after.text).toBe(page.text)
       expect(after.totalChars).toBe(page.totalChars)
+    }),
+  )
+
+  it.live("valid Unicode chunk boundaries remain contiguous in code-point offsets", () =>
+    Effect.gen(function* () {
+      yield* seedOwner
+      const source = "😀".repeat(SessionToolOutput.CHUNK_CODE_POINTS + 2) + "é".repeat(3)
+      yield* SessionToolOutput.persist(owner, source)
+      const page = yield* SessionToolOutput.page({
+        ...owner,
+        offset: SessionToolOutput.CHUNK_CODE_POINTS - 1,
+      })
+      expect(page?.text).toBe("😀".repeat(3) + "é".repeat(3))
+      expect(page?.totalChars).toBe(SessionToolOutput.CHUNK_CODE_POINTS + 5)
+      expect(page?.nextOffset).toBeUndefined()
+    }),
+  )
+
+  it.live("counts multiline Unicode stream metadata before writer admission without changing offsets", () =>
+    Effect.gen(function* () {
+      yield* seedOwner
+      const first = "😀\nβ"
+      const second = "\n💡\r\nC"
+      yield* SessionToolOutput.begin(owner)
+      yield* SessionToolOutput.append(owner, 0, 0, first)
+      yield* SessionToolOutput.append(owner, 1, Array.from(first).length, second)
+      yield* SessionToolOutput.finish(owner)
+      const page = yield* SessionToolOutput.page({ ...owner, offset: 0 })
+      expect(page?.text).toBe(first + second)
+      expect(page?.totalChars).toBe(Array.from(first + second).length)
+      expect(page?.totalLines).toBe(3)
+      expect(page?.complete).toBe(true)
+    }),
+  )
+
+  it.live("rejects malformed and out-of-range code-point offsets without emitting a continuation", () =>
+    Effect.gen(function* () {
+      yield* seedOwner
+      yield* SessionToolOutput.persist(owner, "😀abc")
+      for (const offset of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, 6]) {
+        const page = yield* SessionToolOutput.page({ ...owner, offset })
+        expect(page).toBeUndefined()
+      }
+      const end = yield* SessionToolOutput.page({ ...owner, offset: 4 })
+      expect(end?.text).toBe("")
+      expect(end?.nextOffset).toBeUndefined()
+    }),
+  )
+
+  it.live("does not treat a complete header with a deleted middle chunk as a complete retained witness", () =>
+    Effect.gen(function* () {
+      yield* seedOwner
+      const retained = "A".repeat(SessionToolOutput.CHUNK_CODE_POINTS) +
+        "B".repeat(SessionToolOutput.CHUNK_CODE_POINTS) + "tail"
+      yield* SessionToolOutput.persist(owner, retained)
+      const healthy = yield* SessionToolOutput.page({ ...owner, offset: SessionToolOutput.CHUNK_CODE_POINTS })
+      expect(healthy?.text.startsWith("B")).toBe(true)
+      const { db } = yield* Database.Service
+      yield* db.delete(SessionToolOutputTable).where(and(
+        eq(SessionToolOutputTable.session_id, owner.sessionID),
+        eq(SessionToolOutputTable.message_id, owner.messageID),
+        eq(SessionToolOutputTable.tool_call_id, owner.toolCallID),
+        eq(SessionToolOutputTable.chunk_index, 1),
+      )).run().pipe(Effect.orDie)
+      const corrupt = yield* SessionToolOutput.page({ ...owner, offset: SessionToolOutput.CHUNK_CODE_POINTS })
+      expect(corrupt).toBeUndefined()
+    }),
+  )
+
+  it.live("fails closed on overlapped, gapped, or missing-first streaming chunks rather than inventing contiguity", () =>
+    Effect.gen(function* () {
+      yield* seedOwner
+      for (const [label, chunks] of [
+        ["overlap", [[0, 0, "abcd"], [1, 2, "efgh"]]],
+        ["gap", [[0, 0, "ab"], [1, 4, "cd"]]],
+        ["missing-first", [[1, 4, "cd"]]],
+      ] as const) {
+        const target = { ...owner, toolCallID: owner.toolCallID }
+        yield* SessionToolOutput.begin(target)
+        for (const [chunkIndex, startOffset, value] of chunks) {
+          yield* SessionToolOutput.append(target, chunkIndex, startOffset, value)
+        }
+        yield* SessionToolOutput.finish(target)
+        const page = yield* SessionToolOutput.page({ ...target, offset: 0 })
+        expect(page, label).toBeUndefined()
+        const { db } = yield* Database.Service
+        yield* db.delete(SessionToolOutputTable).where(and(
+          eq(SessionToolOutputTable.session_id, owner.sessionID),
+          eq(SessionToolOutputTable.message_id, owner.messageID),
+          eq(SessionToolOutputTable.tool_call_id, owner.toolCallID),
+        )).run().pipe(Effect.orDie)
+      }
     }),
   )
 })

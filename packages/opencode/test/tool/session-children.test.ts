@@ -7,6 +7,10 @@ import { BackgroundJob } from "@/background/job"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionMetadataOwnership } from "@opencode-ai/core/session/metadata-ownership"
+import { TaskFeedback } from "@opencode-ai/core/session/task-feedback"
+import { SessionSchema } from "@opencode-ai/core/session/schema"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionMessage } from "@opencode-ai/core/session/message"
 import { SessionTable, SessionMessageTable } from "@opencode-ai/core/session/sql"
 import { eq } from "drizzle-orm"
@@ -14,6 +18,8 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Project } from "@/project/project"
 import { Question } from "@/question"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
+import { SessionTelemetry } from "@opencode-ai/core/session/telemetry"
+import { Usage } from "@/usage/usage"
 import { Session } from "@/session/session"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionRunState } from "@/session/run-state"
@@ -47,8 +53,11 @@ const layer = LayerNode.compile(
     Truncate.node,
     ToolRegistry.node,
     Database.node,
+    TaskFeedback.node,
     RuntimeFlags.node,
     Ripgrep.node,
+    Usage.node,
+    SessionTelemetry.node,
   ]),
 )
 
@@ -68,12 +77,17 @@ type ChildrenOutput = {
     lastTool?: string
     pendingPermission?: string
     pendingQuestion?: string
+    taskQuestionAttention?: { questionIDs: string[]; more: boolean; state: string; contentTrust: string }
+    taskFindingRevisionAttention?: { receiptIDs: string[]; more: boolean; state: string; contentTrust: string }
     tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
     cost: number
     updatedAt: number
     terminal?: { state: string; summary?: string; error?: string }
   }>
   truncated?: boolean
+  nextCursor?: string
+  taskAttentionCoverage?: { inspectedTaskChildren: number; unavailable: number; complete: boolean }
+  temporal?: { order: "session_record_updated_desc" | "session_created_desc" }
 }
 
 const ctx = (sessionID: SessionID, messageID: MessageID) => ({
@@ -271,6 +285,232 @@ const seedCurrentMessage = Effect.fn("SessionToolMessagesTest.seedCurrentMessage
 })
 
 describe("session tool children action", () => {
+  it.instance("surfaces exact unacknowledged Task revision pointers after a missed supervisor wake, without leaking child text", () =>
+    Effect.gen(function* () {
+      const parent = yield* createSession({ title: "Parent reviewing corrected evidence" })
+      const child = yield* createSession({
+        parentID: parent.id, title: "Task investigator revising findings", agent: "general",
+        model: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("test-model") },
+      })
+      const { db } = yield* Database.Service
+      yield* db.update(SessionTable).set({
+        metadata: SessionMetadataOwnership.taskChild({
+          parentSessionID: String(parent.id), agent: "general",
+          model: { providerID: "test", modelID: "test-model" },
+          supervised: false,
+        }),
+      }).where(eq(SessionTable.id, child.id)).run().pipe(Effect.orDie)
+      const feedback = yield* TaskFeedback.Service
+      const original = yield* feedback.append({
+        callerSessionID: SessionSchema.ID.make(String(child.id)),
+        kind: "progress", requestKey: "snapshot-revision-root",
+        body: "SENSITIVE_ORIGINAL_FINDING_NOT_FOR_INVENTORY",
+      })
+      const correction = yield* feedback.revise({
+        callerSessionID: SessionSchema.ID.make(String(child.id)),
+        priorReceiptID: original.signal.id,
+        body: "SENSITIVE_REVISED_FINDING_NOT_FOR_INVENTORY",
+      })
+      const snapshot = yield* runChildren({ parentID: parent.id })
+      const projected = snapshot.workers.find((worker) => worker.sessionId === child.id)
+      expect(snapshot.taskAttentionCoverage?.complete).toBe(true)
+      expect(projected?.taskQuestionAttention).toBeUndefined()
+      expect(projected?.taskFindingRevisionAttention).toEqual({
+        receiptIDs: [correction.signal.id],
+        more: false,
+        state: "not_explicitly_acknowledged",
+        contentTrust: "untrusted-child-data",
+      })
+      expect(JSON.stringify(snapshot)).not.toContain("SENSITIVE_")
+      const expanded = yield* feedback.get({
+        callerSessionID: SessionSchema.ID.make(String(parent.id)),
+        receiptID: correction.signal.id,
+      })
+      expect(expanded.replyToID).toBe(original.signal.id)
+      yield* feedback.acknowledge({
+        callerSessionID: SessionSchema.ID.make(String(parent.id)),
+        receiptID: correction.signal.id,
+        sourceMessageID: "msg_parent_explicitly_reviewed_revision",
+      })
+      const after = yield* runChildren({ parentID: parent.id })
+      expect(after.workers.find((worker) => worker.sessionId === child.id)?.taskFindingRevisionAttention).toBeUndefined()
+      expect(after.taskAttentionCoverage?.complete).toBe(true)
+    }),
+  )
+
+  it.instance("shows unanswered Task-child question IDs in its own parent snapshot without exposing message text or sibling authority", () =>
+    Effect.gen(function* () {
+      const parent = yield* createSession({ title: "Parent investigating screenshot data" })
+      const foreign = yield* createSession({ title: "Unrelated session" })
+      const child = yield* createSession({
+        parentID: parent.id, title: "Task investigator", agent: "general",
+        model: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("test-model") },
+      })
+      const db = yield* Database.Service
+      yield* db.db.update(SessionTable).set({
+        metadata: SessionMetadataOwnership.taskChild({
+          parentSessionID: String(parent.id),
+          agent: "general",
+          model: { providerID: "test", modelID: "test-model" },
+          supervised: false,
+        }),
+      }).where(eq(SessionTable.id, child.id)).run().pipe(Effect.orDie)
+      const feedback = yield* TaskFeedback.Service
+      const before = yield* runChildren({ parentID: parent.id })
+      expect(before.taskAttentionCoverage).toEqual({
+        inspectedTaskChildren: 1, unavailable: 0, complete: true,
+      })
+      expect(before.workers.find((worker) => worker.sessionId === child.id)?.taskQuestionAttention).toBeUndefined()
+
+      const asked = yield* feedback.append({
+        callerSessionID: SessionSchema.ID.make(String(child.id)),
+        kind: "question",
+        requestKey: "snapshot-unanswered",
+        body: "SENSITIVE_CHILD_BODY_DO_NOT_EXPOSE: should I use the native image block?",
+      })
+      const snapshot = yield* runChildren({ parentID: parent.id })
+      const selected = snapshot.workers.find((worker) => worker.sessionId === child.id)
+      expect(selected?.taskQuestionAttention).toEqual({
+        questionIDs: [asked.signal.id],
+        more: false,
+        state: "recorded_unobserved",
+        contentTrust: "untrusted-child-data",
+      })
+      expect(JSON.stringify(snapshot)).not.toContain("SENSITIVE_CHILD_BODY_DO_NOT_EXPOSE")
+      expect(snapshot.taskAttentionCoverage?.complete).toBe(true)
+      expect(snapshot.workers.find((worker) => worker.sessionId === child.id)?.pendingQuestion).toBeUndefined()
+
+      // SQL/migration failures can emerge as Effect defects (the Core read
+      // owner orDies SqlError). Optional attention must NEVER break the main
+      // Session inventory, or imply that an omitted question means "none".
+      const faultyFeedback = TaskFeedback.Service.of({
+        ...feedback,
+        attentionMany: () => Effect.die(new Error("INJECTED_SQL_READ_DEFECT")),
+      })
+      const test = yield* TestInstance
+      const unavailableInfo = yield* SessionTool.pipe(
+        Effect.provideService(TaskFeedback.Service, faultyFeedback),
+      )
+      const unavailableTool = yield* provideInstance(test.directory)(Tool.init(unavailableInfo))
+      const unavailableResult = yield* provideInstance(test.directory)(
+        unavailableTool.execute({ action: "children" }, ctx(parent.id, MessageID.ascending())),
+      )
+      const recovered = JSON.parse(unavailableResult.output) as ChildrenOutput
+      expect(recovered.workers.some((worker) => worker.sessionId === child.id)).toBe(true)
+      expect(recovered.taskAttentionCoverage?.inspectedTaskChildren).toBe(1)
+      expect(recovered.taskAttentionCoverage?.unavailable).toBe(1)
+      expect(recovered.taskAttentionCoverage?.complete).toBe(false)
+      expect(recovered.workers.find((worker) => worker.sessionId === child.id)?.taskQuestionAttention).toBeUndefined()
+      expect(unavailableResult.output).not.toContain("SENSITIVE_CHILD_BODY_DO_NOT_EXPOSE")
+
+      // A stale producer/model binding is NOT proof that there are zero
+      // pending Task questions: disclose partial inspection coverage instead.
+      yield* db.db.update(SessionTable).set({
+        model: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("different-model") },
+      }).where(eq(SessionTable.id, child.id)).run().pipe(Effect.orDie)
+      const inaccessible = yield* runChildren({ parentID: parent.id })
+      expect(inaccessible.taskAttentionCoverage?.inspectedTaskChildren).toBe(1)
+      expect(inaccessible.taskAttentionCoverage?.unavailable).toBe(1)
+      expect(inaccessible.taskAttentionCoverage?.complete).toBe(false)
+      expect(inaccessible.workers.find((worker) => worker.sessionId === child.id)?.taskQuestionAttention).toBeUndefined()
+      yield* db.db.update(SessionTable).set({
+        model: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("test-model") },
+      }).where(eq(SessionTable.id, child.id)).run().pipe(Effect.orDie)
+
+      // Parent selection is not authorization: querying a foreign parent's
+      // children must not disclose any Task-feedback question ID. The ordinary
+      // Session inventory may separately be visible or denied by Session policy.
+      const toolInfo = yield* provideInstance(test.directory)(Tool.init(yield* SessionTool))
+      const cross = yield* provideInstance(test.directory)(toolInfo.execute({
+        action: "children", parentId: String(parent.id),
+      } as any, ctx(foreign.id, MessageID.ascending()))).pipe(Effect.exit)
+      if (cross._tag === "Success") {
+        expect(cross.value.output).not.toContain(asked.signal.id)
+        expect(cross.value.output).not.toContain("SENSITIVE_CHILD_BODY_DO_NOT_EXPOSE")
+      }
+
+      yield* feedback.reply({
+        callerSessionID: SessionSchema.ID.make(String(parent.id)),
+        questionID: asked.signal.id,
+        body: "Use the original structured image block; do not stringify it.",
+      })
+      const after = yield* runChildren({ parentID: parent.id })
+      expect(after.taskAttentionCoverage?.complete).toBe(true)
+      expect(after.workers.find((worker) => worker.sessionId === child.id)?.taskQuestionAttention).toBeUndefined()
+    }),
+  )
+
+  it.instance("recovers per-child unanswered Task receipts across created-order cohort pages without N worker status calls", () =>
+    Effect.gen(function* () {
+      const parent = yield* createSession({ title: "Many independent Task investigators" })
+      const db = yield* Database.Service
+      const feedback = yield* TaskFeedback.Service
+      const children: SessionID[] = []
+      const receipts: string[][] = []
+      for (let i = 0; i < 6; i++) {
+        const child = yield* createSession({
+          parentID: parent.id, title: "Task investigator " + i, agent: "general",
+          model: { providerID: ProviderV2.ID.make("test"), id: ModelV2.ID.make("test-model") },
+        })
+        yield* db.db.update(SessionTable).set({
+          metadata: SessionMetadataOwnership.taskChild({
+            parentSessionID: String(parent.id),
+            agent: "general",
+            model: { providerID: "test", modelID: "test-model" },
+            supervised: false,
+          }),
+        }).where(eq(SessionTable.id, child.id)).run().pipe(Effect.orDie)
+        children.push(child.id)
+        const own: string[] = []
+        for (let j = 0; j < (i === 0 ? 5 : i === 1 || i === 4 ? 1 : 0); j++) {
+          const record = yield* feedback.append({
+            callerSessionID: SessionSchema.ID.make(String(child.id)),
+            kind: "question", requestKey: "batch-page-" + i + "-" + j,
+            body: "PRIVATE_INDIVIDUAL_CHILD_BODY_" + i + "_" + j,
+          })
+          own.push(record.signal.id)
+        }
+        receipts.push(own)
+      }
+      yield* feedback.reply({
+        callerSessionID: SessionSchema.ID.make(String(parent.id)),
+        questionID: receipts[0]![3]!, body: "Parent answered exactly one question.",
+      })
+      const seen = new Map<string, ChildrenOutput["workers"][number]>()
+      let cursor: string | undefined
+      let pages = 0
+      for (; pages < 5; pages++) {
+        const page = yield* runChildren({
+          parentID: parent.id,
+          params: { order: "created", limit: 2, ...(cursor ? { cursor } : {}) },
+        })
+        expect(page.workers).toHaveLength(2)
+        expect(page.taskAttentionCoverage).toEqual({
+          inspectedTaskChildren: 2, unavailable: 0, complete: true,
+        })
+        expect(page.temporal?.order).toBe("session_created_desc")
+        expect(JSON.stringify(page)).not.toContain("PRIVATE_INDIVIDUAL_CHILD_BODY_")
+        for (const worker of page.workers) {
+          expect(seen.has(worker.sessionId)).toBe(false)
+          seen.set(worker.sessionId, worker)
+        }
+        if (!page.nextCursor) break
+        expect(page.truncated).toBe(true)
+        cursor = page.nextCursor
+      }
+      expect(pages).toBe(2)
+      expect([...seen.keys()].sort()).toEqual(children.map(String).sort())
+      const pending = seen.get(String(children[0]))?.taskQuestionAttention
+      expect(pending?.questionIDs).toHaveLength(3)
+      expect(pending?.questionIDs).not.toContain(receipts[0]![3])
+      expect(pending?.questionIDs.every((id) => receipts[0]!.includes(id))).toBe(true)
+      expect(pending?.more).toBe(true)
+      expect(seen.get(String(children[1]))?.taskQuestionAttention?.questionIDs).toEqual(receipts[1])
+      expect(seen.get(String(children[2]))?.taskQuestionAttention).toBeUndefined()
+      expect(seen.get(String(children[4]))?.taskQuestionAttention?.questionIDs).toEqual(receipts[4])
+    }),
+  )
+
   it.instance("returns all supervised workers of a parent in one call", () =>
     Effect.gen(function* () {
       const parent = yield* createSession({ title: "Supervisor" })
@@ -454,6 +694,136 @@ describe("session tool children action", () => {
         expect(worker.latestActivity!.length).toBeLessThanOrEqual(620)
         expect(worker.latestActivity).not.toBe(longText)
       }
+    }),
+  )
+
+  it.instance("continues past truncated child snapshots without losing any worker", () =>
+    Effect.gen(function* () {
+      const parent = yield* createSession({ title: "Supervisor pagination" })
+      const other = yield* createSession({ title: "Other supervisor" })
+      const created: string[] = []
+      for (let i = 0; i < 7; i++) {
+        const child = yield* makeChild({
+          parentID: parent.id,
+          title: "investigator " + i,
+          metadata: supervisorEnvelope({
+            parentID: parent.id,
+            groupID: "sup:paged",
+            description: "investigator " + i,
+          }),
+        })
+        created.push(String(child.id))
+      }
+      yield* makeChild({
+        parentID: parent.id,
+        title: "other cohort",
+        metadata: supervisorEnvelope({ parentID: parent.id, groupID: "sup:other", description: "other" }),
+      })
+
+      const seen: string[] = []
+      let cursor: string | undefined
+      for (let pageNumber = 0; pageNumber < 10; pageNumber++) {
+        const page = yield* runChildren({
+          parentID: parent.id,
+          params: { groupId: "sup:paged", order: "created", limit: 2, ...(cursor ? { cursor } : {}) },
+        })
+        expect(page.temporal?.order).toBe("session_created_desc")
+        seen.push(...page.workers.map((worker) => worker.sessionId))
+        if (!page.nextCursor) {
+          expect(page.truncated).toBeUndefined()
+          break
+        }
+        expect(page.truncated).toBe(true)
+        cursor = page.nextCursor
+      }
+      expect(new Set(seen).size).toBe(7)
+      expect(seen.slice().sort()).toEqual(created.sort())
+
+      const foreignCursor = yield* runChildren({
+        parentID: parent.id,
+        params: { groupId: "sup:paged", order: "created", limit: 2 },
+      })
+      const test = yield* TestInstance
+      const toolInfo = yield* provideInstance(test.directory)(Tool.init(yield* SessionTool))
+      const rejected = yield* provideInstance(test.directory)(
+        toolInfo.execute({
+          action: "children",
+          parentId: String(other.id),
+          groupId: "sup:paged",
+          order: "created",
+          limit: 2,
+          cursor: foreignCursor.nextCursor,
+        } as any, ctx(parent.id, MessageID.ascending())),
+      ).pipe(Effect.exit)
+      expect(rejected._tag).toBe("Failure")
+    }),
+  )
+
+  it.instance("recovers exact child evidence by topic without searching every child individually", () =>
+    Effect.gen(function* () {
+      const parent = yield* createSession({ title: "Screenshot parent" })
+      const foreign = yield* createSession({ title: "Other investigation" })
+      const matching = yield* makeChild({
+        parentID: parent.id,
+        title: "Provider serialization investigator",
+        finalText: "screenshotserializerdelta loses structured image blocks in the native request adapter.",
+      })
+      yield* makeChild({
+        parentID: parent.id,
+        title: "Other investigator",
+        finalText: "Unrelated capture retry behavior.",
+      })
+      const unrelated = yield* makeChild({
+        parentID: foreign.id,
+        title: "Foreign provider investigator",
+        finalText: "screenshotserializerdelta unrelated foreign finding",
+      })
+      const test = yield* TestInstance
+      const toolInfo = yield* provideInstance(test.directory)(Tool.init(yield* SessionTool))
+      const answer = yield* provideInstance(test.directory)(
+        toolInfo.execute({
+          action: "search",
+          scope: "project",
+          parentId: String(parent.id),
+          query: "screenshotserializerdelta",
+          limit: 20,
+        } as any, ctx(parent.id, MessageID.ascending())),
+      )
+      const result = JSON.parse(answer.output) as {
+        scope: string
+        sessions: Array<{ sessionId: string; matchedBy: string[] }>
+        hits: {
+          parts: Array<{ sessionId: string; messageId: string; partId: string; snippet: string }>
+          content: Array<{ sessionId: string; messageId: string; snippet: string }>
+        }
+        coverage: { complete: boolean }
+      }
+      expect(result.scope).toBe("project")
+      expect(result.sessions.map((row) => row.sessionId)).toContain(String(matching.id))
+      expect(result.sessions.map((row) => row.sessionId)).not.toContain(String(unrelated.id))
+      expect(answer.output).not.toContain("unrelated foreign finding")
+      const original = result.hits.parts.find((row) => row.sessionId === String(matching.id))
+        ?? result.hits.content.find((row) => row.sessionId === String(matching.id))
+      expect(original).toBeDefined()
+      expect(original?.messageId).toBeString()
+      // Search is only the discovery index; fetch the original producer bytes
+      // through the exact witness locator before trusting the finding.
+      const sourceResult = yield* provideInstance(test.directory)(
+        toolInfo.execute({
+          action: "read",
+          sessionId: String(matching.id),
+          messageId: original!.messageId,
+          ...("partId" in original! && typeof original!.partId === "string" ? { partId: original!.partId } : {}),
+          maxBytes: 8192,
+        } as any, ctx(parent.id, MessageID.ascending())),
+      )
+      const source = JSON.parse(sourceResult.output) as {
+        fidelity: string
+        text?: string
+        content?: string
+      }
+      expect(source.fidelity).toBe("original")
+      expect(JSON.stringify(source)).toContain("screenshotserializerdelta")
     }),
   )
 

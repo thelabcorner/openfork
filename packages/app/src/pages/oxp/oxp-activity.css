@@ -286,6 +286,67 @@
   border-left-color: var(--v2-border-border-base);
 }
 
+/* Keep the collapsed timeline rhythm consistent even when an action (such as
+   edit diff counts) needs one more pixel than the default trigger. */
+[data-slot="oxp-row"] > .tool-collapsible > [data-slot="collapsible-trigger"] > [data-component="tool-trigger"] {
+  min-height: 25px;
+}
+
+[data-component="oxp-batch-detail"] {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 4px;
+}
+
+[data-slot="oxp-batch-diagnostics"] {
+  min-width: 0;
+  padding-left: 12px;
+}
+
+/* Batch is a native BasicTool row, not a second trigger geometry.
+   Keep only its outcome facts and Explore-style indented children special. */
+[data-oxp-batch-row] > .tool-collapsible > [data-slot="collapsible-trigger"] {
+  [data-slot="basic-tool-tool-action"] {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 45%;
+  }
+  [data-slot="basic-tool-tool-sep"] {
+    display: none;
+  }
+}
+
+[data-oxp-batch-row] > .tool-collapsible > [data-slot="collapsible-content"] > [data-slot="tool-content"][data-variant="plain"] {
+  margin: 0;
+  gap: 0;
+}
+
+[data-slot="oxp-batch-parent-facts"] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 440;
+  line-height: 18px;
+  color: var(--v2-text-text-faint);
+}
+
+[data-slot="oxp-batch-parent-facts"][data-tone="warning"] {
+  color: var(--v2-state-fg-warning);
+}
+
+[data-slot="oxp-batch-parent-facts"][data-tone="danger"] {
+  color: var(--v2-state-fg-danger);
+}
+
+
+/* The native ContextToolGroup omits BasicTool's dot separator. */
+[data-oxp-batch-child] [data-slot="basic-tool-tool-sep"] {
+  display: none;
+}
+
 [data-slot="oxp-rule"] {
   display: flex;
   align-items: center;
@@ -697,3 +758,8 @@
     line-height: 28px;
   }
 }
+
+[data-slot="oxp-overlay"] {
+  display: none;
+}
+

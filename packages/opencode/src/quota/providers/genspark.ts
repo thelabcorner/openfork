@@ -7,7 +7,7 @@ import { HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { buildResult, toUsageWindow } from "../format"
 import type { Adapter } from "../registry"
 import { authKey } from "./key"
-import { createQuotaCache, NEXT_REFRESH_NOW, outcomeError } from "./http"
+import { createQuotaCache, outcomeError } from "./http"
 
 /**
  * Genspark credits — 2026-09-01 pack is $20 / 7500 credits = 375/$1, valid
@@ -121,6 +121,7 @@ export const genspark = (http: HttpClient.HttpClient, auth: Auth.Interface): Ada
           (yield* Effect.promise(readFallbackConfigKey))
 
         if (!key) {
+          cache.reset()
           return buildResult({ providerId: "genspark", providerName: NAME, ok: false, configured: false, error: "Not configured — run Genspark Sign in or set GSK_API_KEY" })
         }
 
@@ -198,8 +199,9 @@ export const genspark = (http: HttpClient.HttpClient, auth: Auth.Interface): Ada
             return withNext(errRes)
           }
           const msg = outcome.error === "status" ? outcomeError(outcome as unknown as Parameters<typeof outcomeError>[0]) : outcome.error === "timeout" ? "Request timed out" : (outcome as { message: string }).message
-          const errRes = buildResult({ providerId: "genspark", providerName: NAME, ok: false, configured: true, error: msg, nextRefreshAt: NEXT_REFRESH_NOW })
-          return errRes
+          const errRes = buildResult({ providerId: "genspark", providerName: NAME, ok: false, configured: true, error: msg })
+          cache.fail(errRes, key)
+          return withNext(errRes)
         }
 
         const payload = outcome.body as Record<string, unknown>
@@ -207,7 +209,9 @@ export const genspark = (http: HttpClient.HttpClient, auth: Auth.Interface): Ada
         const plan = typeof payload.plan === "string" ? payload.plan : typeof payload.personal_plan === "string" ? payload.personal_plan : null
 
         if (credit === null || !Number.isFinite(credit)) {
-          return buildResult({ providerId: "genspark", providerName: NAME, ok: false, configured: true, error: "No credit data in response", nextRefreshAt: NEXT_REFRESH_NOW })
+          const errRes = buildResult({ providerId: "genspark", providerName: NAME, ok: false, configured: true, error: "No credit data in response" })
+          cache.fail(errRes, key)
+          return withNext(errRes)
         }
 
         // Format like "10,270.85 credits" — matches CLI's `gsk me` `credit_balance` display
@@ -248,7 +252,6 @@ export const genspark = (http: HttpClient.HttpClient, auth: Auth.Interface): Ada
               ok: false,
               configured: true,
               error: "Genspark request failed",
-              nextRefreshAt: NEXT_REFRESH_NOW,
             }),
           ),
         ),

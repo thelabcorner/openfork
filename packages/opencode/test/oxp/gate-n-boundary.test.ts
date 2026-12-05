@@ -6,17 +6,22 @@ const oxp = path.join(import.meta.dir, "../../src/oxp")
 
 describe("OXP Gate N continuity boundary", () => {
   test("keeps parent-tool epochs request-driven and out of authority/runtime owners", async () => {
-    const [epoch, server] = await Promise.all([
+    const [epoch, server, transport] = await Promise.all([
       fs.readFile(path.join(oxp, "parent-tool-epoch.ts"), "utf8"),
       fs.readFile(path.join(oxp, "server.ts"), "utf8"),
+      fs.readFile(path.join(oxp, "transport-protocol.ts"), "utf8"),
     ])
     expect(epoch).not.toContain("setInterval(")
     expect(epoch).not.toContain("setTimeout(")
     expect(epoch).toContain("HANDOFF_AFTER_MS = 20 * 60 * 1000")
-    expect(epoch).toContain("EPOCH_MAX_MS = 25 * 60 * 1000")
+    expect(epoch).toContain("PRIOR_BASELINE_MS = 25 * 60 * 1000")
+    expect(epoch).toContain('{ key: "90m", ms: 90 * 60 * 1000 }')
+    expect(epoch).not.toContain("EPOCH_MAX_MS")
+    expect(epoch).toContain("markSuccessfulCall")
+    expect(epoch).toContain("entry.spanID !== observation.spanID")
     expect(epoch).toContain("MAX_TRACKED_PARENTS = 256")
-    expect(server).toMatch(/request\.params\??\._meta/)
-    expect(server).toContain('{ legacy: "stateless" }')
+    expect(transport).toContain("record(params._meta)")
+    expect(transport).toContain('{ legacy: "stateless" }')
     expect(server).not.toMatch(/headers\.get\(["']mcp-session-id["']\)/)
     expect(server).not.toContain("legacySessionIDFromHeader")
     expect(server).toContain("parentCorrelation(")
@@ -29,7 +34,11 @@ describe("OXP Gate N continuity boundary", () => {
     expect(server).toContain("onSuccess: (result) =>")
     expect(server).toContain("withContinuity(")
     expect(server).toContain("error.metadata?.committed === true")
-    expect(server).toContain("parentEpochs.markDurableContinuation(parentCorrelation)")
+    expect(server).toContain("parentEpochs.markDurableContinuation(parentCorrelation, continuity)")
+    expect(server).toContain("observedEpoch: continuity.spanID")
+    expect(server).toContain("parentEpochs.markSuccessfulCall(parentCorrelation, continuity)")
+    expect(server).toContain('deadlineModel: "unverified-host-limit-observed-span"')
+    expect(server).not.toContain("non-renewing 25-minute tool epoch")
   })
 
   test("never fabricates a parent identity when documented conversation metadata is absent", async () => {

@@ -39,7 +39,7 @@ describe("claude provider discovery", () => {
     expect(MODEL_IDS).toContain("claude-sonnet-5-5")
     expect(MODEL_IDS).toContain("claude-haiku-5-5")
     expect(MODEL_METADATA["claude-opus-5-5"]?.contextLimit).toBe(1_000_000)
-    expect(MODEL_METADATA["claude-sonnet-5-5"]?.contextLimit).toBe(200_000)
+    expect(MODEL_METADATA["claude-sonnet-5-5"]?.contextLimit).toBe(1_000_000)
     expect(MODEL_METADATA["claude-haiku-5-5"]?.contextLimit).toBe(1_000_000)
   })
 

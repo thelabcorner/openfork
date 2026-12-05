@@ -13,6 +13,7 @@ import "@/index.css"
 import { render } from "solid-js/web"
 import type { ParentProps } from "solid-js"
 import { I18nProvider } from "@opencode-ai/ui/context"
+import { DialogProvider } from "@opencode-ai/ui/context/dialog"
 import { FileComponentProvider } from "@opencode-ai/ui/context/file"
 import { ThemeProvider } from "@opencode-ai/ui/theme/context"
 import { File } from "@opencode-ai/session-ui/file"
@@ -56,7 +57,9 @@ if (root instanceof HTMLElement) {
           <LanguageProvider dictionary={appEnglish} nativeEnglish={DESKTOP_NATIVE_ENGLISH}>
             <UiI18nBridge>
               <FileComponentProvider component={File}>
-                <OxpActivityLab />
+                <DialogProvider>
+                  <OxpActivityLab />
+                </DialogProvider>
               </FileComponentProvider>
             </UiI18nBridge>
           </LanguageProvider>

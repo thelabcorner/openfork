@@ -956,6 +956,40 @@ describe("session.retry.classify", () => {
     })
   })
 
+  test("an explicit overloaded 429 is capacity failure, not durable account quota recovery", () => {
+    const payload = error({
+      message: "Upstream request failed: [overloaded] the server is overloaded; retry shortly",
+      statusCode: 429,
+      responseHeaders: { "retry-after": "2" },
+      isRetryable: true,
+    })
+    for (const route of [
+      undefined,
+      { routeKind: "public" as const },
+      { routeKind: "account" as const, accountID: "acct-go" },
+    ]) {
+      const result = SessionRetry.classify(payload, "opencode-go", route)
+      expect(result).toEqual({
+        class: "provider-transient",
+        retry: "same-route",
+        routeEffect: "none",
+        message: "Upstream request failed: [overloaded] the server is overloaded; retry shortly",
+      })
+      expect(result.resetAt).toBeUndefined()
+    }
+    // A normal 429, including an incidental mention of the word "overloaded"
+    // outside the provider's structured error code, still uses the account gate.
+    for (const message of [
+      "rate limited",
+      "account quota exceeded (unrelated diagnostic says overloaded)",
+    ]) {
+      expect(SessionRetry.classify(error({ message, statusCode: 429 }), "opencode-go", {
+        routeKind: "account",
+        accountID: "acct-go",
+      }).class).toBe("account-rate-limit")
+    }
+  })
+
   test("keeps genuine transient provider failures on the exact same route", () => {
     const transient = error({ message: "Service unavailable", statusCode: 503 })
     expect(SessionRetry.classify(transient, "opencode", { routeKind: "public" })).toMatchObject({

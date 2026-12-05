@@ -4,6 +4,7 @@ export interface RetryOptions {
   factor?: number
   maxDelay?: number
   retryIf?: (error: unknown) => boolean
+  signal?: AbortSignal
 }
 
 const TRANSIENT_MESSAGES = [
@@ -25,17 +26,33 @@ function isTransientError(error: unknown): boolean {
 }
 
 export async function retry<T>(fn: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
-  const { attempts = 3, delay = 500, factor = 2, maxDelay = 10000, retryIf = isTransientError } = options
+  const { attempts = 3, delay = 500, factor = 2, maxDelay = 10000, retryIf = isTransientError, signal } = options
 
   let lastError: unknown
   for (let attempt = 0; attempt < attempts; attempt++) {
+    signal?.throwIfAborted()
     try {
-      return await fn()
+      const result = await fn()
+      signal?.throwIfAborted()
+      return result
     } catch (error) {
+      signal?.throwIfAborted()
       lastError = error
       if (attempt === attempts - 1 || !retryIf(error)) throw error
       const wait = Math.min(delay * Math.pow(factor, attempt), maxDelay)
-      await new Promise((resolve) => setTimeout(resolve, wait))
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) { reject(signal.reason); return }
+        const onAbort = () => {
+          clearTimeout(timer)
+          signal?.removeEventListener("abort", onAbort)
+          reject(signal?.reason)
+        }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort)
+          resolve()
+        }, wait)
+        signal?.addEventListener("abort", onAbort, { once: true })
+      })
     }
   }
   throw lastError

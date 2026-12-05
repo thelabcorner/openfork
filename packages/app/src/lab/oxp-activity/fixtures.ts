@@ -48,13 +48,13 @@ export const LAB_ACTIVITY: OxpParentActivitySummary = {
   title: "Wire the activity transcript",
   firstSeenAt: START,
   lastSeenAt: START + 41 * 60_000,
-  callCount: 14,
+  callCount: 19,
   failureCount: 2,
-  augmentationCalls: 11,
+  augmentationCalls: 16,
   supervisionCalls: 1,
   delegationCalls: 2,
   observedEpochCount: 2,
-  lastTool: "process",
+  lastTool: "edit",
   lastRootAlias: "openfork",
 }
 
@@ -296,10 +296,106 @@ export const LAB_INVOCATIONS: OxpInvocationInfo[] = [
     continuityMarker: "handoff_advisory",
     safeSummary: { action: "start", workdir: "/packages/app", mode: "background", running: true },
   }),
+  row({
+    tool: "openfork_batch",
+    durationMs: 64,
+    rootAlias: "openfork",
+    safeSummary: {
+      batchStatus: "partial",
+      batchRequested: 4,
+      batchStarted: 3,
+      batchSucceeded: 2,
+      batchFailed: 1,
+      batchCancelled: 0,
+      batchSkipped: 1,
+      batchChildren: [
+        { id: "readme", tool: "read" },
+        { id: "specs", tool: "find" },
+        { id: "package", tool: "read" },
+        { id: "later", tool: "find" },
+      ],
+    },
+  }),
+  row({
+    tool: "capability", action: "call", durationMs: 116,
+    safeSummary: { namespace: "openfork", capability: "browser", capabilityOperation: "screenshot" },
+  }),
+  row({
+    tool: "capability", action: "call", durationMs: 264,
+    safeSummary: { namespace: "openfork", capability: "browser" },
+  }),
+  row({
+    tool: "openfork_batch", durationMs: 59,
+    safeSummary: {
+      batchStatus: "success", batchRequested: 2, batchStarted: 2, batchSucceeded: 2,
+      batchFailed: 0, batchCancelled: 0, batchSkipped: 0,
+      batchChildren: [{ id: "read", tool: "read" }, { id: "search", tool: "find" }],
+    },
+  }),
+  row({
+    tool: "edit", durationMs: 29, mutationAttempted: true, mutationCommitted: true, status: "committed",
+    safeSummary: { files: [{ path: "/webstormprojects/chatgpt-queue-send/chatgpt-queue-send.user.js", additions: 1, deletions: 1 }] },
+  }),
 ]
 
 /** Keyed by invocation id, exactly as `store.invocationDetail(id)` serves them. */
 export const LAB_DETAILS: Record<string, OxpInvocationDetailInfo> = {
+  inv_017: {
+    invocationID: "inv_017",
+    request: { action: "call", namespace: "openfork", capability: "browser", args: { operation: "navigate", args: { url: "https://example.test/" } } },
+    outcome: { projection: "captured-mcp-result/v1", output: "Navigation completed" },
+  },
+  inv_018: {
+    invocationID: "inv_018",
+    request: {
+      projection: "captured-request/v1",
+      args: { calls: [
+        { id: "read", tool: "read", args: { path: "src/example.ts", offset: 1, limit: 20 } },
+        { id: "search", tool: "find", args: { grep: "invocationDetail", include: "*.ts" } },
+      ] },
+    },
+    outcome: {
+      projection: "captured-mcp-result/v1",
+      structured: {
+        status: "success", summary: { requested: 2, started: 2, succeeded: 2, failed: 0, cancelled: 0, skipped: 0 },
+        results: [
+          { id: "read", tool: "read", status: "success", durationMs: 20, output: READ_OUTPUT },
+          { id: "search", tool: "find", status: "success", durationMs: 39, output: GREP_OUTPUT, metadata: { action: "grep" } },
+        ],
+      },
+    },
+  },
+  inv_015: {
+    invocationID: "inv_015",
+    request: {
+      projection: "captured-request/v1",
+      args: {
+        rootID: "root_1", maxConcurrency: 3, failurePolicy: "fail_fast",
+        calls: [
+          { id: "readme", tool: "read", args: { path: "packages/app/src/context/oxp-activity.ts", offset: 284, limit: 11 } },
+          { id: "specs", tool: "find", args: { grep: "invocationDetail", include: "*.ts" } },
+          { id: "package", tool: "read", args: { path: "packages/unknown/package.json" } },
+          { id: "later", tool: "find", args: { glob: "**/*.test.ts" } },
+        ],
+      },
+    },
+    outcome: {
+      projection: "captured-mcp-result/v1",
+      output: "Batch partial: 2 succeeded, 1 failed, 1 skipped.",
+      structured: {
+        batchID: "oxp_batch_fixture",
+        status: "partial",
+        summary: { requested: 4, started: 3, succeeded: 2, failed: 1, cancelled: 0, skipped: 1 },
+        elapsedMs: 59, peakActiveLeaves: 3, globalConcurrencyCap: 6,
+        results: [
+          { id: "readme", tool: "read", status: "success", durationMs: 24, output: READ_OUTPUT, metadata: { offset: 284, nextOffset: 295, truncated: true } },
+          { id: "specs", tool: "find", status: "success", durationMs: 32, output: GREP_OUTPUT, metadata: { action: "grep", count: 7 } },
+          { id: "package", tool: "read", status: "error", durationMs: 57, error: { code: "OXP_NOT_FOUND", message: "File was not found.", retryable: false } },
+          { id: "later", tool: "find", status: "skipped" },
+        ],
+      },
+    },
+  },
   inv_002: {
     invocationID: "inv_002",
     request: { args: { grep: "invocationDetail", path: "/packages", rootID: "root_1" } },

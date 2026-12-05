@@ -1,5 +1,6 @@
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
-import { Show } from "solid-js"
+import { createSignal, Show } from "solid-js"
+import { showToast } from "@/utils/toast"
 import { useLanguage } from "@/context/language"
 import { useLimitRecovery, type LimitRecoveryAction } from "@/context/limit-recovery"
 import { useNow } from "@/hooks/use-now"
@@ -8,6 +9,7 @@ export function LimitRecoveryComposerShelf(props: { sessionID: string }) {
   const recovery = useLimitRecovery()
   const language = useLanguage()
   const now = useNow()
+  const [pending, setPending] = createSignal(false)
   const current = () => recovery.recovery(props.sessionID)
   const visible = () => {
     const value = current()
@@ -29,7 +31,20 @@ export function LimitRecoveryComposerShelf(props: { sessionID: string }) {
     return at === undefined ? undefined : new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
   }
   const mutate = (action: LimitRecoveryAction) => {
-    void recovery.mutate(props.sessionID, action).catch(() => recovery.refresh(props.sessionID))
+    if (pending()) return
+    setPending(true)
+    void recovery.mutate(props.sessionID, action)
+      .catch(async (cause) => {
+        showToast({
+          title: language.t("common.requestFailed"),
+          description: cause instanceof Error && cause.message
+            ? cause.message
+            : "The Session may be paused or archived, or recovery state has changed. Refresh and retry.",
+          variant: "error",
+        })
+        await recovery.refresh(props.sessionID).catch(() => undefined)
+      })
+      .finally(() => setPending(false))
   }
 
   return (
@@ -58,7 +73,7 @@ export function LimitRecoveryComposerShelf(props: { sessionID: string }) {
             when={!item.manualResume}
             fallback={<span class="text-[12px] text-v2-text-text-muted">{language.t("usageLimit.resuming")}</span>}
           >
-            <ButtonV2 size="small" variant="neutral" onClick={() => mutate("resume")}>
+            <ButtonV2 size="small" variant="neutral" disabled={pending()} onClick={() => mutate("resume")}>
               {language.t("usageLimit.resumeNow")}
             </ButtonV2>
           </Show>
@@ -67,12 +82,12 @@ export function LimitRecoveryComposerShelf(props: { sessionID: string }) {
             <Show
               when={item.autoResume}
               fallback={
-                <ButtonV2 size="small" variant="neutral" onClick={() => mutate("auto-resume")}>
+                <ButtonV2 size="small" variant="neutral" disabled={pending()} onClick={() => mutate("auto-resume")}>
                   {language.t("usageLimit.resumeAtReset")}
                 </ButtonV2>
               }
             >
-              <ButtonV2 size="small" variant="ghost" onClick={() => mutate("cancel-auto-resume")}>
+              <ButtonV2 size="small" variant="ghost" disabled={pending()} onClick={() => mutate("cancel-auto-resume")}>
                 {language.t("usageLimit.cancelAutoResume")}
               </ButtonV2>
             </Show>
@@ -82,18 +97,18 @@ export function LimitRecoveryComposerShelf(props: { sessionID: string }) {
             <Show
               when={item.snoozeUntil === undefined || item.snoozeUntil <= now()}
               fallback={
-                <ButtonV2 size="small" variant="ghost" onClick={() => mutate("unsnooze")}>
+                <ButtonV2 size="small" variant="ghost" disabled={pending()} onClick={() => mutate("unsnooze")}>
                   {language.t("usageLimit.unsnooze")}
                 </ButtonV2>
               }
             >
-              <ButtonV2 size="small" variant="ghost" onClick={() => mutate("snooze-until-reset")}>
+              <ButtonV2 size="small" variant="ghost" disabled={pending()} onClick={() => mutate("snooze-until-reset")}>
                 {language.t("usageLimit.snoozeUntilReset")}
               </ButtonV2>
             </Show>
           </Show>
 
-          <ButtonV2 size="small" variant="ghost" onClick={() => mutate("cancel")}>
+          <ButtonV2 size="small" variant="ghost" disabled={pending()} onClick={() => mutate("cancel")}>
             {language.t("usageLimit.cancelRecovery")}
           </ButtonV2>
         </div>

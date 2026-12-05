@@ -37,6 +37,7 @@ import { SessionSummary } from "@/session/summary"
 import { SessionPrompt } from "@/session/prompt"
 import { LimitRecoveryRunner } from "@/session/limit-recovery-runner"
 import { SubagentSupervision } from "@/session/subagent-supervision"
+import { TaskForegroundGroup } from "@/session/task-foreground-group"
 import { Instruction } from "@/session/instruction"
 import { LLM } from "@/session/llm"
 import { LSP } from "@/lsp/lsp"
@@ -86,6 +87,8 @@ import { ScheduledTaskLease } from "@opencode-ai/core/scheduled-task/lease"
 import { ScheduledTaskExecutor } from "@/scheduled-task/executor"
 import { ScheduledTaskRunner } from "@/scheduled-task/runner"
 import { SwarmRuntimeGraph } from "@/swarm/runtime-graph"
+import { SupervisionRuntimeGraph } from "@/supervision/runtime-graph"
+import * as SupervisionRepository from "@opencode-ai/core/supervision/repository"
 import { SystemOne } from "@/system-one/system-one"
 import { WakaTime } from "@opencode-ai/core/wakatime"
 import { WakaTimeSessionFlush } from "@/wakatime/session-flush"
@@ -98,9 +101,13 @@ export const AppLayer = AppNodeBuilderV1.build(
     Npm.node,
     FSUtil.node,
     Database.node,
-    // Share the actual EventV2 writer across direct AppRuntime and OXP.
+    // Export the SAME process-global EventV2 node: transitive dependencies are
+    // provisioned but not exported to AppRuntime (see note below). Session
+    // completion observers must subscribe to the real publisher's bus.
     EventV2.node,
-    // Direct CLI/worker paths do not construct the HTTP served graph.
+    // OXP history pointer projection must also run for direct CLI/worker
+    // AppRuntime paths, which never build the HTTP served graph. This global
+    // writer-aware projector shares EventV2 via the process memoMap.
     OxpHistoryProjector.node,
     // OFXP trust is a global runtime dependency, not merely a transitive tool
     // implementation detail. Keep it explicit at the AppRuntime boundary so
@@ -121,6 +128,8 @@ export const AppLayer = AppNodeBuilderV1.build(
     // Always install the same process-global Swarm execution owners as HTTP.
     // OXP's lazy recovery adapter also consumes containment directly.
     SwarmRuntimeGraph.node,
+    SupervisionRuntimeGraph.node,
+    SupervisionRepository.node,
     Auth.node,
     ForkCredentials.node,
     Account.node,
@@ -168,6 +177,9 @@ export const AppLayer = AppNodeBuilderV1.build(
     // explicit at the AppRuntime boundary so production resolves the registry
     // instead of silently degrading to durable-metadata-only supervision.
     SubagentSupervision.node,
+    // Task-only foreground question-release cohort, scoped to the provider
+    // assistant tool-call group. NOT the Swarm scheduler or human Question gate.
+    TaskForegroundGroup.node,
     BackgroundJob.node,
     RuntimeFlags.node,
     EventV2Bridge.node,

@@ -12,6 +12,34 @@ describe("build-generated OXP transport manifest parity", () => {
     expect(OXP_STATIC_TRANSPORT.legacyOutputSchema).toEqual(OxpSurface.LEGACY_OUTPUT_SCHEMA)
   })
 
+  test("advertises executable child inventory continuation in the direct Session contract", () => {
+    const session = OXP_STATIC_TRANSPORT.tools.find((item) => item.name === "openfork_session")
+    expect(session).toBeDefined()
+    expect(session?.description).toContain("order=created")
+    expect(session?.description).toContain("nextCursor")
+    const order = (session?.inputSchema as {
+      properties?: { order?: { anyOf?: Array<{ enum?: string[] }> } }
+    }).properties?.order
+    expect(order?.anyOf?.find((part) => part.enum)?.enum).toEqual(["recent", "created"])
+  })
+
+  test("advertises only native Session Todo planning and objective-oriented Goal inputs", () => {
+    const session = OXP_STATIC_TRANSPORT.tools.find((item) => item.name === "openfork_session")!
+    const properties = (session.inputSchema as { properties: Record<string, any> }).properties
+    const goal = properties.goal.anyOf.find((branch: { type: string }) => branch.type === "object")
+    expect(goal).toBeDefined()
+    expect(goal.properties.action.enum).not.toContain("claim_step")
+    expect(goal.properties.action.enum).not.toContain("release_step")
+    for (const retired of ["steps", "stepID", "stepStatus", "appendSteps"]) {
+      expect(goal.properties).not.toHaveProperty(retired)
+    }
+    expect(goal.properties).toHaveProperty("objective")
+    expect(goal.properties).toHaveProperty("evidence")
+    expect(properties).toHaveProperty("todos")
+    expect(JSON.stringify(properties.action)).toContain("todo_get")
+    expect(JSON.stringify(properties.action)).toContain("todo_set")
+  })
+
   test("cannot poison the next list call by mutating a nested schema", () => {
     expect(Object.isFrozen(OXP_STATIC_TRANSPORT.tools)).toBe(true)
     const first = OXP_STATIC_TRANSPORT.tools[0]!

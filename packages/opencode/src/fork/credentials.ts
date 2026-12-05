@@ -7,6 +7,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { retrySqliteBusyCause } from "@opencode-ai/core/database/sqlite-busy"
 import { make as makeCoalescedDrain } from "@/effect/coalesced-drain"
 import { Auth } from "@/auth"
+import { isStableZenIdentity } from "@/plugin/zen-accounts"
+import type { GoPlan } from "@opencode-ai/schema/model-select/go-catalog"
 import { bumpUsageCache, GO_PROVIDER_ID, type UsageBucket, type WindowBounds } from "./usage-cache"
 
 /**
@@ -20,6 +22,7 @@ import { bumpUsageCache, GO_PROVIDER_ID, type UsageBucket, type WindowBounds } f
  */
 
 const PROVIDER_ID = "opencode"
+const GO_PLAN_VALUES: ReadonlySet<string> = new Set(["go", "go-plus", "go-teams"])
 
 // Bounded slice size for the durable single-credential attribution backfill.
 export const SINGLE_CREDENTIAL_BACKFILL_SLICE = 400
@@ -35,13 +38,29 @@ export interface Info {
   readonly timeCreated: number
 }
 
+/**
+ * Explicit user-configured OpenCode Go subscription plan, keyed by the
+ * non-secret physical account identity (`zen-<hash>`). Not a credential label,
+ * not a plan inferred from usage percentages, and never a secret.
+ */
+export type GoPlanOverride = GoPlan
+
 export interface Interface {
   readonly list: () => Effect.Effect<Info[]>
+  /** Lightweight lookup used during message settlement; never starts historical attribution backfill. */
+  readonly listForAttribution: () => Effect.Effect<Info[]>
   readonly active: () => Effect.Effect<Info | undefined>
   readonly add: (input: { readonly key: string; readonly label?: string }) => Effect.Effect<Info>
   readonly select: (id: string) => Effect.Effect<void>
   readonly rename: (id: string, label: string) => Effect.Effect<void>
   readonly remove: (id: string) => Effect.Effect<void>
+  /** Explicit per-physical-account plan overrides, keyed by stable account identity. */
+  readonly goPlans: () => Effect.Effect<ReadonlyMap<string, GoPlanOverride>>
+  /** Set or clear (null) one explicit account plan. False for invalid/unknown identities. */
+  readonly setGoPlan: (input: {
+    readonly accountID: string
+    readonly plan: GoPlanOverride | null
+  }) => Effect.Effect<boolean>
   /** Records which credential produced a given assistant message, for per-key usage attribution. */
   readonly recordUsage: (input: { readonly messageID: string; readonly credentialID: string }) => Effect.Effect<void>
   /** Batch-resolves message -> credential mappings for a set of message IDs. */
@@ -73,7 +92,7 @@ const toInfo = (row: Row): Info => ({
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const { db, readDb, scanDb } = yield* Database.Service
+    const { db, readDb, scanDb, activityDb } = yield* Database.Service
     const auth = yield* Auth.Service
     const serviceScope = yield* Scope.Scope
 
@@ -111,6 +130,21 @@ const layer = Layer.effect(
         credential_id TEXT PRIMARY KEY,
         cursor_rowid INTEGER NOT NULL DEFAULT 0,
         cursor_id TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      )
+    `,
+      )
+      .pipe(Effect.orDie)
+    // Explicit plan choices are account-scoped, not credential-row-scoped:
+    // env keys and direct /connect auth have no vault row but share the same
+    // physical `zen-<hash>` identity. Absence means "no evidence", never a
+    // guessed plan. The check constraint keeps the table a closed vocabulary.
+    yield* db
+      .run(
+        sql`
+      CREATE TABLE IF NOT EXISTS fork_go_account_plan (
+        account_id TEXT PRIMARY KEY,
+        plan TEXT NOT NULL CHECK (plan IN ('go', 'go-plus', 'go-teams')),
         updated_at INTEGER NOT NULL
       )
     `,
@@ -175,13 +209,17 @@ const layer = Layer.effect(
 
     const performBackfillChunk = Effect.fnUntraced(function* () {
       const now = Date.now()
+      // Historical attribution is maintenance. Its BEGIN must use the
+      // independently permitted, short-retry activity writer rather than
+      // blocking Session persistence on the primary writer for up to 15s.
+      const writer = activityDb ? yield* activityDb() : db
       // Retrying the whole transaction is convergent, not ambiguous: every write
       // is keyed-idempotent (INSERT OR IGNORE, conditional cursor advance), a
       // failed COMMIT leaves the transaction uncommitted and Drizzle rolls it
       // back, and a replay re-reads the durable cursor before writing.
       const outcome = yield* retrySqliteBusyCause(
         () =>
-          db.transaction(
+          writer.transaction(
             (tx) =>
               Effect.gen(function* () {
                 const candidates = yield* tx.all<{ id: string }>(
@@ -334,12 +372,17 @@ const layer = Layer.effect(
       if (outcome === "advanced") yield* backfillDrain.wake()
     })
 
-    const list = Effect.fn("ForkCredentials.list")(function* () {
+    const listForAttribution = Effect.fn("ForkCredentials.listForAttribution")(function* () {
       yield* ensureMigrated()
-      yield* ensureSingleCredentialBackfill()
       return (
         yield* readDb.all<Row>(sql`SELECT * FROM fork_credential ORDER BY time_created ASC`).pipe(Effect.orDie)
       ).map(toInfo)
+    })
+
+    const list = Effect.fn("ForkCredentials.list")(function* () {
+      yield* ensureMigrated()
+      yield* ensureSingleCredentialBackfill()
+      return yield* listForAttribution()
     })
 
     const active = Effect.fn("ForkCredentials.active")(function* () {
@@ -351,6 +394,50 @@ const layer = Layer.effect(
         .get<Row>(sql`SELECT * FROM fork_credential ORDER BY time_created DESC LIMIT 1`)
         .pipe(Effect.orDie)
       return newest ? toInfo(newest) : undefined
+    })
+
+    const goPlans = Effect.fn("ForkCredentials.goPlans")(function* () {
+      const rows = yield* readDb
+        .all<{ account_id: string; plan: string }>(sql`SELECT account_id, plan FROM fork_go_account_plan`)
+        .pipe(Effect.orDie)
+      const plans = new Map<string, GoPlanOverride>()
+      for (const row of rows) {
+        // Defensive: never surface a row that bypassed the service/DB vocabulary
+        // or a non-canonical identity (for example a hand-edited database).
+        if (!isStableZenIdentity(row.account_id)) continue
+        if (!GO_PLAN_VALUES.has(row.plan)) continue
+        plans.set(row.account_id, row.plan as GoPlanOverride)
+      }
+      return plans
+    })
+
+    const setGoPlan = Effect.fn("ForkCredentials.setGoPlan")(function* (input: {
+      accountID: string
+      plan: GoPlanOverride | null
+    }) {
+      // Account identity is the non-secret `zen-<hash>` routing id derived from
+      // the physical key. Reject arbitrary strings so this cannot become an
+      // unbounded user-managed namespace.
+      if (!isStableZenIdentity(input.accountID)) return false
+      if (input.plan === null) {
+        yield* db
+          .run(sql`DELETE FROM fork_go_account_plan WHERE account_id = ${input.accountID}`)
+          .pipe(Effect.orDie)
+        return true
+      }
+      if (!GO_PLAN_VALUES.has(input.plan)) return false
+      yield* db
+        .run(
+          sql`
+            INSERT INTO fork_go_account_plan (account_id, plan, updated_at)
+            VALUES (${input.accountID}, ${input.plan}, ${Date.now()})
+            ON CONFLICT(account_id) DO UPDATE SET
+              plan = excluded.plan,
+              updated_at = excluded.updated_at
+          `,
+        )
+        .pipe(Effect.orDie)
+      return true
     })
 
     const add = Effect.fn("ForkCredentials.add")(function* (input: { key: string; label?: string }) {
@@ -394,11 +481,17 @@ const layer = Layer.effect(
       messageID: string
       credentialID: string
     }) {
-      yield* db
-        .run(
-          sql`INSERT OR REPLACE INTO fork_message_credential (message_id, credential_id, time_created) VALUES (${input.messageID}, ${input.credentialID}, ${Date.now()})`,
-        )
-        .pipe(Effect.orDie)
+      // This is one atomic, idempotent attribution statement, not a Session
+      // transaction. A peer WAL writer can briefly hold SQLite's single writer
+      // slot; retry only BUSY/SNAPSHOT and keep the original timestamp stable
+      // across attempts. Non-contention failures remain visible to callers.
+      const timeCreated = Date.now()
+      yield* retrySqliteBusyCause(
+        () => db.run(
+          sql`INSERT OR REPLACE INTO fork_message_credential (message_id, credential_id, time_created) VALUES (${input.messageID}, ${input.credentialID}, ${timeCreated})`,
+        ),
+        { maxElapsedMs: 1_500, delayMs: 30, maxDelayMs: 150 },
+      ).pipe(Effect.timeout("2 seconds"), Effect.orDie)
       // Local usage changed: invalidate the L2 aggregation cache so the next
       // /fork/usage recomputes fresh local numbers (no remote call involved).
       bumpUsageCache()
@@ -487,11 +580,14 @@ const layer = Layer.effect(
 
     return Service.of({
       list,
+      listForAttribution,
       active,
       add,
       select,
       rename,
       remove,
+      goPlans,
+      setGoPlan,
       recordUsage,
       credentialsForMessages,
       usageByCredential,

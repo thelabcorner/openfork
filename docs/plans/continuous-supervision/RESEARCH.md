@@ -1,0 +1,53 @@
+# Continuous Supervision — research and architecture evidence
+
+Planning: 2026-11-29 US Central. Sources are inspiration and engineering evidence, not proof that OpenFork has implemented this feature. External links are public methodology references; no external code imported or dependency installed. Source witnesses refer to current inspected worktree and can move; revalidate at T00.
+
+## Prior art and planning methods
+
+| Source | What to take | What not to infer |
+| --- | --- | --- |
+| Microsoft Interwhen, https://www.microsoft.com/en-us/research/publication/interwhen-a-generalizable-framework-for-steering-reasoning-models-with-test-time-verification/ ; https://github.com/microsoft/interwhen | Intermediate states from a streaming reasoning trace; concurrent verifier/feedback, correction at meaningful steps; step extraction, verification and fixing separate responsibilities. | Benchmark gains or decoder-level rollback transfer automatically to general OpenFork sessions. |
+| Superpowers writing-plans, https://github.com/obra/superpowers/blob/main/skills/writing-plans/SKILL.md | Spec authority, map exact files/interfaces, independently testable tasks, red-green checks, self-review and expected outputs. | Every line of code predetermined or install unrelated framework. |
+| Superpowers subagent-driven-development, https://github.com/obra/superpowers/blob/main/skills/subagent-driven-development/SKILL.md ; executing-plans, https://github.com/obra/superpowers/blob/main/skills/executing-plans/SKILL.md ; verification-before-completion, https://github.com/obra/superpowers/blob/main/skills/verification-before-completion/SKILL.md | Scoped implementer/reviewer, independent compliance and quality judgment, durable task ledger, verify actual command and result before completion, exact worktree/diff boundaries. | Review always needs a new agent per micro-edit or blindly follow stale plan; no implicit commits or external publishing. |
+| GitHub Spec Kit, https://github.github.com/spec-kit/reference/agentic-sdd.html | Governing constraints -> behavioral spec -> design -> tasks -> consistency analysis -> implementation -> convergence. Stable requirement/task mapping. | Must adopt Spec Kit tooling or parallel architecture docs that conflict with repo. |
+| OpenSpec, https://github.com/Fission-AI/OpenSpec/blob/main/docs/concepts.md ; https://github.com/Fission-AI/OpenSpec/blob/main/docs/writing-specs.md | Behavior-first observable requirements, scenario examples, distinct design and implementation tasks; iterative brownfield change dossier. | Rewriting existing Goal/Swarm specs or treating proposal as shipped truth. |
+| Anthropic, https://www.anthropic.com/research/effective-harnesses-for-long-running-agents | Long-horizon context reset: initializer artifacts, durable incremental progress and actual verification; resume based on evidence, not chat history. | Progress files alone prove implementation success. |
+| SWE-agent, Yang et al. 2024, https://arxiv.org/abs/2405.15793 | Agent-computer interface shapes model behavior and task success; design tool affordances and feedback as first-class. | SWE-bench results predict CSM performance. |
+| Anthropic, https://www.anthropic.com/research/writing-tools-for-agents | Fewer purposeful workflows, clear affordances, bounded relevant output, evaluation with actual agents. | Smaller schema or fewer tool calls alone means better outcomes. |
+
+The requested Code Planning skill was not exposed as a project-local skill via OXP or in the available ChatGPT skill catalog. OpenFork's project-local skill broker explicitly excludes global/imported skills; no unauthorized path access attempted. Applied researched writing-plans principles plus the actual repository-local Agent Experience skill, loaded through OXP from .agents/skills/agent-experience/SKILL.md, and existing repository architecture contracts. If the user's specific Code Planning skill becomes available through authorized access, compare this dossier against it before implementation; no claim to have read it verbatim.
+
+## OpenFork architectural source witnesses
+
+| Witness | Observed behavior / consequence |
+| --- | --- |
+| AGENTS.md:47–61, docs/architecture/goal-mode.md:3–30,97–119 | Existing Goal Mode canonical settled-worker-cycle independent auditor; no arbitrary no-progress/token/turn ceilings or terminal-fail policy. Preserve; not CSM's scheduler. |
+| docs/map/README.md:25–48, docs/map/v1-v2.md:14–63, packages/opencode/AGENTS.md:8–29 | V1/fork production execution/local API; V2 presentation primary; lowest correct shared owner; no upstream migration objective. |
+| packages/core/src/special-agent-session.ts:23–62,83–126; core/src/session/host-child.ts:34–40 | Durable per-owner special transcripts, closed Kind, provider events, usage, idempotent child provisioning. Add explicit kind/source with complete guard coverage; not generic Task delegation. |
+| packages/opencode/src/special-agent/v1-anchor.ts:6–34; packages/schema/src/session-turn-provenance.ts:10–46,89–119 | Host-owned anchor and exhaustive provenance policies distinguish semantic user authority, source, worker roots and lineage. Must not disguise guidance as human. |
+| packages/core/src/goal/auditor.ts:3–108; opencode/src/goal/auditor-runtime.ts:90–105; docs/architecture/hosted-special-agent-routing.md | Goal core owns protocol/readonly verdict; V1 provider/LLM owns actual route. Hosted special agent account-backed only, explicit executionPurpose, no parent route changes or ambient credential bypass. |
+| packages/opencode/src/session/processor.ts:734–819,1150–1176,1503–1556,1799–1830; session/stream-flush-deadline.ts:3–46 | Real normalized deltas before UI flush; SPAD observes and sets stop/recovery; existing stop predicate checked at input event boundary, hence need independent signal to interrupt silent stream. |
+| packages/opencode/src/session/prompt.ts:1284–1363,4819–4865,5686–5834 | SPAD semantic review after provider cycle, recovery continuation and durable host+steer. Healthy active attempt explicitly not interrupted by ordinary steer. Use shared seam with separate CSM hard-stop operation, no broadening. |
+| packages/opencode/src/session/llm/claude-steering.ts:1–14,69–96; llm.ts:294–364 | First-party Claude native adapter accepts genuine user-only mid-turn steering; cannot masquerade as human. Native and SDK adapter selection varies, test per transport. |
+| packages/opencode/src/session/tools.ts:465–530,547–588; session/llm/native-runtime.ts:161–178; session/capability-invocation-gateway.ts | Actual callbacks/gateway may execute separately from downstream event processing. Leaf pre-effect fence needed; nested and provider-executed paths must be explicitly assessed. |
+| packages/opencode/src/session/subagent-supervision.ts:15–32,785–824; session/ingress.ts:6–24,76–95 | Cohort supervision, low-level event evidence and meaningful wake, untrusted monitor ingress. Reuse scoped listener pattern; not raw-token hot path or authority lane. |
+| packages/core/src/swarm/messaging.ts:24–79; opencode/src/swarm/mail-executor.ts; swarm/session-admission.ts; swarm/member-session-runner.ts:22–107 | Durable delivery/claim and generation fences, typed admission, event-driven reconcile and coalesced drain. Shared patterns, not new Swarm membership/DAG. |
+| packages/opencode/src/swarm/runtime-graph.ts; docs/architecture/swarm-runtime-ownership.md | Real historical host composition gap: durable active Swarms but no runtime owner. Must install exactly one shared graph across direct/HTTP and test actual host startup. |
+| packages/opencode/src/session/operator-stop.ts:17–65 | Operator Stop abandons uncertain external effects, never asserts rollback or safe replay. CSM correction different from Stop; containment preserved. |
+| packages/core/src/config/experimental.ts:16–32; core/src/v1/config/config.ts; packages/app/src/components/settings-v2/special-agents.tsx:708–764; app/src/components/session-preview/session-preview-model.ts:8–17 | Existing experimental flags and special-agent model settings/preview. Reuse patterns with server authoritative status, explicit config/SDK, nonpromptable child UI. |
+| docs/architecture/tool-surface-parity.md:15–91; .agents/skills/agent-experience/SKILL.md | Real dispatch and authority across applicable surfaces, reviewed exceptions, progressive discovery/working recovery, AX-16 actual outcome evaluation. |
+
+Prior investigation executed 15 focused existing tests (4 files, 122 assertions, exit 0). This proves only baseline primitives on inspected worktree, not CSM. Source inspection also found 45 modified/untracked files in relevant areas; do not assume HEAD-only source equals actual working source. Current planning git log: 9fe569c0a7 on main; T00 revalidate.
+
+## Architectural decision record (initial proposals)
+
+- ADR-01: compose native V1 worker + special-agent auditor; reject alternate executor and task Swarm. Rationale: preserve execution/authority and independent persistent identity.
+- ADR-02: observe normalized stream deltas in-process, not OXP polling or coalesced UI; scheduler separate. Rationale: actual latency and causal proof.
+- ADR-03: bounded volatile delta buffer + durable meaningful decision/admission receipts, not per-token SQL. Rationale: existing transcript and SQLite contention.
+- ADR-04: soft steer via existing admission with new typed causal source; hard correction via exact attempt signal + recovery, no decoder rewrite. Rationale: existing invariant and provider compatibility.
+- ADR-05: real pre-leaf gate with exact identity/digest and user authorization, strict declared coverage. Rationale: asynchronous observation cannot guarantee veto.
+- ADR-06 (updated by user): feature available by default, with supervisor pairings off per Session until explicitly enabled; honest per-adapter capability, separate model/route and completion consent, private verdict tool. Rationale: user-accessible UX without config editing, privacy, no privilege expansion, reversible experiment.
+- ADR-07: L1 actual concurrent review/soft steering before L2 hard correction/veto/completion; use deterministic barriers plus real-model evidence and matched-compute controls. Rationale: falsifiable staged work.
+- ADR-08: multi-document execution dossier + ledger, independent reviewer at owner boundaries; use existing repo layout and guides. Rationale: context recovery and no new framework dependency.
+
+Review alternatives and tradeoffs in DESIGN.md. These ADRs may change based on verified evidence; record reason, cost if wrong, affected requirement/task and new test. User-approved intent and authority cannot be silently weakened.

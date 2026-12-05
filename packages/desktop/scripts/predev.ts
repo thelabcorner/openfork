@@ -7,6 +7,11 @@ import { busyBuildRetryDelay } from "./node-sidecar-build-retry"
 
 await $`bun run install-electron`
 
+// Dev builds can reuse a fresh sidecar artifact, so guard the contract on
+// every launch as well as on rebuild. A stale embedded manifest otherwise
+// survives the freshness check and fails only at the first OXP tool call.
+await $`cd ../opencode && bun run script/generate-oxp-transport-manifest.ts --check`
+
 await $`bun ./scripts/copy-icons.ts ${process.env.OPENCODE_CHANNEL ?? "dev"}`
 await fetchTunnelClient()
 await fetchCloudflared()

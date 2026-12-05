@@ -43,9 +43,12 @@ function arraysShallowEqual(a: string[], b: string[]) {
 }
 
 /** Check tail-only updates without allocating a prefix slice per revision. */
-function sameTurnRowPrefix(a: readonly TimelineRow.TimelineRow[][], b: readonly TimelineRow.TimelineRow[][]) {
-  if (a.length !== b.length) return false
-  for (let i = 0; i + 1 < a.length; i++) if (a[i] !== b[i]) return false
+function sameTurnRowPrefix(
+  a: readonly TimelineRow.TimelineRow[][],
+  b: readonly TimelineRow.TimelineRow[][],
+  length: number,
+) {
+  for (let i = 0; i < length; i++) if (a[i] !== b[i]) return false
   return true
 }
 
@@ -549,6 +552,8 @@ export function createTimelineProjection(input: {
       change.revision === indexedStructureRevision + 1 &&
       turns.length > 0 &&
       lastTurnLength > 0 &&
+      contexts === indexedContexts &&
+      indexedTurnRows.length === indexedTurnCount &&
       lastTurnStart + lastTurnLength === timelineRows.length
 
     if (contiguousAppend && change.operation.kind === "append") {
@@ -567,10 +572,26 @@ export function createTimelineProjection(input: {
         projected?.role === "assistant" &&
         projected.parentID === lastTurn.user.id &&
         turns.length === indexedTurnCount
-      if (isNewRoot || isTailAssistant) {
-        const start = isNewRoot ? timelineRows.length : lastTurnStart
-        const replacement = projectedTurnRows.at(-1) ?? emptyRows
-        replaceTailRows(start, replacement)
+      if (
+        (isNewRoot || isTailAssistant) &&
+        projectedTurnRows.length === turns.length &&
+        sameTurnRowPrefix(projectedTurnRows, indexedTurnRows, indexedTurnCount - 1)
+      ) {
+        const nextTail = projectedTurnRows.at(-1) ?? emptyRows
+        // A new turn transfers the active status from the previous tail.
+        // Its Thinking/Retry rows, settled diffs and height hints can change
+        // even when none of its durable messages changed. Never append over
+        // those obsolete rows or mark their new memo arrays as materialized.
+        const previousTail = isNewRoot ? projectedTurnRows.at(-2) ?? emptyRows : undefined
+        if (isNewRoot && previousTail === indexedTurnRows.at(-1)) {
+          replaceTailRows(timelineRows.length, nextTail)
+        } else if (isNewRoot) {
+          replaceTailRows(lastTurnStart, [...previousTail!, ...nextTail])
+          lastTurnLength = nextTail.length
+          lastTurnStart = timelineRows.length - lastTurnLength
+        } else {
+          replaceTailRows(lastTurnStart, nextTail)
+        }
         indexedTurnCount = turns.length
         indexedStructureRevision = change.revision
         indexedTurnRows = projectedTurnRows
@@ -590,10 +611,11 @@ export function createTimelineProjection(input: {
       turns.length > 0 &&
       turns.length === indexedTurnCount &&
       contexts === indexedContexts &&
+      lastTurnLength > 0 &&
       lastTurnStart + lastTurnLength === timelineRows.length &&
       indexedTurnRows.length === projectedTurnRows.length &&
       projectedTurnRows.at(-1) !== indexedTurnRows.at(-1) &&
-      sameTurnRowPrefix(projectedTurnRows, indexedTurnRows)
+      sameTurnRowPrefix(projectedTurnRows, indexedTurnRows, projectedTurnRows.length - 1)
     if (onlyTailRowsChanged) {
       replaceTailRows(lastTurnStart, projectedTurnRows.at(-1) ?? emptyRows)
       indexedTurnRows = projectedTurnRows
@@ -627,7 +649,13 @@ export function createTimelineProjection(input: {
     syncTimelineRows(timelineRows, next)
     rebuildIndexes()
     const lastTurn = turns.at(-1)
-    lastTurnLength = lastTurn ? turnBlocks.at(-1)?.rows.length ?? 0 : 0
+    const lastBlock = turnBlocks.at(-1)
+    const lastContext = contextBlocks.at(-1)
+    // A chronological context row can follow the last conversational turn.
+    // Only cache a replaceable suffix when the final turn really owns it.
+    lastTurnLength = lastTurn && lastBlock && (!lastContext || blockBeforeOrEqual(lastContext, lastBlock))
+      ? lastBlock.rows.length
+      : 0
     lastTurnStart = lastTurn ? timelineRows.length - lastTurnLength : 0
     indexedTurnCount = turns.length
     indexedStructureRevision = change?.revision

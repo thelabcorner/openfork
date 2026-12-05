@@ -39,6 +39,91 @@ describe("PromptRevisorRuns", () => {
     expect(outcome.second.handle.deferred).toBe(outcome.first.handle.deferred)
   })
 
+  test("a distinct operation with identical source but changed guidance is a new generation", async () => {
+    const key = uniqueKey("guidance")
+    const result = await Effect.runPromise(Effect.gen(function* () {
+      const target = locator(key)
+      const first = yield* PromptRevisorRuns.begin({ locator: target, sourceFingerprint: "fp", operationID: "one", requestFingerprint: "guidance-one" })
+      const duplicate = yield* PromptRevisorRuns.begin({ locator: target, sourceFingerprint: "fp", operationID: "one", requestFingerprint: "guidance-one" })
+      const invalid = yield* PromptRevisorRuns.begin({ locator: target, sourceFingerprint: "fp", operationID: "one", requestFingerprint: "different" }).pipe(Effect.exit)
+      const second = yield* PromptRevisorRuns.begin({ locator: target, sourceFingerprint: "fp", operationID: "two", requestFingerprint: "guidance-two" })
+      const old = yield* Deferred.await(first.handle.deferred).pipe(Effect.exit)
+      const exact = yield* PromptRevisorRuns.status(target, "one")
+      const current = yield* PromptRevisorRuns.status(target, "two")
+      yield* PromptRevisorRuns.cancel({ locator: target, operationID: "two" })
+      return { first, duplicate, invalid, second, old, exact, current }
+    }))
+    expect(result.duplicate.handle.deferred).toBe(result.first.handle.deferred)
+    expect(result.duplicate.created).toBe(false)
+    expect(Exit.isFailure(result.invalid)).toBe(true)
+    expect(result.second.created).toBe(true)
+    expect(Exit.isFailure(result.old)).toBe(true)
+    expect(result.exact?.state).toBe("failed")
+    expect(result.current).toMatchObject({ state: "running", operationID: "two" })
+  })
+
+  test("a late Stop cannot cancel a completed operation or a different current generation", async () => {
+    const key = uniqueKey("late-stop")
+    const result = await Effect.runPromise(Effect.gen(function* () {
+      const target = locator(key)
+      const input = { locator: target, sourceFingerprint: "fp", operationID: "finished" }
+      const finished = yield* PromptRevisorRuns.runDetached(input, Effect.succeed({ ...revision("done"), artifactID: "artifact-one" }))
+      const receipt = yield* PromptRevisorRuns.status(target, "finished")
+      const replay = yield* PromptRevisorRuns.runDetached(input, Effect.succeed(revision("duplicate"))).pipe(Effect.exit)
+      const stop = yield* PromptRevisorRuns.cancel({ locator: target, operationID: "finished" })
+      yield* PromptRevisorRuns.begin({ locator: target, sourceFingerprint: "fp", operationID: "new" })
+      const lateStop = yield* PromptRevisorRuns.cancel({ locator: target, operationID: "finished" })
+      const current = yield* PromptRevisorRuns.status(target)
+      yield* PromptRevisorRuns.cancel({ locator: target, operationID: "new" })
+      return { finished, receipt, replay, stop, lateStop, current }
+    }))
+    expect(result.finished).toMatchObject({ artifactID: "artifact-one" })
+    expect(result.receipt).toMatchObject({ state: "completed", operationID: "finished", artifactID: "artifact-one" })
+    expect(Exit.isFailure(result.replay)).toBe(true)
+    expect(result.stop).toBe(false)
+    expect(result.lateStop).toBe(false)
+    expect(result.current).toMatchObject({ state: "running", operationID: "new" })
+  })
+
+  test("supersession serializes same-target cleanup without blocking another session", async () => {
+    const key = uniqueKey("lane")
+    const other = uniqueKey("other")
+    const outcome = await Effect.runPromise(Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      const unwinding = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let successorEntered = false
+      const old = Effect.gen(function* () {
+        yield* Deferred.succeed(started, undefined)
+        return yield* Effect.never
+      }).pipe(Effect.onInterrupt(() => Effect.gen(function* () {
+        yield* Deferred.succeed(unwinding, undefined)
+        yield* Deferred.await(release)
+      })))
+      const first = yield* Effect.forkDetach(PromptRevisorRuns.runDetached(
+        { locator: locator(key), sourceFingerprint: "one", operationID: "one" }, old,
+      ).pipe(Effect.exit))
+      yield* Deferred.await(started)
+      const successor = yield* Effect.forkDetach(PromptRevisorRuns.runDetached(
+        { locator: locator(key), sourceFingerprint: "two", operationID: "two" },
+        Effect.sync(() => { successorEntered = true; return revision("second") }),
+      ))
+      yield* Deferred.await(unwinding).pipe(Effect.timeout("2 seconds"))
+      const independent = yield* PromptRevisorRuns.runDetached(
+        { locator: locator(other), sourceFingerprint: "other", operationID: "other" }, Effect.succeed(revision("independent")),
+      )
+      const overlapped = successorEntered
+      yield* Deferred.succeed(release, undefined)
+      const second = yield* Fiber.join(successor).pipe(Effect.timeout("2 seconds"))
+      const superseded = yield* Fiber.join(first)
+      return { independent, overlapped, second, superseded }
+    }))
+    expect(outcome.overlapped).toBe(false)
+    expect(outcome.independent).toMatchObject({ prompt: "independent" })
+    expect(outcome.second).toMatchObject({ prompt: "second" })
+    expect(Exit.isFailure(outcome.superseded)).toBe(true)
+  })
+
   test("a changed fingerprint supersedes the in-flight run and fails only its waiter", async () => {
     const key = uniqueKey("supersede")
     const outcome = await Effect.runPromise(
@@ -86,6 +171,23 @@ describe("PromptRevisorRuns", () => {
     expect(outcome.again).toBe(false)
   })
 
+  test("an exact stop arriving before admission fences only that operation", async () => {
+    const key = uniqueKey("early-stop")
+    let launched = 0
+    const result = await Effect.runPromise(Effect.gen(function* () {
+      const target = locator(key)
+      const stopped = yield* PromptRevisorRuns.cancel({ locator: target, operationID: "early" })
+      const work = Effect.sync(() => { launched++; return revision("done") })
+      const old = yield* PromptRevisorRuns.runDetached({ locator: target, sourceFingerprint: "fp", operationID: "early" }, work)
+      const next = yield* PromptRevisorRuns.runDetached({ locator: target, sourceFingerprint: "fp", operationID: "new" }, work)
+      return { stopped, old, next }
+    }))
+    expect(result.stopped).toBe(true)
+    expect(result.old).toEqual({ type: "cancelled", tools: [], rounds: 0 })
+    expect(result.next).toMatchObject({ type: "revision", prompt: "done" })
+    expect(launched).toBe(1)
+  })
+
   test("cancel interrupts the detached fiber and resolves the waiter as cancelled", async () => {
     const key = uniqueKey("cancel-fiber")
     const outcome = await Effect.runPromise(
@@ -115,6 +217,36 @@ describe("PromptRevisorRuns", () => {
       PromptRevisorRuns.runDetached({}, Effect.succeed(revision("inline"))),
     )
     expect(result).toMatchObject({ type: "revision", prompt: "inline" })
+  })
+
+  test("rejects Stop and supersession once the durable commit has been admitted", async () => {
+    const key = uniqueKey("commit-fence")
+    const outcome = await Effect.runPromise(Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const target = locator(key)
+      const original = { locator: target, sourceFingerprint: "fp", operationID: "committing" }
+      const waiter = yield* Effect.forkDetach(PromptRevisorRuns.runDetached(original, (beginCommit) =>
+        Effect.gen(function* () {
+          if (!beginCommit()) return yield* Effect.fail(failure("commit denied"))
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(release)
+          return revision("committed")
+        }),
+      ))
+      yield* Deferred.await(entered)
+      const stopped = yield* PromptRevisorRuns.cancel({ locator: target, operationID: original.operationID })
+      const competing = yield* PromptRevisorRuns.runDetached(
+        { locator: target, sourceFingerprint: "new", operationID: "new-operation" },
+        Effect.succeed(revision("unexpected")),
+      ).pipe(Effect.exit)
+      yield* Deferred.succeed(release, undefined)
+      const result = yield* Fiber.join(waiter)
+      return { stopped, competing, result }
+    }))
+    expect(outcome.stopped).toBe(false)
+    expect(Exit.isFailure(outcome.competing)).toBe(true)
+    expect(outcome.result).toMatchObject({ prompt: "committed" })
   })
 
   test("interrupting the waiter does not interrupt the detached run", async () => {

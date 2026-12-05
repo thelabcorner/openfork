@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { collapseAccountVariants, expandForQuery, groupForModelID, variantForPolicy } from "./dialog-select-model-accounts"
+import { collapseAccountVariants, expandForQuery, groupForModelID, variantForAccount } from "./dialog-select-model-accounts"
 
 const item = (id: string, name = "Hunyuan 4 Preview") => ({ id, name, provider: { id: "workbuddy", name: "WorkBuddy" } })
 
@@ -50,11 +50,13 @@ describe("collapseAccountVariants", () => {
     expect(expandForQuery(groups, "hunyuan").map((model) => model.id)).toEqual(["hy4-preview"])
   })
 
-  test("resolves account and policy selections", () => {
+  test("resolves explicit account selections without synthesizing policy aliases", () => {
     const [group] = collapseAccountVariants([item("hy4-preview@wb-a"), item("hy4-preview")])
     expect(group).toBeDefined()
-    expect(variantForPolicy(group!, "wb-a")?.id).toBe("hy4-preview@wb-a")
-    expect(variantForPolicy(group!, "headroom")?.id).toBe("hy4-preview@wb-auto:headroom")
+    expect(variantForAccount(group!, "wb-a")?.id).toBe("hy4-preview@wb-a")
+    // Adaptive/Round Robin are route intents, not model identities.
+    expect(variantForAccount(group!, "headroom")).toBeUndefined()
+    expect(variantForAccount(group!, "sticky")).toBeUndefined()
     expect(groupForModelID([group!], "workbuddy", "hy4-preview@wb-a")).toBe(group)
   })
 })

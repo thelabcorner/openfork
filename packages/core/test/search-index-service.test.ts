@@ -242,9 +242,14 @@ describe("SearchIndex", () => {
           yield* index.remove("README.md")
           yield* index.seal()
           const after = yield* Effect.promise(() => load(index))
-          const afterByPath = new Map(after.paths.map((entry) => [entry.path, entry]))
-          expect(afterByPath.has("src/beta.ts")).toBe(true)
-          expect(afterByPath.has("README.md")).toBe(false)
+           const afterByPath = new Map(after.paths.map((entry) => [entry.path, entry]))
+           expect(afterByPath.has("src/beta.ts")).toBe(true)
+           expect(afterByPath.has("README.md")).toBe(false)
+           // This synthetic FSUtil returns three lines for watcher updates.
+           // The no-split counter must update the live metadata view.
+           const counted = yield* Effect.promise(() =>
+             pollUntil(async () => index.fileMetadata("src/beta.ts")?.lineCount === 3))
+           expect(counted).toBe(true)
 
           // Compaction rewrites without loss.
           yield* index.compact()

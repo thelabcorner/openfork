@@ -71,6 +71,27 @@ export default {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`docker_lifecycle_receipt\` (
+          \`approval_id\` text PRIMARY KEY,
+          \`principal_digest\` text NOT NULL,
+          \`target_digest\` text NOT NULL,
+          \`plan_fingerprint\` text NOT NULL,
+          \`operation\` text NOT NULL,
+          \`claim_digest\` text NOT NULL,
+          \`state\` text NOT NULL,
+          \`approved_at\` integer NOT NULL,
+          \`expires_at\` integer NOT NULL,
+          \`started_at\` integer NOT NULL,
+          \`settled_at\` integer,
+          \`evidence_digest\` text,
+          CONSTRAINT "docker_lifecycle_operation_check" CHECK("operation" IN ('start', 'stop', 'restart')),
+          CONSTRAINT "docker_lifecycle_state_check" CHECK("state" IN ('started', 'verified', 'not_dispatched', 'ambiguous')),
+          CONSTRAINT "docker_lifecycle_time_check" CHECK("approved_at" <= "started_at" AND "started_at" < "expires_at" AND ("expires_at" - "approved_at") <= 300000),
+          CONSTRAINT "docker_lifecycle_settlement_check" CHECK(("state" = 'started' AND "settled_at" IS NULL AND "evidence_digest" IS NULL) OR ("state" <> 'started' AND "settled_at" IS NOT NULL AND "settled_at" >= "started_at" AND "evidence_digest" IS NOT NULL)),
+          CONSTRAINT "docker_lifecycle_digest_check" CHECK(length("approval_id") = 64 AND length("principal_digest") = 64 AND length("target_digest") = 64 AND length("plan_fingerprint") = 64 AND length("claim_digest") = 64 AND ("evidence_digest" IS NULL OR length("evidence_digest") = 64))
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`managed_worktree_binding\` (
           \`directory\` text PRIMARY KEY,
           \`binding_state\` text NOT NULL,
@@ -401,6 +422,33 @@ export default {
           \`started_at\` integer NOT NULL,
           \`completed_at\` integer NOT NULL,
           \`duration_ms\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`task_feedback_acknowledgment\` (
+          \`receipt_id\` text PRIMARY KEY,
+          \`observer_session_id\` text NOT NULL,
+          \`source_message_id\` text,
+          \`source_call_id\` text,
+          \`time_acknowledged\` integer NOT NULL,
+          CONSTRAINT \`fk_task_feedback_acknowledgment_receipt_id_task_feedback_id_fk\` FOREIGN KEY (\`receipt_id\`) REFERENCES \`task_feedback\`(\`id\`) ON DELETE CASCADE,
+          CONSTRAINT \`fk_task_feedback_acknowledgment_observer_session_id_session_id_fk\` FOREIGN KEY (\`observer_session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`task_feedback\` (
+          \`id\` text PRIMARY KEY,
+          \`parent_session_id\` text NOT NULL,
+          \`child_session_id\` text NOT NULL,
+          \`request_key\` text NOT NULL,
+          \`kind\` text NOT NULL,
+          \`reply_to_id\` text,
+          \`body\` text NOT NULL,
+          \`source_message_id\` text,
+          \`source_call_id\` text,
+          \`time_created\` integer NOT NULL,
+          CONSTRAINT \`fk_task_feedback_parent_session_id_session_id_fk\` FOREIGN KEY (\`parent_session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE,
+          CONSTRAINT \`fk_task_feedback_child_session_id_session_id_fk\` FOREIGN KEY (\`child_session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE
         );
       `)
       yield* tx.run(`
@@ -1562,6 +1610,76 @@ export default {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`supervision_action_claim\` (
+          \`call_key\` text PRIMARY KEY,
+          \`supervision_id\` text NOT NULL,
+          \`epoch\` integer NOT NULL,
+          \`objective_revision\` integer NOT NULL,
+          \`decision_id\` text NOT NULL,
+          \`action_digest\` text NOT NULL,
+          \`owner_id\` text NOT NULL,
+          \`execution_generation\` integer NOT NULL,
+          \`created_at\` integer NOT NULL,
+          CONSTRAINT \`fk_supervision_action_claim_supervision_id_supervision_pair_supervision_id_fk\` FOREIGN KEY (\`supervision_id\`) REFERENCES \`supervision_pair\`(\`supervision_id\`) ON DELETE CASCADE,
+          CONSTRAINT \`fk_supervision_action_claim_decision_id_supervision_decision_id_fk\` FOREIGN KEY (\`decision_id\`) REFERENCES \`supervision_decision\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`supervision_completion_review_claim\` (
+          \`candidate_key\` text PRIMARY KEY,
+          \`supervision_id\` text NOT NULL,
+          \`epoch\` integer NOT NULL,
+          \`objective_revision\` integer NOT NULL,
+          \`pair_revision\` integer NOT NULL,
+          \`decision_id\` text NOT NULL,
+          \`owner_id\` text NOT NULL,
+          \`execution_generation\` integer NOT NULL,
+          \`worker_root_message_id\` text NOT NULL,
+          \`attempt_id\` text NOT NULL,
+          \`canonical_evidence\` text,
+          \`correction_input_id\` text,
+          \`failure_reason\` text,
+          \`operator_ended_at\` integer,
+          \`created_at\` integer NOT NULL,
+          CONSTRAINT \`fk_supervision_completion_review_claim_supervision_id_supervision_pair_supervision_id_fk\` FOREIGN KEY (\`supervision_id\`) REFERENCES \`supervision_pair\`(\`supervision_id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`supervision_decision\` (
+          \`id\` text PRIMARY KEY,
+          \`supervision_id\` text NOT NULL,
+          \`epoch\` integer NOT NULL,
+          \`objective_revision\` integer NOT NULL,
+          \`decision\` text NOT NULL,
+          \`disposition\` text NOT NULL,
+          \`detail\` text,
+          \`created_at\` integer NOT NULL,
+          \`updated_at\` integer NOT NULL,
+          CONSTRAINT \`fk_supervision_decision_supervision_id_supervision_pair_supervision_id_fk\` FOREIGN KEY (\`supervision_id\`) REFERENCES \`supervision_pair\`(\`supervision_id\`) ON DELETE CASCADE,
+          CONSTRAINT "supervision_decision_disposition_check" CHECK("disposition" in ('issued','admitted','applied','acknowledged','superseded','rejected','expired','unknown'))
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`supervision_pair\` (
+          \`worker_session_id\` text PRIMARY KEY,
+          \`supervision_id\` text NOT NULL UNIQUE,
+          \`auditor_session_id\` text,
+          \`scope\` text NOT NULL,
+          \`policy\` text NOT NULL,
+          \`enabled\` integer NOT NULL,
+          \`epoch\` integer NOT NULL,
+          \`revision\` integer NOT NULL,
+          \`activation_revision\` integer NOT NULL,
+          \`objective_revision\` integer NOT NULL,
+          \`completion_consent\` text,
+          \`created_at\` integer NOT NULL,
+          \`updated_at\` integer NOT NULL,
+          CONSTRAINT \`fk_supervision_pair_worker_session_id_session_id_fk\` FOREIGN KEY (\`worker_session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE CASCADE,
+          CONSTRAINT \`fk_supervision_pair_auditor_session_id_session_id_fk\` FOREIGN KEY (\`auditor_session_id\`) REFERENCES \`session\`(\`id\`) ON DELETE SET NULL,
+          CONSTRAINT "supervision_pair_revision_check" CHECK("epoch" > 0 and "revision" >= "activation_revision" and "activation_revision" > 0 and "objective_revision" > 0)
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`swarm_blackboard\` (
           \`swarm_id\` text NOT NULL,
           \`key\` text NOT NULL,
@@ -1864,6 +1982,9 @@ export default {
         `CREATE INDEX \`directory_maintenance_guard_acquisition_idx\` ON \`directory_maintenance_guard\` (\`acquisition_id\`,\`state\`);`,
       )
       yield* tx.run(
+        `CREATE UNIQUE INDEX \`docker_lifecycle_active_target_idx\` ON \`docker_lifecycle_receipt\` (\`target_digest\`) WHERE "docker_lifecycle_receipt"."state" IN ('started', 'ambiguous');`,
+      )
+      yield* tx.run(
         `CREATE INDEX \`managed_worktree_binding_state_idx\` ON \`managed_worktree_binding\` (\`binding_state\`);`,
       )
       yield* tx.run(
@@ -1953,6 +2074,15 @@ export default {
       )
       yield* tx.run(
         `CREATE INDEX \`native_tool_settlement_provider_model_completed_idx\` ON \`native_tool_settlement\` (\`provider_id\`,\`model_id\`,\`completed_at\`);`,
+      )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`task_feedback_child_request_idx\` ON \`task_feedback\` (\`child_session_id\`,\`request_key\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`task_feedback_parent_time_id_idx\` ON \`task_feedback\` (\`parent_session_id\`,\`time_created\`,\`id\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`task_feedback_child_kind_time_idx\` ON \`task_feedback\` (\`child_session_id\`,\`kind\`,\`time_created\`,\`id\`);`,
       )
       yield* tx.run(`CREATE INDEX \`session_message_usage_session_idx\` ON \`session_message_usage\` (\`session_id\`);`)
       yield* tx.run(
@@ -2247,6 +2377,30 @@ export default {
         `CREATE INDEX \`session_v1_tool_call_session_status_idx\` ON \`session_v1_tool_call\` (\`session_id\`,\`status\`);`,
       )
       yield* tx.run(`CREATE INDEX \`todo_session_idx\` ON \`todo\` (\`session_id\`);`)
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`supervision_action_claim_decision_idx\` ON \`supervision_action_claim\` (\`decision_id\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`supervision_action_claim_pair_idx\` ON \`supervision_action_claim\` (\`supervision_id\`,\`epoch\`,\`objective_revision\`);`,
+      )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`supervision_completion_review_claim_decision_idx\` ON \`supervision_completion_review_claim\` (\`decision_id\`);`,
+      )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`supervision_completion_correction_input_idx\` ON \`supervision_completion_review_claim\` (\`correction_input_id\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`supervision_completion_review_claim_pair_idx\` ON \`supervision_completion_review_claim\` (\`supervision_id\`,\`epoch\`,\`objective_revision\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`supervision_decision_history_idx\` ON \`supervision_decision\` (\`supervision_id\`,\`created_at\`,\`id\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`supervision_decision_pending_idx\` ON \`supervision_decision\` (\`supervision_id\`,\`epoch\`,\`objective_revision\`,\`disposition\`);`,
+      )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`supervision_pair_auditor_idx\` ON \`supervision_pair\` (\`auditor_session_id\`);`,
+      )
       yield* tx.run(`CREATE INDEX \`swarm_blackboard_task_idx\` ON \`swarm_blackboard\` (\`swarm_id\`,\`task_id\`);`)
       yield* tx.run(
         `CREATE INDEX \`swarm_claim_expiry_idx\` ON \`swarm_claim\` (\`expires_at\`,\`swarm_id\`,\`member_id\`) WHERE "swarm_claim"."released_at" IS NULL AND "swarm_claim"."expires_at" IS NOT NULL;`,

@@ -28,7 +28,10 @@ const workers = numberOption("workers", 1, 1, 8)
 const lines = numberOption("lines", 40, 10, 1000)
 const limit = numberOption("limit", 20, 1, 200)
 const mixed = process.argv.includes("--mixed")
+const findOnly = process.argv.includes("--find-only")
+const batchConcurrency = numberOption("batch-concurrency", 3, 1, 8)
 
+if (mixed && findOnly) throw new Error("Choose either --mixed or --find-only")
 if (mixed && files === 8) {
   throw new Error("Mixed read/find has a maximum of seven file reads plus one search")
 }
@@ -47,7 +50,9 @@ const env = {
   OXP_BATCH_BENCH_WORKERS: String(workers),
   OXP_BATCH_BENCH_LINES: String(lines),
   OXP_BATCH_BENCH_LIMIT: String(limit),
+  OXP_BATCH_BENCH_BATCH_CONCURRENCY: String(batchConcurrency),
   OXP_BATCH_BENCH_MIXED: mixed ? "1" : "0",
+  OXP_BATCH_BENCH_FIND_ONLY: findOnly ? "1" : "0",
 }
 
 const fixture = path.resolve(import.meta.dir, "../test/oxp/fixture-batch-benchmark.ts")

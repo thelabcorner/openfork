@@ -16,6 +16,7 @@ import {
   GuestTabState,
   HostRegistration,
   HostHelloReply,
+  OpenInput,
   QueryInput,
   SnapshotOutput,
   StatusOutput,
@@ -37,6 +38,14 @@ const decode = async <A>(schema: Schema.Schema<A>, input: unknown): Promise<A> =
 const decodeFails = async (schema: Schema.Schema<unknown>, input: unknown) => {
   await expect(decode(schema, input)).rejects.toThrow()
 }
+
+describe("browser wire: open workflow group labels", () => {
+  test("preserves the agent-chosen groupName as an additive browser-open field", async () => {
+    const opened = await decode(OpenInput, { url: "https://example.com", newTab: true, groupName: "Research" })
+    expect(opened.groupName).toBe("Research")
+    expect(opened.activate).toBeUndefined()
+  })
+})
 
 describe("browser wire: HostRegistration", () => {
   test("accepts a session-agnostic registration (window-keyed, no session identity)", async () => {

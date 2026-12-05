@@ -1,7 +1,7 @@
 import { Effect } from "effect"
 import type { Session } from "./session"
 import { SessionTurnProvenance } from "@opencode-ai/core/v1/session-turn-provenance"
-import type { SessionID } from "./schema"
+import { MessageID, type SessionID } from "./schema"
 
 /**
  * Never retire all synthetic recovery turns during a generation-fenced Cancel.
@@ -22,12 +22,13 @@ export function isRecoveryContinuationFor(
 
 export const retireSpecificRecoveryContinuation = Effect.fn("SessionLimitRecovery.retireSpecificContinuation")(
   function* (sessions: Session.Interface, sessionID: SessionID, continuationID: string) {
-    const messages = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
-    const selected = messages.find((message) => isRecoveryContinuationFor(message.info, continuationID))
-    if (!selected || selected.info.role !== "user") return false
+    // The recovery cursor contains its exact producer message ID. Hydrating
+    // every Part in a long Session to verify that one ID is unnecessary.
+    const selected = yield* sessions.messageInfo({ sessionID, messageID: MessageID.make(continuationID) })
+    if (!selected || !isRecoveryContinuationFor(selected, continuationID) || selected.role !== "user") return false
     yield* sessions.updateMessage({
-      ...selected.info,
-      provenance: { ...selected.info.provenance!, lifetime: "historical" as const },
+      ...selected,
+      provenance: { ...selected.provenance!, lifetime: "historical" as const },
     })
     return true
   },

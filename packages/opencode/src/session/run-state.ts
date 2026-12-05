@@ -19,7 +19,7 @@ import { abortSessionTransports } from "./llm/provider-transport"
 type Drain = (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts>
 
 type Entry = {
-  readonly runner: Runner.Runner<SessionV1.WithParts>
+  readonly runner: Runner.Runner<SessionV1.WithParts, Runner.Retired>
   readonly token: SessionExecutionOwner.Token
   /**
    * Set before explicit cancellation begins. This closes the small handoff
@@ -28,6 +28,8 @@ type Entry = {
    * generation has been cancelled/released.
    */
   stopping: boolean
+  /** Exact owner has settled; captured references cannot start another run. */
+  retired: boolean
 }
 
 type ActiveHandle = {
@@ -162,11 +164,8 @@ const layer = Layer.effect(
                   interrupt.token.generation === entry.token.generation
                 ) yield* Effect.sync(() => abortSessionTransports(sessionID))
                 yield* entry.runner.cancel
-                // Runner.cancel is normally followed by onIdle, but Runner is
-                // already locally Idle while its onIdle callback is releasing
-                // durable ownership. Exact release is an idempotent CAS and
-                // closes that race (and the pre-start Idle window) during
-                // shutdown as well.
+                // Exact release is an idempotent CAS and also closes the
+                // pre-start Idle window during shutdown.
                 yield* ownership.release(entry.token)
                 forgetActiveHandle(sessionID, entry.token.generation)
               }), {
@@ -237,8 +236,13 @@ const layer = Layer.effect(
             return yield* busyError(sessionID)
           }
           let entry!: Entry
-          let next!: Runner.Runner<SessionV1.WithParts>
-          next = Runner.make<SessionV1.WithParts>(data.scope, {
+          let next!: Runner.Runner<SessionV1.WithParts, Runner.Retired>
+          next = Runner.make<SessionV1.WithParts, Runner.Retired>(data.scope, {
+            beforeStart: Effect.suspend(() =>
+              entry.stopping || entry.retired || data.runners.get(sessionID) !== entry
+                ? Effect.fail(new Runner.Retired())
+                : Effect.void,
+            ),
             onIdle: Effect.gen(function* () {
               const current = data.runners.get(sessionID)
               if (!current || current !== entry || current.token.generation !== token.generation) return
@@ -247,13 +251,14 @@ const layer = Layer.effect(
               const forced = entry.stopping || data.forceRelease.has(sessionID)
               const released = forced ? yield* ownership.release(token) : yield* ownership.releaseIfDrained(token)
               if (released !== "continue") {
-                if (data.runners.get(sessionID) === entry) data.runners.delete(sessionID)
+                entry.retired = true
                 forgetActiveHandle(sessionID, token.generation)
                 data.forceRelease.delete(sessionID)
                 // A stale local token means a newer owner is authoritative. Do
                 // not publish a false idle transition over that newer runtime.
                 if (released === "released")
                   yield* status.set(sessionID, { type: "idle" }, aborted ? "aborted" : undefined)
+                if (data.runners.get(sessionID) === entry) data.runners.delete(sessionID)
                 return
               }
 
@@ -264,29 +269,31 @@ const layer = Layer.effect(
                   generation: token.generation,
                 })
                 const exact = yield* ownership.release(token)
-                if (data.runners.get(sessionID) === entry) data.runners.delete(sessionID)
+                entry.retired = true
                 forgetActiveHandle(sessionID, token.generation)
                 if (exact === "released") yield* status.set(sessionID, { type: "idle" })
+                if (data.runners.get(sessionID) === entry) data.runners.delete(sessionID)
                 return
               }
 
               // Cancellation can race this exact boundary: releaseIfDrained()
               // observed pending input and returned "continue" while the Runner
-              // itself is already Idle. Re-check the local generation fence
+              // is settling. Re-check the local generation fence
               // before starting the next drain so an explicit stop cannot
               // resurrect work after establishing quiescence.
               if (entry.stopping || data.forceRelease.has(sessionID)) {
                 const exact = yield* ownership.release(token)
-                if (data.runners.get(sessionID) === entry) data.runners.delete(sessionID)
+                entry.retired = true
                 forgetActiveHandle(sessionID, token.generation)
                 data.forceRelease.delete(sessionID)
                 if (exact === "released")
                   yield* status.set(sessionID, { type: "idle" }, data.cancelled.has(sessionID) ? "aborted" : undefined)
+                if (data.runners.get(sessionID) === entry) data.runners.delete(sessionID)
                 return
               }
 
-              // Runner is already locally Idle when onIdle executes. Start a
-              // fresh provider drain under the SAME durable generation. If the
+              // Queue a fresh provider drain under the SAME durable generation.
+              // It acquires the Runner lock only after settlement completes. If the
               // drain fails, mark this generation for exact release on its next
               // idle callback rather than spinning forever on pending work.
               const continued = registeredDrain(sessionID).pipe(
@@ -301,6 +308,7 @@ const layer = Layer.effect(
               yield* next.ensureRunning(
                 Effect.suspend(() => (entry.stopping ? onInterrupt : continued)),
               ).pipe(
+                Effect.catchTag("RunnerRetired", () => onInterrupt),
                 Effect.forkIn(data.scope, { startImmediately: true }),
                 Effect.asVoid,
               )
@@ -308,7 +316,7 @@ const layer = Layer.effect(
             onBusy: status.set(sessionID, { type: "busy" }),
             onInterrupt,
           })
-          entry = { runner: next, token, stopping: false }
+          entry = { runner: next, token, stopping: false, retired: false }
           data.runners.set(sessionID, entry)
           let handle!: ActiveHandle
           handle = {
@@ -372,9 +380,8 @@ const layer = Layer.effect(
                 current?.generation === existing.token.generation)
             ) yield* Effect.sync(() => abortSessionTransports(sessionID))
             yield* existing.runner.cancel
-            // Runner transitions its local state to Idle before its onIdle callback
-            // finishes. Exact release is safe to race with onIdle: one side releases
-            // this generation and the other observes "stale".
+            // Exact release also covers cancellation before a physical run
+            // begins. The stopping fence prevents captured callers starting it.
             const released = yield* ownership.release(existing.token)
             if (data.runners.get(sessionID) === existing) data.runners.delete(sessionID)
             data.forceRelease.delete(sessionID)
@@ -465,11 +472,22 @@ const layer = Layer.effect(
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
       work: Effect.Effect<SessionV1.WithParts>,
     ) {
-      const entry = yield* runner(sessionID, onInterrupt)
-      if (entry.stopping) return yield* onInterrupt
-      const result = yield* entry.runner.ensureRunning(
-        Effect.suspend(() => (entry.stopping ? onInterrupt : work)),
-      )
+      let entry = yield* runner(sessionID, onInterrupt)
+      let result: SessionV1.WithParts
+      while (true) {
+        if (entry.stopping) return yield* onInterrupt
+        const outcome = yield* entry.runner.ensureRunning(
+          Effect.suspend(() => (entry.stopping ? onInterrupt : work)),
+        ).pipe(Effect.map((value) => ({ kind: "result" as const, value })), Effect.catchTag("RunnerRetired", () => Effect.succeed({ kind: "retired" as const })))
+        if (outcome.kind === "result") {
+          result = outcome.value
+          break
+        }
+        if (entry.stopping) return yield* onInterrupt
+        // A wake that arrived during natural release must acquire a fresh
+        // generation or coalesce with its new owner, not disappear.
+        entry = yield* runner(sessionID, onInterrupt)
+      }
       if (entry.stopping) {
         // If cancel won the tiny pre-start race, Runner.onBusy may have fired
         // after the generation was already released. Never leave a false busy
@@ -487,11 +505,24 @@ const layer = Layer.effect(
       work: Effect.Effect<SessionV1.WithParts>,
       ready?: Latch.Latch,
     ) {
-      const entry = yield* runner(sessionID, onInterrupt)
-      if (entry.stopping) return yield* onInterrupt
-      const result = yield* entry.runner
-        .startShell(Effect.suspend(() => (entry.stopping ? onInterrupt : work)), ready)
-        .pipe(Effect.catchTag("RunnerBusy", () => Effect.fail(busyError(sessionID))))
+      let entry = yield* runner(sessionID, onInterrupt)
+      let result: SessionV1.WithParts
+      while (true) {
+        if (entry.stopping) return yield* onInterrupt
+        const outcome = yield* entry.runner
+          .startShell(Effect.suspend(() => (entry.stopping ? onInterrupt : work)), ready)
+          .pipe(
+            Effect.map((value) => ({ kind: "result" as const, value })),
+            Effect.catchTag("RunnerRetired", () => Effect.succeed({ kind: "retired" as const })),
+            Effect.catchTag("RunnerBusy", () => Effect.fail(busyError(sessionID))),
+          )
+        if (outcome.kind === "result") {
+          result = outcome.value
+          break
+        }
+        if (entry.stopping) return yield* onInterrupt
+        entry = yield* runner(sessionID, onInterrupt)
+      }
       if (entry.stopping) {
         const snapshot = yield* ownership.snapshot(sessionID)
         if (!snapshot.ownerID) yield* status.set(sessionID, { type: "idle" }, "aborted")

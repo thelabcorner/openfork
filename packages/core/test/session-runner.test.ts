@@ -53,6 +53,7 @@ import {
   SessionTable,
 } from "@opencode-ai/core/session/sql"
 import { SessionStore } from "@opencode-ai/core/session/store"
+import { SessionTodoRepository } from "@opencode-ai/core/session/todo-repository"
 import { SessionTitle } from "@opencode-ai/core/session/title"
 import { SystemContext } from "@opencode-ai/core/system-context"
 import { SystemContextRegistry } from "@opencode-ai/core/system-context/registry"
@@ -399,6 +400,12 @@ const messageTexts = (request: LLMRequest, role: "user" | "system") =>
 const userTexts = (request: LLMRequest) => messageTexts(request, "user")
 const systemTexts = (request: LLMRequest) => messageTexts(request, "system")
 const requestSystemTexts = (request: LLMRequest) => request.system.map((part) => part.text)
+const requestSystemTextsWithoutIdentity = (request: LLMRequest) =>
+  requestSystemTexts(request).map((text) => {
+    const marker = "\n\nOpenFork session identity (host-provided metadata; IDs are opaque):\n"
+    const index = text.lastIndexOf(marker)
+    return index < 0 ? text : text.slice(0, index)
+  })
 
 const replaySessionProjection = (id: SessionV2.ID) =>
   Effect.gen(function* () {
@@ -598,6 +605,9 @@ describe("SessionRunnerLLM", () => {
       yield* setup
       const goals = yield* GoalV2.Service
       const session = yield* SessionV2.Service
+      const { db } = yield* Database.Service
+      const plan = [{ content: "V2-NATIVE-TODO: inspect <worker outcome>", status: "pending", priority: "high" }]
+      yield* SessionTodoRepository.replace(db, { sessionID, todos: plan })
       const created = yield* goals
         .create({
           projectID: Project.ID.global,
@@ -658,14 +668,15 @@ describe("SessionRunnerLLM", () => {
       expect(requests).toHaveLength(3)
       const spec = expect.stringContaining('<goal_spec state="current"')
       const progress = expect.stringContaining('<goal_progress state="current"')
-      expect(userTexts(requests[0]!)).toEqual([spec, progress, "Begin the Goal"])
-      expect(userTexts(requests[1]!)).toEqual([
+      const withoutTodo = (request: LLMRequest) => userTexts(request).filter((text) => !text.includes("<session_todo_state"))
+      expect(withoutTodo(requests[0]!)).toEqual([spec, progress, "Begin the Goal"])
+      expect(withoutTodo(requests[1]!)).toEqual([
         spec,
         progress,
         "Begin the Goal",
         expect.stringContaining("Implement the first remaining autonomous Goal task, then verify the affected behavior."),
       ])
-      expect(userTexts(requests[2]!)).toEqual([
+      expect(withoutTodo(requests[2]!)).toEqual([
         spec,
         progress,
         "Begin the Goal",
@@ -675,6 +686,14 @@ describe("SessionRunnerLLM", () => {
         ),
       ])
       for (const request of requests) {
+        const users = userTexts(request)
+        const planIndex = users.findIndex((text) => text.includes('<session_todo_state state="current"'))
+        expect(planIndex).toBeGreaterThanOrEqual(0)
+        expect(planIndex).toBeLessThan(users.indexOf("Begin the Goal"))
+        expect(users.filter((text) => text.includes("<session_todo_state"))).toHaveLength(1)
+        expect(users[planIndex]).toContain("V2-NATIVE-TODO: inspect &lt;worker outcome&gt;")
+        expect(requestSystemTexts(request).join("\n")).not.toContain("V2-NATIVE-TODO")
+        expect(systemTexts(request).join("\n")).not.toContain("V2-NATIVE-TODO")
         expect(requestSystemTexts(request).join("\n")).toContain("<goal_mechanism>")
         expect(requestSystemTexts(request).join("\n")).not.toContain("Autonomous runner integration")
         expect(requestSystemTexts(request).join("\n")).not.toContain("Keep working without another user prompt")
@@ -688,12 +707,15 @@ describe("SessionRunnerLLM", () => {
       for (const request of auditRequests) {
         expect(request.tools.map((tool) => tool.name).sort()).toEqual(["audit_verdict", "glob", "grep", "read"])
         expect(request.toolChoice).toMatchObject({ type: "required" })
+        expect(JSON.stringify(request.messages)).toContain("V2-NATIVE-TODO")
       }
 
       const stopped = yield* goals.get(created.goal.id).pipe(Effect.orDie)
       expect(stopped.goal).toMatchObject({ status: "completed", blocker: undefined })
+      expect(yield* SessionTodoRepository.read(db, sessionID)).toEqual(plan)
       const context = yield* session.context(sessionID)
       const synthetic = context.filter((item) => item.type === "synthetic")
+      expect(synthetic.filter((item) => item.provenance?.source === "session.todo")).toHaveLength(1)
       expect(
         synthetic.some(
           (item) =>
@@ -730,6 +752,11 @@ describe("SessionRunnerLLM", () => {
       const goals = yield* GoalV2.Service
       const automation = yield* GoalAutomation.Service
       const session = yield* SessionV2.Service
+      const { db } = yield* Database.Service
+      yield* SessionTodoRepository.replace(db, {
+        sessionID,
+        todos: [{ content: "V2-TODO-BEFORE-INTERRUPTION", status: "in_progress", priority: "high" }],
+      })
       const created = yield* goals
         .create({
           projectID: Project.ID.global,
@@ -780,9 +807,17 @@ describe("SessionRunnerLLM", () => {
 
       expect(requests).toHaveLength(2)
       expect(auditRequests).toHaveLength(2)
+      expect(auditRequests.every((request) => JSON.stringify(request.messages).includes("V2-TODO-BEFORE-INTERRUPTION"))).toBe(true)
       expect(yield* automation.runtime(sessionID)).toMatchObject({ phase: "audit_requested" })
       expect(yield* automation.pendingSessions()).not.toContain(sessionID)
       expect(yield* automation.claim(sessionID)).toBeUndefined()
+      // Simulate a persisted native plan change while the runner is stopped.
+      // Recovery must re-read the current parent plan rather than reuse the
+      // interrupted audit's stale snapshot or rerun the worker.
+      yield* SessionTodoRepository.replace(db, {
+        sessionID,
+        todos: [{ content: "V2-TODO-AFTER-INTERRUPTION", status: "completed", priority: "high" }],
+      })
 
       auditStreams = [
         Stream.fromIterable(
@@ -802,6 +837,8 @@ describe("SessionRunnerLLM", () => {
 
       expect(requests).toHaveLength(2)
       expect(auditRequests).toHaveLength(3)
+      const recoveredAudit = JSON.stringify(auditRequests[2]!.messages)
+      expect(recoveredAudit).toContain("V2-TODO-AFTER-INTERRUPTION")
       expect(yield* automation.runtime(sessionID)).toBeUndefined()
       expect((yield* goals.get(created.goal.id)).goal.status).toBe("completed")
     }),
@@ -1181,7 +1218,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Second" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([
         ["Initial context"],
         ["Changed context"],
       ])
@@ -1215,7 +1252,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Second" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([
         ["Initial context"],
         ["Initial context"],
       ])
@@ -1238,7 +1275,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Second" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([
         ["Initial context"],
         ["Changed context"],
       ])
@@ -1264,7 +1301,7 @@ describe("SessionRunnerLLM", () => {
       yield* drainSession(sessionID)
 
       expect(requests[2]?.model).toBe(cumulativeReplacementModel)
-      expect(requests[2]?.system.map((part) => part.text)).toEqual(["Initial context"])
+      expect(requestSystemTextsWithoutIdentity(requests[2]!)).toEqual(["Initial context"])
       expect(requests[2]?.messages.map((message) => message.role)).toEqual(["user", "user", "system", "user"])
       expect(systemTexts(requests[2]!)).toContain("Build skills")
     }),
@@ -1287,7 +1324,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Third" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests[2]?.system.map((part) => part.text)).toEqual(["Initial context\n\nBuild skills"])
+      expect(requestSystemTextsWithoutIdentity(requests[2]!)).toEqual(["Initial context\n\nBuild skills"])
       expect(requests[2]?.messages.map((message) => message.role)).toEqual(["user", "user", "user"])
       expect(requests[2]?.messages.some((message) => message.role === "system")).toBe(false)
     }),
@@ -1310,7 +1347,7 @@ describe("SessionRunnerLLM", () => {
       response = fragmentFixture("text", "text-build", ["Done"]).completeEvents
       yield* drainSession(sessionID)
 
-      expect(requests.at(-1)?.system.map((part) => part.text)).toEqual(["Build agent instructions", "Initial context"])
+      expect(requestSystemTextsWithoutIdentity(requests.at(-1)!)).toEqual(["Build agent instructions", "Initial context"])
     }),
   )
 
@@ -1336,7 +1373,7 @@ describe("SessionRunnerLLM", () => {
       response = fragmentFixture("text", "text-reviewer", ["Done"]).completeEvents
       yield* drainSession(sessionID)
 
-      expect(requests.at(-1)?.system.map((part) => part.text)).toEqual(["Reviewer instructions", "Initial context"])
+      expect(requestSystemTextsWithoutIdentity(requests.at(-1)!)).toEqual(["Reviewer instructions", "Initial context"])
       expect((yield* session.messages({ sessionID }))[0]).toMatchObject({ type: "assistant", agent: "reviewer" })
     }),
   )
@@ -1365,7 +1402,7 @@ describe("SessionRunnerLLM", () => {
       response = fragmentFixture("text", "text-selected", ["Done"]).completeEvents
       yield* drainSession(sessionID)
 
-      expect(requests.at(-1)?.system.map((part) => part.text)).toEqual(["Reviewer instructions", "Initial context"])
+      expect(requestSystemTextsWithoutIdentity(requests.at(-1)!)).toEqual(["Reviewer instructions", "Initial context"])
       expect((yield* session.messages({ sessionID }))[0]).toMatchObject({ type: "assistant", agent: "reviewer" })
     }),
   )
@@ -1391,7 +1428,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Second" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([
         ["Initial context\n\nBuild skills"],
         ["Initial context\n\nReviewer skills"],
       ])
@@ -1425,7 +1462,7 @@ describe("SessionRunnerLLM", () => {
       response = []
       yield* drainSession(sessionID)
 
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([
         ["Initial context\n\nBuild skills"],
       ])
     }),
@@ -1455,7 +1492,7 @@ describe("SessionRunnerLLM", () => {
       response = []
       yield* drainSession(sessionID)
       expect(requests.map((request) => request.model)).toEqual([model])
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([["Initial context"]])
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([["Initial context"]])
     }),
   )
 
@@ -1472,7 +1509,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Second" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests[1]?.system).toEqual([])
+      expect(requestSystemTextsWithoutIdentity(requests[1]!)).toEqual([])
       expect(requests[1]?.messages.map((message) => message.role)).toEqual(["user", "user"])
       expect(yield* session.messages({ sessionID })).toHaveLength(2)
     }),
@@ -1501,7 +1538,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Third" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([
         ["Initial context"],
         ["Changed context"],
         ["Replacement context"],
@@ -1545,7 +1582,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Third" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([
         ["Initial context"],
         ["Initial context"],
         ["Replacement context"],
@@ -1582,7 +1619,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Second" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([
         ["Initial context"],
         ["Replacement context"],
       ])
@@ -2037,7 +2074,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Third" }), resume: false })
       yield* drainSession(sessionID)
 
-      expect(requests.at(-1)?.system.map((part) => part.text)).toEqual(["Changed context"])
+      expect(requestSystemTextsWithoutIdentity(requests.at(-1)!)).toEqual(["Changed context"])
       expect(requests.at(-1)?.messages.some((message) => message.role === "system")).toBe(false)
     }),
   )
@@ -2406,7 +2443,7 @@ describe("SessionRunnerLLM", () => {
       yield* Fiber.join(run)
 
       expect(requests.map((request) => request.model)).toEqual([model, replacementModel])
-      expect(requests.map((request) => request.system.map((part) => part.text))).toEqual([
+      expect(requests.map(requestSystemTextsWithoutIdentity)).toEqual([
         ["Initial context"],
         ["Replacement context"],
       ])

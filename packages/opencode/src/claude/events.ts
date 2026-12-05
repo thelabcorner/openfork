@@ -109,6 +109,23 @@ export interface SystemModelFallbackEvent {
   readonly api_refusal_category?: string
 }
 
+/** Claude Code account quota events are untrusted subscription metadata. */
+export interface RateLimitTransportEvent {
+  readonly type: "rate_limit_event"
+  readonly rate_limit_info?: {
+    readonly status?: string
+    readonly rateLimitType?: string
+    readonly resetsAt?: number
+  }
+}
+
+/** Protocol violation for OpenFork's host-owned compaction lane. */
+export interface SystemCompactBoundaryEvent {
+  readonly type: "system"
+  readonly subtype: "compact_boundary"
+  readonly session_id?: string
+}
+
 export interface SystemNoticeEvent {
   readonly type: "system"
   readonly subtype: "notification" | "informational"
@@ -139,7 +156,9 @@ export type TransportEvent =
   | SystemApiRetryEvent
   | SystemRefusalEvent
   | SystemModelFallbackEvent
+  | SystemCompactBoundaryEvent
   | SystemNoticeEvent
+  | RateLimitTransportEvent
   | AssistantEvent
   | UserEvent
   | ResultEvent
@@ -204,6 +223,13 @@ export function decodeTransportEvent(raw: unknown): TransportEvent {
             typeof raw.api_refusal_category === "string" ? raw.api_refusal_category : undefined,
         }
       }
+      if (raw.subtype === "compact_boundary") {
+        return {
+          type: "system",
+          subtype: "compact_boundary",
+          session_id: typeof raw.session_id === "string" ? raw.session_id : undefined,
+        }
+      }
       if (raw.subtype === "notification" || raw.subtype === "informational") {
         return {
           type: "system",
@@ -216,6 +242,18 @@ export function decodeTransportEvent(raw: unknown): TransportEvent {
         }
       }
       return { type: "unknown", preview: sanitizeDetail(`system/${String(raw.subtype ?? "?")}`, 200) }
+    case "rate_limit_event": {
+      const info = isRecord(raw.rate_limit_info) ? raw.rate_limit_info : undefined
+      return {
+        type: "rate_limit_event",
+        rate_limit_info: info ? {
+          status: typeof info.status === "string" ? info.status.slice(0, 64) : undefined,
+          rateLimitType: typeof info.rateLimitType === "string" ? info.rateLimitType.slice(0, 64) : undefined,
+          resetsAt: typeof info.resetsAt === "number" && Number.isFinite(info.resetsAt)
+            ? info.resetsAt : undefined,
+        } : undefined,
+      }
+    }
     case "assistant":
       return {
         type: "assistant",

@@ -1,7 +1,7 @@
 export * as Usage from "./usage"
 
 import { sql } from "drizzle-orm"
-import { Context, Effect, Layer, Schema, Semaphore, Types } from "effect"
+import { Context, Deferred, Effect, Exit, Layer, Schema, Scope, Semaphore, Types } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
@@ -9,18 +9,23 @@ import { UsageClassification } from "@opencode-ai/core/usage/classification"
 import { UsageRecord } from "@opencode-ai/core/usage/record"
 import { UsageRouteAttribution } from "@opencode-ai/core/usage/route-attribution"
 import { SessionTurnProvenance } from "@opencode-ai/core/v1/session-turn-provenance"
+import { SessionUsageProjection as SessionUsageProjectionCore } from "@opencode-ai/core/session/usage-projection"
 import { SessionTelemetry as SessionTelemetrySchema } from "@opencode-ai/schema/session-telemetry"
-import { splitAccountModelID } from "@opencode-ai/schema/model-account-identity"
+import { barePricingModelID, splitAccountModelID } from "@opencode-ai/schema/model-account-identity"
 import type { UsageInspectionRequest, UsageInspectionResult } from "./inspection"
 import { runInspection } from "./inspection-query"
 import { cacheSavings as estimateCacheSavings, estimateCost, type ModelRates } from "./valuation"
+import { GO_PROVIDER_ID, type GoValuation } from "./go-valuation"
 import { rollupUsagePeriods, topUsageBy, topUsageSeries, usageBucketFloor, usageModelSeriesBudget } from "./series"
 import { usageSummaryServerCacheKey } from "./summary-cache-key"
 import { usageSummaryDimensionsQuery, usageSummaryRawRowsQuery, usageSummaryRowsQuery, usageSummaryMaintenanceRowsQuery } from "./summary-row-query"
 import { shouldIndexUsageProject } from "./project-read-plan"
 import { summarizeUsageActivity } from "./activity-summary"
 import { makeUsageRatesCache } from "./model-rates-cache"
+import { makeGoValuationCache } from "./model-rates-cache"
+import { GoCapacityPrior } from "@/capacity/go-prior"
 import { runWorkload } from "./workload-query"
+import { modelProfileRowsQuery } from "./model-profile-query"
 import type { WorkloadRequest, WorkloadSnapshot } from "./workload"
 // Public inspection types used by authorized OXP adapters and their typed
 // fixtures. Re-export the actual workload owner instead of duplicating shapes.
@@ -293,6 +298,24 @@ export type PricingMode = typeof PricingMode.Type
 export const Pricing = Schema.Struct({
   coverage: Schema.Finite,
   mode: PricingMode,
+  /**
+   * Present when the window contains OpenCode Go settlements. `pricedRecords`
+   * are catalog-priced estimates; `recordedRecords` remain provider billing and
+   * are never relabeled as current-price estimates. `unknownRecords` could not
+   * be represented from the structured catalog.
+   */
+  go: Schema.optional(
+    Schema.Struct({
+      source: Schema.Literal("opencode-go-catalog"),
+      status: Schema.Literals(["ok", "stale", "error"]),
+      fetchedAt: Schema.Finite,
+      catalogModels: Schema.Finite,
+      pricedRecords: Schema.Finite,
+      recordedRecords: Schema.Finite,
+      unknownRecords: Schema.Finite,
+      quotaExemptRecords: Schema.Finite,
+    }),
+  ),
 })
 export type Pricing = Schema.Schema.Type<typeof Pricing>
 
@@ -434,10 +457,42 @@ const SessionContextRate = Schema.Struct({
   }),
 })
 
+export const SessionContextModelAccount = Schema.Struct({
+  /** Committed provider account route that settled these generations. */
+  accountID: Schema.String,
+  providerID: Schema.String,
+  modelID: Schema.String,
+  variant: Schema.NullOr(Schema.String),
+  messages: Schema.Finite,
+  toolCalls: Schema.Finite,
+  cost: Schema.Finite,
+  freeMessages: Schema.Finite,
+  tokens: TokenTotals,
+  freeTokens: TokenTotals,
+  generatedMs: Schema.Finite,
+  toolMs: Schema.Finite,
+  ttftMs: Schema.Finite,
+  ttftRecords: Schema.Finite,
+  upstreamTTFTMs: Schema.Finite,
+  upstreamTTFTRecords: Schema.Finite,
+  firstMessageTime: Schema.Finite,
+  lastMessageTime: Schema.Finite,
+  costRate: Schema.optional(SessionContextRate),
+})
+export type SessionContextModelAccount = Schema.Schema.Type<typeof SessionContextModelAccount>
+
 export const SessionContextModel = Schema.Struct({
   providerID: Schema.String,
   modelID: Schema.String,
   variant: Schema.NullOr(Schema.String),
+  /** Account routes committed for settled generations of this model. */
+  accountIDs: Schema.optional(Schema.Array(Schema.String)),
+  /**
+   * Per-account settled metrics, keyed by committed account route. Present
+   * only when this model's usage can be attributed to committed accounts;
+   * unknown/public generations remain aggregated on the model row.
+   */
+  accountDetails: Schema.optional(Schema.Array(SessionContextModelAccount)),
   providerName: Schema.String,
   modelName: Schema.String,
   messages: Schema.Finite,
@@ -474,6 +529,8 @@ export const SessionContextLatest = Schema.Struct({
   providerID: Schema.String,
   modelID: Schema.String,
   variant: Schema.optional(Schema.String),
+  /** Present only when the latest generation has a committed account route. */
+  accountID: Schema.optional(Schema.String),
   providerName: Schema.String,
   modelName: Schema.String,
   contextLimit: Schema.optional(Schema.Finite),
@@ -523,6 +580,37 @@ export const SessionContextSnapshot = Schema.Struct({
 })
 export type SessionContextSnapshot = Schema.Schema.Type<typeof SessionContextSnapshot>
 
+export const SessionUsageLatestAssistant = Schema.Struct({
+  messageID: Schema.String,
+  providerID: Schema.optional(Schema.String),
+  modelID: Schema.optional(Schema.String),
+  cost: Schema.Finite,
+  tokens: Schema.Struct({
+    input: Schema.Finite,
+    output: Schema.Finite,
+    reasoning: Schema.Finite,
+    cache: Schema.Struct({
+      read: Schema.Finite,
+      write: Schema.Finite,
+    }),
+  }),
+  completed: Schema.optional(Schema.Finite),
+})
+export type SessionUsageLatestAssistant = Schema.Schema.Type<typeof SessionUsageLatestAssistant>
+
+/**
+ * Compact ACP usage projection. `totalCost` is the exact producer-maintained
+ * session aggregate; `latestAssistant` is resolved with bounded newest-first
+ * indexed message metadata. No Part is read and no history array is hydrated.
+ */
+export const SessionUsageProjection = Schema.Struct({
+  sessionID: Schema.String,
+  totalCost: Schema.Finite,
+  timeUpdated: Schema.Finite,
+  latestAssistant: Schema.optional(SessionUsageLatestAssistant),
+})
+export type SessionUsageProjection = Schema.Schema.Type<typeof SessionUsageProjection>
+
 export interface Interface {
   readonly summary: (request: UsageSummaryRequest) => Effect.Effect<UsageSummary>
   /** Compact grouped analytics for agent/tool consumers; never hydrates generation rows into JS. */
@@ -531,6 +619,8 @@ export interface Interface {
   readonly modelProfile: () => Effect.Effect<ModelProfile>
   readonly pricingCatalog: () => Effect.Effect<PricingCatalog>
   readonly sessionContext: (sessionID: string) => Effect.Effect<SessionContextHistory | undefined>
+  /** Compact ACP usage: exact cumulative cost plus latest-assistant metadata. */
+  readonly sessionUsage: (sessionID: string) => Effect.Effect<SessionUsageProjection | undefined>
   readonly recordMaintenance: (input: MaintenanceRecordInput) => Effect.Effect<void>
 }
 
@@ -597,6 +687,7 @@ type ModelProfileRow = {
 type SessionContextModelRow = {
   provider_id: string
   model_id: string
+  account_ids?: string | null
   variant: string | null
   variant_count: number
   messages: number
@@ -642,8 +733,13 @@ type SessionContextSessionRow = {
   latest_usage_message_id: string | null
 }
 
+type SessionContextModelAccountRow = SessionContextModelRow & {
+  account_id: string
+}
+
 type SessionContextRawProjection = {
   modelRows: SessionContextModelRow[]
+  accountRows: SessionContextModelAccountRow[]
   latestRows: SessionContextLatestRow[]
   messageGroups: SessionContextMessageGroupRow[]
   promptRows: SessionContextPromptRow[]
@@ -654,12 +750,136 @@ type SessionContextLatestRow = {
   provider_id: string
   model_id: string
   variant: string | null
+  account_id?: string | null
   completed_at: number
   input_tokens: number
   cache_read_tokens: number
   cache_write_tokens: number
   output_tokens: number
   reasoning_tokens: number
+}
+
+function committedSessionAccountIDs(value: string | null | undefined): string[] {
+  if (!value) return []
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (!Array.isArray(parsed)) return []
+    return [...new Set(parsed.filter((item): item is string => typeof item === "string" && item.length > 0))].sort()
+  } catch {
+    return []
+  }
+}
+
+const zeroModelRow = (): SessionContextModelRow => ({
+  provider_id: "",
+  model_id: "",
+  variant: null,
+  variant_count: 1,
+  messages: 0,
+  tool_calls: 0,
+  cost_usd: 0,
+  free_messages: 0,
+  input_tokens: 0,
+  cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  output_tokens: 0,
+  reasoning_tokens: 0,
+  free_input_tokens: 0,
+  free_cache_read_tokens: 0,
+  free_cache_write_tokens: 0,
+  free_output_tokens: 0,
+  free_reasoning_tokens: 0,
+  generated_ms: 0,
+  tool_ms: 0,
+  ttft_ms: 0,
+  ttft_records: 0,
+  upstream_ttft_ms: 0,
+  upstream_ttft_records: 0,
+  first_message_ms: Number.MAX_SAFE_INTEGER,
+  last_message_ms: 0,
+})
+
+const addModelRow = (target: SessionContextModelRow, source: SessionContextModelRow) => {
+  target.messages += source.messages
+  target.tool_calls += source.tool_calls
+  target.cost_usd += source.cost_usd
+  target.free_messages += source.free_messages
+  target.input_tokens += source.input_tokens
+  target.cache_read_tokens += source.cache_read_tokens
+  target.cache_write_tokens += source.cache_write_tokens
+  target.output_tokens += source.output_tokens
+  target.reasoning_tokens += source.reasoning_tokens
+  target.free_input_tokens += source.free_input_tokens
+  target.free_cache_read_tokens += source.free_cache_read_tokens
+  target.free_cache_write_tokens += source.free_cache_write_tokens
+  target.free_output_tokens += source.free_output_tokens
+  target.free_reasoning_tokens += source.free_reasoning_tokens
+  target.generated_ms += source.generated_ms
+  target.tool_ms += source.tool_ms
+  target.ttft_ms += source.ttft_ms
+  target.ttft_records += source.ttft_records
+  target.upstream_ttft_ms += source.upstream_ttft_ms
+  target.upstream_ttft_records += source.upstream_ttft_records
+  target.first_message_ms = Math.min(target.first_message_ms, source.first_message_ms)
+  target.last_message_ms = Math.max(target.last_message_ms, source.last_message_ms)
+  if (target.variant === null || source.variant === null || target.variant !== source.variant) {
+    target.variant_count = 2
+  }
+  return target
+}
+
+const maintenanceGroupKey = (row: SessionContextModelRow) => `${row.provider_id}\u0000${row.model_id}`
+
+const maintenanceAccountID = (row: SessionContextModelRow): string | undefined =>
+  typeof row.account_ids === "string" && row.account_ids.length > 0 ? row.account_ids : undefined
+
+/**
+ * Collapse per-account maintenance rows back to one model row so legacy
+ * totals stay identical while committed accounts remain visible per key.
+ */
+function foldMaintenanceModelRows(rows: SessionContextModelRow[]): SessionContextModelRow[] {
+  const byModel = new Map<string, SessionContextModelRow>()
+  for (const row of rows) {
+    const key = maintenanceGroupKey(row)
+    const target = byModel.get(key)
+    if (!target) {
+      byModel.set(key, { ...zeroModelRow(), ...row, account_ids: row.account_ids ?? null })
+      continue
+    }
+    addModelRow(target, row)
+  }
+  return [...byModel.values()].map((row) => {
+    const accountIDs = [...byModel.values()]
+      .filter((candidate) => maintenanceGroupKey(candidate) === maintenanceGroupKey(row))
+      .flatMap((candidate) => {
+        const accountID = maintenanceAccountID(candidate)
+        return accountID ? [accountID] : []
+      })
+      .sort()
+    return {
+      ...row,
+      account_ids: accountIDs.length > 0 ? JSON.stringify(accountIDs) : null,
+    }
+  })
+}
+
+const toAccountRow = (row: SessionContextModelRow, accountID: string): SessionContextModelAccountRow => {
+  const { account_ids: _accountIDs, ...rest } = row
+  return {
+    ...rest,
+    account_id: accountID,
+  }
+}
+
+/**
+ * Project committed per-account maintenance rows as expanded key metrics.
+ * Rows without a committed account stay aggregated on the parent model row.
+ */
+function maintenanceAccountRows(rows: SessionContextModelRow[]): SessionContextModelAccountRow[] {
+  return rows.flatMap((row) => {
+    const accountID = maintenanceAccountID(row)
+    return accountID ? [toAccountRow({ ...zeroModelRow(), ...row }, accountID)] : []
+  })
 }
 
 type SessionContextSemanticRow = {
@@ -821,6 +1041,7 @@ const layer = Layer.effect(
     const { db, readDb, scanDb, withScanDb, filename } = yield* Database.Service
     const modelsDev = yield* ModelsDev.Service
     const ratesFor = makeUsageRatesCache()
+    const goFor = makeGoValuationCache()
     // Database owns bounded, exclusive analytics-reader admission and native
     // worker lifetimes. Never borrow a connection beyond one complete callback.
     // Test/legacy injected Database implementations can predate the lease API:
@@ -828,44 +1049,66 @@ const layer = Layer.effect(
     const legacyPermit = yield* Semaphore.make(1)
     const readLease: NonNullable<Database.Interface["withScanDb"]> = withScanDb ??
       ((read) => legacyPermit.withPermits(1)(Effect.flatMap(scanDb(), read)))
-    // Session Context is an interactive, session-local read. Keep it off the
-    // global Usage scan permit and reuse Database's persistent query-only lane
-    // instead of opening/configuring a fresh SQLite handle on every panel fetch.
+    // The small indexed session watermark is interactive. Cold Context
+    // aggregation is not: it parses historical message and part JSON and can
+    // hold SQLite's one interactive reader for seconds on large sessions.
+    // Serialize cache misses here, but run their entire SQL workload on a
+    // leased analytics reader so point lookups and session navigation remain
+    // independent. The lease is returned before catalog enrichment.
     const contextQueryPermit = yield* Semaphore.make(1)
+    const serviceScope = yield* Scope.Scope
 
-    const summary = Effect.fn("Usage.summary")(function* (request: UsageSummaryRequest) {
-      const projectID = request.projectID ?? null
+    // Keyed in-flight coalescer for usage summaries. The key includes the
+    // exact server cache key plus UsageRecord revision; same-tuple callers share
+    // one producer/result object, unrelated tuples run independently. The
+    // producer is forked into the service scope, so interrupting a waiter does
+    // not cancel the scan or other waiters. Completion removes the entry and
+    // resolves the Deferred exactly once (success, typed failure, defect or
+    // interruption).
+    const summaryInflight = new Map<
+      string,
+      { readonly revision: number; readonly deferred: Deferred.Deferred<UsageSummary> }
+    >()
 
-      // Recent sliding windows share a bounded cache. Historical/custom fixed
-      // windows require exact bounds: two equal-duration disjoint ranges are
-      // not interchangeable and must never leak each other's usage data.
-      const key = usageSummaryServerCacheKey({
-        database: filename,
-        since: request.since,
-        until: request.until,
-        resolution: request.resolution,
-        projectID,
-        now: Date.now(),
-        ttlMs: SUMMARY_CACHE_TTL_MS,
-      })
-      const revision = UsageRecord.revision()
-      const hit = cachedUsageSummary(key, revision)
-      if (hit) return hit
+    // OpenCode Go rows have a current, structured public price. Do not value
+    // them from the flat models.dev card. Probe cheaply first so ordinary
+    // windows never pay the process-global catalog lifecycle.
+    const goValuationFor = Effect.fnUntraced(function* (request: UsageSummaryRequest) {
+      const present = yield* readDb
+        .get<{ present: number }>(sql`
+          SELECT 1 AS present FROM usage_record
+          WHERE provider_id = ${GO_PROVIDER_ID}
+            AND completed_at >= ${request.since} AND completed_at < ${request.until}
+          LIMIT 1
+        `)
+        .pipe(Effect.orDie)
+      if (!present) return undefined
+      return goFor(yield* GoCapacityPrior.cache.get())
+    })
 
-      // Model catalogs may require disk access or a cold network fetch.
-      // Never hold the SQLite history admission permit during that I/O:
-      // modelProfile and other unrelated indexed reads use the same permit.
+    const computeSummary = Effect.fnUntraced(function* (
+      request: UsageSummaryRequest,
+      key: string,
+    ) {
+      // Model catalogs may require disk access or a cold network fetch. Never
+      // hold the SQLite history admission permit during that I/O.
       const catalog = yield* modelsDev.get()
-      // Run the scan on a dedicated connection so a large aggregation can
-      // never block the app's shared connection, which serializes live
-      // session/message queries (that starvation is what made the app stutter
-      // while this pane refreshed). The scan lane is lazy and persistent, so
-      // Node pays worker/open/configure cost once per Database lifetime.
-      const result = yield* readLease((conn) =>
+      // A prior producer for this tuple may have filled the cache while this
+      // cold producer was waiting on the catalog. Recheck before taking a
+      // reader lease so no duplicate history scan starts.
+      const catalogRevision = UsageRecord.revision()
+      const catalogHit = cachedUsageSummary(key, catalogRevision)
+      if (catalogHit) return catalogHit
+
+      // Resolve Go economics from the same process-global snapshot Capacity
+      // uses. The cheap presence probe keeps no-Go windows network-free.
+      const go = yield* goValuationFor(request)
+
+      return yield* readLease((conn) =>
         Effect.gen(function* () {
-          // Every caller checks the cache before waiting, but many concurrent
-          // misses can accumulate behind this permit. Recheck once admitted:
-          // only the first caller should perform a cold SQLite history scan.
+          // Every caller checks the cache before joining the flight, but a
+          // newer producer may have completed between that check and this
+          // reader lease. Recheck once admitted.
           const scanRevision = UsageRecord.revision()
           const queuedHit = cachedUsageSummary(key, scanRevision)
           if (queuedHit) return queuedHit
@@ -873,11 +1116,12 @@ const layer = Layer.effect(
           // projection per immutable ModelsDev snapshot, and let waiting
           // callers reuse the filled Usage summary without rebuilding rates.
           const rates = ratesFor(catalog)
+          const projectID = request.projectID ?? null
           const indexedProject = projectID !== null && projectID !== "__historical__"
             ? yield* shouldIndexUsageProject(conn, projectID)
             : false
           const collectSnapshot = (reader: Pick<typeof conn, "all" | "get">) => Effect.gen(function* () {
-          const collector = createSummaryAccumulator(rates, request)
+          const collector = createSummaryAccumulator(rates, request, go)
           if (!indexedProject) {
             // Resolve session/project dimensions ONCE per Session, not once
             // per turn. The slim indexed time scan contains no metadata joins.
@@ -945,8 +1189,42 @@ const layer = Layer.effect(
           return value
         }),
       )
+    })
 
-      return result
+    const summary = Effect.fn("Usage.summary")(function* (request: UsageSummaryRequest) {
+      const projectID = request.projectID ?? null
+
+      // Recent sliding windows share a bounded cache. Historical/custom fixed
+      // windows require exact bounds: two equal-duration disjoint ranges are
+      // not interchangeable and must never leak each other's usage data.
+      const key = usageSummaryServerCacheKey({
+        database: filename,
+        since: request.since,
+        until: request.until,
+        resolution: request.resolution,
+        projectID,
+        now: Date.now(),
+        ttlMs: SUMMARY_CACHE_TTL_MS,
+      })
+      const revision = UsageRecord.revision()
+      const hit = cachedUsageSummary(key, revision)
+      if (hit) return hit
+
+      const flightKey = `${revision}\u0000${key}`
+      const existing = summaryInflight.get(flightKey)
+      if (existing) return yield* Deferred.await(existing.deferred)
+
+      const deferred = yield* Deferred.make<UsageSummary>()
+      const entry = { revision, deferred } as const
+      summaryInflight.set(flightKey, entry)
+      yield* computeSummary(request, key).pipe(
+        Effect.onExit((exit) => {
+          if (summaryInflight.get(flightKey) === entry) summaryInflight.delete(flightKey)
+          return Deferred.done(deferred, exit).pipe(Effect.asVoid)
+        }),
+        Effect.forkIn(serviceScope, { startImmediately: true }),
+      )
+      return yield* Deferred.await(deferred)
     })
 
     const inspect = Effect.fn("Usage.inspect")(function* (request: UsageInspectionRequest) {
@@ -976,64 +1254,53 @@ const layer = Layer.effect(
       ).pipe(Effect.orDie))
     })
 
-    const modelProfile = Effect.fn("Usage.modelProfile")(function* () {
-      const revision = UsageRecord.revision()
+    const cachedModelProfile = (revision: number) => {
       const hit = modelProfileCache
-      if (
-        hit &&
+      return hit &&
         hit.database === filename &&
         hit.revision === revision &&
         Date.now() - hit.at < MODEL_PROFILE_CACHE_TTL_MS
-      )
-        return hit.value
-      const rows = yield* readLease((conn) =>
+        ? hit.value
+        : undefined
+    }
+
+    const modelProfile = Effect.fn("Usage.modelProfile")(function* () {
+      const hit = cachedModelProfile(UsageRecord.revision())
+      if (hit) return hit
+      return yield* readLease((conn) =>
         Effect.gen(function* () {
-          return yield* conn
-            .all<ModelProfileRow>(sql`
-              WITH recent AS (
-                SELECT
-                  provider_id,
-                  model_id,
-                  cost_usd,
-                  input_tokens,
-                  cache_read_tokens,
-                  ROW_NUMBER() OVER (
-                    PARTITION BY provider_id, model_id
-                    ORDER BY completed_at DESC, message_id DESC
-                  ) AS sample_rank
-                FROM usage_record
-                WHERE COALESCE(mode, '') <> ${UsageClassification.MAINTENANCE_MODE}
-              )
-              SELECT
-                provider_id,
-                model_id,
-                SUM(CASE WHEN cost_usd > 0 THEN 1 ELSE 0 END) AS cost_samples,
-                SUM(CASE WHEN cost_usd > 0 THEN cost_usd ELSE 0 END) AS cost_sum,
-                SUM(CASE WHEN input_tokens > 0 OR cache_read_tokens > 0 THEN 1 ELSE 0 END) AS cache_samples,
-                SUM(input_tokens) AS input_tokens,
-                SUM(cache_read_tokens) AS cache_read_tokens
-              FROM recent
-              WHERE sample_rank <= 200
-              GROUP BY provider_id, model_id
-            `)
+          // Bulk analytics leases are serialized by the foreground-reserved
+          // scan pool. A request that missed before queuing must recheck the
+          // filled cache AFTER acquiring its reader, or N concurrent callers
+          // perform N full history scans for the same unchanged revision.
+          const revision = UsageRecord.revision()
+          const queued = cachedModelProfile(revision)
+          if (queued) return queued
+          const rows = yield* conn
+            .all<ModelProfileRow>(modelProfileRowsQuery())
             .pipe(Effect.orDie)
+          const value: ModelProfile = {
+            models: rows.map((row) => ({
+              providerID: row.provider_id,
+              modelID: row.model_id,
+              costSamples: row.cost_samples,
+              averageCost: row.cost_samples > 0 ? row.cost_sum / row.cost_samples : 0,
+              cacheSamples: row.cache_samples,
+              cacheHitRate:
+                row.input_tokens + row.cache_read_tokens > 0
+                  ? row.cache_read_tokens / (row.input_tokens + row.cache_read_tokens)
+                  : 0,
+            })),
+          }
+          // Fill the cache BEFORE releasing this analytics lease. Otherwise
+          // the next queued caller can acquire the only bulk slot between
+          // reader release and the previous caller's cache publication.
+          // A concurrent settlement invalidates this result before caching.
+          if (UsageRecord.revision() === revision)
+            modelProfileCache = { at: Date.now(), database: filename, revision, value }
+          return value
         }),
       )
-      const value: ModelProfile = {
-        models: rows.map((row) => ({
-          providerID: row.provider_id,
-          modelID: row.model_id,
-          costSamples: row.cost_samples,
-          averageCost: row.cost_samples > 0 ? row.cost_sum / row.cost_samples : 0,
-          cacheSamples: row.cache_samples,
-          cacheHitRate:
-            row.input_tokens + row.cache_read_tokens > 0
-              ? row.cache_read_tokens / (row.input_tokens + row.cache_read_tokens)
-              : 0,
-        })),
-      }
-      modelProfileCache = { at: Date.now(), database: filename, revision, value }
-      return value
     })
 
     const pricingCatalog = Effect.fn("Usage.pricingCatalog")(function* () {
@@ -1065,8 +1332,7 @@ const layer = Layer.effect(
        // cache hit before joining that cold queue, so a single long session
        // cannot head-of-line block warm reads for other sessions.
        const raw = yield* Effect.gen(function* () {
-            const conn = readDb
-            const sessionRows = yield* conn
+             const sessionRows = yield* readDb
               .all<SessionContextSessionRow>(sql`
                 SELECT
                   id AS session_id,
@@ -1119,7 +1385,8 @@ const layer = Layer.effect(
                  if (filled) return { sessionRow, ...filled }
 
 
-            // Collapse the entire settled history inside SQLite. The wire/process
+             return yield* readLease((conn) => Effect.gen(function* () {
+             // Collapse the entire settled history inside SQLite. The wire/process
             // result is O(models), not O(turns), and the indexed session_id scan
             // touches only scalar usage rows.
             const modelRows = sessionRow.special_agent
@@ -1290,12 +1557,17 @@ const layer = Layer.effect(
                     ), 0) AS tool_ms
                   FROM part
                   WHERE session_id = ${sessionID}
-                    AND json_extract(data, '$.type') = 'tool'
+                    -- Certified V1 rows already persist exact part-kind
+                    -- scalars. Avoid parsing every large JSON part to count
+                    -- ToolParts, but preserve the canonical legacy fallback.
+                    AND (CASE WHEN context_projection_version = 1
+                      THEN context_kind ELSE json_extract(data, '$.type') END) = 'tool'
                   GROUP BY message_id
                 )
                 SELECT
                   u.provider_id,
                   u.model_id,
+                  json_group_array(DISTINCT CASE WHEN u.route_kind = 'account' THEN u.account_id END) AS account_ids,
                   MIN(u.variant) AS variant,
                   COUNT(DISTINCT COALESCE(u.variant, '__null__')) AS variant_count,
                   COUNT(*) AS messages,
@@ -1364,13 +1636,14 @@ const layer = Layer.effect(
             // all. This preserves old auditors without double-counting modern
             // special-agent turns, which write both usage_record and
             // maintenance_usage.
-            const resolvedModelRows =
+            const maintenanceModelRows =
               sessionRow.special_agent && modelRows.length === 0
                 ? yield* conn
                     .all<SessionContextModelRow>(sql`
                       SELECT
                         provider_id,
                         model_id,
+                        CASE WHEN route_kind = 'account' THEN account_id END AS account_ids,
                         MIN(variant) AS variant,
                         COUNT(DISTINCT COALESCE(variant, '__null__')) AS variant_count,
                         COALESCE(SUM(requests), 0) AS messages,
@@ -1397,10 +1670,51 @@ const layer = Layer.effect(
                         MAX(time_completed) AS last_message_ms
                       FROM maintenance_usage
                       WHERE session_id = ${sessionID}
-                      GROUP BY provider_id, model_id
+                      GROUP BY provider_id, model_id, CASE WHEN route_kind = 'account' THEN account_id END
                     `)
                     .pipe(Effect.orDie)
+                : []
+            const resolvedModelRows =
+              sessionRow.special_agent && modelRows.length === 0
+                ? foldMaintenanceModelRows(maintenanceModelRows)
                 : modelRows
+            const resolvedAccountRows =
+              sessionRow.special_agent && modelRows.length === 0
+                ? maintenanceAccountRows(maintenanceModelRows)
+                : []
+
+            // Special-agent context aggregates from the durable session
+            // transcript/lifecycle tables, while the committed account route
+            // is kept in usage_record. Join the two already-bounded
+            // projections by model identity; never infer account identity from
+            // the session's current model or a legacy model-id suffix.
+            const specialAccountRows = sessionRow.special_agent
+              ? yield* conn
+                  .all<{ provider_id: string; model_id: string; account_ids: string }>(sql`
+                    SELECT
+                      provider_id,
+                      model_id,
+                      json_group_array(DISTINCT account_id) AS account_ids
+                    FROM usage_record
+                    WHERE session_id = ${sessionID}
+                      AND route_kind = 'account'
+                      AND account_id IS NOT NULL
+                    GROUP BY provider_id, model_id
+                  `)
+                  .pipe(Effect.orDie)
+              : []
+            const specialAccountsByModel = new Map(
+              specialAccountRows.map((row) => [
+                `${row.provider_id}\u0000${row.model_id}`,
+                committedSessionAccountIDs(row.account_ids),
+              ]),
+            )
+            const contextModelRows = resolvedModelRows.map((row) => {
+              if (!sessionRow.special_agent) return row
+              const specialIDs = specialAccountsByModel.get(`${row.provider_id}\u0000${row.model_id}`)
+              if (specialIDs && specialIDs.length > 0) return { ...row, account_ids: JSON.stringify(specialIDs) }
+              return row
+            })
 
             // Historical sessions can predate SessionTelemetry. Keep the cold
             // fallback scalar-only and index-backed: the existing
@@ -1422,6 +1736,15 @@ const layer = Layer.effect(
                         CAST(json_extract(m.data, '$.model.variant') AS TEXT),
                         ${sessionRow.model_variant}
                       ) AS variant,
+                      (
+                        SELECT account_id
+                        FROM usage_record
+                        WHERE message_id = m.id
+                          AND route_kind = 'account'
+                          AND account_id IS NOT NULL
+                        ORDER BY completed_at DESC
+                        LIMIT 1
+                      ) AS account_id,
                       CAST(json_extract(l.settlement, '$.completed') AS INTEGER) AS completed_at,
                       COALESCE(CAST(json_extract(l.settlement, '$.tokens.input') AS INTEGER), 0) AS input_tokens,
                       COALESCE(CAST(json_extract(l.settlement, '$.tokens.cache.read') AS INTEGER), 0) AS cache_read_tokens,
@@ -1450,6 +1773,7 @@ const layer = Layer.effect(
                   provider_id,
                   model_id,
                   variant,
+                  CASE WHEN route_kind = 'account' THEN account_id END AS account_id,
                   completed_at,
                   input_tokens,
                   cache_read_tokens,
@@ -1478,6 +1802,7 @@ const layer = Layer.effect(
                         provider_id,
                         model_id,
                         variant,
+                        CASE WHEN route_kind = 'account' THEN account_id END AS account_id,
                         time_completed AS completed_at,
                         input_tokens,
                         cache_read_tokens,
@@ -1726,8 +2051,108 @@ const layer = Layer.effect(
                   `)
                   .pipe(Effect.orDie)
 
+            // Keep the account breakdown scoped to settled rows whose committed
+            // route is an account. Unknown/public generations have no key to
+            // bill against, so they remain only in the parent model totals.
+            const committedAccountRows = sessionRow.special_agent
+              ? []
+              : yield* conn
+                  .all<SessionContextModelAccountRow>(sql`
+                    WITH tool_stats AS (
+                      SELECT
+                        message_id,
+                        COUNT(*) AS tool_calls,
+                        COALESCE(SUM(
+                          CASE
+                            WHEN json_extract(data, '$.state.time.start') IS NOT NULL
+                              AND json_extract(data, '$.state.time.end') IS NOT NULL
+                            THEN MAX(
+                              0,
+                              CAST(json_extract(data, '$.state.time.end') AS INTEGER) -
+                              CAST(json_extract(data, '$.state.time.start') AS INTEGER)
+                            )
+                            ELSE 0
+                          END
+                        ), 0) AS tool_ms
+                      FROM part
+                      WHERE session_id = ${sessionID}
+                        AND (CASE WHEN context_projection_version = 1
+                          THEN context_kind ELSE json_extract(data, '$.type') END) = 'tool'
+                      GROUP BY message_id
+                    )
+                    SELECT
+                      u.provider_id,
+                      u.model_id,
+                      u.account_id,
+                      MIN(u.variant) AS variant,
+                      COUNT(DISTINCT COALESCE(u.variant, '__null__')) AS variant_count,
+                      COUNT(*) AS messages,
+                      COALESCE(SUM(t.tool_calls), 0) AS tool_calls,
+                      COALESCE(SUM(u.cost_usd), 0) AS cost_usd,
+                      SUM(CASE WHEN u.cost_usd IS NOT NULL AND u.cost_usd <= 0.000000001 THEN 1 ELSE 0 END) AS free_messages,
+                      SUM(u.input_tokens) AS input_tokens,
+                      SUM(u.cache_read_tokens) AS cache_read_tokens,
+                      SUM(u.cache_write_tokens) AS cache_write_tokens,
+                      SUM(u.output_tokens) AS output_tokens,
+                      SUM(u.reasoning_tokens) AS reasoning_tokens,
+                      SUM(CASE WHEN u.cost_usd IS NOT NULL AND u.cost_usd <= 0.000000001 THEN u.input_tokens ELSE 0 END) AS free_input_tokens,
+                      SUM(CASE WHEN u.cost_usd IS NOT NULL AND u.cost_usd <= 0.000000001 THEN u.cache_read_tokens ELSE 0 END) AS free_cache_read_tokens,
+                      SUM(CASE WHEN u.cost_usd IS NOT NULL AND u.cost_usd <= 0.000000001 THEN u.cache_write_tokens ELSE 0 END) AS free_cache_write_tokens,
+                      SUM(CASE WHEN u.cost_usd IS NOT NULL AND u.cost_usd <= 0.000000001 THEN u.output_tokens ELSE 0 END) AS free_output_tokens,
+                      SUM(CASE WHEN u.cost_usd IS NOT NULL AND u.cost_usd <= 0.000000001 THEN u.reasoning_tokens ELSE 0 END) AS free_reasoning_tokens,
+                      SUM(
+                        CASE
+                          WHEN u.first_token_at IS NOT NULL AND u.streamed_at IS NOT NULL AND u.streamed_at >= u.first_token_at
+                          THEN u.streamed_at - u.first_token_at
+                          ELSE 0
+                        END
+                      ) AS generated_ms,
+                      COALESCE(SUM(t.tool_ms), 0) AS tool_ms,
+                      SUM(
+                        CASE
+                          WHEN u.first_token_at IS NOT NULL AND u.created_at IS NOT NULL AND u.first_token_at >= u.created_at
+                          THEN u.first_token_at - u.created_at
+                          ELSE 0
+                        END
+                      ) AS ttft_ms,
+                      SUM(
+                        CASE
+                          WHEN u.first_token_at IS NOT NULL AND u.created_at IS NOT NULL AND u.first_token_at >= u.created_at
+                          THEN 1
+                          ELSE 0
+                        END
+                      ) AS ttft_records,
+                      SUM(
+                        CASE
+                          WHEN u.first_token_at IS NOT NULL AND u.request_sent_at IS NOT NULL AND u.first_token_at >= u.request_sent_at
+                          THEN u.first_token_at - u.request_sent_at
+                          ELSE 0
+                        END
+                      ) AS upstream_ttft_ms,
+                      SUM(
+                        CASE
+                          WHEN u.first_token_at IS NOT NULL AND u.request_sent_at IS NOT NULL AND u.first_token_at >= u.request_sent_at
+                          THEN 1
+                          ELSE 0
+                        END
+                      ) AS upstream_ttft_records,
+                      MIN(COALESCE(u.created_at, u.completed_at)) AS first_message_ms,
+                      MAX(u.completed_at) AS last_message_ms
+                    FROM usage_record u
+                    LEFT JOIN tool_stats t ON t.message_id = u.message_id
+                    WHERE u.session_id = ${sessionID}
+                      AND u.route_kind = 'account'
+                      AND u.account_id IS NOT NULL
+                    GROUP BY u.provider_id, u.model_id, u.account_id
+                  `)
+                  .pipe(Effect.orDie)
+
+            const accountRows =
+              resolvedAccountRows.length > 0 ? resolvedAccountRows : committedAccountRows
+
             const value: SessionContextRawProjection = {
-              modelRows: resolvedModelRows,
+              modelRows: contextModelRows,
+              accountRows,
               latestRows: resolvedLatestRows,
               messageGroups,
               promptRows,
@@ -1747,7 +2172,8 @@ const layer = Layer.effect(
               value,
             })
              return { sessionRow, ...value }
-               }),
+             }))
+                }),
              )
            })
        if (!raw) return undefined
@@ -1755,8 +2181,8 @@ const layer = Layer.effect(
        // Missing sessions should never trigger model-catalog work. Price/display
        // metadata is independent of the SQLite projection and remains up to date
        // even when its historical scalar row is served from the LRU.
-       const catalog = yield* modelsDev.get()
-       const { sessionRow, modelRows, latestRows, messageGroups, promptRows, partGroups } = raw
+        const catalog = yield* modelsDev.get()
+        const { sessionRow, modelRows, accountRows, latestRows, messageGroups, promptRows, partGroups } = raw
       let userMessages = 0
       let assistantMessages = 0
       let systemPrompt: string | null = null
@@ -1876,7 +2302,9 @@ const layer = Layer.effect(
 
       const providerCatalog = new Map(Object.values(catalog).map((provider) => [provider.id, provider] as const))
       const catalogModel = (provider: (typeof catalog)[string] | undefined, modelID: string) =>
-        provider?.models[modelID] ?? provider?.models[splitAccountModelID(modelID).baseModelID]
+        provider?.models[modelID] ??
+        provider?.models[splitAccountModelID(modelID).baseModelID] ??
+        provider?.models[barePricingModelID(modelID)]
       const latestRow = latestRows[0]
       const latest: SessionContextLatest | undefined = latestRow
         ? (() => {
@@ -1886,6 +2314,7 @@ const layer = Layer.effect(
               providerID: latestRow.provider_id,
               modelID: latestRow.model_id,
               ...(latestRow.variant ? { variant: latestRow.variant } : {}),
+              ...(latestRow.account_id ? { accountID: latestRow.account_id } : {}),
               providerName: provider?.name ?? latestRow.provider_id,
               modelName: model?.name ?? latestRow.model_id,
               ...(model ? { contextLimit: model.limit.context } : {}),
@@ -1900,15 +2329,71 @@ const layer = Layer.effect(
             }
           })()
         : undefined
+      const accountRowsByModel = new Map<string, SessionContextModelAccountRow[]>()
+      for (const row of accountRows) {
+        const key = `${row.provider_id}\u0000${row.model_id}`
+        const list = accountRowsByModel.get(key) ?? []
+        list.push(row)
+        accountRowsByModel.set(key, list)
+      }
       const projectedModels: SessionContextModel[] = modelRows
         .map((row) => {
           const provider = providerCatalog.get(row.provider_id)
           const model = catalogModel(provider, row.model_id)
           const cost = model?.cost
+          const costRate = cost
+            ? {
+                input: cost.input,
+                output: cost.output,
+                cache: {
+                  read: cost.cache_read ?? cost.input,
+                  write: cost.cache_write ?? cost.input,
+                },
+              }
+            : undefined
+          const details = (accountRowsByModel.get(`${row.provider_id}\u0000${row.model_id}`) ?? [])
+            .map((accountRow) => ({
+              accountID: accountRow.account_id,
+              providerID: accountRow.provider_id,
+              modelID: accountRow.model_id,
+              variant: accountRow.variant_count === 1 ? accountRow.variant : null,
+              messages: accountRow.messages,
+              toolCalls: accountRow.tool_calls,
+              cost: accountRow.cost_usd,
+              freeMessages: accountRow.free_messages,
+              tokens: {
+                input: accountRow.input_tokens,
+                cacheRead: accountRow.cache_read_tokens,
+                cacheWrite: accountRow.cache_write_tokens,
+                output: accountRow.output_tokens,
+                reasoning: accountRow.reasoning_tokens,
+              },
+              freeTokens: {
+                input: accountRow.free_input_tokens,
+                cacheRead: accountRow.free_cache_read_tokens,
+                cacheWrite: accountRow.free_cache_write_tokens,
+                output: accountRow.free_output_tokens,
+                reasoning: accountRow.free_reasoning_tokens,
+              },
+              generatedMs: accountRow.generated_ms,
+              toolMs: accountRow.tool_ms,
+              ttftMs: accountRow.ttft_ms,
+              ttftRecords: accountRow.ttft_records,
+              upstreamTTFTMs: accountRow.upstream_ttft_ms,
+              upstreamTTFTRecords: accountRow.upstream_ttft_records,
+              firstMessageTime: accountRow.first_message_ms,
+              lastMessageTime: accountRow.last_message_ms,
+              ...(costRate ? { costRate } : {}),
+            }))
+            .sort((a, b) => totalTokens(b.tokens) - totalTokens(a.tokens))
           return {
             providerID: row.provider_id,
             modelID: row.model_id,
             variant: row.variant_count === 1 ? row.variant : null,
+            ...(committedSessionAccountIDs(row.account_ids).length > 0
+              ? { accountIDs: committedSessionAccountIDs(row.account_ids) }
+              : {}),
+            ...(details.length > 0 ? { accountDetails: details } : {}),
             providerName: provider?.name ?? row.provider_id,
             modelName: model?.name ?? row.model_id,
             messages: row.messages,
@@ -1937,18 +2422,7 @@ const layer = Layer.effect(
             upstreamTTFTRecords: row.upstream_ttft_records,
             firstMessageTime: row.first_message_ms,
             lastMessageTime: row.last_message_ms,
-            ...(cost
-              ? {
-                  costRate: {
-                    input: cost.input,
-                    output: cost.output,
-                    cache: {
-                      read: cost.cache_read ?? cost.input,
-                      write: cost.cache_write ?? cost.input,
-                    },
-                  },
-                }
-              : {}),
+            ...(costRate ? { costRate } : {}),
           }
         })
         .sort((a, b) => totalTokens(b.tokens) - totalTokens(a.tokens))
@@ -1992,6 +2466,15 @@ const layer = Layer.effect(
     })
 
     /**
+     * Read-only compact usage projection for ACP. The read is a session PK row
+     * plus bounded newest-first message metadata on the interactive reader; it
+     * never hydrates Parts or creates a workspace Instance.
+     */
+    const sessionUsage = Effect.fn("Usage.sessionUsage")(function* (sessionID: string) {
+      return yield* SessionUsageProjectionCore.readOn(readDb, sessionID)
+    })
+
+    /**
      * Persist one completed support-agent generation (or an already-aggregated
      * operation with requests > 1). Usage accounting must never become a new
      * failure mode for the feature being measured, so storage failures are
@@ -2030,7 +2513,16 @@ const layer = Layer.effect(
         summaryCache.clear()
       }).pipe(Effect.catch(() => Effect.void))
 
-    return Service.of({ summary, inspect, workload, modelProfile, pricingCatalog, sessionContext, recordMaintenance })
+    return Service.of({
+      summary,
+      inspect,
+      workload,
+      modelProfile,
+      pricingCatalog,
+      sessionContext,
+      sessionUsage,
+      recordMaintenance,
+    })
   }),
 )
 
@@ -2039,6 +2531,7 @@ const layer = Layer.effect(
 export function createSummaryAccumulator(
   rates: Map<string, ModelRates>,
   request: UsageSummaryRequest,
+  go?: GoValuation,
 ) {
   const totals: Mutable<UsageTotals> = {
     sessions: 0,
@@ -2077,6 +2570,7 @@ export function createSummaryAccumulator(
   let cacheSavingsRecords = 0
   let estimatedRecords = 0
   let throughputMs = 0
+  const goTotals = { pricedRecords: 0, recordedRecords: 0, unknownRecords: 0, quotaExemptRecords: 0 }
 
   const generationWindow = (row: UsageRow, completed: number) => {
     if (row.first_token_ms !== null && row.streamed_ms !== null && row.streamed_ms >= row.first_token_ms)
@@ -2121,6 +2615,10 @@ export function createSummaryAccumulator(
   }) => {
     const requests = Math.max(1, record.requests)
     const rate = rates.get(`${record.providerID}/${record.modelID}`)
+    const goPrice =
+      go && record.providerID === GO_PROVIDER_ID
+        ? go.price(record.modelID, record.tokens, record.completed)
+        : undefined
     const detailed = totalTokens(record.tokens)
     const allTokens = Math.max(detailed, record.allTokens)
     let effectiveCost = 0
@@ -2128,6 +2626,7 @@ export function createSummaryAccumulator(
     let estimatedCost = 0
     if (record.cost !== null && Number.isFinite(record.cost)) {
       effectiveCost = record.cost
+      if (goPrice) goTotals.recordedRecords += requests
       if (record.costEstimated) {
         estimatedCost = record.cost
         maintenanceTotals.estimatedCost += record.cost
@@ -2137,6 +2636,19 @@ export function createSummaryAccumulator(
         maintenanceTotals.cost += record.cost
       }
       maintenanceTotals.pricedRecords += requests
+    } else if (goPrice) {
+      if (goPrice.kind === "priced") {
+        estimatedCost = goPrice.cost
+        effectiveCost = estimatedCost
+        maintenanceTotals.estimatedCost += estimatedCost
+        maintenanceTotals.estimatedRecords += requests
+        maintenanceTotals.pricedRecords += requests
+        goTotals.pricedRecords += requests
+        if (goPrice.quotaExempt) goTotals.quotaExemptRecords += requests
+      } else {
+        maintenanceTotals.unpricedRecords += requests
+        goTotals.unknownRecords += requests
+      }
     } else if (rate && detailed > 0) {
       estimatedCost = estimateCost(record.tokens, rate)
       effectiveCost = estimatedCost
@@ -2282,6 +2794,10 @@ export function createSummaryAccumulator(
     }
     providerSessionSet.add(row.session_id)
 
+    const goPrice =
+      go && providerID === GO_PROVIDER_ID
+        ? go.price(modelID, tokens, completed)
+        : undefined
     let source: "recorded" | "estimated" | "unpriced"
     let cost = 0
     if (row.cost_usd !== null && Number.isFinite(row.cost_usd)) {
@@ -2289,6 +2805,21 @@ export function createSummaryAccumulator(
       source = "recorded"
       totals.cost += cost
       totals.pricedRecords += 1
+      if (goPrice) goTotals.recordedRecords += 1
+    } else if (goPrice) {
+      if (goPrice.kind === "priced") {
+        cost = goPrice.cost
+        source = "estimated"
+        totals.estimatedCost += cost
+        totals.pricedRecords += 1
+        estimatedRecords += 1
+        goTotals.pricedRecords += 1
+        if (goPrice.quotaExempt) goTotals.quotaExemptRecords += 1
+      } else {
+        source = "unpriced"
+        totals.unpricedRecords += 1
+        goTotals.unknownRecords += 1
+      }
     } else if (rate) {
       cost = estimateCost(tokens, rate)
       source = "estimated"
@@ -2313,9 +2844,17 @@ export function createSummaryAccumulator(
     const generationMs = generationWindow(row, completed)
     if (generationMs !== undefined) throughputMs += generationMs
 
-    const saved = estimateCacheSavings(tokens, rate)
+    // Go cache savings use the same settlement instant/context as its cost.
+    // A Go row never borrows the flat models.dev rate for this estimate.
+    const goSavingsKnown = goPrice?.kind === "priced" && goPrice.cacheSavings !== undefined
+    const saved =
+      goPrice?.kind === "priced"
+        ? (goPrice.cacheSavings ?? 0)
+        : goPrice
+          ? 0
+          : estimateCacheSavings(tokens, rate)
     cacheSavings += saved
-    if (rate) cacheSavingsRecords += 1
+    if (goPrice ? goSavingsKnown : !!rate) cacheSavingsRecords += 1
 
     const provider = providers.get(providerID) ?? {
       providerID,
@@ -2621,6 +3160,9 @@ export function createSummaryAccumulator(
     pricing: {
       coverage: safeDiv(totals.pricedRecords, totals.messages),
       mode,
+      ...(go && (goTotals.pricedRecords + goTotals.recordedRecords + goTotals.unknownRecords) > 0
+        ? { go: { ...go.provenance, ...goTotals } }
+        : {}),
     },
     maintenance: {
       totals: maintenanceTotals,

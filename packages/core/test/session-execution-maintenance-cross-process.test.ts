@@ -37,7 +37,7 @@ import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { RuntimeOwner } from "@opencode-ai/core/runtime-owner"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { SessionExecutionOwner } from "@opencode-ai/core/session/execution-owner"
-import { SessionExecutionOwnerTable } from "@opencode-ai/core/session/execution-owner.sql"
+import { SessionExecutionOwnerTable, SessionExecutionGenerationProtocolTable } from "@opencode-ai/core/session/execution-owner.sql"
 import { SessionSchema } from "@opencode-ai/core/session/schema"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 
@@ -102,9 +102,13 @@ const readFenceState = (databasePath: string, sessionID: SessionSchema.ID, keys:
         .where(eq(SessionExecutionOwnerTable.session_id, sessionID))
         .all()
         .pipe(Effect.orDie)
+      const protocols = yield* db.select().from(SessionExecutionGenerationProtocolTable)
+        .where(eq(SessionExecutionGenerationProtocolTable.session_id, sessionID))
+        .all().pipe(Effect.orDie)
       return {
         activeGuards: guards.filter((row) => row.state !== "released"),
         heldOwners: owners.filter((row) => row.owner_id !== null),
+        protocols,
       }
     }),
   )
@@ -406,8 +410,16 @@ describe("SessionExecutionOwner / DirectoryMaintenanceGuard cross-process admiss
           // active guard over the same physical directory set.
           const raced = await readFenceState(databasePath, sessionID, [alphaKey, bravoKey])
           expect(raced.activeGuards.length > 0 && raced.heldOwners.length > 0).toBe(false)
-          if (ownerWon) expect(raced.activeGuards).toHaveLength(0)
-          else expect(raced.heldOwners).toHaveLength(0)
+          if (ownerWon) {
+            expect(raced.activeGuards).toHaveLength(0)
+            const winning = ownerResult.state === "acquired" ? ownerResult.token : undefined
+            const protocol = raced.protocols.find((p) => p.generation === winning?.generation)
+            expect(protocol).toMatchObject({
+              session_id: sessionID,
+              owner_id: winning?.ownerID,
+              writer_protocol: 1,
+            })
+          } else expect(raced.heldOwners).toHaveLength(0)
 
           const winner = ownerWon ? owner : guard
           const loser = ownerWon ? guard : owner

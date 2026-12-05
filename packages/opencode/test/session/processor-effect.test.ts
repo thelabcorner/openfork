@@ -1,7 +1,11 @@
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
+import { toolOutputPressureStats } from "@opencode-ai/core/tool-output-pressure"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { EventV2 } from "@opencode-ai/core/event"
+import { SessionInput } from "@opencode-ai/core/session/input"
+import { SessionTurnProvenance } from "@opencode-ai/schema/session-turn-provenance"
 import { expect } from "bun:test"
 import { sql } from "drizzle-orm"
 import { APICallError, tool } from "ai"
@@ -29,6 +33,18 @@ import { ProviderAccountRouteHealthTable } from "@opencode-ai/core/provider-rout
 import type { ProviderRouteResolution } from "@opencode-ai/core/provider-route-resolution"
 import { SessionSchema as CoreSessionSchema } from "@opencode-ai/core/session/schema"
 import { SessionExecutionOwner } from "@opencode-ai/core/session/execution-owner"
+import { SessionInputTable } from "@opencode-ai/core/session/sql"
+import * as SupervisionRepository from "@opencode-ai/core/supervision/repository"
+import { readCanonicalCompletionEvidence } from "@opencode-ai/core/supervision/completion-evidence"
+import { SupervisionCompletionReviewClaimTable } from "@opencode-ai/core/supervision/sql"
+import { Supervision } from "@opencode-ai/schema/supervision"
+import { PartTable } from "@opencode-ai/core/session/sql"
+import { and, eq } from "drizzle-orm"
+import { SessionMessage } from "@opencode-ai/schema/session-message"
+import { ProjectID } from "@opencode-ai/schema/project-id"
+import { WorkspaceID } from "@opencode-ai/schema/workspace-id"
+import { Model } from "@opencode-ai/schema/model"
+import { Provider as SchemaProvider } from "@opencode-ai/schema/provider"
 import { SessionMetadataOwnership } from "@opencode-ai/core/session/metadata-ownership"
 import * as CurrentParts from "@opencode-ai/core/session/current-parts"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -208,9 +224,11 @@ const root = LayerNode.group([
   SessionProjector.node,
   Provider.node,
   Database.node,
+  EventV2.node,
   EventV2Bridge.node,
   SessionStatus.node,
   SessionExecutionOwner.node,
+  SupervisionRepository.node,
   CrossSpawnSpawner.node,
 ])
 const replacements = [
@@ -572,6 +590,251 @@ it.live("session.processor effect tests capture llm input cleanly", () =>
         expect(calls).toBe(1)
         expect(parts.some((part) => part.type === "text" && part.text === "hello")).toBe(true)
       }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+for (const control of ["revoke", "end"] as const)
+it.live("CSM physical terminal attempt retains only its pre-dispatch completion grant: " + control, () =>
+  provideTmpdirServer(
+    ({ dir, llm }) => Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const { processors, session, provider } = yield* boot()
+      const repository = yield* SupervisionRepository.Service
+      const owners = yield* SessionExecutionOwner.Service
+      const chat = yield* session.create({})
+      const root = yield* user(chat.id, "Verify the fixture.")
+      const rootID = SessionMessage.ID.make(root.id)
+      yield* db.insert(SessionInputTable).values({
+        id: rootID, session_id: chat.id, kind: "user", admission_class: "user", delivery: "queue",
+        prompt: { text: "Verify the fixture." }, input: { type: "user", prompt: { text: "Verify the fixture." } },
+        provenance: { owner: "user", source: "prompt" }, admitted_seq: 1, promoted_seq: 2,
+      }).run().pipe(Effect.orDie)
+      const scope = {
+        workerSessionID: chat.id, projectID: ProjectID.make(chat.projectID),
+        workspaceID: chat.workspaceID ? WorkspaceID.make(chat.workspaceID) : null,
+        directory: chat.directory,
+      }
+      const pair = yield* repository.enable({
+        scope, expectedRevision: 0, consent: { experimentalOptIn: true, dataSharing: true },
+        policy: { tier: "guidance", allowCrossRoute: true,
+          model: Model.Ref.make({ providerID: SchemaProvider.ID.make("test"), id: Model.ID.make("test-model") }) },
+      })
+      const grant = {
+        scope, key: pair.key, rootMessageID: rootID, explicitOptIn: true as const,
+        objective: "Verify the fixture.", acceptanceCriteria: ["Report the verified result."],
+        allowOneCorrection: true,
+      }
+      const firstGrant = yield* repository.grantCompletionConsent({ ...grant, expectedRevision: pair.revision })
+      const acquired = yield* owners.tryAcquire(CoreSessionSchema.ID.make(chat.id))
+      expect(acquired.state).toBe("acquired")
+      if (acquired.state !== "acquired") return
+      const model = yield* provider.getModel(ref.providerID, ref.modelID)
+      const makeHandle = Effect.fnUntraced(function* () {
+        const msg = yield* assistant(chat.id, root.id, path.resolve(dir))
+        const handle = yield* processors.create({
+          assistantMessage: msg, sessionID: chat.id, model,
+          supervision: { workerRootMessageID: rootID, objective: grant.objective,
+            admit: () => Effect.die("Unexpected steer in completion capture fixture") },
+        })
+        const input = { user: root, sessionID: chat.id, model, agent: agent(), system: [],
+          messages: [{ role: "user" as const, content: grant.objective }], tools: {} } satisfies LLM.StreamInput
+        return { handle, input, msg }
+      })
+      const gate = defer<void>()
+      try {
+        yield* llm.push(raw({
+          head: [{ id: "chatcmpl-t11-capture", object: "chat.completion.chunk",
+            choices: [{ delta: { role: "assistant", content: "draft" } }] }],
+          wait: gate.promise,
+          tail: [{ id: "chatcmpl-t11-capture", object: "chat.completion.chunk",
+            choices: [{ delta: { content: " done" }, finish_reason: "stop" }] }],
+        }))
+        const first = yield* makeHandle()
+        const run = yield* first.handle.process(first.input).pipe(Effect.forkChild)
+        yield* llm.wait(1)
+        expect(first.handle.completionAttempt).toBeUndefined()
+        const bound = (yield* repository.current(scope))!
+        const revoked = yield* repository.revokeCompletionConsent({
+          scope, key: bound.key, expectedRevision: bound.revision, rootMessageID: rootID,
+        })
+        const regranted = yield* repository.grantCompletionConsent({ ...grant, expectedRevision: revoked.revision })
+        gate.resolve(undefined)
+        expect(yield* Fiber.join(run)).toBe("continue")
+        const captured = first.handle.completionAttempt
+        expect(captured?.consent.grantRevision).toBe(firstGrant.revision)
+        expect(captured?.attempt.assistantMessageID).toBe(first.msg.id)
+        expect(captured?.consent.rootMessageID).toBe(rootID)
+        expect(captured?.execution.generation).toBe(acquired.token.generation)
+        expect(captured?.pair.epoch).toBe(firstGrant.key.epoch)
+        expect(captured?.consent.grantRevision).not.toBe(regranted.revision)
+
+        yield* llm.text("verified")
+        const second = yield* makeHandle()
+        expect(yield* second.handle.process(second.input)).toBe("continue")
+        expect(second.handle.completionAttempt?.consent.grantRevision).toBe(regranted.revision)
+        expect(second.handle.completionAttempt?.attempt.assistantMessageID).toBe(second.msg.id)
+        expect(second.handle.completionAttempt?.attempt.attemptID).not.toBe(captured?.attempt.attemptID)
+        expect(yield* llm.calls).toBe(2)
+
+        const terminal = second.handle.completionAttempt!
+        const address = {
+          workerSessionID: chat.id, assistantMessageID: second.msg.id,
+          requestSentAt: terminal.attempt.requestSentAt, parentMessageID: root.id,
+        }
+        const evidence = yield* readCanonicalCompletionEvidence(address)
+        expect(evidence.status).toBe("available")
+        if (evidence.status !== "available") throw new Error("Canonical terminal evidence unavailable: " + evidence.reason)
+        expect(evidence.text).toBe("verified")
+        expect(evidence.coverage).toBe("complete_final_visible_text")
+        expect(evidence.independentTaskProof).toBe(false)
+        expect(evidence.digest).toMatch(/^[0-9a-f]{64}$/)
+        expect(yield* readCanonicalCompletionEvidence(address)).toEqual(evidence)
+        const pairForClaim = (yield* repository.current(scope))!
+        const anchor: Supervision.Frontier = {
+          ...terminal.pair, objectiveRevision: terminal.consent.objectiveRevision,
+          workerRootMessageID: rootID, executionGeneration: terminal.execution.generation,
+          attemptID: terminal.attempt.attemptID, sequence: 1,
+        }
+        const decision: Supervision.Decision = {
+          id: Supervision.DecisionID.make("csd_" + "f".repeat(32)),
+          anchor, kind: "object_completion", confidence: "high",
+          reason: "The visible answer contains no independent result evidence.",
+          guidance: "Provide the actual verification result.", evidenceRefs: [evidence.ref],
+        }
+        const candidateKey = "csm_completion_" + "f".repeat(32)
+        const binding = { ...address, digest: evidence.digest }
+        const reservation = {
+          scope, key: pairForClaim.key, objectiveRevision: pairForClaim.objectiveRevision,
+          expectedRevision: pairForClaim.revision,
+          consentRevisionAtAttemptStart: terminal.consent.grantRevision,
+          candidateKey, decisionID: decision.id, anchor, execution: terminal.execution,
+          canonicalEvidence: binding,
+        }
+        const fence = { execution: terminal.execution, expectedRevision: pairForClaim.revision, candidateKey }
+        const other = yield* session.create({})
+        expect((yield* readCanonicalCompletionEvidence({ ...address, workerSessionID: other.id })).status).toBe("unavailable")
+        expect((yield* readCanonicalCompletionEvidence({ ...address, requestSentAt: address.requestSentAt + 1 })).status).toBe("unavailable")
+        const textPart = (yield* MessageV2.parts(second.msg.id)).find((p) => p.type === "text")!
+        // Mutating canonical final text must change its content-addressed
+        // identity; a clipped or redacted substitute must never look complete.
+        yield* session.updatePart({ ...textPart, text: "changed" })
+        const changed = yield* readCanonicalCompletionEvidence(address)
+        expect(changed.status).toBe("available")
+        if (changed.status === "available") expect(changed.digest).not.toBe(evidence.digest)
+        const staleClaim = yield* repository.reserveCompletionReview(reservation).pipe(Effect.flip)
+        expect(staleClaim.reason).toBe("canonical_completion_evidence_changed")
+        expect(yield* db.select().from(SupervisionCompletionReviewClaimTable).all()).toEqual([])
+        yield* session.updatePart({ ...textPart, text: "α".repeat(3000) })
+        expect((yield* readCanonicalCompletionEvidence(address)).status).toBe("unavailable")
+        yield* session.updatePart({ ...textPart, text: "Bearer test-secret-do-not-export" })
+        expect((yield* readCanonicalCompletionEvidence(address)).status).toBe("unavailable")
+        yield* session.updatePart(textPart)
+        yield* db.update(PartTable).set({ context_opaque: true }).where(and(
+          eq(PartTable.session_id, chat.id), eq(PartTable.id, textPart.id),
+        )).run().pipe(Effect.orDie)
+        expect((yield* readCanonicalCompletionEvidence(address)).status).toBe("unavailable")
+        yield* db.update(PartTable).set({ context_opaque: false }).where(eq(PartTable.id, textPart.id)).run().pipe(Effect.orDie)
+        yield* repository.reserveCompletionReview(reservation)
+        const [claim] = yield* db.select().from(SupervisionCompletionReviewClaimTable).all()
+        expect(claim?.canonical_evidence).toEqual(binding)
+        yield* session.updatePart({ ...textPart, text: "changed at receipt commit" })
+        const late = yield* repository.recordDecision(scope, decision, fence).pipe(Effect.flip)
+        expect(late.reason).toBe("canonical_completion_evidence_changed")
+        expect(yield* repository.history(scope, 10)).toEqual([])
+        yield* session.updatePart(textPart)
+        const foreign = yield* repository.recordDecision(scope, { ...decision, evidenceRefs: ["foreign-ref"] }, fence).pipe(Effect.flip)
+        expect(foreign.reason).toBe("foreign_completion_evidence")
+        expect((yield* repository.recordDecision(scope, decision, fence)).disposition).toBe("issued")
+
+        const events = yield* EventV2.Service
+        const correctionID = SupervisionRepository.completionCorrectionID(chat.id, rootID)
+        const correction: SessionInput.SyntheticAdmission = {
+          id: correctionID, sessionID: chat.id,
+          content: { text: SupervisionRepository.completionCorrectionText(decision) },
+          origin: SessionInput.SyntheticOrigin.make({
+            producer: SessionTurnProvenance.Source.SupervisionCompletionCorrection,
+            actor: { type: "host" }, ref: decision.id, cause: { sessionID: chat.id, messageID: rootID },
+          }),
+          admissionClass: "automatic", delivery: "queue", userPreemptible: true,
+          expectedLatestUserSeq: terminal.consent.humanAdmittedSeq, rejectExisting: true,
+          execution: { agent: "build", model: Model.Ref.make({ providerID: SchemaProvider.ID.make("test"), id: Model.ID.make("test-model") }) },
+        }
+        const forged = yield* Effect.exit(SessionInput.admitSynthetic(db, events, {
+          ...correction, content: { text: "Different unapproved guidance" },
+        }))
+        expect(Exit.isFailure(forged)).toBe(true)
+        expect(yield* SessionInput.findEntry(db, correctionID)).toBeUndefined()
+        expect((yield* repository.receipt(scope, decision.id))?.disposition).toBe("issued")
+        expect((yield* db.select().from(SupervisionCompletionReviewClaimTable).all())[0]?.correction_input_id).toBeNull()
+        // A failure in the existing post-projector human admission fence
+        // rolls back both the newly reserved correction and the input itself.
+        const badSeq = yield* Effect.exit(SessionInput.admitSynthetic(db, events, {
+          ...correction, expectedLatestUserSeq: terminal.consent.humanAdmittedSeq + 1,
+        }))
+        expect(Exit.isFailure(badSeq)).toBe(true)
+        expect(yield* SessionInput.findEntry(db, correctionID)).toBeUndefined()
+        expect((yield* repository.receipt(scope, decision.id))?.disposition).toBe("issued")
+        expect((yield* db.select().from(SupervisionCompletionReviewClaimTable).all())[0]?.correction_input_id).toBeNull()
+        const accepted = yield* SessionInput.admitSynthetic(db, events, correction)
+        expect(accepted.id).toBe(correctionID)
+        expect((yield* repository.receipt(scope, decision.id))?.disposition).toBe("admitted")
+        expect((yield* db.select().from(SupervisionCompletionReviewClaimTable).all())[0]?.correction_input_id).toBe(correctionID)
+        expect(Exit.isFailure(yield* Effect.exit(SessionInput.admitSynthetic(db, events, correction)))).toBe(true)
+
+        // A grant minted for the first time after provider dispatch cannot
+        // retroactively authorize this physical request either.
+        const beforeThird = (yield* repository.current(scope))!
+        const revoke = { scope, key: beforeThird.key, expectedRevision: beforeThird.revision, rootMessageID: rootID }
+        const noGrant = yield* control === "end"
+          ? repository.endDespiteCompletionObjection({ ...revoke, decisionID: decision.id, explicitlyEnd: true })
+          : repository.revokeCompletionConsent(revoke)
+        // Revocation after admission but before promotion must not permit the
+        // corrective request to reach the worker, even on the same live owner.
+        const promoted = yield* SessionInput.promoteSyntheticByID(db, events, {
+          sessionID: chat.id, id: correctionID, admissionClass: "automatic", delivery: "queue",
+        })
+        expect(promoted.promoted).toBe(0)
+        expect(promoted.staleRevoked).toBe(1)
+        const retired = yield* SessionInput.findEntry(db, correctionID)
+        expect(retired?.promotedSeq).toBeUndefined()
+        expect(retired?.revokedReason).toBe("policy")
+        expect(yield* llm.calls).toBe(2)
+        if (control === "end") {
+          const status = yield* repository.status(scope)
+          expect(status?.completion?.state).toBe("operator_ended")
+          expect(status?.completion?.correction).toBe("revoked")
+          expect(status?.completion?.independentTaskProof).toBe(false)
+          expect(Exit.isFailure(yield* Effect.exit(repository.grantCompletionConsent({
+            ...grant, expectedRevision: noGrant.revision,
+          })))).toBe(true)
+          return
+        }
+        const lateGate = defer<void>()
+        try {
+          yield* llm.push(raw({
+            head: [{ id: "chatcmpl-t11-late-grant", object: "chat.completion.chunk",
+              choices: [{ delta: { role: "assistant", content: "late" } }] }],
+            wait: lateGate.promise,
+            tail: [{ id: "chatcmpl-t11-late-grant", object: "chat.completion.chunk",
+              choices: [{ delta: { content: " done" }, finish_reason: "stop" }] }],
+          }))
+          const third = yield* makeHandle()
+          const thirdRun = yield* third.handle.process(third.input).pipe(Effect.forkChild)
+          yield* llm.wait(3)
+          yield* repository.grantCompletionConsent({ ...grant, expectedRevision: noGrant.revision })
+          lateGate.resolve(undefined)
+          expect(yield* Fiber.join(thirdRun)).toBe("continue")
+          expect(third.handle.completionAttempt).toBeUndefined()
+          expect(yield* llm.calls).toBe(3)
+        } finally {
+          lateGate.resolve(undefined)
+        }
+      } finally {
+        gate.resolve(undefined)
+        yield* owners.release(acquired.token)
+      }
+    }),
     { config: (url) => providerCfg(url) },
   ),
 )
@@ -1502,6 +1765,7 @@ it.live("session.processor effect tests complete AI SDK tool calls when native f
     ({ dir, llm }) =>
       Effect.gen(function* () {
         const { processors, session, provider } = yield* boot()
+        const beforePressure = toolOutputPressureStats()
 
         yield* llm.tool("lookup", { query: "weather" })
 
@@ -1557,6 +1821,14 @@ it.live("session.processor effect tests complete AI SDK tool calls when native f
         expect(call.state.metadata).toEqual({ source: "test" })
         expect(call.state.time.start).toBeDefined()
         expect(call.state.time.end).toBeDefined()
+        // Direct execution settlement and provider stream result delivery can
+        // both reach this boundary. A repeated terminal result is not a new
+        // output owner, and must not increment the V1 settlement counter.
+        yield* handle.completeToolCall(call.callID, { title: "duplicate", output: "duplicate", metadata: {} })
+        const afterPressure = toolOutputPressureStats()
+        expect(afterPressure.v1SettledOutputs).toBe(beforePressure.v1SettledOutputs + 1)
+        expect(afterPressure.v1MaxTextEstimatedBytes).toBeGreaterThanOrEqual("result:weather".length * 2)
+        expect(afterPressure.outputs).toBe(beforePressure.outputs)
       }),
     { config: (url) => providerCfg(url) },
   ),

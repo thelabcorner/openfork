@@ -1,4 +1,6 @@
 import type { FileOutline, OutlineSymbol } from "../symbols/outline"
+import { FileSearch } from "@/search/filesystem"
+import type { Ripgrep } from "@opencode-ai/core/ripgrep"
 
 export const AROUND_BEFORE = 2
 export const AROUND_MAX = 80
@@ -88,20 +90,23 @@ export function aroundWindow(
 export function renderGrep(
   filepath: string,
   pattern: string,
-  hits: Array<{ line: number; text: string }>,
+  hits: ReadonlyArray<{ line: number; text: string; previewColumn?: number; previewTruncated?: boolean }>,
   truncated: boolean,
+  coverage: Ripgrep.Coverage = { omittedRecords: 0, processPartial: false },
 ): string {
+  const incomplete = FileSearch.incomplete(coverage)
   const lines = [
-    `<matches path="${escapeXml(filepath)}" pattern="${escapeXml(pattern)}" count="${hits.length}"${truncated ? ` truncated="true"` : ""}>`,
+    `<matches path="${escapeXml(filepath)}" pattern="${escapeXml(pattern)}" count="${hits.length}"${truncated || incomplete ? ` truncated="true"` : ""}>`,
   ]
   for (const hit of hits) {
-    lines.push(`  ${hit.line}: ${hit.text}`)
+    lines.push(`  ${hit.line}: ${FileSearch.previewText(hit)}`)
   }
   if (hits.length === 0) {
-    lines.push(`  (no matches — try action="outline" or a looser pattern)`)
+    lines.push(incomplete ? "  (no matches returned in the scanned portion)" : `  (no matches — try action="outline" or a looser pattern)`)
   } else if (truncated) {
     lines.push(`  (first ${GREP_MAX} matches. Narrow the pattern or Read offset=<line>.)`)
   }
+  if (incomplete) lines.push(FileSearch.coverageNote(coverage))
   lines.push(`</matches>`)
   return lines.join("\n")
 }

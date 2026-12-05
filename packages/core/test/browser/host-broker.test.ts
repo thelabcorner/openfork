@@ -46,7 +46,9 @@ const agentTab = (tabId: string, sessionId: string, overrides: Partial<TabRecord
 const externalTab = (tabId: string, principalId: string, overrides: Partial<TabRecord> = {}): TabRecord =>
   tab({ tabId, owner: { kind: "external", principalId }, ...overrides })
 
-const request = (overrides: Partial<BrowserHostBroker.BrokerRequestInput> = {}): BrowserHostBroker.BrokerRequestInput => ({
+const request = (
+  overrides: Partial<BrowserHostBroker.BrokerRequestInput> = {},
+): BrowserHostBroker.BrokerRequestInput => ({
   sessionId: "ses_1",
   messageId: "msg_1",
   operation: { name: "snapshot", input: {} },
@@ -55,8 +57,9 @@ const request = (overrides: Partial<BrowserHostBroker.BrokerRequestInput> = {}):
 })
 
 /** A tabless op (host global state) — used where the test is about FORWARDING. */
-const statusRequest = (overrides: Partial<BrowserHostBroker.BrokerRequestInput> = {}): BrowserHostBroker.BrokerRequestInput =>
-  request({ operation: { name: "status", input: {} }, ...overrides })
+const statusRequest = (
+  overrides: Partial<BrowserHostBroker.BrokerRequestInput> = {},
+): BrowserHostBroker.BrokerRequestInput => request({ operation: { name: "status", input: {} }, ...overrides })
 
 const baseHello = {
   protocolVersion: BrowserHostBroker.BROWSER_PROTOCOL_VERSION,
@@ -135,7 +138,11 @@ describe("SnapEye capability advertisement", () => {
   test("structured capability advertises the exact operation set", () => {
     const capabilities = {
       ...base,
-      visual: { schemaVersion: 1 as const, snapeyeProtocolVersion: 1 as const, operations: ["capture", "diff", "record"] as const },
+      visual: {
+        schemaVersion: 1 as const,
+        snapeyeProtocolVersion: 1 as const,
+        operations: ["capture", "diff", "record"] as const,
+      },
     }
     expect(supportsVisualOperation(capabilities, "capture")).toBe(true)
     expect(supportsVisualOperation(capabilities, "diff")).toBe(true)
@@ -172,6 +179,65 @@ describe("resolveDispatch — SnapEye project inspection", () => {
 })
 
 describe("resolveDispatch — tab resolution + ownership (O1/O2/O3/O7)", () => {
+  test("operation.input.tabId is independently authorized, not overridden by the broker envelope", () => {
+    const tabs = [
+      externalTab("own", "oxp:one", { lastActiveAt: 200 }),
+      externalTab("foreign", "oxp:two", { lastActiveAt: 100 }),
+      tab({ tabId: "human", owner: { kind: "user" } }),
+    ]
+    const external = (op: string, input: Record<string, unknown>, tabId?: string) =>
+      resolveDispatch({
+        request: request({
+          sessionId: undefined,
+          principal: { kind: "external", principalId: "oxp:one" },
+          operation: { name: op, input },
+          ...(tabId === undefined ? {} : { tabId }),
+        }),
+        windowId: "win-1",
+        tabs,
+      })
+    for (const operation of [
+      "snapshot",
+      "screenshot",
+      "visual_capture",
+      "visual_diff",
+      "annotate",
+      "close",
+      "open_devtools",
+      "extensions_list",
+    ]) {
+      expectError(external(operation, { tabId: "foreign" }), "BrowserPermissionDenied")
+      expectError(external(operation, { tabId: "human" }), "BrowserPermissionDenied")
+      expectError(external(operation, { tabId: "foreign" }, "own"), "BrowserPermissionDenied")
+      expect(external(operation, { tabId: "own" })).toEqual({ kind: "forward", windowId: "win-1", tabId: "own" })
+    }
+    expect(external("screenshot", {})).toEqual({ kind: "forward", windowId: "win-1", tabId: "own" })
+    expectError(external("screenshot", { tabId: 123 }), "BrowserPermissionDenied")
+    expect(external("screenshot", { tabId: "invalid" })).toEqual({
+      kind: "error",
+      tag: "BrowserTabNotFound",
+      message: expect.any(String),
+    })
+  })
+
+  test("open and claim reject conflicting envelope and operation target IDs", () => {
+    const tabs = [agentTab("own", "ses_1"), tab({ tabId: "human" })]
+    for (const operation of [
+      { name: "open", input: { url: "https://example.com", tabId: "human", claim: true } },
+      { name: "claim", input: { tabId: "human" } },
+    ]) {
+      expectError(
+        resolveDispatch({
+          request: request({ tabId: "own", operation }),
+          windowId: "win-1",
+          tabs,
+        }),
+        "BrowserPermissionDenied",
+      )
+
+    }
+  })
+
   test("no tabId, session has no owned tab → BrowserTabNotFound with open prose", () => {
     const result = resolveDispatch({ request: request(), windowId: "win-1", tabs: [] })
     expectError(result, "BrowserTabNotFound")
@@ -226,6 +292,14 @@ describe("resolveDispatch — tab resolution + ownership (O1/O2/O3/O7)", () => {
 })
 
 describe("resolveDispatch — open reuse/create/claim (D5/D6)", () => {
+  test("explicit Chrome lane bypasses implicit reuse of an owned Electron webview tab", () => {
+    const resolved = resolveDispatch({
+      request: request({ operation: { name: "open", input: { url: "https://example.com", lane: "chrome" } } }),
+      windowId: "win-1",
+      tabs: [agentTab("embedded-owned", "ses_1")],
+    })
+    expect(resolved).toEqual({ kind: "forward", windowId: "win-1" })
+  })
   test("open { url, tabId, claim: true } on a user tab → forwards open-with-claim", () => {
     const result = resolveDispatch({
       request: request({
@@ -317,6 +391,27 @@ describe("resolveDispatch — open reuse/create/claim (D5/D6)", () => {
     })
     expect(result).toEqual({ kind: "forward", windowId: "win-1", tabId: "tab_own" })
   })
+
+  test("release only forwards for the current owner; it never claims a user or foreign tab", () => {
+    const owned = resolveDispatch({
+      request: request({ operation: { name: "release", input: { tabId: "tab_own" } } }),
+      windowId: "win-1",
+      tabs: [agentTab("tab_own", "ses_1")],
+    })
+    expect(owned).toEqual({ kind: "forward", windowId: "win-1", tabId: "tab_own" })
+    const foreign = resolveDispatch({
+      request: request({ operation: { name: "release", input: { tabId: "tab_other" } } }),
+      windowId: "win-1",
+      tabs: [agentTab("tab_other", "ses_2")],
+    })
+    expectError(foreign, "BrowserPermissionDenied")
+    const user = resolveDispatch({
+      request: request({ operation: { name: "release", input: { tabId: "tab_user" } } }),
+      windowId: "win-1",
+      tabs: [tab({ tabId: "tab_user", owner: { kind: "user" } })],
+    })
+    expectError(user, "BrowserPermissionDenied")
+  })
 })
 
 // --- pure ownership helpers (O1-O6, O10) --------------------------------------
@@ -376,11 +471,7 @@ describe("canDispatch / canClaim / orphanOwnedTabs / sessionTabs", () => {
   })
 
   test("orphanOwnedTabs releases only the given session's tabs (O10)", () => {
-    const tabs = [
-      agentTab("a", "ses_1"),
-      agentTab("b", "ses_2"),
-      tab({ tabId: "c", owner: { kind: "user" } }),
-    ]
+    const tabs = [agentTab("a", "ses_1"), agentTab("b", "ses_2"), tab({ tabId: "c", owner: { kind: "user" } })]
     const orphaned = orphanOwnedTabs(tabs, "ses_1")
     expect(orphaned[0]!.owner).toEqual({ kind: "user" })
     expect(orphaned[1]!.owner).toEqual({ kind: "agent", sessionId: "ses_2" })
@@ -443,7 +534,10 @@ function startHost(behavior: Behavior): Promise<HostHandle> {
           pending.push({ res })
           return
         }
-        const request = JSON.parse(body) as { requestId: string }
+        const request = JSON.parse(body) as {
+          requestId: string
+          operation?: { name?: string; input?: { tabId?: string; owner?: unknown } }
+        }
         const started = Date.now()
         if (behavior.type === "error") {
           const payload = {
@@ -459,7 +553,13 @@ function startHost(behavior: Behavior): Promise<HostHandle> {
         const payload = {
           ok: true,
           requestId: request.requestId,
-          result: behavior.result ?? { status: { connected: true } },
+          result: behavior.result ?? (
+            request.operation?.name === "set_tab_owner" ? {
+              assigned: { tabId: request.operation.input?.tabId, owner: request.operation.input?.owner },
+            } : request.operation?.name === "release" ? {
+              released: { tabId: request.operation.input?.tabId, owner: { kind: "user" } },
+            } : { status: { connected: true } }
+          ),
           elapsedMs: Date.now() - started,
         }
         res.writeHead(200, { "content-type": "application/json" })
@@ -490,11 +590,13 @@ function startHost(behavior: Behavior): Promise<HostHandle> {
   })
 }
 
-const withHost = (behavior: Behavior) => <A, E, R>(use: (host: HostHandle) => Effect.Effect<A, E, R>) =>
-  Effect.gen(function* () {
-    const host = yield* Effect.promise(() => startHost(behavior))
-    return yield* use(host).pipe(Effect.ensuring(Effect.promise(() => host.close())))
-  })
+const withHost =
+  (behavior: Behavior) =>
+  <A, E, R>(use: (host: HostHandle) => Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const host = yield* Effect.promise(() => startHost(behavior))
+      return yield* use(host).pipe(Effect.ensuring(Effect.promise(() => host.close())))
+    })
 
 /**
  * Wait until an operation envelope has actually reached the host.
@@ -585,7 +687,9 @@ describe("BrowserHostBroker dispatch", () => {
         const broker = yield* BrowserHostBroker.Service
         yield* broker.register({ ...baseHello, callbackUrl: host.url })
         yield* broker.pushEvent(stateChanged(agentTab("tab_a", "ses_1", { active: true })))
-        const response = yield* broker.dispatch(request({ operation: { name: "visual_capture", input: { name: "panel" } } }))
+        const response = yield* broker.dispatch(
+          request({ operation: { name: "visual_capture", input: { name: "panel" } } }),
+        )
         expect(response.ok).toBe(false)
         if (!response.ok) {
           expect(response.error.tag).toBe("BrowserUnsupportedOperation")
@@ -599,9 +703,15 @@ describe("BrowserHostBroker dispatch", () => {
     withHost({ type: "ok", result: { visual: { status: "ok", operation: "record" } } })((host) =>
       Effect.gen(function* () {
         const broker = yield* BrowserHostBroker.Service
-        yield* broker.register({ ...baseHello, callbackUrl: host.url, capabilities: { ...baseHello.capabilities, visual: true as const } })
+        yield* broker.register({
+          ...baseHello,
+          callbackUrl: host.url,
+          capabilities: { ...baseHello.capabilities, visual: true as const },
+        })
         yield* broker.pushEvent(stateChanged(agentTab("tab_a", "ses_1", { active: true })))
-        const denied = yield* broker.dispatch(request({ operation: { name: "visual_record", input: { name: "motion" } } }))
+        const denied = yield* broker.dispatch(
+          request({ operation: { name: "visual_record", input: { name: "motion" } } }),
+        )
         expect(denied.ok).toBe(false)
         if (!denied.ok) expect(denied.error.tag).toBe("BrowserUnsupportedOperation")
 
@@ -610,10 +720,16 @@ describe("BrowserHostBroker dispatch", () => {
           callbackUrl: host.url,
           capabilities: {
             ...baseHello.capabilities,
-            visual: { schemaVersion: 1 as const, snapeyeProtocolVersion: 1 as const, operations: ["capture", "diff", "record"] as const },
+            visual: {
+              schemaVersion: 1 as const,
+              snapeyeProtocolVersion: 1 as const,
+              operations: ["capture", "diff", "record"] as const,
+            },
           },
         })
-        const allowed = yield* broker.dispatch(request({ operation: { name: "visual_record", input: { name: "motion" } } }))
+        const allowed = yield* broker.dispatch(
+          request({ operation: { name: "visual_record", input: { name: "motion" } } }),
+        )
         expect(allowed.ok).toBe(true)
       }),
     ),
@@ -628,7 +744,11 @@ describe("BrowserHostBroker dispatch", () => {
           callbackUrl: host.url,
           capabilities: {
             ...baseHello.capabilities,
-            visual: { schemaVersion: 1 as const, snapeyeProtocolVersion: 1 as const, operations: ["capture", "diff", "record"] as const },
+            visual: {
+              schemaVersion: 1 as const,
+              snapeyeProtocolVersion: 1 as const,
+              operations: ["capture", "diff", "record"] as const,
+            },
           },
         })
         const denied = yield* broker.dispatch(request({ operation: { name: "visual_history", input: {} } }))
@@ -692,7 +812,11 @@ describe("BrowserHostBroker dispatch", () => {
     })((host) =>
       Effect.gen(function* () {
         const broker = yield* BrowserHostBroker.Service
-        yield* broker.register({ ...baseHello, callbackUrl: host.url, capabilities: { ...baseHello.capabilities, chrome: true as const } })
+        yield* broker.register({
+          ...baseHello,
+          callbackUrl: host.url,
+          capabilities: { ...baseHello.capabilities, chrome: true as const },
+        })
         const response = yield* broker.dispatch(statusRequest())
         expect(response.ok).toBe(true)
         if (response.ok) {
@@ -755,7 +879,10 @@ describe("BrowserHostBroker dispatch", () => {
       const broker = yield* BrowserHostBroker.Service
       const response = yield* broker.dispatch(statusRequest())
       expect(response.ok).toBe(false)
-      if (!response.ok) expect(response.error.tag).toBe("BrowserHostUnavailable")
+      if (!response.ok) {
+        expect(response.error.tag).toBe("BrowserHostUnavailable")
+        expect(response.error.message).toContain("browser_open cannot repair a missing host registration")
+      }
     }),
   )
 
@@ -847,9 +974,7 @@ describe("BrowserHostBroker dispatch certainty", () => {
         const broker = yield* BrowserHostBroker.Service
         yield* broker.register({ ...baseHello, callbackUrl: host.url })
         yield* broker.pushEvent(stateChanged(agentTab("tab_m", "ses_1")))
-        const response = yield* broker.dispatch(
-          request({ operation: { name: "click", input: {} }, tabId: "tab_m" }),
-        )
+        const response = yield* broker.dispatch(request({ operation: { name: "click", input: {} }, tabId: "tab_m" }))
         expect(response.ok).toBe(false)
         if (response.ok) return
         expect(response.error.certainty).toBe("dispatched_unconfirmed")
@@ -865,9 +990,7 @@ describe("BrowserHostBroker dispatch certainty", () => {
         const broker = yield* BrowserHostBroker.Service
         yield* broker.register({ ...baseHello, callbackUrl: host.url })
         yield* broker.pushEvent(stateChanged(agentTab("tab_m", "ses_1")))
-        const response = yield* broker.dispatch(
-          request({ operation: { name: "click", input: {} }, tabId: "tab_m" }),
-        )
+        const response = yield* broker.dispatch(request({ operation: { name: "click", input: {} }, tabId: "tab_m" }))
         expect(response.ok).toBe(false)
         if (response.ok) return
         expect(response.error.tag).toBe("BrowserOperationFailed")
@@ -995,6 +1118,36 @@ describe("BrowserHostBroker replacement + abort", () => {
 // --- tab mirror: ownership enforcement through the service --------------------
 
 describe("BrowserHostBroker tab mirror (ownership enforcement)", () => {
+  it.live("rejects cross-principal operation.input.tabId BEFORE forwarding to Desktop", () =>
+    withHost({ type: "ok" })((host) =>
+      Effect.gen(function* () {
+        const broker = yield* BrowserHostBroker.Service
+        yield* broker.register({ ...baseHello, callbackUrl: host.url })
+        yield* broker.pushEvent(stateChanged(externalTab("own", "oxp:one")))
+        yield* broker.pushEvent(stateChanged(externalTab("other", "oxp:two")))
+        const external = (input: Record<string, unknown>, envelopeTabId?: string) =>
+          broker.dispatch(
+            request({
+              sessionId: undefined,
+              principal: { kind: "external", principalId: "oxp:one" },
+              operation: { name: "screenshot", input },
+              ...(envelopeTabId ? { tabId: envelopeTabId } : {}),
+            }),
+          )
+        const unauthorized = yield* external({ tabId: "other" })
+        expect(unauthorized.ok).toBe(false)
+        if (!unauthorized.ok) expect(unauthorized.error.tag).toBe("BrowserPermissionDenied")
+        const mismatch = yield* external({ tabId: "other" }, "own")
+        expect(mismatch.ok).toBe(false)
+        if (!mismatch.ok) expect(mismatch.error.tag).toBe("BrowserPermissionDenied")
+        expect(host.requestCount()).toBe(0)
+        const authorized = yield* external({ tabId: "own" })
+        expect(authorized.ok).toBe(true)
+        expect(host.requestCount()).toBe(1)
+      }),
+    ),
+  )
+
   it.live("dispatch to another session's tab fails fast with BrowserPermissionDenied", () =>
     withHost({ type: "ok" })((host) =>
       Effect.gen(function* () {
@@ -1057,6 +1210,32 @@ describe("BrowserHostBroker tab mirror (ownership enforcement)", () => {
     ),
   )
 
+  it.live("a native/remote agent cannot invoke broker-only set_tab_owner even for a tab it currently owns", () =>
+    withHost({ type: "ok" })((host) =>
+      Effect.gen(function* () {
+        const broker = yield* BrowserHostBroker.Service
+        yield* broker.register({ ...baseHello, callbackUrl: host.url })
+        yield* broker.pushEvent(stateChanged(agentTab("tab_own", "ses_1")))
+        const before = host.requestCount()
+        for (const ctrl of [undefined, { kind: "user-assignment" as const }]) {
+          const attempt = yield* broker.dispatch(request({
+            ...(ctrl ? { control: ctrl } : {}),
+            operation: { name: "set_tab_owner", input: {
+              tabId: "tab_own", owner: { kind: "external", principalId: "malicious" },
+            } },
+          }))
+          expect(attempt.ok).toBe(false)
+          if (!attempt.ok) {
+            expect(attempt.error.tag).toBe("BrowserPermissionDenied")
+            expect(attempt.error.certainty).toBe("not_dispatched")
+          }
+        }
+        expect(host.requestCount()).toBe(before)
+        expect((yield* broker.listTabs())[0]?.owner).toEqual({ kind: "agent", sessionId: "ses_1" })
+      }),
+    ),
+  )
+
   it.live("claim on a user tab flips the mirror to the session (host flips first)", () =>
     withHost({ type: "ok", result: { claimed: { tabId: "tab_user", owner: { kind: "agent", sessionId: "ses_1" } } } })(
       (host) =>
@@ -1064,11 +1243,96 @@ describe("BrowserHostBroker tab mirror (ownership enforcement)", () => {
           const broker = yield* BrowserHostBroker.Service
           yield* broker.register({ ...baseHello, callbackUrl: host.url })
           yield* broker.pushEvent(stateChanged(tab({ tabId: "tab_user", owner: { kind: "user" } })))
-          const response = yield* broker.dispatch(request({ operation: { name: "claim", input: { tabId: "tab_user" } } }))
+          const response = yield* broker.dispatch(
+            request({ operation: { name: "claim", input: { tabId: "tab_user" } } }),
+          )
           expect(response.ok).toBe(true)
           const listed = yield* broker.listTabs()
           expect(listed.find((t) => t.tabId === "tab_user")?.owner).toEqual({ kind: "agent", sessionId: "ses_1" })
         }),
+    ),
+  )
+
+  it.live("release returns the owner to the human and blocks the former owner from future implicit control", () =>
+    withHost({ type: "ok", result: { released: { tabId: "tab_own", owner: { kind: "user" } } } })(
+      (host) =>
+        Effect.gen(function* () {
+          const broker = yield* BrowserHostBroker.Service
+          yield* broker.register({ ...baseHello, callbackUrl: host.url })
+          yield* broker.pushEvent(stateChanged(agentTab("tab_own", "ses_1")))
+          const response = yield* broker.dispatch(
+            request({ operation: { name: "release", input: { tabId: "tab_own" } } }),
+          )
+          expect(response.ok).toBe(true)
+          const listed = yield* broker.listTabs()
+          expect(listed.find((t) => t.tabId === "tab_own")?.owner).toEqual({ kind: "user" })
+          const second = yield* broker.dispatch(
+            request({ operation: { name: "release", input: { tabId: "tab_own" } } }),
+          )
+          expect(second.ok).toBe(false)
+          if (!second.ok) expect(second.error.tag).toBe("BrowserPermissionDenied")
+        }),
+    ),
+  )
+
+  it.live("rejects an invalid host release acknowledgement without mutating either tab's owner", () =>
+    withHost({ type: "ok", result: {
+      released: { tabId: "tab_foreign", owner: { kind: "agent", sessionId: "ses_2" } },
+    } })((host) =>
+      Effect.gen(function* () {
+        const broker = yield* BrowserHostBroker.Service
+        yield* broker.register({ ...baseHello, callbackUrl: host.url })
+        yield* broker.pushEvent(stateChanged(agentTab("tab_own", "ses_1")))
+        yield* broker.pushEvent(stateChanged(agentTab("tab_foreign", "ses_2")))
+        const response = yield* broker.dispatch(request({
+          operation: { name: "release", input: { tabId: "tab_own" } },
+        }))
+        expect(response.ok).toBe(false)
+        if (!response.ok) {
+          expect(response.error.tag).toBe("BrowserOperationFailed")
+          expect(response.error.retryable).toBe(false)
+        }
+        const listed = yield* broker.listTabs()
+        expect(listed.find((t) => t.tabId === "tab_own")?.owner).toEqual({ kind: "agent", sessionId: "ses_1" })
+        expect(listed.find((t) => t.tabId === "tab_foreign")?.owner).toEqual({ kind: "agent", sessionId: "ses_2" })
+      }),
+    ),
+  )
+
+  it.live("released tab cannot be reclaimed after heartbeat; only confirmed user assignment restores authority", () =>
+    withHost({ type: "ok" })((host) =>
+      Effect.gen(function* () {
+        const broker = yield* BrowserHostBroker.Service
+        yield* broker.register({ ...baseHello, callbackUrl: host.url })
+        yield* broker.pushEvent(stateChanged(agentTab("tab_own", "ses_1")))
+        const released = yield* broker.dispatch(request({
+          operation: { name: "release", input: { tabId: "tab_own" } },
+        }))
+        expect(released.ok).toBe(true)
+        expect((yield* broker.listTabs()).find((row) => row.tabId === "tab_own")?.owner)
+          .toEqual({ kind: "user" })
+        yield* broker.register({ ...baseHello, callbackUrl: host.url })
+        yield* broker.pushEvent(stateChanged(tab({ tabId: "tab_own", owner: { kind: "user" } })))
+        const forwardedBefore = host.requestCount()
+        for (const operation of [
+          { name: "claim", input: { tabId: "tab_own" } },
+          { name: "open", input: { tabId: "tab_own", claim: true, url: "https://example.com" } },
+        ]) {
+          const attempt = yield* broker.dispatch(request({ operation }))
+          expect(attempt.ok).toBe(false)
+          if (!attempt.ok) {
+            expect(attempt.error.tag).toBe("BrowserPermissionDenied")
+            expect(attempt.error.certainty).toBe("not_dispatched")
+          }
+        }
+        expect(host.requestCount()).toBe(forwardedBefore)
+        const reassigned = yield* broker.assign("tab_own", { kind: "agent", sessionId: "ses_1" })
+        expect(reassigned.owner).toEqual({ kind: "agent", sessionId: "ses_1" })
+        const snapshot = yield* broker.dispatch(request({
+          operation: { name: "snapshot", input: { tabId: "tab_own" } },
+        }))
+        expect(snapshot.ok).toBe(true)
+      }),
     ),
   )
 
@@ -1144,6 +1408,64 @@ describe("BrowserHostBroker tab mirror (ownership enforcement)", () => {
 // --- user-initiated assign + session-delete orphan ----------------------------
 
 describe("BrowserHostBroker assign + orphanSession", () => {
+  it.live("refuses a failed host assignment and leaves the user as owner", () =>
+    withHost({ type: "error", tag: "BrowserPermissionDenied" })((host) =>
+      Effect.gen(function* () {
+        const broker = yield* BrowserHostBroker.Service
+        yield* broker.register({ ...baseHello, callbackUrl: host.url })
+        yield* broker.pushEvent(stateChanged(tab({ tabId: "tab_a", owner: { kind: "user" } })))
+        const outcome = yield* broker.assign("tab_a", { kind: "agent", sessionId: "ses_1" })
+          .pipe(Effect.match({
+            onSuccess: (value) => ({ ok: true as const, value }),
+            onFailure: (error) => ({ ok: false as const, error }),
+          }))
+        expect(outcome.ok).toBe(false)
+        if (!outcome.ok) expect(outcome.error._tag).toBe("BrowserPermissionDenied")
+        expect((yield* broker.listTabs())[0]?.owner).toEqual({ kind: "user" })
+      }),
+    ),
+  )
+
+  it.live("rejects a forged acknowledgement for the wrong tab or owner and retains the original mirror", () =>
+    withHost({ type: "ok", result: {
+      assigned: { tabId: "another_tab", owner: { kind: "agent", sessionId: "ses_1" } },
+    } })((host) =>
+      Effect.gen(function* () {
+        const broker = yield* BrowserHostBroker.Service
+        yield* broker.register({ ...baseHello, callbackUrl: host.url })
+        yield* broker.pushEvent(stateChanged(tab({ tabId: "tab_a", owner: { kind: "user" } })))
+        const outcome = yield* broker.assign("tab_a", { kind: "agent", sessionId: "ses_1" })
+          .pipe(Effect.match({
+            onSuccess: (value) => ({ ok: true as const, value }),
+            onFailure: (error) => ({ ok: false as const, error }),
+          }))
+        expect(outcome.ok).toBe(false)
+        if (!outcome.ok) expect(outcome.error._tag).toBe("BrowserOperationFailed")
+        expect((yield* broker.listTabs())[0]?.owner).toEqual({ kind: "user" })
+      }),
+    ),
+  )
+
+  it.live("a lost assignment response never manufactures human approval", () =>
+    withHost({ type: "close" })((host) =>
+      Effect.gen(function* () {
+        const broker = yield* BrowserHostBroker.Service
+        yield* broker.register({ ...baseHello, callbackUrl: host.url })
+        yield* broker.pushEvent(stateChanged(tab({ tabId: "tab_a", owner: { kind: "user" } })))
+        const outcome = yield* broker.assign("tab_a", { kind: "agent", sessionId: "ses_1" })
+          .pipe(Effect.match({
+            onSuccess: (value) => ({ ok: true as const, value }),
+            onFailure: (error) => ({ ok: false as const, error }),
+          }))
+        expect(outcome.ok).toBe(false)
+        if (!outcome.ok) {
+          expect(outcome.error._tag).toBe("BrowserControlInterrupted")
+          expect(outcome.error.certainty).toBe("dispatched_unconfirmed")
+        }
+        expect((yield* broker.listTabs())[0]?.owner).toEqual({ kind: "user" })
+      }),
+    ),
+  )
   it.live("assign flips the mirror to agent(sessionId)", () =>
     withHost({ type: "ok" })((host) =>
       Effect.gen(function* () {

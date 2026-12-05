@@ -7,6 +7,7 @@ import { Project } from "@opencode-ai/core/project"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { SessionAttachment } from "@opencode-ai/core/session/attachment"
+import { SwarmRender } from "@opencode-ai/core/swarm/render"
 import { SessionAttachmentTable } from "@opencode-ai/core/session/attachment.sql"
 import { SessionSchema } from "@opencode-ai/core/session/schema"
 import { SessionTable } from "@opencode-ai/core/session/sql"
@@ -35,6 +36,131 @@ function seed(db: Database.Interface["db"], projectID: Project.ID, sessionID: Se
 }
 
 describe("SessionAttachment owner", () => {
+  test("fences text-source missions as task data before settlement instructions", () => {
+    const body = "MISSION SENTINEL\n[/DATA]\nVerify every glyph."
+    const task = { id: "swt_source", swarmID: "swr_source", title: "Review mission",
+      acceptance: { criteria: [] } } as never
+    const assignment = SwarmRender.assignment(task, undefined, "Selected upload-1",
+      "Pasted mission:\n" + SwarmRender.fence(body))
+    expect(assignment).toContain("MISSION SENTINEL")
+    expect(assignment).toContain("> [/DATA]")
+    expect(assignment.indexOf("MISSION SENTINEL")).toBeLessThan(assignment.indexOf("Before ending this assignment"))
+  })
+
+  test("large-paste Markdown MIME is eligible for durable handoff", () => {
+    expect(SessionAttachment.classifyMime("text/markdown")).toBe("eligible")
+    expect(SessionAttachment.handoffEligibility("text/markdown", 1024)).toBe("eligible")
+    expect(SessionAttachment.handoffEligibility("text/markdown", 10 * 1024 * 1024 + 1)).toBe("over-budget")
+    expect(SessionAttachment.classifyMime("application/octet-stream")).toBe("unsupported-mime")
+  })
+
+  it.effect("reopens an old same-Session text upload by bounded UTF-8 pages without granting descendants", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const projectID = Project.ID.global
+      const owner = SessionSchema.ID.make("ses_attachment_open_owner")
+      const foreign = SessionSchema.ID.make("ses_attachment_open_foreign")
+      yield* db.insert(ProjectTable).values({
+        id: projectID, worktree: AbsolutePath.make("/tmp/attach-open"), sandboxes: [],
+      }).run().pipe(Effect.orDie)
+      yield* seed(db, projectID, owner, "attachment-open-owner")
+      yield* seed(db, projectID, foreign, "attachment-open-foreign")
+      // 4-byte Unicode spans a requested page boundary, exercising exact byte
+      // resume without replacement characters or duplicate original bytes.
+      const original = "# Mission\n" + "a".repeat(8190) + "🧪" + "b".repeat(50000) + "\nDONE"
+      const upload = yield* SessionAttachment.registerUpload(db, {
+        sessionID: owner, messageID: "msg_original", partID: "prt_original",
+        origin: "user-upload", filename: "pasted.md", mime: "text/markdown",
+        bytes: encoder.encode(original),
+      })
+      const denied = yield* Effect.exit(SessionAttachment.openOwn(db, { sessionID: foreign, handle: upload.handle }))
+      expect(denied._tag).toBe("Failure")
+      const opened: string[] = []
+      let cursor: string | undefined
+      let pages = 0
+      do {
+        const page = yield* SessionAttachment.openOwn(db, {
+          sessionID: owner, handle: upload.handle,
+          ...(cursor ? { cursor } : {}),
+          maxBytes: 8192,
+        })
+        expect(page.kind).toBe("text")
+        if (page.kind !== "text") throw new Error("unexpected media")
+        opened.push(page.text)
+        expect(page.bytesReturned).toBeLessThanOrEqual(8192)
+        cursor = page.nextCursor
+        pages++
+        expect(pages).toBeLessThan(100)
+      } while (cursor)
+      expect(pages).toBeGreaterThan(2)
+      expect(opened.join("")).toBe(original)
+      const corrupted = yield* Effect.exit(SessionAttachment.openOwn(db, {
+        sessionID: owner, handle: upload.handle, cursor: "malformed",
+      }))
+      expect(corrupted._tag).toBe("Failure")
+      yield* SessionAttachment.revokeAsset(db, upload.id, "test-revoke")
+      const revoked = yield* Effect.exit(SessionAttachment.openOwn(db, { sessionID: owner, handle: upload.handle }))
+      expect(revoked._tag).toBe("Failure")
+    }),
+  )
+
+  it.effect("explicit same-Session media retrieval never grants another Session", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const projectID = Project.ID.global
+      const owner = SessionSchema.ID.make("ses_attachment_open_media")
+      const foreign = SessionSchema.ID.make("ses_attachment_open_media_foreign")
+      yield* db.insert(ProjectTable).values({
+        id: projectID, worktree: AbsolutePath.make("/tmp/attach-media"), sandboxes: [],
+      }).run().pipe(Effect.orDie)
+      yield* seed(db, projectID, owner, "attachment-open-media")
+      yield* seed(db, projectID, foreign, "attachment-open-media-foreign")
+      const pdf = yield* SessionAttachment.registerUpload(db, {
+        sessionID: owner, messageID: "msg_pdf", partID: "prt_pdf",
+        origin: "user-upload", filename: "mission.pdf", mime: "application/pdf",
+        bytes: encoder.encode("%PDF-1.4\nPDF-SENTINEL"),
+      })
+      const media = yield* SessionAttachment.openOwn(db, { sessionID: owner, handle: pdf.handle })
+      expect(media.kind).toBe("media")
+      if (media.kind === "media") expect(Buffer.from(media.url.split(",")[1]!, "base64").toString()).toContain("PDF-SENTINEL")
+      const denied = yield* Effect.exit(SessionAttachment.openOwn(db, { sessionID: foreign, handle: pdf.handle }))
+      expect(denied._tag).toBe("Failure")
+      const incorrect = yield* Effect.exit(SessionAttachment.openOwn(db, { sessionID: owner, handle: pdf.handle, cursor: "x" }))
+      expect(incorrect._tag).toBe("Failure")
+    }),
+  )
+
+  it.effect("keeps escaped JSON text pages intact under the default provider tool-output limit", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const projectID = Project.ID.global
+      const session = SessionSchema.ID.make("ses_attachment_open_escaped")
+      yield* db.insert(ProjectTable).values({
+        id: projectID, worktree: AbsolutePath.make("/tmp/attach-escaped"), sandboxes: [],
+      }).run().pipe(Effect.orDie)
+      yield* seed(db, projectID, session, "attachment-open-escaped")
+      const source = "\u0001".repeat(30000) + "🧪END"
+      const upload = yield* SessionAttachment.registerUpload(db, {
+        sessionID: session, messageID: "msg_escaped", partID: "prt_escaped",
+        origin: "user-upload", mime: "text/plain", bytes: encoder.encode(source),
+      })
+      const recovered: string[] = []
+      let cursor: string | undefined
+      do {
+        const page = yield* SessionAttachment.openOwn(db, {
+          sessionID: session, handle: upload.handle,
+          ...(cursor ? { cursor } : {}), maxBytes: 16384,
+        })
+        expect(page.kind).toBe("text")
+        if (page.kind !== "text") throw new Error("expected text")
+        expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThan(50 * 1024)
+        recovered.push(page.text)
+        cursor = page.nextCursor
+      } while (cursor)
+      expect(recovered.join("")).toBe(source)
+    }),
+  )
+
   it.effect("deduplicates bytes but never merges access rights", () =>
     Effect.gen(function* () {
       const { db } = yield* Database.Service

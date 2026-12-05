@@ -38,6 +38,9 @@ export const Match = Schema.Struct({
   line: PositiveInt,
   offset: NonNegativeInt,
   text: Schema.String,
+  // One-based UTF-16 source column, not a ripgrep byte offset.
+  previewColumn: PositiveInt.pipe(optional),
+  previewTruncated: Schema.Boolean.pipe(optional),
   submatches: Schema.Array(Submatch),
 }).annotate({ identifier: "FileSystem.Match" })
 

@@ -63,6 +63,12 @@ export interface RuntimeRefreshControl {
 
 export interface RuntimeBackendModule {
   readonly runtimeModuleUrl: string
+  /** Optional on an older accepted backend; never fall back to HTTP. */
+  readonly CompletionOperatorHost?: {
+    readonly prepare: (intent: unknown) => Promise<import("../completion-control-contract").CompletionTicket>
+    readonly commit: (ticket: string) => Promise<import("../completion-control-contract").CompletionReceipt>
+    readonly cancel: (ticket: string) => void
+  }
   readonly OxpHost: {
     readonly getState: () => Promise<SidecarOxpState>
     readonly restore: () => Promise<SidecarOxpState>

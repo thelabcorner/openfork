@@ -51,9 +51,14 @@ export const Policy = {
     "image/webp",
     "application/pdf",
     "text/plain",
+    // The V2 composer represents large text pastes as pasted-*.md.
+    "text/markdown",
   ]),
   maxPerFileBytes: 10 * 1024 * 1024,
   maxAggregateBytes: 32 * 1024 * 1024,
+  /** Typed Swarm source is inlined into a text turn, not sent as opaque provider media. */
+  maxSwarmTextInlineBytes: 256 * 1024,
+  maxSwarmTextTotalBytes: 512 * 1024,
   maxPerSelection: 16,
   /** Grant metadata is retained while the child is resumable; bytes follow retention. */
   grantRetentionMs: 7 * 24 * 60 * 60 * 1000,
@@ -68,6 +73,14 @@ export function isEligibleOrigin(origin: Contract.Origin): boolean {
 
 export function classifyMime(mime: string): Contract.Eligibility {
   return Policy.eligibleMimes.has(mime) ? "eligible" : "unsupported-mime"
+}
+
+/** Per-item guidance only; aggregate limits depend on the selected set. */
+export function handoffEligibility(mime: string, byteLength: number): Contract.Eligibility {
+  const classified = classifyMime(mime)
+  return classified !== "eligible" ? classified
+    : byteLength > Policy.maxPerFileBytes ? "over-budget"
+      : "eligible"
 }
 
 // ---------------------------------------------------------------------------
@@ -287,12 +300,160 @@ function indexEntry(upload: Upload): Contract.IndexEntry {
     ...(upload.filename ? { filename: upload.filename } : {}),
     mime: upload.mime,
     byteLength: upload.byteLength,
-    eligibility: classifyMime(upload.mime),
+    eligibility: handoffEligibility(upload.mime, upload.byteLength),
     sourceMessageID: upload.messageID,
     sourcePartID: upload.partID,
     timeCreated: DateTime.makeUnsafe(upload.timeCreated),
   }
 }
+
+// Explicit same-Session recovery, independent of grants and conversation context.
+const OPEN_TEXT_MAX = 16384
+const openableText = (mime: string) => mime.startsWith("text/") ||
+  ["application/json", "application/ld+json", "application/xml", "application/yaml", "application/x-yaml", "application/toml", "application/x-toml"].includes(mime)
+
+type OpenCursor = { v: 1; a: string; h: string; o: number }
+function parseOpenCursor(raw: string): OpenCursor {
+  if (raw.length > 512) throw new Error("attachment cursor is oversized")
+  try {
+    const data: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"))
+    if (!data || typeof data !== "object") throw new Error("invalid")
+    const fields = data as Record<string, unknown>
+    if (fields.v !== 1 || typeof fields.a !== "string" || typeof fields.h !== "string" ||
+      typeof fields.o !== "number" || !Number.isSafeInteger(fields.o) || fields.o < 0) throw new Error("invalid")
+    return fields as OpenCursor
+  } catch {
+    throw new Error("invalid attachment cursor; use nextCursor from the previous page")
+  }
+}
+
+/**
+ * Open an original user upload belonging to the exact calling Session.
+ * Text uses bounded SQL base64 substrings, not full-blob hydration; binary
+ * media is returned internally for native tool attachment delivery only.
+ * Compaction and provider switches never alter source ownership.
+ */
+export const openOwn = Effect.fn("SessionAttachment.openOwn")(function* (
+  db: DB,
+  input: { sessionID: string; handle: string; cursor?: string; maxBytes?: number },
+) {
+  const handle = input.handle.trim()
+  if (!/^upload-[1-9]\d*$/.test(handle)) throw new Error("handle must be upload-N from session(action=attachments)")
+  const maxBytes = input.maxBytes ?? 8192
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 4 || maxBytes > OPEN_TEXT_MAX)
+    throw new Error("maxBytes must be an integer from 4 to 16384")
+  const scope = and(
+    eq(SessionAttachmentTable.session_id, input.sessionID as never),
+    eq(SessionAttachmentTable.handle, handle as never),
+    eq(SessionAttachmentTable.origin, "user-upload"),
+    isNull(SessionAttachmentTable.tombstoned_at),
+  )
+  const source = yield* db
+    .select({
+      id: SessionAttachmentTable.id,
+      handle: SessionAttachmentTable.handle,
+      filename: SessionAttachmentTable.filename,
+      mime: SessionAttachmentTable.mime,
+      byteLength: SessionAttachmentTable.byte_length,
+      hash: SessionAttachmentBlobTable.content_hash,
+    })
+    .from(SessionAttachmentTable)
+    .innerJoin(SessionAttachmentBlobTable, eq(SessionAttachmentBlobTable.id, SessionAttachmentTable.blob_id))
+    .where(scope)
+    .get().pipe(Effect.orDie)
+  if (!source) throw new Error("attachment not found or revoked in the calling Session")
+  const base = {
+    handle: source.handle,
+    ...(source.filename ? { filename: source.filename } : {}),
+    mime: source.mime,
+    byteLength: source.byteLength,
+    sha256: source.hash,
+    provenance: "user-upload" as const,
+  }
+
+  // Recheck the live owner at byte egress as well as initial handle lookup.
+  const egress = and(scope, eq(SessionAttachmentTable.id, source.id))
+  if (!openableText(source.mime)) {
+    if (input.cursor) throw new Error("cursor is only valid for paginated text uploads")
+    if (!Policy.eligibleMimes.has(source.mime)) throw new Error("attachment MIME is not supported for provider media retrieval")
+    if (source.byteLength > Policy.maxPerFileBytes) throw new Error("media upload exceeds the 10 MiB provider delivery limit")
+    const media = yield* db
+      .select({ bytes: SessionAttachmentBlobTable.bytes })
+      .from(SessionAttachmentTable)
+      .innerJoin(SessionAttachmentBlobTable, eq(SessionAttachmentBlobTable.id, SessionAttachmentTable.blob_id))
+      .where(egress).get().pipe(Effect.orDie)
+    if (!media) throw new Error("attachment revoked before media delivery")
+    return { kind: "media" as const, ...base, url: ["data:", source.mime, ";base64,", media.bytes].join("") }
+  }
+
+  const cursor = input.cursor ? parseOpenCursor(input.cursor) : undefined
+  if (cursor && (cursor.a !== source.id || cursor.h !== source.hash || cursor.o >= source.byteLength))
+    throw new Error("stale or foreign attachment cursor")
+  const offset = cursor?.o ?? 0
+  if (source.byteLength === 0)
+    return { kind: "text" as const, ...base, text: "", offset: 0, bytesReturned: 0, hasMore: false }
+  const firstTriplet = Math.floor(offset / 3)
+  const leading = offset % 3
+  const wanted = Math.min(maxBytes + 4, source.byteLength - offset)
+  const firstChar = firstTriplet * 4 + 1
+  const charCount = Math.ceil((leading + wanted) / 3) * 4
+  const fragment = yield* db
+    .select({ encoded: sql<string>`substr(${SessionAttachmentBlobTable.bytes}, ${firstChar}, ${charCount})` })
+    .from(SessionAttachmentTable)
+    .innerJoin(SessionAttachmentBlobTable, eq(SessionAttachmentBlobTable.id, SessionAttachmentTable.blob_id))
+    .where(egress).get().pipe(Effect.orDie)
+  if (!fragment) throw new Error("attachment revoked before text delivery")
+  const bytes = Buffer.from(fragment.encoded, "base64").subarray(leading)
+  const decoder = new TextDecoder("utf-8", { fatal: true })
+  let size = Math.min(maxBytes, bytes.byteLength)
+  let text: string | undefined
+  for (let trim = 0; trim <= 3 && trim <= size; trim++) {
+    try {
+      text = decoder.decode(bytes.subarray(0, size - trim))
+      size -= trim
+      break
+    } catch {
+      // Find the nearest complete UTF-8 code-point boundary.
+    }
+  }
+  if (text === undefined || (size === 0 && offset < source.byteLength))
+    throw new Error("attachment is not valid UTF-8 at this page boundary")
+
+  // The native tool's default provider-visible output ceiling is 50 KiB.
+  // JSON escaping can inflate control-heavy UTF-8 by up to 6x; keep the source
+  // text projection below 24 KiB instead of allowing the generic truncation
+  // layer to emit an invalid partial JSON page with an unusable cursor.
+  if (Buffer.byteLength(JSON.stringify(text), "utf8") > 24 * 1024) {
+    let low = 1
+    let high = size
+    let best = { bytes: 0, text: "" }
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2)
+      try {
+        const candidate = decoder.decode(bytes.subarray(0, mid))
+        if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= 24 * 1024) {
+          best = { bytes: mid, text: candidate }
+          low = mid + 1
+        } else high = mid - 1
+      } catch {
+        // The trial byte count ended inside a Unicode code point.
+        high = mid - 1
+      }
+    }
+    if (best.bytes === 0) throw new Error("unable to construct a bounded attachment page")
+    size = best.bytes
+    text = best.text
+  }
+  const nextOffset = offset + size
+  const hasMore = nextOffset < source.byteLength
+  return {
+    kind: "text" as const,
+    ...base, text, offset, bytesReturned: size, hasMore,
+    ...(hasMore ? {
+      nextCursor: Buffer.from(JSON.stringify({ v: 1, a: source.id, h: source.hash, o: nextOffset } satisfies OpenCursor)).toString("base64url"),
+    } : {}),
+  }
+})
 
 // ---------------------------------------------------------------------------
 // Selection validation
@@ -839,7 +1000,7 @@ export function renderManifest(manifest: Contract.Manifest): string | undefined 
     `- ${entry.handle}: ${entry.filename ?? "(unnamed)"} (${entry.mime}, ${entry.byteLength} bytes, ${entry.availability})`
   return [
     "<attachments>",
-    "User uploads eligible for delegation this turn. Select one or more by exact handle via the task tool's `attachments` argument; unsupported MIME or over-budget items fail visibly. Handles are not paths or URLs.",
+    "User uploads remain retrievable after compaction without copying them into later turns. To inspect original content only when needed, use session(action=attachment.read,handle=upload-N), paging text with nextCursor. To delegate to a separate worker, explicitly select exact handles through task(attachments), swarm_create(tasks[].attachments), or native swarm task.batch(tasks[].attachments). Find older handles via session(action=attachments). Handles are not paths or URLs.",
     ...(manifest.currentTurn.length === 0
       ? []
       : ["Current turn uploads:", ...manifest.currentTurn.map(line)]),

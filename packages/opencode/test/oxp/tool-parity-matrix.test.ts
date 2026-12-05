@@ -15,6 +15,9 @@ import { Parameters as ExternalRead } from "@/oxp/read"
 import { Parameters as NativeBrowser } from "@/tool/browser"
 import { Parameters as ExternalBrowser } from "@/oxp/browser"
 import { Parameters as ExternalOfxpSetup } from "@/oxp/ofxp-setup"
+import { Parameters as NativeDocker } from "@/tool/docker"
+import { Parameters as ExternalDocker } from "@/oxp/docker"
+import { Parameters as PeerDocker } from "@/ofxp/augmentation/docker"
 import type { Schema } from "effect"
 
 function schemaActions(schema: Schema.Top) {
@@ -71,6 +74,7 @@ describe("OXP native parity architecture contract", () => {
     const checks = [
       { id: "usage", native: NativeUsage, external: ExternalUsage },
       { id: "code", native: NativeCode, external: ExternalCode },
+      { id: "docker", native: NativeDocker, external: ExternalDocker },
       { id: "project", native: NativeProject, external: ExternalProject },
       { id: "read", native: NativeRead, external: ExternalRead },
     ] as const
@@ -85,6 +89,15 @@ describe("OXP native parity architecture contract", () => {
       expect(nativeActions).toEqual([...nativeEquivalent, ...scope.unavailable].sort())
       expect(new Set([...nativeEquivalent, ...scope.unavailable]).size).toBe(nativeActions.length)
     }
+  })
+
+  test("Docker uses the same action schema on native, OXP and OFXP", () => {
+    const actions = [...OxpToolCoverage.ACTION_SCOPES.docker.exposed].sort()
+    expect(schemaActions(NativeDocker)).toEqual(actions)
+    expect(schemaActions(ExternalDocker)).toEqual(actions)
+    expect(schemaActions(PeerDocker)).toEqual(actions)
+    expect(NativeDocker).toBe(PeerDocker)
+    expect(ToolExposure.loadPolicy("docker")).toBe("lazy")
   })
 
   test("exposes every native browser operation through OXP's typed operation union", () => {

@@ -2,9 +2,12 @@ import path from "node:path"
 import { Cause, Context, Effect, Layer, Result, Schema } from "effect"
 import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
+import { SqlitePermitObservations } from "@opencode-ai/core/database/sqlite-permit-observations"
+import type { OxpLedgerDomain } from "@opencode-ai/core/oxp-activity/ledger-domain"
 import { CodingActivity } from "@opencode-ai/core/coding-activity"
 import type { CallToolResult } from "@modelcontextprotocol/server"
 import { OxpAuthority } from "./authority"
+import { OxpLedgerClaimAuthority } from "./ledger-claim-authority"
 import { OxpAttribution } from "./attribution"
 import { OxpCapability } from "./capability"
 import { OxpBatch } from "./batch"
@@ -13,6 +16,8 @@ import { OxpError } from "./error"
 import { OxpFileExchange } from "./file-exchange"
 import { OxpResult } from "./result"
 import { OxpRoot } from "./root"
+import { OxpProcess } from "./process"
+import { OxpSupervision } from "./supervision"
 import { OxpSurface } from "./surface"
 import { OxpSession } from "./session"
 import { OxpRequest } from "./request"
@@ -52,16 +57,18 @@ export interface Metrics {
   readonly augmentationCalls: number
   readonly supervisionCalls: number
   readonly delegationCalls: number
+  /** Distinct MCP batch requests, not additional top-level tool invocations. */
   readonly batchRequests: number
+  /** Real dispatched children; deliberately separate from calls. */
   readonly batchLeafExecutions: number
   readonly batchChildErrors: number
   readonly parentEpochs: number
+  readonly parentEpochReminders: number
   readonly callsStartedAfterPriorBaseline: number
   readonly successfulCallsStartedAfterPriorBaseline: number
   readonly maxSuccessfulCallStartAgeMs: number
   readonly longestSuccessfulCallStartSpanMs: number
   readonly successfulCallStartMilestones: OxpParentToolEpoch.Stats["successfulCallStartMilestones"]
-  readonly parentEpochReminders: number
   readonly conversationCorrelatedCalls: number
   readonly unattributedParentCalls: number
   readonly trackedParents: number
@@ -70,6 +77,10 @@ export interface Metrics {
 }
 
 export interface Interface {
+  /** P6.2 SOURCE-ONLY: attest the ACTUAL host recorder instance's private
+   * ledger identity to a coordinated consumer. No installed native recorder
+   * can satisfy this; doing so requires an authorized all-surface cutover. */
+  readonly requirePrivateHistoryOwner?: (domain: OxpLedgerDomain.Interface) => void
   readonly start: () => Effect.Effect<Endpoint, OxpError.Error>
   readonly active: () => Endpoint | undefined
   readonly stop: () => Effect.Effect<void>
@@ -134,6 +145,8 @@ function toolError(error: OxpError.Error): CallToolResult {
  * no SQL or additional database read. This is additive to the existing
  * authorized diagnostics surfaces only; `status` remains the compact
  * transport fallback.
+ * `sqlitePermitOwners` is a separate bounded, in-memory snapshot of the
+ * active permit OWNER at call time; it never attempts a stalled SQLite read.
  */
 export function diagnosticsReport(input: {
   readonly incidents: ReturnType<typeof OxpDiagnostics.list>
@@ -147,6 +160,7 @@ export function diagnosticsReport(input: {
     latency: input.latency,
     parentToolObservation: input.parentToolObservation,
     admissionPhases: OxpAdmissionDiagnostics.snapshot(),
+    sqlitePermitOwners: SqlitePermitObservations.snapshot(),
     note: "Process-local diagnostics; no arguments, tool results, prompts, credentials, or absolute paths are retained.",
   }
 }
@@ -388,6 +402,8 @@ const layer = Layer.effect(
     const authority = yield* OxpAuthority.Service
     const config = yield* OxpConfig.Service
     const roots = yield* OxpRoot.Service
+    const processOwner = yield* OxpProcess.Service
+    const supervision = yield* OxpSupervision.Service
     const sessions = yield* OxpSession.Service
     const requests = yield* OxpRequest.Service
     const workers = yield* OxpWorker.Service
@@ -772,12 +788,49 @@ const layer = Layer.effect(
               }
               recording = beginExit.value
             }
+            if (!isInfoRead && activity.executeClaimed && !recording) {
+              // A private-ledger capable producer that returns no durable
+              // acknowledged handle must NOT reach the external dispatcher,
+              // even if its optional hook would accept an undefined handle.
+              metricState.failures += 1
+              return { result: withContinuity(
+                toolError(new OxpError.HistoryUnavailable({
+                  detail: "OXP private ledger did not acknowledge the original invocation; not dispatched",
+                })),
+                continuity,
+                parentEpochs.hasDurableContinuation(parentCorrelation),
+              ) }
+            }
             const callContext: OxpCapability.CallContext =
               parentCorrelation?.scope === "conversation" && requiresParentConversationContext(name, args)
                 ? { parentConversationRef: (yield* activityIdentity.pseudonymize(parentCorrelation)).digest }
                 : {}
             const dispatchAt = performance.now()
-            return yield* dispatch(name, args, signal, callContext, parentCorrelation).pipe(
+            let forwarded = false
+            // A fresh private-ledger handle identity pin belongs to precisely
+            // ONE original invocation. Its post-CAS check cannot authenticate
+            // against a different process/root/connector generation.
+            const claimAuthority = OxpLedgerClaimAuthority.makeVerifier(authority, processOwner, supervision, workers)
+            // P8 adapter seam, not an activated migration. The installed
+            // recorder lacks executeClaimed, so its path is unchanged.
+            // When a COMPLETE private-ledger recorder is injected in an
+            // isolated acceptance graph, never bypass its durable CLAIM by
+            // calling the dispatch closure directly with mutable input.
+            const operation = !isInfoRead && activity.executeClaimed
+              ? activity.executeClaimed(recording, activityInput, (boundArgs) =>
+                   claimAuthority(name, boundArgs), (immutableArgs) => Effect.suspend(() => {
+                  // An incorrect adapter must not be able to call the same
+                  // actual external dispatcher twice using one host callback.
+                  // This single-use lease is a *secondary* safety boundary;
+                  // the ledger's durable claimed CAS is still mandatory.
+                  if (forwarded) return Effect.fail(new OxpError.HistoryUnavailable({
+                    detail: "OXP isolated ledger external dispatch callback was already consumed",
+                  }))
+                  forwarded = true
+                  return dispatch(name, immutableArgs, signal, callContext, parentCorrelation)
+                }))
+              : dispatch(name, args, signal, callContext, parentCorrelation)
+            return yield* operation.pipe(
               Effect.ensuring(Effect.sync(() => latency.dispatch.observe(performance.now() - dispatchAt))),
               Effect.matchEffect({
                 onFailure: (error) =>
@@ -793,12 +846,44 @@ const layer = Layer.effect(
                     )
                     if (!isInfoRead) {
                       const settlementAt = performance.now()
-                      yield* activity.failure(recording, activityInput, error, resultContextChars(finalResult), finalResult).pipe(
-                        Effect.catchCause((cause) =>
-                          Effect.sync(() => reportActivityFailure(Cause.squash(cause), name, args)),
-                        ),
-                        Effect.ensuring(Effect.sync(() => latency.activitySettle.observe(performance.now() - settlementAt))),
-                      )
+                       const terminal = activity.failure(
+                         recording, activityInput, error, resultContextChars(finalResult), finalResult,
+                       )
+                       if (activity.executeClaimed) {
+                         // Private claimed dispatch errors also need durable
+                         // original EventV2 settlement. Never report a plain
+                         // failure after its external effect began if that
+                         // terminal history COMMIT lacks acknowledgment.
+                         const acknowledged = yield* Effect.exit(terminal).pipe(
+                           Effect.ensuring(Effect.sync(() =>
+                             latency.activitySettle.observe(performance.now() - settlementAt))),
+                         )
+                         if (acknowledged._tag === "Failure") {
+                           reportActivityFailure(Cause.squash(acknowledged.cause), name, args)
+                           const uncertain = forwarded
+                             ? new OxpError.AmbiguousExternalResult({
+                                 detail: "OXP private ledger external dispatch failed and its original terminal history was not acknowledged; effect is uncertain and must not be replayed",
+                                 metadata: { dispatchAttempted: true, ambiguous: true },
+                               })
+                             : new OxpError.HistoryUnavailable({
+                                 detail: "OXP private ledger rejection history was not acknowledged; external dispatcher was not entered",
+                                 metadata: { dispatchAttempted: false },
+                               })
+                           return { result: withContinuity(
+                             toolError(uncertain),
+                             continuity,
+                             parentEpochs.hasDurableContinuation(parentCorrelation),
+                           ) }
+                         }
+                       } else {
+                         yield* terminal.pipe(
+                           Effect.catchCause((cause) =>
+                             Effect.sync(() => reportActivityFailure(Cause.squash(cause), name, args)),
+                           ),
+                           Effect.ensuring(Effect.sync(() =>
+                             latency.activitySettle.observe(performance.now() - settlementAt))),
+                         )
+                       }
                     }
                     return { result: finalResult }
                   }),
@@ -816,12 +901,49 @@ const layer = Layer.effect(
                     )
                     if (!isInfoRead) {
                       const settlementAt = performance.now()
-                      yield* activity.success(recording, activityInput, result, resultContextChars(finalResult), finalResult).pipe(
-                        Effect.catchCause((cause) =>
-                          Effect.sync(() => reportActivityFailure(Cause.squash(cause), name, args)),
-                        ),
-                        Effect.ensuring(Effect.sync(() => latency.activitySettle.observe(performance.now() - settlementAt))),
-                      )
+                       const settlement = activity.success(
+                         recording, activityInput, result, resultContextChars(finalResult), finalResult,
+                       )
+                       if (activity.executeClaimed) {
+                         // A privately CLAIMED invocation has already crossed an
+                         // irreversible external-dispatch boundary. If its
+                         // original EventV2 terminal COMMIT is not ACKNOWLEDGED,
+                         // success is unsafe: the caller may act on an audit
+                         // receipt that does not exist. Never misreport failure
+                         // as proof that the external mutation did not happen,
+                         // and never replay that spent claim automatically.
+                         const settled = yield* Effect.exit(settlement).pipe(
+                           Effect.ensuring(Effect.sync(() =>
+                             latency.activitySettle.observe(performance.now() - settlementAt))),
+                         )
+                         if (settled._tag === "Failure") {
+                           reportActivityFailure(Cause.squash(settled.cause), name, args)
+                           metricState.failures += 1
+                           return { result: withContinuity(
+                             toolError(new OxpError.AmbiguousExternalResult({
+                               detail: "OXP private ledger dispatch completed, but durable original history settlement was not acknowledged; result is uncertain and must not be replayed",
+                               metadata: {
+                                 dispatchAttempted: true,
+                                 ambiguous: true,
+                                 committed: result.mutation?.committed === true,
+                               },
+                             })),
+                             continuity,
+                             parentEpochs.hasDurableContinuation(parentCorrelation),
+                           ) }
+                         }
+                       } else {
+                         // Keep the native installed recorder's historical
+                         // optional-observability behavior unchanged until the
+                         // complete original-history cutover is authorized.
+                         yield* settlement.pipe(
+                           Effect.catchCause((cause) =>
+                             Effect.sync(() => reportActivityFailure(Cause.squash(cause), name, args)),
+                           ),
+                           Effect.ensuring(Effect.sync(() =>
+                             latency.activitySettle.observe(performance.now() - settlementAt))),
+                         )
+                       }
                     }
                     return {
                       result: finalResult,
@@ -853,6 +975,19 @@ const layer = Layer.effect(
         }
         return { result: finalResult }
       } finally {
+        // P8 SOURCE-ONLY: always release the candidate recorder's ephemeral
+        // admission receipt even when the terminal EventV2 ACK was lost, the
+        // caller cancelled, or an unexpected host exception interrupted the
+        // normal success/failure settlement. A release is NEVER an SQL CLAIM
+        // reset, never a replay token, and never evidence of no external side
+        // effect. The installed native recorder does not implement this hook.
+        if (recording && activity.release) {
+          try {
+            activity.release(recording)
+          } catch (cause) {
+            reportActivityFailure(cause, name, args)
+          }
+        }
         latency.toolCall.observe(performance.now() - operationAt)
       }
     }
@@ -872,7 +1007,8 @@ const layer = Layer.effect(
       // matches the executable source owner. Never serve a stale contract.
       if (!validateManifest()) {
         return yield* new OxpError.DependencyUnavailable({
-          detail: "OXP static transport manifest is stale; regenerate and verify the authoritative tool contract before starting",
+          detail:
+            "OXP build is inconsistent: its generated transport manifest does not match the executable schema. Regenerate the manifest and rebuild OpenFork.",
         })
       }
       // Both eager service tests and the lazy production host now use exactly
@@ -906,7 +1042,14 @@ const layer = Layer.effect(
       yield* Effect.promise(() => endpoint.stop({ forceAfterMs: 1_000 }))
     })
 
-    return Service.of({ start, active: () => current, stop, metrics, validateManifest, execute: executeToolCall })
+    return Service.of({
+      requirePrivateHistoryOwner: (domain) => {
+        const attest = activity.requirePrivateLedgerOwner
+        if (!attest) throw new Error("Original OXP host is still bound to native Session EventV2, not the private generation")
+        attest(domain)
+      },
+      start, active: () => current, stop, metrics, validateManifest, execute: executeToolCall,
+    })
   }),
 )
 
@@ -919,6 +1062,8 @@ export const node = makeGlobalNode({
     OxpAuthority.node,
     OxpConfig.node,
     OxpRoot.node,
+    OxpProcess.node,
+    OxpSupervision.node,
     OxpSession.node,
     OxpRequest.node,
     OxpWorker.node,

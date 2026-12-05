@@ -7,7 +7,9 @@ import { pathToFileURL } from "node:url"
 import { autopsyMark } from "./autopsy-timing" // STARTUP-AUTOPSY: temporary probe, see 02-main-process.md
 import { childRuntimeEnvPatch } from "./child-runtime-env"
 import { getSidecarParentPort } from "./sidecar-parent-port"
+import { dispatchCompletionControl } from "./completion-control-dispatch"
 import { startSidecarMemoryDiagnostics } from "./sidecar-memory"
+import { startSidecarCpuProfiler } from "./sidecar-cpu-profile"
 import {
   parseSidecarCommand,
   type OxpSidecarRequest,
@@ -69,7 +71,15 @@ let disconnectWatchdog: NodeJS.Timeout | undefined
 const oxpStateProjection = new OxpRuntimeStateProjection()
 
 autopsyMark("sidecar-module-eval") // STARTUP-AUTOPSY (utility process module graph loaded)
+// Explicit opt-in only, with bounded duration and no raw profile persistence.
+// Capture *before* a sample reports a stall so the profiler can include the
+// blocking JavaScript stack, not merely the subsequent recovery period.
+const sidecarCpuProfiler = startSidecarCpuProfiler()
 const stopSidecarMemoryDiagnostics = startSidecarMemoryDiagnostics({
+  // CPU profiling requires this sampler's delayed-window verdict. Opting in
+  // also opts in to its scalar logging, even if memory logs were disabled.
+  enabled: sidecarCpuProfiler.enabled ? true : undefined,
+  onWindow: (window) => sidecarCpuProfiler.onSample(window),
   // The HTTP owner tracks the CURRENT accepted backend module, including an
   // OXP runtime refresh. Sampling must never hold an obsolete runtime graph.
   // A missing export (e.g. an old accepted bundle) simply omits owner counts.
@@ -101,6 +111,10 @@ parentPort.on("message", (event) => {
   }
   if (command.type === "oxp-request") {
     void handleOxp(command.id, command.request)
+    return
+  }
+  if (command.type === "completion-control") {
+    void handleCompletionControl(command.id, command.request)
     return
   }
   void start(command)
@@ -227,6 +241,7 @@ function stop() {
 }
 
 async function stopSidecar() {
+  sidecarCpuProfiler.stop()
   stopSidecarMemoryDiagnostics()
   try {
     if (runtimeRefresh) await runtimeRefresh.dispose().catch(() => undefined)
@@ -255,6 +270,14 @@ async function publishOxpState() {
   } catch {
     // OXP is optional. Ordinary sidecar readiness remains independent.
   }
+}
+
+async function handleCompletionControl(id: number, request: import("./completion-control-contract").CompletionParentRequest) {
+  return dispatchCompletionControl({
+    current: () => httpBackend?.current(),
+    stopping: () => stopping !== undefined,
+    postMessage: message => parentPort.postMessage(message),
+  }, id, request)
 }
 
 async function handleOxp(id: number, request: OxpSidecarRequest) {

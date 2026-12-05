@@ -404,6 +404,10 @@ export const delegatePartial = Effect.fn("SwarmCommand.delegatePartial")(functio
     else if (tasks.has(key)) reason = "Duplicate task key: " + key
     else if (task.reservedMemberName && !liveNames.has(task.reservedMemberName.trim()))
       reason = "Reserved managed member was not admitted: " + task.reservedMemberName
+    else if (Object.prototype.hasOwnProperty.call(task.metadata ?? {}, "attachments"))
+      reason = "attachments is reserved host metadata; use the task's attachments handles field."
+    else if (task.attachments?.length && !input.coordinatorSessionID)
+      reason = "Attachments require an authenticated native coordinator Session; connector-owned Swarms cannot select user uploads."
     if (reason) failures.push({ kind: "task", key: key || task.key, index, reason })
     else {
       tasks.set(key, task)

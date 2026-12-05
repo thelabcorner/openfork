@@ -19,6 +19,7 @@ import { SessionPrompt } from "@/session/prompt"
 import { Agent } from "@/agent/agent"
 import { Provider } from "@/provider/provider"
 import { Permission } from "@/permission"
+import * as TaskAvailability from "@/session/task-availability"
 import { InstanceStore } from "@/project/instance-store"
 import { InstanceRef } from "@/effect/instance-ref"
 import { Worktree } from "@/worktree"
@@ -506,8 +507,18 @@ export const layer = Layer.effect(
         for (const part of parts) {
           if (part.type === "agent") {
             delegated.add(part.name)
+            const activeAgent = yield* agents.get(profile.agent)
+            const activeSession = yield* sessions.get(sessionID)
+            const reason = activeAgent
+              ? TaskAvailability.entryRestriction(Permission.merge(activeAgent.permission, activeSession.permission ?? []))
+              : "The scheduled execution agent could not be verified."
+            const target = yield* agents.get(part.name)
             blocks.push(
-              `Use the above message and context to generate a prompt and call the task tool with subagent: ${part.name}. Invoked by the scheduled task; the trusted delegated envelope authorizes this exact agent.`,
+              TaskAvailability.mentionInstruction(
+                part.name,
+                reason ?? (!target ? "The requested agent is not registered." : target.mode === "primary" ? "The requested agent is primary-only." : undefined),
+                "scheduled task",
+              ),
             )
             continue
           }

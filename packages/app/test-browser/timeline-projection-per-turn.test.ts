@@ -43,13 +43,75 @@ function turn(userID: string, assistantID: string, createdAt: number, text: stri
 }
 
 describe("createTimelineProjection: per-turn reactive memoization", () => {
-  test("streaming active assistant text reads only that assistant and matches a full non-memoized rebuild", () => {
+  test("contiguous delegation appends retire the previous active indicator and keep row indexes exact", () => {
     createRoot((dispose) => {
-      const sourceInit = [
-        ...turn("u1", "a1", 1, "answer one"),
-        ...turn("u2", "a2", 10, "answer two"),
-        ...turn("u3", "a3", 20, "answer three"),
-      ]
+      try {
+        const source: SessionMessageInfo[] = [
+          { id: "u1", type: "user", text: "work", time: { created: 1 } },
+        ]
+        const init = normalizeSessionMessages("ses_1", source)
+        const [snapshot, setSnapshot] = createSignal<{
+          source: SessionMessageInfo[]
+          normalized: ReturnType<typeof normalizeSessionMessages>
+          change: { revision: number; operation: { kind: "append"; message: SessionMessageInfo; messages: Message[] } | { kind: "reset" } }
+        }>({ source: [...source], normalized: init, change: { revision: 0, operation: { kind: "reset" } } })
+        const [status, setStatus] = createSignal<SessionStatus>({ type: "busy" })
+        const projection = createTimelineProjection({
+          messages: () => snapshot().normalized.messages,
+          userMessages: () => snapshot().normalized.messages.filter((m): m is UserMessage => m.role === "user"),
+          sessionMessages: () => snapshot().source,
+          structureChange: () => snapshot().change,
+          parts: (id) => snapshot().normalized.parts.get(id) ?? [],
+          status,
+          showReasoningSummaries: () => false,
+          showSystemInjections: () => false,
+          inlineComments: () => true,
+        })
+        const check = () => {
+          const state = snapshot()
+          const fresh = Timeline.constructSessionMessageRows(
+            state.source,
+            (id) => state.normalized.messages.find((m) => m.id === id) as UserMessage | undefined,
+            (id) => state.normalized.parts.get(id) ?? [],
+            false, false, status().type, true,
+            state.normalized.messages.filter((m): m is UserMessage => m.role === "user"),
+          )
+          const keys = projection.rows().map(TimelineRow.key)
+          expect(keys).toEqual(fresh.rows.map(TimelineRow.key))
+          expect(projection.activeMessageID()).toBe(fresh.activeMessageID)
+          expect([...projection.rowByKey().keys()].sort()).toEqual([...keys].sort())
+          expect([...projection.rowIndexByKey().entries()].sort()).toEqual(keys.map((key, i) => [key, i]).sort())
+          expect(keys.filter((key) => key.startsWith("thinking:"))).toEqual(
+            status().type === "busy" ? ["thinking:" + fresh.activeMessageID] : [],
+          )
+        }
+        check()
+        for (let i = 2; i <= 6; i++) {
+          const next: SessionMessageInfo = {
+            id: "u" + i, type: "synthetic", text: "worker update " + i,
+            provenance: { owner: "host", source: "oxp.delegation" }, time: { created: i },
+          }
+          source.push(next)
+          const normalized = normalizeSessionMessages("ses_1", source)
+          setSnapshot({
+            source: [...source], normalized,
+            change: { revision: i - 1, operation: { kind: "append", message: next, messages: normalized.messages.filter((m) => m.id === next.id) } },
+          })
+          check()
+        }
+        setStatus({ type: "idle" })
+        check()
+        setStatus({ type: "busy" })
+        check()
+      } finally {
+        dispose()
+      }
+    })
+  })
+
+  test("streaming a content-only delta leaves row construction asleep and matches a full non-memoized rebuild", () => {
+    createRoot((dispose) => {
+      const sourceInit = [...turn("u1", "a1", 1, "answer one"), ...turn("u2", "a2", 10, "answer two"), ...turn("u3", "a3", 20, "answer three")]
       const normalized = normalizeSessionMessages("ses_1", sourceInit)
 
       const [sessionMessages] = createSignal<SessionMessageInfo[]>(sourceInit)
@@ -94,7 +156,6 @@ describe("createTimelineProjection: per-turn reactive memoization", () => {
 
       const touchedTurns = new Set(partReadLog)
       expect(touchedTurns.has("a3")).toBe(true)
-      // Pure text growth does not change the user row or timeline topology.
       expect(touchedTurns.has("u3")).toBe(false)
       expect(touchedTurns.has("a1")).toBe(false)
       expect(touchedTurns.has("a2")).toBe(false)
@@ -104,15 +165,11 @@ describe("createTimelineProjection: per-turn reactive memoization", () => {
       // Equivalence: the memoized projection's final rows must match a from-scratch,
       // non-memoized rebuild (Timeline.constructSessionMessageRows) over the same final state.
       const messageByID = new Map(messageStore.list.map((m) => [m.id, m] as const))
-      const fresh = Timeline.constructSessionMessageRows(
-        sessionMessages(),
-
-        (id) => messageByID.get(id) as UserMessage,
-
-        (id) => partStore.map[id] ?? [],
-
-        true,
-
+      const fresh = Timeline.constructSessionMessageRows(
+        sessionMessages(),
+        (id) => messageByID.get(id) as UserMessage,
+        (id) => partStore.map[id] ?? [],
+        true,
         false,
         "busy",
         true,
@@ -208,10 +265,7 @@ describe("createTimelineProjection: per-turn reactive memoization", () => {
       const nextSource = [...sourceInit, ...added]
       const nextNormalized = normalizeSessionMessages("ses_1", nextSource)
       setSessionMessages(nextSource)
-      setMessageStore(
-        "list",
-        produce((draft) => draft.push(...nextNormalized.messages.slice(normalized.messages.length))),
-      )
+      setMessageStore("list", produce((draft) => draft.push(...nextNormalized.messages.slice(normalized.messages.length))))
       for (const [id, value] of nextNormalized.parts) {
         if (!partStore.map[id]) setPartStore("map", id, value)
       }

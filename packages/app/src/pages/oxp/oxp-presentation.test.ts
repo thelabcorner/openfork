@@ -3,6 +3,8 @@ import type { OxpActivityStatus, OxpInvocationInfo } from "@opencode-ai/sdk/v2/c
 import { dict } from "@/i18n/en"
 import {
   ascending,
+  batchComposition,
+  countBatchTools,
   effectiveTool,
   formatBytes,
   formatDuration,
@@ -63,6 +65,36 @@ function invocation(over: Partial<OxpInvocationInfo> = {}): OxpInvocationInfo {
 function keysOf(phrase: Phrase) {
   return phrase.kind === "text" ? [] : [phrase.key]
 }
+
+test("Batch compact summaries distinguish successful transport from child errors", () => {
+  const batch = invocation({
+    tool: "openfork_batch", rootAlias: "openfork", status: "success",
+    safeSummary: {
+      batchStatus: "partial", batchRequested: 4, batchSucceeded: 2, batchFailed: 1, batchSkipped: 1,
+      batchChildren: [{ id: "read-main", tool: "read" }, { id: "lookup", tool: "find" }],
+    },
+  })
+  expect(toolIdentity(batch)).toMatchObject({ title: { key: "oxpActivity.tool.batch" }, subtitle: "openfork" })
+  expect(invocationFacts(batch).facts).toEqual([
+    { kind: "t", key: "oxpActivity.batch.succeeded", params: { count: 2, total: 4 } },
+    { kind: "t", key: "oxpActivity.batch.failed", params: { count: 1 } },
+    { kind: "t", key: "oxpActivity.batch.skipped", params: { count: 1 } },
+  ])
+  expect(matchesFilter(batch, "errors")).toBe(true)
+  expect(matchesFilter(batch, "tools")).toBe(true)
+  expect(matchesQuery(batch, "read-main")).toBe(true)
+  expect(matchesQuery(batch, "find")).toBe(true)
+  expect(matchesFilter(invocation({ tool: "openfork_batch", safeSummary: { batchStatus: "success" } }), "errors")).toBe(false)
+})
+
+test("Batch group composition never presents incomplete or ambiguous request counts as complete", () => {
+  const calls = [{ id: "r", tool: "read" }, { id: "f", tool: "find" }, { id: "r2", tool: "read" }]
+  expect(countBatchTools(calls, 3)).toEqual({ read: 2, search: 1 })
+  expect(countBatchTools(calls, 4)).toBeUndefined()
+  expect(countBatchTools([calls[0], calls[0]], 2)).toBeUndefined()
+  expect(countBatchTools([{ id: "p", tool: "process" }], 1)).toBeUndefined()
+  expect(batchComposition(invocation({ tool: "openfork_batch", safeSummary: { batchRequested: 3, batchChildren: calls } }))).toEqual({ read: 2, search: 1 })
+})
 
 describe("i18n key coverage", () => {
   const known = new Set(Object.keys(dict))
@@ -174,6 +206,41 @@ describe("tool identity", () => {
       invocation({ tool: "capability", safeSummary: { namespace: "openfork", capability: "process.start" } }),
     )
     expect(identity.icon).toBe("console")
+  })
+
+  test("brokered operations have native identities without pretending discovery is execution", () => {
+    const browser = invocation({
+      tool: "capability", action: "call",
+      safeSummary: { namespace: "openfork", capability: "browser", capabilityOperation: "screenshot" },
+    })
+    expect(toolIdentity(browser)).toMatchObject({
+      icon: "window-cursor", title: { key: "oxpActivity.tool.browser" }, subtitle: "Screenshot",
+    })
+    expect(matchesQuery(browser, "screenshot")).toBe(true)
+    expect(toolIdentity(invocation({
+      tool: "capability", action: "call", safeSummary: { capability: "browser", namespace: "openfork" },
+    }), { capability: { id: "browser", namespace: "openfork", operation: "navigate" } })).toMatchObject({
+      title: { key: "oxpActivity.tool.browser" }, subtitle: "Navigate",
+    })
+    const list = invocation({ tool: "capability", action: "list", safeSummary: { namespace: "openfork", capabilityCount: 0 } })
+    expect(toolIdentity(list)).toMatchObject({ title: { key: "oxpActivity.tool.capability.list" }, subtitle: "OpenFork" })
+    expect(invocationFacts(list).facts).toContainEqual({ kind: "plural", key: "oxpActivity.result.capabilities", count: 0 })
+    expect(toolIdentity(invocation({ tool: "capability", action: "describe", safeSummary: { namespace: "openfork", capability: "git" } }))).toMatchObject({
+      title: { key: "oxpActivity.tool.capability.describe" }, subtitle: "git",
+    })
+    expect(toolIdentity(invocation({ tool: "capability", action: "call", safeSummary: { namespace: "mcp", capability: "git/status", capabilityOperation: "status" } }))).toMatchObject({
+      icon: "mcp", title: { key: "oxpActivity.tool.mcp" }, subtitle: "git/status",
+    })
+    expect(toolIdentity(invocation({ tool: "capability", action: "call", safeSummary: { namespace: "openfork", capability: "browser", capabilityOperation: "PRIVATE_SECRET" } })).subtitle).toBeUndefined()
+    expect(toolIdentity(invocation({ tool: "capability", action: "call", safeSummary: { namespace: "openfork", capability: "memory", capabilityOperation: "search" } }))).toMatchObject({
+      icon: "brain", title: { key: "oxpActivity.tool.memory" }, subtitle: "Search",
+    })
+    expect(toolIdentity(invocation({ tool: "capability", action: "call", safeSummary: { namespace: "openfork", capability: "process", capabilityOperation: "poll" } }))).toMatchObject({
+      icon: "console", title: { key: "oxpActivity.tool.process.poll" },
+    })
+    expect(toolIdentity(invocation({ tool: "capability", action: "call", safeSummary: { namespace: "openfork", capability: "unrecognized.capability" } }))).toMatchObject({
+      title: { key: "oxpActivity.tool.capability" }, subtitle: "unrecognized.capability",
+    })
   })
 
   test("an unknown tool still gets a readable title", () => {

@@ -5,7 +5,7 @@ import path from "node:path"
 
 import { verifyPackagedWorktreeStore } from "./verify-worktree-store-package"
 
-const VERSION = "0.0.14"
+const VERSION = "0.0.21"
 const executableName = process.platform === "win32" ? "tunnel-client.exe" : "tunnel-client"
 
 async function find(root: string, target: string, depth = 0): Promise<string[]> {

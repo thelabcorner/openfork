@@ -12,9 +12,9 @@ import { Tools } from "./tools"
 export const name = "goal"
 
 export const description = [
-  "Create a durable autonomous Goal from a single objective when the user explicitly requests Goal Mode or confirms a proposal.",
+  "Create a durable autonomous Goal from a single objective when it is useful for the assigned work. You may initiate Goal Mode yourself; no human request or confirmation is required. Respect explicit instructions not to create or start a Goal.",
   "Provide only the objective. Never call this tool for progress, criteria, status, evidence, verification, or at the end of a task.",
-  "The host starts and independently audits Goal execution; changing a focused objective requires fresh, explicit user direction.",
+  "The host starts and independently audits Goal execution; changing a focused objective requires fresh, explicit authorization.",
 ].join(" ")
 
 const layer = Layer.effectDiscard(
@@ -44,7 +44,7 @@ const layer = Layer.effectDiscard(
                 Effect.mapError(() => new ToolFailure({ message: "Permission denied: goal" })),
                 Effect.andThen(
                   goal
-                    .submit(context.sessionID, input, context.userTurn)
+                    .submit(context.sessionID, input, context.userTurn, context.assistantMessageID)
                     .pipe(Effect.mapError((error) => new ToolFailure({ message: error.message }))),
                 ),
               ),

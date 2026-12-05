@@ -19,6 +19,9 @@ export function parameterSchema() {
       description:
         "Shell SCRIPT STRING executed by the runtime interpreter described in this tool's shell profile. Operators such as |, &&, ; and > are shell syntax, not argv entries.",
     }),
+    forceShell: Schema.optional(Schema.Boolean).annotate({
+      description: "Execute the original shell command without optional Git/GitHub/Docker tool-choice guidance when dedicated tools cannot express the operation or exact shell semantics are necessary. Does not bypass permissions or safety checks.",
+    }),
     timeout: Schema.optional(PositiveInt).annotate({ description: "Optional timeout in milliseconds" }),
     workdir: Schema.optional(Schema.String).annotate({
       description: `The working directory to run the command in. Defaults to the current directory. Use this instead of 'cd' commands.`,

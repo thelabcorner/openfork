@@ -13,6 +13,7 @@ import { useSDK } from "@/context/sdk"
 import { useTabs } from "@/context/tabs"
 import { RoutePlaceholder } from "@/components/route-placeholder"
 import { LimitRecoveryProvider } from "@/context/limit-recovery"
+import { SupervisionProvider } from "@/context/supervision"
 import { swarmDict } from "@/i18n/en-swarm"
 import { createSessionLineage } from "@/pages/session/session-lineage"
 import {
@@ -88,9 +89,11 @@ function TargetServerRoute(props: ParentProps) {
         <PersonalUsageProvider>
           <ServerSyncProvider server={conn}>
             <LimitRecoveryProvider>
-              <GoalsProvider>
-                <ForkUsageProvider>{props.children}</ForkUsageProvider>
-              </GoalsProvider>
+              <SupervisionProvider>
+                <GoalsProvider>
+                  <ForkUsageProvider>{props.children}</ForkUsageProvider>
+                </GoalsProvider>
+              </SupervisionProvider>
             </LimitRecoveryProvider>
           </ServerSyncProvider>
         </PersonalUsageProvider>

@@ -115,7 +115,7 @@ export const findDefinitions = (
       files++
       const abs = resolveCandidate(cwd, relFile)
       const outline = yield* getOutline(fs, cache, abs)
-      if (!outline) continue
+      if (!outline) { skipped++; continue }
       for (const symbol of outline.symbols) {
         if (kind && symbol.kind !== kind) continue
         const rank = matchRank(query, symbol.name)

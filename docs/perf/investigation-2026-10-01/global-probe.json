@@ -1,0 +1,63 @@
+{
+  "type": "object",
+  "value": {
+    "at": "2026-10-01T18:25:46.167Z",
+    "origin": "http://127.0.0.1:12328",
+    "results": [
+      {
+        "round": 0,
+        "path": "/global/health",
+        "status": 200,
+        "ms": 4.299999952316284
+      },
+      {
+        "round": 0,
+        "path": "/instance/identity",
+        "status": 200,
+        "ms": 2.4000000953674316
+      },
+      {
+        "round": 0,
+        "path": "/global/preferences",
+        "status": 200,
+        "ms": 7.199999928474426
+      },
+      {
+        "round": 1,
+        "path": "/global/health",
+        "status": 200,
+        "ms": 3.3000000715255737
+      },
+      {
+        "round": 1,
+        "path": "/instance/identity",
+        "status": 200,
+        "ms": 2.399999976158142
+      },
+      {
+        "round": 1,
+        "path": "/global/preferences",
+        "status": 200,
+        "ms": 6.299999952316284
+      },
+      {
+        "round": 2,
+        "path": "/global/health",
+        "status": 200,
+        "ms": 3.399999976158142
+      },
+      {
+        "round": 2,
+        "path": "/instance/identity",
+        "status": 200,
+        "ms": 2.5
+      },
+      {
+        "round": 2,
+        "path": "/global/preferences",
+        "status": 200,
+        "ms": 5.899999976158142
+      }
+    ]
+  }
+}

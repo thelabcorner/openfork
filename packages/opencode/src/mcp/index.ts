@@ -1,5 +1,6 @@
 import path from "node:path"
 import { pathToFileURL } from "node:url"
+import { createHash } from "node:crypto"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -41,6 +42,12 @@ export const OXP_IDLE_TTL_MS = 5 * 60_000
 export const NATIVE_CODE_IDLE_TTL_MS = 5 * 60_000
 export const NATIVE_MCP_RECONNECT_COOLDOWN_MS = 15_000
 const OXP_IDLE_SWEEP_INTERVAL = Duration.seconds(30)
+// A replacement may retain a healthy native generation only when the new
+// config has precisely the same transport/credential authority. Hash the full
+// schema value, including URL, command, headers and OAuth configuration; a
+// reordered/changed config errs toward revocation rather than stale routing.
+const nativeConfigDigest = (config: ConfigMCPV1.Info) =>
+  createHash("sha256").update(JSON.stringify(config)).digest("hex")
 const CLIENT_OPTIONS = {
   capabilities: {
     // https://github.com/anomalyco/opencode/issues/11948
@@ -147,6 +154,8 @@ interface State {
   config: Record<string, ConfigMCPV1.Info>
   status: Record<string, Status>
   clients: Record<string, MCPClient>
+  /** Config authority that actually established each native client. */
+  clientConfigDigests: Record<string, string>
   defs: Record<string, MCPToolDef[]>
   instructions: Record<string, string>
   /** Only previously connected, still-authorized native catalogs can be retried. */
@@ -530,6 +539,7 @@ const layer = Layer.effect(
         if (s.clients[name] !== client) return
         toolsRevision++
         delete s.clients[name]
+        delete s.clientConfigDigests[name]
         delete s.instructions[name]
         // The saved definitions can guide a *new* call, but never serve as
         // authorization or proof the replacement server still owns that tool.
@@ -637,6 +647,7 @@ const layer = Layer.effect(
           config: {},
           status: {},
           clients: {},
+          clientConfigDigests: {},
           defs: {},
           instructions: {},
           reconnectable: new Set(),
@@ -666,6 +677,7 @@ const layer = Layer.effect(
               s.status[key] = result.status
               if (result.mcpClient) {
                 s.clients[key] = result.mcpClient
+                s.clientConfigDigests[key] = nativeConfigDigest(mcp)
                 s.defs[key] = result.defs!
                 if (result.instructions) s.instructions[key] = result.instructions
                 watch(s, key, result.mcpClient, bridge, mcp.timeout)
@@ -678,6 +690,7 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             const clients = [...Object.values(s.clients), ...Object.values(s.oxp).flatMap((entry) => entry.client ? [entry.client] : [])]
             s.clients = {}
+            s.clientConfigDigests = {}
             s.oxp = {}
             s.defs = {}
             s.instructions = {}
@@ -721,6 +734,7 @@ const layer = Layer.effect(
     function closeClient(s: State, name: string) {
       const client = s.clients[name]
       delete s.clients[name]
+      delete s.clientConfigDigests[name]
       delete s.defs[name]
       delete s.instructions[name]
       s.reconnectable.delete(name)
@@ -735,7 +749,8 @@ const layer = Layer.effect(
       client: MCPClient,
       listed: MCPToolDef[],
       instructions: string | undefined,
-      timeout?: number,
+      timeout: number | undefined,
+      config: ConfigMCPV1.Info,
     ) {
       const bridge = yield* EffectBridge.make()
       const previous = s.clients[name]
@@ -743,6 +758,7 @@ const layer = Layer.effect(
       s.reconnectable.delete(name)
       s.reconnectAfter.delete(name)
       s.clients[name] = client
+      s.clientConfigDigests[name] = nativeConfigDigest(config)
       s.defs[name] = listed
       if (instructions) s.instructions[name] = instructions
       else delete s.instructions[name]
@@ -793,17 +809,28 @@ const layer = Layer.effect(
       force = false,
     ) {
       const s = yield* InstanceState.get(state)
-      if (!force && s.clients[name] && s.status[name]?.status === "connected") return s.status[name]!
+      if (!force && s.clients[name] && s.status[name]?.status === "connected" &&
+        s.clientConfigDigests[name] === nativeConfigDigest(mcp)) return s.status[name]!
       const result = yield* create(name, mcp)
 
+      // Preserve the healthy published generation on a transient failure of
+      // the *same* endpoint/credentials; do not retain an old authority after
+      // changed configuration, explicit disable or an OAuth challenge.
+      if (!result.mcpClient &&
+        result.status.status === "failed" &&
+        s.clients[name] &&
+        s.status[name]?.status === "connected" &&
+        s.clientConfigDigests[name] === nativeConfigDigest(mcp)) {
+        yield* Effect.logWarning("MCP replacement failed; existing native generation retained", { server: name })
+        return s.status[name]!
+      }
       s.status[name] = result.status
       if (!result.mcpClient) {
         yield* closeClient(s, name)
-        delete s.clients[name]
         return result.status
       }
 
-      return yield* storeClient(s, name, result.mcpClient, result.defs!, result.instructions, mcp.timeout)
+      return yield* storeClient(s, name, result.mcpClient, result.defs!, result.instructions, mcp.timeout, mcp)
     })
 
     const createAndStore = Effect.fn("MCP.createAndStore")(function* (name: string, mcp: ConfigMCPV1.Info, force = false) {
@@ -984,7 +1011,7 @@ const layer = Layer.effect(
             }
             return yield* Effect.fail(new Error("MCP server reconnect failed; no tool call was sent"))
           }
-          yield* storeClient(s, input.server, attempt.mcpClient, attempt.defs!, attempt.instructions, configured.timeout)
+          yield* storeClient(s, input.server, attempt.mcpClient, attempt.defs!, attempt.instructions, configured.timeout, configured)
           yield* events.publish(ToolsChanged, { server: input.server }).pipe(Effect.ignore)
           const current = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
           if (!current ||
@@ -1216,7 +1243,7 @@ const layer = Layer.effect(
 
         const s = yield* InstanceState.get(state)
         yield* auth.clearOAuthState(mcpName)
-        return yield* storeClient(s, mcpName, client, listed, client.getInstructions()?.trim(), mcpConfig.timeout)
+        return yield* storeClient(s, mcpName, client, listed, client.getInstructions()?.trim(), mcpConfig.timeout, mcpConfig)
       }
 
       const callbackPromise = McpOAuthCallback.waitForCallback(result.oauthState, mcpName)

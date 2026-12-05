@@ -51,11 +51,19 @@ export function createOxpTransportProtocol(options: ProtocolOptions) {
         : OXP_STATIC_TRANSPORT.tools
       const mcp = new Server(
         { name: "OpenFork OXP", version: `0.1.0+schema.${OXP_STATIC_TRANSPORT.fingerprint.slice(0, 12)}` },
-        { capabilities: { tools: {} }, instructions: OXP_STATIC_TRANSPORT.instructions },
+        { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: OXP_STATIC_TRANSPORT.instructions },
       )
       const outputValidator = legacy
         ? (legacyOutputValidator ??= fromJsonSchema(outputSchema))
         : (modernOutputValidator ??= fromJsonSchema(outputSchema))
+      // Modern ChatGPT connector enrollment probes all MCP catalogs, including
+      // those the OXP transport intentionally does not publish. An unhandled
+      // method returns HTTP 404 / JSON-RPC -32601 and can abort enrollment
+      // even when tools/list succeeds. Advertise empty resources/prompts and
+      // answer those queries without invoking the executable OXP owner.
+      mcp.setRequestHandler("resources/list", async () => ({ resources: [] }))
+      mcp.setRequestHandler("resources/templates/list", async () => ({ resourceTemplates: [] }))
+      mcp.setRequestHandler("prompts/list", async () => ({ prompts: [] }))
       mcp.setRequestHandler("tools/list", async (request) => options.paginate(tools, request.params?.cursor))
       mcp.setRequestHandler("tools/call", async (request, ctx) => {
         const params = record(request.params) ?? {}

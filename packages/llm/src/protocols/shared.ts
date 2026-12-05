@@ -34,6 +34,18 @@ export const optionalArray = <const S extends Schema.Top>(schema: S) => Schema.o
 export const optionalNull = <const S extends Schema.Top>(schema: S) => Schema.optional(Schema.NullOr(schema))
 
 /**
+ * Provider-native usage payload without the shared OpenCode Console economics
+ * extension. Keeps source attribution exact: `providerMetadata[provider]`
+ * must not absorb `cost`/`opencode` from the response envelope.
+ */
+export const providerUsage = (usage: object): Record<string, unknown> => {
+  const rest = { ...usage } as Record<string, unknown>
+  delete rest.cost
+  delete rest.opencode
+  return rest
+}
+
+/**
  * Lenient optional key: decodes when present and valid, silently drops the
  * key when the provider sends an unknown shape instead of failing the whole
  * body. Ported from upstream `ai` shared toolkit for forward-compatible

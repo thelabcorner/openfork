@@ -178,8 +178,24 @@ ChatGPT parent
   -> OpenAI Secure MCP Tunnel
   -> dedicated OXP loopback MCP endpoint in sidecar
   -> OXP adapter
-  -> authoritative Core/V1 owners
+  -> authoritative local Core/V1 owners
+  -> (when selected) local OFXP client
+  -> explicitly trusted remote OFXP peer and its granted capability
 ```
+
+This is the single-entry-device cross-runtime path: ChatGPT reaches the
+configured OpenFork host through OXP, and that host can route selected
+operations to its trusted OFXP peers. The call retains the OXP connector
+principal while OFXP authenticates the peer link and the remote host enforces
+its own peer grant and root. This covers remote augmentation capabilities,
+Session list/get/selection/messages/children/search, basic Session lifecycle controls,
+separately granted prompt admission, model selection, subagent-job promotion,
+todo updates, and bounded
+root-validated recursive deletion; todo/checkpoint/Goal-status reads; and Permission/Question request
+supervision. Checkpoint reads are pinned to one Session; restore remains
+unavailable because its write scope is worktree-wide. Remote actions
+execute against the peer's native owners. It does not merge remote native
+Session databases into local `openfork_session` supervision.
 
 The ChatGPT parent does **not** receive a backing OpenFork Session. Its current
 ability to invoke OXP is additionally bounded by a host-side, non-renewing
@@ -361,6 +377,36 @@ Higher layers decide *what* session/tool work should happen. The LLM layer decid
 
 This is especially important for System-message authority: provider wire roles are a
 projection of semantic authority and capability, not the canonical ownership model.
+
+### WorkBuddy catalog revalidation (explicit model-picker demand)
+
+`packages/opencode/src/plugin/workbuddy.ts` owns the passive WorkBuddy fallback
+and account-qualified model materialization. It must not fetch from Tencent during
+ordinary `Provider.list()`; instead its live discovery hook supplies account
+eligible models on selected-provider demand. The pure
+`src/plugin/workbuddy-product-config.ts` composes global CLI allowlists and
+enterprise SmartMerge chat-tag additions before rates/promotions are projected.
+Remote success may remove an obsolete model; a network failure or partial source
+outage must not erase the last complete verified model set.
+
+The provider owner in `src/provider/provider.ts` coalesces the selected
+WorkBuddy refresh, enforces a five-minute success TTL and retry backoff, and
+invalidates those windows when the local account/credential revision changes.
+The Tier-2 authenticated `POST /provider/:providerID/catalog/refresh` requires an
+explicit workspace directory and never refreshes unrelated providers. The
+desktop model selector renders existing models immediately and revalidates
+nonblocking on WorkBuddy availability. Source failure classes, cached enterprise
+contributions and degraded freshness are returned as nonsecret diagnostics.
+Published free-credit claims expire at the earlier of their explicit promotional
+deadline or **five minutes after the server's last successful catalog discovery**.
+A missing/stale rate is an explicit unknown sentinel, not evidence of free
+pricing, and one picker-scoped timer schedules the next trust-boundary change.
+The OpenAI-compatible WorkBuddy loopback `/v1/models` projection uses the same
+eligible union for bare IDs and rejects nonexistent pinned accounts. Account
+credentials, raw upstream payloads and authentication tokens never enter
+the catalog response. See `docs/plans/workbuddy-catalog-parity-2026-11-06.md`
+for test receipts, live free-generation certification, and installed-desktop
+rollout requirements.
 
 ### Model primitives and semantic inference
 

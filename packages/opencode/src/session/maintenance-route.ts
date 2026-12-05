@@ -4,6 +4,7 @@ import type { ModelV2 } from "@opencode-ai/core/model"
 import type { ProviderRoute } from "@opencode-ai/core/provider-route"
 import type { ProviderRouteResolution } from "@opencode-ai/core/provider-route-resolution"
 import type { ProviderV2 } from "@opencode-ai/core/provider"
+import type { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
 import type { SessionSchema } from "@opencode-ai/core/session/schema"
 import type { UsageRouteAttribution } from "@opencode-ai/core/usage/route-attribution"
 import type { Provider } from "@/provider/provider"
@@ -88,6 +89,8 @@ export const resolveMaintenanceModel = Effect.fn("MaintenanceRoute.resolveMainte
     readonly providerID: ProviderV2.ID
     readonly modelID: ModelV2.ID
     readonly accountID?: string
+    /** Explicit one-shot composer picker intent, never persisted to the parent Session. */
+    readonly routeIntent?: ProviderRouteIntent.Info
     readonly explicitAccount?: boolean
     /**
      * Explicitly configured maintenance models may own a distinct provider
@@ -167,7 +170,9 @@ export const resolveMaintenanceModel = Effect.fn("MaintenanceRoute.resolveMainte
       .resolveTransientRoutedModel({
         providerID: input.providerID,
         modelID: input.modelID,
-        ...(input.accountID ? { accountID: input.accountID } : { routeIntent: { kind: "strategy" as const } }),
+        ...(input.accountID
+          ? { accountID: input.accountID }
+          : { routeIntent: input.routeIntent ?? { kind: "strategy" as const } }),
         executionPurpose: "special-agent",
       })
       .pipe(Effect.option)

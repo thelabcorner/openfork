@@ -19,6 +19,7 @@ export const GitTool = Tool.define<typeof Parameters, Metadata, AppProcess.Servi
       parameters: Parameters,
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context<Metadata>) =>
         Effect.gen(function* () {
+          GitTyped.validateInput(params)
           const instance = yield* InstanceState.context
           const root = yield* GitTyped.resolveWorktreeRoot(app, instance.directory)
           const mode = params.mode ?? "status"

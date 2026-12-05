@@ -663,7 +663,8 @@ describe("tool.registry", () => {
 
       const find = tools.find((tool) => tool.id === "find")
       if (!find) throw new Error("find tool missing")
-      expect(find.description).toContain("exactly one")
+      expect(find.description).toContain("`grep` + `glob`")
+      expect(find.description).toContain('syntax:"literal"')
       expect(find.description).toContain("`glob`")
       expect(find.description).toContain("`grep`")
     }),
@@ -802,6 +803,36 @@ describe("tool.registry", () => {
       expect(refs).not.toContain("native:edit")
       expect(refs).not.toContain("native:write")
       expect(refs).toContain("native:sqlite")
+    }),
+  )
+
+  it.instance("session permission, owner aliases, turn flags and discovery cache agree on restrictions", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agents = yield* Agent.Service
+      const agent = yield* agents.defaultInfo()
+      const request = { providerID: ProviderV2.ID.opencode, modelID: ModelV2.ID.make("claude-test"), agent }
+      const allowed = yield* registry.capabilities(request)
+      const deny = Permission.fromConfig({ task: "deny", swarm: "deny", sqlite: "deny" })
+      const denied = yield* registry.capabilities({ ...request, permission: deny })
+      for (const ref of ["native:task", "native:swarm", "native:swarm_create", "native:sqlite"]) {
+        const registration = denied.byRef!.get(ref)!
+        expect(registration.availability).toMatchObject({ status: "restricted", direct: false, broker: false, code: false })
+        expect(CodeService.describe(denied, ref).item.callable).toBe(false)
+        expect(CodeService.search(denied, { query: ref }).restricted?.[0]?.ref).toBe(ref)
+        const authorization = yield* Effect.exit(registration.authorize({ authority: { ruleset: Permission.merge(agent.permission, deny) }, args: {} }))
+        expect(Exit.isFailure(authorization)).toBe(true)
+      }
+      expect(allowed.byRef!.get("native:task")?.availability?.direct).toBe(true)
+      expect(allowed.searchGeneration).not.toBe(denied.searchGeneration)
+      expect(allowed.generation).not.toBe(denied.generation)
+      expect(CodeService.search(allowed, { query: "native:task" }).items.some((item) => item.ref === "native:task")).toBe(true)
+      const disabled = yield* registry.capabilities({ ...request, turnTools: { task: false, tool: false } })
+      expect(disabled.byRef!.get("native:task")?.availability).toMatchObject({ status: "restricted", direct: false, code: false })
+      expect(disabled.byRef!.get("native:sqlite")?.availability?.broker).toBe(false)
+      const depth = yield* registry.capabilities({ ...request, taskRestriction: "Task delegation depth limit reached (1)." })
+      expect(depth.byRef!.get("native:task")?.availability?.reason).toContain("depth limit")
+      expect(CodeService.describe(depth, "native:task").item.callable).toBe(false)
     }),
   )
 
@@ -1745,7 +1776,7 @@ describe("toolMayMutateWorkspace policy", () => {
   })
 
   test("delegators are classified read-only; their nested tools are guarded separately", () => {
-    for (const id of ["task", "session", "goal", "swarm_create", "invalid", "question"]) {
+    for (const id of ["task", "task_feedback", "session", "goal", "swarm_create", "invalid", "question"]) {
       expect(`${id}=${toolMayMutateWorkspace(id, {})}`).toBe(`${id}=false`)
     }
   })

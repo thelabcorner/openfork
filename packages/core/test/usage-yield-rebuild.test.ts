@@ -35,6 +35,26 @@ function normalizeEntries(entries: readonly UsageYield.Entry[]) {
 }
 
 describe("UsageYield rebuild equivalence", () => {
+  it.live("bulk list uses the leased scan reader instead of monopolizing the interactive lane", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const original = database.withScanDb
+      expect(original).toBeDefined()
+      let leases = 0
+      database.withScanDb = (read, options) => {
+        leases++
+        return original!(read, options)
+      }
+      try {
+        const usage = yield* UsageYield.Service
+        expect(yield* usage.list()).toEqual([])
+        expect(leases).toBe(1)
+      } finally {
+        database.withScanDb = original
+      }
+    }),
+  )
+
   it.live("rebuilds the exact incremental statistical projection from chronological usage history", () =>
     Effect.gen(function* () {
       const usage = yield* UsageRecord.Service

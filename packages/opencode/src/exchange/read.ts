@@ -4,6 +4,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { CodingActivity } from "@opencode-ai/core/coding-activity"
 import { ToolOutputProjection } from "@opencode-ai/core/tool-output-projection"
 import { ReadFilesystem } from "@/read/filesystem"
+import { FileSearch } from "@/search/filesystem"
 import { renderGrep } from "@/tool/read/inspect"
 import { isPdfAttachment, isVideoAttachment, isAudioAttachment, isAmbiguousTsPath, resolveAttachmentMime } from "@/util/media"
 import { videoContactSheetEvidence } from "./media-preview"
@@ -52,6 +53,7 @@ export interface Input {
   readonly ripgrep?: Ripgrep.Interface
   readonly offset?: number
   readonly limit?: number
+  readonly columnOffset?: number
   readonly signal?: AbortSignal
   /** Explicit OXP single-target multimodal presentation, with bounded bytes. */
   readonly inlineMedia?: boolean
@@ -84,7 +86,7 @@ function positive(value: number | undefined, fallback: number) {
 }
 
 export function statFingerprint(stat: { readonly mtime: Option.Option<Date>; readonly size: unknown }) {
-  return `${Option.getOrElse(stat.mtime, () => new Date(0)).getTime()}:${Number(stat.size)}`
+  return ReadFilesystem.statFingerprint(stat)
 }
 
 /**
@@ -113,30 +115,42 @@ const recordRead = (input: Input) =>
   }).pipe(Effect.ignore)
 
 function dependency(error: unknown): Error {
+  if (error instanceof ReadFilesystem.InvalidWindow) return new InvalidArgument({ detail: error.message })
   if (error instanceof ReadFilesystem.Aborted || (error instanceof globalThis.Error && error.name === "AbortError")) {
     return new Cancelled({ detail: "Read was cancelled" })
   }
   return new DependencyUnavailable({ detail: "Read dependency is unavailable" })
 }
 
-function renderWindow(displayPath: string, file: ReadFilesystem.LineResult) {
+function renderWindow(displayPath: string, file: ReadFilesystem.LineResult, fingerprint: string): {
+  output: string
+  truncated: boolean
+  nextOffset?: number
+  continuation?: ReturnType<typeof ReadFilesystem.continuation>
+} {
   const last = file.raw.length === 0 ? file.offset - 1 : file.offset + file.raw.length - 1
   const next = last + 1
-  let output = `<path lines="${file.count}">${displayPath}</path>\n<type>file</type>\n<content>\n`
+  let output = `<path ${file.cut ? "linesAtLeast" : "lines"}="${file.count}">${displayPath}</path>\n<type>file</type>\n<content>\n`
   output += file.raw.map((line, index) => `${index + file.offset}: ${line}`).join("\n")
-  if (file.clamped && file.requestedOffset !== undefined) {
+  const continuation = ReadFilesystem.continuation(file, fingerprint)
+  if (continuation) {
+    output += `\n\n(Incomplete line ${continuation.offset}. Resume with action="read", offset=${continuation.offset}, columnOffset=${continuation.columnOffset}, limit=1, expectedFingerprint=${JSON.stringify(fingerprint)} before advancing.)`
+  } else if (file.clamped && file.requestedOffset !== undefined) {
     output += `\n\n(offset ${file.requestedOffset} is past end of file — ${file.count} lines. Showing last page ${file.offset}-${Math.max(file.offset, last)}.)`
-  } else if (file.cut || file.more) {
+  } else if (file.cut) {
+    output += `\n\n(Output capped. Showing lines ${file.offset}-${last}; total line count unknown. Use offset=${next} to continue.)`
+  } else if (file.more) {
     output += `\n\n(Showing lines ${file.offset}-${last} of ${file.count}. Use offset=${next} to continue.)`
   } else {
     output += `\n\n(End of file - total ${file.count} lines)`
   }
+  if (file.tailBudgetClipped) output += `\n(Tail byte budget retained only a suffix of the requested lines; read earlier lines starting before offset=${file.offset}.)`
   output += "\n</content>"
-  const truncated = file.cut || file.more
+  const truncated = file.cut || file.more || file.tailBudgetClipped === true
   return {
     output,
     truncated,
-    ...(truncated ? { nextOffset: next } : {}),
+    ...(continuation ? { continuation } : file.cut || file.more ? { nextOffset: next } : {}),
   }
 }
 
@@ -162,6 +176,7 @@ function project(result: Result, marker: string) {
         ? Math.max(1, OUTPUT_LINES - 16)
         : Math.max(1, Math.min(OUTPUT_LINES - 16, Math.floor(span * retainedRatio * 0.8)))
     delete metadata.nextOffset
+    delete metadata.continuation
     metadata.retryOffset = retryOffset
     metadata.recommendedLimit = recommendedLimit
   }
@@ -180,12 +195,16 @@ export function execute<E>(fs: FSUtil.Interface, input: Input, hooks: Hooks<E>):
   return Effect.gen(function* () {
     if (input.signal?.aborted) return yield* new Cancelled({ detail: "Read was cancelled" })
     const action = input.action ?? "read"
+    if (input.columnOffset !== undefined && (action !== "read" || input.offset === undefined || !Number.isSafeInteger(input.columnOffset) || input.columnOffset < 1)) {
+      return yield* new InvalidArgument({ detail: "columnOffset requires a positive line offset and action=read; copy the returned continuation" })
+    }
     const before = yield* fs.stat(input.path).pipe(Effect.mapError(dependency))
     if (input.expectedFingerprint !== undefined && statFingerprint(before) !== input.expectedFingerprint) {
-      return yield* new Conflict({ detail: "File changed since symbol location; retry before relying on this window" })
+      return yield* new Conflict({ detail: "File changed since the prior observation; restart the read before relying on this window" })
     }
 
     if (before.type === "Directory") {
+      if (input.columnOffset !== undefined) return yield* new InvalidArgument({ detail: "columnOffset requires a text file, not a directory" })
       if (action === "grep") {
         return yield* new InvalidArgument({ detail: "File grep requires a text file, not a directory" })
       }
@@ -245,6 +264,7 @@ export function execute<E>(fs: FSUtil.Interface, input: Input, hooks: Hooks<E>):
       })
     }
     if (SUPPORTED_IMAGE_MIMES.has(mime) || isPdfAttachment(mime) || isVideoAttachment(mime) || isAudioAttachment(mime)) {
+      if (input.columnOffset !== undefined) return yield* new InvalidArgument({ detail: "columnOffset requires text, not a media attachment" })
       let mediaContent: Result["mediaContent"]
       let mediaReason: string | undefined
       let mediaDelivery: "descriptor-only" | "inline-image" | "inline-audio" | "sampled-video" = "descriptor-only"
@@ -351,7 +371,7 @@ export function execute<E>(fs: FSUtil.Interface, input: Input, hooks: Hooks<E>):
       }
       yield* hooks.revalidate().pipe(Effect.asVoid)
       yield* recordRead(input)
-      const output = renderGrep(input.displayPath, input.pattern, found.hits, found.truncated)
+      const output = renderGrep(input.displayPath, input.pattern, found.hits, found.truncated, found.coverage)
       return {
         result: project(
           {
@@ -360,8 +380,10 @@ export function execute<E>(fs: FSUtil.Interface, input: Input, hooks: Hooks<E>):
             metadata: {
               action: "grep",
               path: input.displayPath,
-              matches: found.hits.length,
-              truncated: found.truncated,
+               matches: found.hits.length,
+               truncated: found.truncated || FileSearch.incomplete(found.coverage),
+               coverage: found.coverage,
+               coverageIncomplete: FileSearch.incomplete(found.coverage),
             },
           },
           input.projectionMarker ?? "<note>File grep output truncated; narrow the pattern</note>",
@@ -373,14 +395,12 @@ export function execute<E>(fs: FSUtil.Interface, input: Input, hooks: Hooks<E>):
 
     const limit = yield* positive(
       input.limit,
-      action === "tail" ? ReadFilesystem.DEFAULT_TAIL : ReadFilesystem.DEFAULT_READ_LIMIT,
+      input.columnOffset !== undefined ? 1 : action === "tail" ? ReadFilesystem.DEFAULT_TAIL : ReadFilesystem.DEFAULT_READ_LIMIT,
     )
     const offset = yield* positive(input.offset, 1)
-    const file = yield* (
-      action === "tail"
-        ? ReadFilesystem.tail(fs, input.path, limit, input.signal)
-        : ReadFilesystem.clampRead(fs, input.path, { limit, offset, signal: input.signal })
-    ).pipe(Effect.mapError(dependency))
+    const file: ReadFilesystem.LineResult = action === "tail"
+      ? yield* ReadFilesystem.tail(fs, input.path, limit, input.signal).pipe(Effect.mapError(dependency))
+      : yield* ReadFilesystem.clampRead(fs, input.path, { limit, offset, columnOffset: input.columnOffset, signal: input.signal }).pipe(Effect.mapError(dependency))
 
     const after = yield* fs.stat(input.path).pipe(Effect.mapError(dependency))
     if (after.type !== "File" || statFingerprint(before) !== statFingerprint(after)) {
@@ -390,7 +410,7 @@ export function execute<E>(fs: FSUtil.Interface, input: Input, hooks: Hooks<E>):
     }
     yield* hooks.revalidate().pipe(Effect.asVoid)
     yield* recordRead(input)
-    const rendered = renderWindow(input.displayPath, file)
+    const rendered = renderWindow(input.displayPath, file, statFingerprint(after))
     return {
       result: project(
           {
@@ -403,11 +423,16 @@ export function execute<E>(fs: FSUtil.Interface, input: Input, hooks: Hooks<E>):
             metadata: {
               action,
               path: input.displayPath,
-              lines: file.count,
+               lines: file.count,
+               lineCountComplete: !file.cut,
               offset: file.offset,
               ...(tsSource ? { detectedFileKind: "typescript-candidate", detection: "verified-text-not-video" } : {}),
               ...(tsTranslation ? { detectedFileKind: "qt-translation", detection: "xml-content-header" } : {}),
-              ...(rendered.nextOffset === undefined ? {} : { nextOffset: rendered.nextOffset }),
+               ...(rendered.nextOffset === undefined ? {} : { nextOffset: rendered.nextOffset }),
+               ...(rendered.continuation ? { continuation: rendered.continuation } : {}),
+               ...(file.columnOffset === undefined ? {} : { columnOffset: file.columnOffset }),
+               evidenceCoverage: file.partialLine || file.columnOffset !== undefined ? "partial-line" : "line-window",
+               ...(file.tailBudgetClipped ? { tailBudgetClipped: true } : {}),
             truncated: rendered.truncated,
           },
         },

@@ -15,6 +15,9 @@ type Evidence = NonNullable<MemorySchema.RememberInput["evidence"]>[number]
 const MESSAGE_SOURCES = new Set(["user_message", "assistant_message", "tool_output"])
 const MAX_EVIDENCE = 32
 
+/** Rejected evidence is a validation failure, not a dependency failure. */
+export class InvalidEvidence extends Error {}
+
 /**
  * Verify that *claimed* Session evidence points to existing, authorized
  * records. It does NOT establish semantic entailment between the cited record
@@ -31,7 +34,7 @@ export function verify(
 ): Effect.Effect<void, Error> {
   return Effect.gen(function* () {
     if (evidence.length > MAX_EVIDENCE) {
-      return yield* Effect.fail(new Error(`Memory evidence exceeds the ${MAX_EVIDENCE}-reference verification limit.`))
+      return yield* Effect.fail(new InvalidEvidence(`Memory evidence exceeds the ${MAX_EVIDENCE}-reference verification limit.`))
     }
     // Evidence commonly cites many messages in one Session. Session project /
     // workspace ownership is immutable within this verification; checking an
@@ -45,11 +48,13 @@ export function verify(
       const partID = source.part_id?.trim()
       const isMessage = MESSAGE_SOURCES.has(source.source_type)
       if (source.source_type === "session" && !sessionID)
-        return yield* Effect.fail(new Error("Session evidence requires session_id."))
+        return yield* Effect.fail(new InvalidEvidence("Session evidence requires session_id."))
       if (isMessage && (!sessionID || !messageID))
-        return yield* Effect.fail(new Error(`${source.source_type} evidence requires session_id and message_id.`))
+        return yield* Effect.fail(new InvalidEvidence(
+          `${source.source_type} evidence requires session_id and message_id. Retrieve the actual IDs from Session history; external OXP/OFXP calls have no implicit Session. For tool_output, include the exact tool part_id as well.`,
+        ))
       if ((messageID && !sessionID) || (partID && (!messageID || !sessionID)))
-        return yield* Effect.fail(new Error("Message/part evidence must include its owning session_id and message_id."))
+        return yield* Effect.fail(new InvalidEvidence("Message/part evidence must include its owning session_id and message_id."))
       if (!sessionID) continue
 
       if (!authorizedSessions.has(sessionID)) {
@@ -58,7 +63,7 @@ export function verify(
         }).from(SessionTable).where(eq(SessionTable.id, sessionID as any)).get().pipe(Effect.orDie)
         if (!session || session.project !== context.projectID ||
             (scope === "workspace" && (!context.workspaceID || session.workspace !== context.workspaceID))) {
-          return yield* Effect.fail(new Error("Memory evidence Session is missing or outside the authorized scope."))
+          return yield* Effect.fail(new InvalidEvidence("Memory evidence Session is missing or outside the authorized scope."))
         }
         authorizedSessions.add(sessionID)
       }
@@ -71,7 +76,7 @@ export function verify(
         session: SessionMessageTable.session_id, type: SessionMessageTable.type, data: SessionMessageTable.data,
       }).from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID as any)).get().pipe(Effect.orDie)
       if (String(legacy?.session ?? modern?.session ?? "") !== sessionID)
-        return yield* Effect.fail(new Error("Memory evidence message does not belong to the authorized Session."))
+        return yield* Effect.fail(new InvalidEvidence("Memory evidence message does not belong to the authorized Session."))
       const role = legacy?.data.role ?? modern?.type
       if (source.source_type === "user_message") {
         // The provider's `user` role can represent a host continuation or
@@ -91,13 +96,13 @@ export function verify(
               // it reads type and producer-stamped provenance without hydration.
             } as unknown as SessionMessage.Message) === "user"
         if (!semanticUser)
-          return yield* Effect.fail(new Error("Memory user_message evidence does not reference a user-owned turn."))
+          return yield* Effect.fail(new InvalidEvidence("Memory user_message evidence does not reference a user-owned turn."))
       }
       if ((source.source_type === "assistant_message" || source.source_type === "tool_output") && role !== "assistant")
-        return yield* Effect.fail(new Error("Memory assistant/tool evidence does not reference an assistant turn."))
+        return yield* Effect.fail(new InvalidEvidence("Memory assistant/tool evidence does not reference an assistant turn."))
 
       if (source.source_type === "tool_output" && !partID)
-        return yield* Effect.fail(new Error("tool_output requires an exact tool part_id, not just an assistant assertion."))
+        return yield* Effect.fail(new InvalidEvidence("tool_output requires an exact tool part_id, not just an assistant assertion."))
       if (!partID) continue
       if (modern) {
         // Current-model sessions do not write V1 parts. Their authoritative
@@ -112,16 +117,16 @@ export function verify(
           ))
           .limit(1).get().pipe(Effect.orDie)
         if (source.source_type !== "tool_output" || !call)
-          return yield* Effect.fail(new Error("Memory evidence does not reference a durable current-model tool call."))
+          return yield* Effect.fail(new InvalidEvidence("Memory evidence does not reference a durable current-model tool call."))
         continue
       }
       const part = yield* db.select({
         message: PartTable.message_id, session: PartTable.session_id, kind: legacyPartKind,
       }).from(PartTable).where(eq(PartTable.id, partID as any)).get().pipe(Effect.orDie)
       if (!part || String(part.message) !== messageID || String(part.session) !== sessionID)
-        return yield* Effect.fail(new Error("Memory evidence part does not belong to the cited message."))
+        return yield* Effect.fail(new InvalidEvidence("Memory evidence part does not belong to the cited message."))
       if (source.source_type === "tool_output" && part.kind !== "tool")
-        return yield* Effect.fail(new Error("tool_output evidence must reference a tool part."))
+        return yield* Effect.fail(new InvalidEvidence("tool_output evidence must reference a tool part."))
     }
   })
 }

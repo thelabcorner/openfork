@@ -5,6 +5,7 @@ import { tabSessionState } from "../titlebar-tab-state"
 import { isTitleRegenerationPending, sessionApiOf } from "../titlebar-tab-actions"
 import { createSessionTitleRegeneration } from "../session-title-regeneration"
 import { stopSession } from "@/utils/session-stop"
+import { resumeSession } from "@/utils/session-resume"
 import { showToast } from "@/utils/toast"
 
 /**
@@ -45,14 +46,22 @@ export function createSessionControlActions(input: {
     const id = input.sessionID
     const a = api()
     if (!id || !a) return
-    void a.pause({ sessionID: id })
+    void a.pause({ sessionID: id }).catch((error) => showToast({
+      variant: "error",
+      title: "Unable to pause session",
+      description: error instanceof Error ? error.message : String(error),
+    }))
   }
 
   const resume = () => {
     const id = input.sessionID
     const a = api()
     if (!id || !a) return
-    void a.resume({ sessionID: id })
+    void resumeSession(a, id).catch((error) => showToast({
+      variant: "error",
+      title: "Unable to resume session",
+      description: error instanceof Error ? error.message : String(error),
+    }))
   }
 
   const titleRegeneration = createSessionTitleRegeneration({

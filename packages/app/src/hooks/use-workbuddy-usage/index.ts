@@ -4,6 +4,7 @@ import { useLimits, type LimitsState } from "@/hooks/use-limits"
 import { parseWorkBuddyKey, workBuddyCredits, workBuddyAccountCreditsExhausted, type ProviderResult } from "@/utils/limits-format"
 import { roundWorkBuddyRate } from "@/utils/workbuddy-limits"
 import { splitMultiAccountModelID } from "@/utils/model-account-identity"
+import { projectWorkBuddyRate, type WorkBuddyPublishedRate } from "@/utils/workbuddy-catalog-refresh"
 
 /**
  * WorkBuddy stretch estimates for the model picker.
@@ -104,7 +105,12 @@ export function splitWorkBuddyModelID(modelID: string): { id: string; accountID?
   return split.accountID ? { id: contextID, accountID: split.accountID } : { id: contextID }
 }
 
-export function useWorkBuddyUsage(options?: { now?: Accessor<number>; limits?: LimitsState }): WorkBuddyUsageState {
+export function useWorkBuddyUsage(options?: {
+  now?: Accessor<number>
+  limits?: LimitsState
+  /** Fresh provider-catalog rates take precedence over independently cached quota metadata. */
+  catalogRateFor?: (modelID: string) => WorkBuddyPublishedRate | undefined
+}): WorkBuddyUsageState {
   /**
    * `useLimits` owns a network resource and a side-effecting `createEffect`, so
    * it must be instantiated ONCE per view — never per row. Callers that cannot
@@ -121,7 +127,7 @@ export function useWorkBuddyUsage(options?: { now?: Accessor<number>; limits?: L
     }
   }
   const empty = () => undefined
-  const noRate = () => undefined
+  const noRate = (modelID: string) => projectWorkBuddyRate(options?.catalogRateFor?.(modelID))
   if (!limits) {
     return {
       accounts: () => [],
@@ -225,21 +231,7 @@ export function useWorkBuddyUsage(options?: { now?: Accessor<number>; limits?: L
   const rateFor = (modelID: string) => {
     const { id, accountID } = splitWorkBuddyModelID(modelID)
     const entry = result()?.usage?.models?.[id]
-    if (!entry) return undefined
-    // `rate` is per-request credits. 0 means unpublished unless rateFree says
-    // the catalog is advertising it as genuinely free right now.
-    const published = entry.rate ?? 0
-    const observed = observedRateFor(id, accountID)
-    const rate = observed ?? published
-    const free = entry.rateFree === true || (rate <= 0 && !!entry.promotionLabel)
-    return {
-      rate,
-      free,
-      label: entry.rateLabel ?? "",
-      /** True when `rate` came from real usage rather than the catalog. */
-      personalized: observed !== undefined,
-      ...(entry.promotionLabel ? { promotion: entry.promotionLabel } : {}),
-    }
+    return projectWorkBuddyRate(options?.catalogRateFor?.(modelID), entry, observedRateFor(id, accountID))
   }
 
   const forModel = (modelID: string): WorkBuddyModelUsage | undefined => {

@@ -19,19 +19,26 @@ ${workdirSection}
 
 Use `${tmp}` for temporary work outside the workspace. This directory has already been created, already exists, and is pre-approved for external directory access.
 
-IMPORTANT: This tool is for terminal operations like git, npm, docker, etc. DO NOT use it for file operations (reading, writing, editing, searching, finding files) - use the specialized tools for this instead. When exact text bytes or line endings matter, this is a correctness requirement, not merely a convenience.
+IMPORTANT: This tool is for terminal operations like builds, tests, npm, and genuine shell workflows. Prefer dedicated tools for Git, GitHub, Docker and file operations (reading, writing, editing, searching, finding files). When exact text bytes or line endings matter, dedicated file tools are a correctness requirement, not merely a convenience.
 
 ${commandSection}
 
 ${backgroundSection}
 
 # Git and GitHub
+- Prefer the native `git` tool for local status, summary, diff, log, show, stage, unstage, restore, and commit. Its `mode:"shell"` accepts restricted read-only Git argv for additional inspection. Use ordinary shell for unsupported operations (e.g. fetch, push, checkout, rebase), compound programs, or when exact shell semantics are required.
+- For remote GitHub repository, PR, issue, Actions, release, search, and API work, discover the lazy `github` tool with `tool({action:"describe",tool:"github"})`; call it through `tool({action:"call",tool:"github",contract:<returned contract>,args:...})` (or use an already loaded @github descriptor). `action:"command"` accepts argv after `gh`; `catalog`/`describe`, `api`, and `graphql` cover other remote operations. It is not a local Git checkout tool.
+- A standalone Git/gh command may return successful routing guidance without executing anything. Use the suggested operation; if genuinely unsupported, unavailable, or exact shell behavior is required, retry the original command with `forceShell:true`. This is not a permission override: never use shell to circumvent denial, confirmation, or scope restrictions. Do not treat guidance as command output.
 - Only commit, amend, push, or create PRs when explicitly requested.
-- Before committing, inspect `git status`, `git diff`, and `git log --oneline -10`; stage only intended files and never commit secrets.
+- Before committing, inspect Git status, diff, and recent log using the `git` tool; stage only intended files and never commit secrets. A typed commit defaults to a dry run and requires explicit confirmation for execution.
 - Write a concise commit message that matches the repo style.
 - Do not update git config, skip hooks, use interactive `-i`, force-push, or create empty commits unless explicitly requested.
 - If a commit fails or hooks reject it, fix the issue and create a new commit; do not amend the failed commit.
 - Before creating a PR, inspect status, diff, remote tracking, recent commits, and the diff from the base branch.
 - Review all commits included in the PR, not just the latest commit.
-- For multiline PR bodies, use the dedicated Write tool to create a temporary body file, then pass it with `gh pr create --body-file <file>` instead of embedding Markdown through command substitution/heredoc quoting layers.
-- Use `gh` for GitHub tasks, including PRs, issues, checks, and releases; return the PR URL when done.
+- Pass explicit multiline PR body text directly to the structured `github` command (or API). For a genuine shell-only fallback, use the dedicated Write tool for a temporary body file and `--body-file` rather than nested quoting. Return the PR URL when done.
+
+# Docker and Compose
+- Prefer the lazy `docker` tool for supported, scoped Docker and Compose observation and diagnostics. Discover it with `tool({action:"describe",tool:"docker"})` unless an @docker descriptor is already loaded, then use the exact returned contract and action schema.
+- Resolve the authorized context and project before choosing a service or container. Do not assume a repository grant gives authority over unrelated daemon resources. Use file tools for Dockerfile and Compose edits.
+- A standalone Docker observation may return routing guidance without executing anything. Do not treat that guidance as command output. Use `forceShell:true` only for genuinely unsupported operations or exact original shell semantics, never to circumvent denial or scope restrictions.

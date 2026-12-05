@@ -5,6 +5,19 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { MessageID, SessionID } from "./schema"
 import { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
+import type { Image } from "@/image/image"
+import type { Session } from "./session"
+import type { HostOwnedSessionError } from "./prompt"
+
+/**
+ * Honest failure channel for host/user prompt ingress.
+ *
+ * Image failures occur while normalizing attachment parts, host ownership
+ * failures occur at admission, and `Session.BusyError` can surface when the
+ * canonical loop loses an execution-ownership race. Consumers must handle these
+ * as recoverable domain outcomes instead of relying on a never-error seam.
+ */
+export type PromptFailure = Image.Error | HostOwnedSessionError | Session.BusyError
 
 /**
  * Protocol-neutral Session prompt contract shared by trusted host producers.
@@ -49,6 +62,13 @@ export type PromptInput = Schema.Schema.Type<typeof PromptInput>
 /** Trusted producer attribution for host-authored conversational turns. */
 export type HostPromptProvenance =
   | {
+      readonly source: typeof SessionTurnProvenance.Source.AgentGoalInstruction
+      readonly sourceMessageID?: MessageID
+      /** Durable per-turn correlation (sending agent session id). */
+      readonly ref: string
+      readonly principalRef?: never
+    }
+  | {
       readonly source: typeof SessionTurnProvenance.Source.OxpDelegation
       readonly sourceMessageID?: MessageID
       /** Durable per-turn correlation persisted in message provenance. */
@@ -82,11 +102,26 @@ export interface UserActionPromptProvenance {
 export interface SessionPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
   resolvePromptParts(template: string): Effect.Effect<PromptInput["parts"]>
-  prompt(input: PromptInput, provenance?: HostPromptProvenance): Effect.Effect<SessionV1.WithParts>
+  prompt(input: PromptInput, provenance?: HostPromptProvenance): Effect.Effect<SessionV1.WithParts, PromptFailure>
+  /**
+   * Admit an agent-sent Goal instruction into another Session as a trusted
+   * `agent.goal-instruction` host turn (correlation `ref` = sender Session).
+   * The receiving agent's `goal` tool sees it as a delegated authority, never
+   * as a human turn.
+   */
+  agentGoalInstruction?(input: {
+    readonly sessionInputID: string
+    readonly targetSessionID: SessionID
+    readonly senderSessionID: SessionID
+    readonly instruction: string
+  }): Effect.Effect<SessionV1.WithParts, PromptFailure>
   dispatch?(
     input: PromptInput,
     options?: { wait?: boolean; provenance?: HostPromptProvenance },
-  ): Effect.Effect<{ admitted: SessionV1.WithParts; paused: boolean; result?: SessionV1.WithParts }>
+  ): Effect.Effect<
+    { admitted: SessionV1.WithParts; paused: boolean; result?: SessionV1.WithParts },
+    PromptFailure
+  >
   /**
    * Safe-boundary supervisory steering for a running host-owned worker Session.
    *
@@ -110,7 +145,7 @@ export interface SessionPromptOps {
       parts: PromptInput["parts"]
     },
     provenance?: HostPromptProvenance,
-  ): Effect.Effect<SessionV1.WithParts>
+  ): Effect.Effect<SessionV1.WithParts, HostOwnedSessionError>
 }
 
 export * as SessionPromptContract from "./prompt-contract"

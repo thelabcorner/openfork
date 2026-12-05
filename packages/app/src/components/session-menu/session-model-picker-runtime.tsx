@@ -3,7 +3,7 @@ import type { Session } from "@opencode-ai/sdk/v2"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import { ServerConnection } from "@/context/server"
 import { useGlobal } from "@/context/global"
-import { useLocal } from "@/context/local"
+import { commitSessionComposerModel, useLocal } from "@/context/local"
 import { createPromptSession, type PromptModel, type PromptSession } from "@/context/prompt-state"
 import { ServerSDKProvider } from "@/context/server-sdk-provider"
 import { ServerSyncProvider } from "@/context/server-sync"
@@ -12,7 +12,6 @@ import { SDKProvider } from "@/context/sdk"
 import { DirectoryDataProvider } from "@/pages/directory-layout"
 import type { ServerScope } from "@/utils/server-scope"
 import { splitModelIDForProvider } from "@/utils/model-account-identity"
-import { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
 import { commitSessionModelChoice } from "./session-model-picker-commit"
 
 export type SessionModelPickerRequest = {
@@ -43,7 +42,7 @@ const promptFromSession = (session: Session | undefined) => {
     modelID: model.id,
     accountID: model.accountID,
     variant: model.variant,
-    routeIntent: ProviderRouteIntent.canonicalize(routeIntent),
+    routeIntent,
   }
 }
 
@@ -72,6 +71,25 @@ async function applyPromptModelToGroup(
           await prompt.ready.promise
           prompt.model.set(model ? { ...model } : undefined)
           await prompt.flush()
+          // A group model change is a composer model change for every member.
+          // Route it through the same recent / route-intent / variant handling
+          // the composer picker uses, so each member's composer follows the
+          // selection when it is opened (not just its prompt draft).
+          commitSessionComposerModel({
+            scope: serverScope,
+            directory: member.directory,
+            sessionID: member.id,
+            model: model
+              ? {
+                  providerID: model.providerID,
+                  modelID: model.modelID,
+                  variant: model.variant ?? undefined,
+                  routeIntent: model.routeIntent,
+                }
+              : undefined,
+            variant: model?.variant ?? null,
+            recent: true,
+          })
           succeeded++
         } catch {
           failed++

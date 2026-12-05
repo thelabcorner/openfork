@@ -2,6 +2,28 @@ import { describe, expect, test } from "bun:test"
 import { GoalCreationPolicy } from "@opencode-ai/core/goal/creation-policy"
 
 describe("GoalCreationPolicy", () => {
+  test("agent creation requires no affirmative human directive or human turn", () => {
+    for (const turn of [undefined, { userMessageID: "msg_task", userText: "Fix the failing test." }, {
+      userMessageID: "msg_e2e",
+      userText: "set an EXHAUSTIVE E2E goal. think critically, ensure it is a comprehensive, long goal",
+    }]) {
+      expect(GoalCreationPolicy.authorizeAgentCreation(turn).allowed).toBe(true)
+    }
+    expect(GoalCreationPolicy.authorizeAgentCreation(undefined)).toEqual({ allowed: true, reason: "agent-initiated" })
+    expect(GoalCreationPolicy.authorizeAgentCreation({
+      userMessageID: "msg_current", userText: "Continue.",
+      priorUserTurns: [{ userMessageID: "msg_no", userText: "Do not create a Goal for this." }],
+    }).allowed).toBe(false)
+    expect(GoalCreationPolicy.authorizeAgentCreation({
+      userMessageID: "msg_agent_task", userText: "Fix the renderer.",
+      delegated: {
+        source: { kind: "agent", actorRef: "ses_parent", instructionMessageID: "msg_agent_task" },
+        instructionText: "Fix the renderer.",
+      },
+    })).toEqual({ allowed: true, reason: "agent-initiated" })
+    expect(GoalCreationPolicy.authorizeUpdate(undefined).allowed).toBe(false)
+  })
+
   test("allows explicit user-directed Goal creation", () => {
     expect(
       GoalCreationPolicy.authorize({
@@ -253,5 +275,104 @@ describe("GoalCreationPolicy", () => {
     expect(GoalCreationPolicy.explicitlyRequestsDraft("Create the goal without activating it.")).toBe(true)
     expect(GoalCreationPolicy.explicitlyRequestsDraft("Make the goal, but not yet.")).toBe(true)
     expect(GoalCreationPolicy.explicitlyRequestsDraft("Create and start a Goal for this.")).toBe(false)
+  })
+
+  test("authorizes delegated OXP/agent instructions as a distinct non-human path", () => {
+    // OXP supervisor: bare objective from an authenticated transport is authority.
+    expect(
+      GoalCreationPolicy.authorize({
+        userMessageID: "msg_delegated",
+        userText: "Refactor the parser",
+        delegated: {
+          source: { kind: "oxp.supervisor", actorRef: "oxp:conn_1" },
+          instructionText: "Refactor the parser",
+        },
+      }),
+    ).toMatchObject({ allowed: true, reason: "delegated-agent-instruction" })
+
+    // Agent-originated: explicit create instruction.
+    expect(
+      GoalCreationPolicy.authorize({
+        userMessageID: "msg_agent_goal",
+        userText: "Create a Goal to ship the release",
+        delegated: {
+          source: { kind: "agent", actorRef: "ses_parent", instructionMessageID: "msg_agent_goal" },
+          instructionText: "Create a Goal to ship the release",
+        },
+      }).allowed,
+    ).toBe(true)
+
+    // A delegated decline never grants creation.
+    expect(
+      GoalCreationPolicy.authorize({
+        userMessageID: "msg_delegated_no",
+        userText: "Do not create a goal",
+        delegated: {
+          source: { kind: "agent", actorRef: "ses_parent", instructionMessageID: "msg_delegated_no" },
+          instructionText: "Do not create a goal",
+        },
+      }).allowed,
+    ).toBe(false)
+
+    // Without `delegated`, the same text is not authorization.
+    expect(
+      GoalCreationPolicy.authorize({ userMessageID: "msg_bare", userText: "Refactor the parser" }).allowed,
+    ).toBe(false)
+
+    // Agent instructions require an explicit Goal directive; bare objectives
+    // are only authority for the OXP/OFXP `create` action, not agent prompts.
+    expect(
+      GoalCreationPolicy.authorize({
+        userMessageID: "msg_agent_bare",
+        userText: "Refactor the parser",
+        delegated: {
+          source: { kind: "agent", actorRef: "ses_parent", instructionMessageID: "msg_agent_bare" },
+          instructionText: "Refactor the parser",
+        },
+      }).allowed,
+    ).toBe(false)
+  })
+
+  test("delegated updates authorize specification amendment", () => {
+    const delegated = {
+      source: { kind: "oxp.supervisor" as const, actorRef: "oxp:conn_1" },
+      instructionText: "Ship the renderer",
+    }
+    expect(
+      GoalCreationPolicy.authorizeUpdate({
+        userMessageID: "msg_delegated",
+        userText: "Ship the renderer",
+        delegated,
+      }).allowed,
+    ).toBe(true)
+    expect(
+      GoalCreationPolicy.authorizeUpdate({
+        userMessageID: "msg_delegated_no",
+        userText: "Don't update the goal",
+        delegated: { source: delegated.source, instructionText: "Don't update the goal" },
+      }).allowed,
+    ).toBe(false)
+  })
+
+  test("agent-originated updates are authorized by an explicit update directive", () => {
+    const agent = (instructionText: string, userText = instructionText) => ({
+      userMessageID: "msg_agent_update",
+      userText,
+      delegated: {
+        source: { kind: "agent" as const, actorRef: "ses_parent", instructionMessageID: "msg_agent_update" },
+        instructionText,
+      },
+    })
+    // Explicit update directive authorizes even though the same text is not
+    // a creation directive; the creation gate must not run first.
+    expect(GoalCreationPolicy.authorizeUpdate(agent("Update the goal")).allowed).toBe(true)
+    expect(GoalCreationPolicy.authorizeUpdate(agent("Revise the current Goal acceptance criteria")).allowed).toBe(true)
+    expect(GoalCreationPolicy.authorizeUpdate(agent("Extend my Goal with another verification step")).allowed).toBe(true)
+    // An agent-originated decline never authorizes.
+    expect(GoalCreationPolicy.authorizeUpdate(agent("Don't update the goal")).allowed).toBe(false)
+    // An agent-originated bare objective still needs an explicit update directive.
+    expect(GoalCreationPolicy.authorizeUpdate(agent("Ship the renderer")).allowed).toBe(false)
+    // An agent-originated creation directive does not authorize an update.
+    expect(GoalCreationPolicy.authorizeUpdate(agent("Create a Goal to ship the release")).allowed).toBe(false)
   })
 })

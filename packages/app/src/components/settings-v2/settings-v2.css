@@ -1249,7 +1249,7 @@
 
 .settings-v2-oxp-hero {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
   gap: 20px;
   padding: 20px;
   border: 0.5px solid var(--v2-border-border-muted);
@@ -1288,7 +1288,7 @@
 .settings-v2-oxp-status-dot {
   position: absolute;
   top: 5px;
-  right: 5px;
+  inset-inline-end: 5px;
   width: 7px;
   height: 7px;
   border: 1.5px solid var(--v2-background-bg-layer-02);
@@ -1595,6 +1595,201 @@
 .settings-v2-oxp-clear-key:disabled {
   cursor: default;
   opacity: 0.5;
+}
+
+.settings-v2-oxp-attachments-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-v2-oxp-attachments-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-v2-oxp-attachment-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px 16px;
+  padding-block: 14px;
+  border-bottom: 0.5px solid var(--v2-border-border-base);
+}
+
+.settings-v2-oxp-attachment-row:last-child {
+  border-bottom: 0;
+}
+
+.settings-v2-oxp-attachment-lead {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.settings-v2-oxp-attachment-icon {
+  display: flex;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  align-items: center;
+  justify-content: center;
+  border: 0.5px solid var(--v2-border-border-muted);
+  border-radius: 8px;
+  background: var(--v2-background-bg-layer-02);
+  color: var(--v2-icon-icon-muted);
+}
+
+.settings-v2-oxp-attachment-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.settings-v2-oxp-attachment-title {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-v2-oxp-attachment-label {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 590;
+  line-height: 16px;
+  color: var(--v2-text-text-base);
+  overflow-wrap: anywhere;
+}
+
+.settings-v2-oxp-attachment-identifier {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  font-family: var(--font-family-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--v2-text-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  unicode-bidi: isolate;
+}
+
+.settings-v2-oxp-attachment-detail {
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--v2-text-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.settings-v2-oxp-attachment-meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+.settings-v2-oxp-attachment-auto {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--v2-text-text-muted);
+}
+
+.settings-v2-oxp-attachment-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.settings-v2-oxp-attachment-url {
+  display: flex;
+  grid-column: 1 / -1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  padding-inline-start: 40px;
+}
+
+.settings-v2-oxp-attachment-url bdi {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.settings-v2-oxp-attachment-url code {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-family-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--v2-text-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-v2-oxp-attachment-url button {
+  flex-shrink: 0;
+}
+
+.settings-v2-oxp-attachment-editor {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-block: 10px;
+  padding: 14px;
+  border: 0.5px solid var(--v2-border-border-muted);
+  border-radius: 10px;
+  background: var(--v2-background-bg-layer-02);
+}
+
+.settings-v2-oxp-attachment-editor-wide {
+  grid-column: 1 / -1;
+}
+
+.settings-v2-oxp-attachment-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-v2-oxp-attachment-field > span {
+  font-size: 12px;
+  font-weight: 530;
+  line-height: 16px;
+  color: var(--v2-text-text-muted);
+}
+
+.settings-v2-oxp-attachment-field [data-component="text-input-v2"] {
+  width: 100%;
+}
+
+.settings-v2-oxp-attachment-editor .settings-v2-oxp-attachment-auto {
+  justify-content: space-between;
+}
+
+.settings-v2-oxp-attachment-editor-actions {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .settings-v2-oxp-diagnostics {
@@ -2739,6 +2934,23 @@
     align-self: flex-end;
   }
 
+  .settings-v2-oxp-attachment-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-v2-oxp-attachment-meta,
+  .settings-v2-oxp-attachment-controls {
+    justify-content: flex-start;
+  }
+
+  .settings-v2-oxp-attachment-url {
+    padding-inline-start: 0;
+  }
+
+  .settings-v2-oxp-attachment-editor {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .settings-v2-ofxp-hero,
   .settings-v2-ofxp-pairing-card {
     grid-template-columns: minmax(0, 1fr);
@@ -2831,7 +3043,6 @@
     grid-column: 2;
     justify-self: start;
   }
-
 }
 
 @media (max-width: 639px) {

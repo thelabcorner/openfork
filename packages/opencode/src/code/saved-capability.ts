@@ -22,6 +22,9 @@ type RegistrationOptions = {
   readonly resolveExact?: (selector: string) => Effect.Effect<LoadedRevision, unknown>
   /** Frozen root capability snapshot used for dependency-contract re-preflight. */
   readonly snapshot?: () => ReadonlyMap<string, Capability.Registration>
+  /** Current discovery policy, never part of a saved execution contract. */
+  readonly discoveryRuleset?: PermissionV1.Ruleset
+  readonly codeRouteEnabled?: boolean
 }
 
 function issueText(issues: readonly unknown[] | undefined) {
@@ -353,9 +356,28 @@ export function registrations(
   return saved.map((registration) => {
     const item = artifacts.get(registration.identity.ref)!
     const diagnostic = diagnostics.get(registration.identity.ref)
+    const structural = item.admitted && !diagnostic
+    const policy = options.discoveryRuleset
+      ? Permission.evaluate("code", permissionPattern(item), options.discoveryRuleset)
+      : undefined
+    const denied = policy?.action === "deny" || options.codeRouteEnabled === false
+    const conditionalDependency = item.envelope.dependencies.some((dependency) =>
+      byRef.get(dependency.ref)?.availability?.status === "restricted",
+    )
     return {
       ...registration,
-      codeCallable: item.admitted && !diagnostic,
+      codeCallable: structural,
+      ...(options.discoveryRuleset ? {
+        availability: {
+          direct: false, broker: false, code: structural && !denied,
+          status: denied ? "restricted" as const
+            : policy?.action === "ask" || conditionalDependency ? "may-require-approval" as const
+            : "eligible" as const,
+          ...(denied ? { reason: "The saved Code invocation is restricted by the current session policy." }
+            : conditionalDependency ? { reason: "One or more dependencies have session restrictions; only the executed branch is checked." }
+            : {}),
+        },
+      } : {}),
       ...(diagnostic ? { diagnostic } : { diagnostic: undefined }),
     } satisfies Capability.Registration
   })

@@ -1,12 +1,28 @@
 import { Effect, Option } from "effect"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 
+export type LineRange = { readonly start: number; readonly end: number }
+const MAX_RANGES = 128
+
+function mergeRanges(ranges: readonly LineRange[], next: LineRange): readonly LineRange[] {
+  const sorted = [...ranges, next].sort((a, b) => a.start - b.start)
+  const merged: LineRange[] = []
+  for (const range of sorted) {
+    const last = merged.at(-1)
+    if (last && range.start <= last.end + 1) merged[merged.length - 1] = { start: last.start, end: Math.max(last.end, range.end) }
+    else merged.push(range)
+  }
+  return merged.slice(-MAX_RANGES)
+}
+
 export type ReadRecord = {
   observedAtMs: number
   exists: boolean
   mtimeMs: number
   size: number
   groundedByRead: boolean
+  /** Undefined only for legacy full-file witnesses. Ranges are version-scoped. */
+  ranges?: readonly LineRange[]
 }
 
 /**
@@ -49,13 +65,20 @@ export class ReadCache {
     this.entries.set(key, record)
   }
 
-  recordRead(sessionID: string, filePath: string, mtimeMs: number, size: number, groundedByRead = true) {
+  recordRead(sessionID: string, filePath: string, mtimeMs: number, size: number, groundedByRead = true, range?: LineRange) {
+    const prior = this.get(sessionID, filePath)
+    const same = prior?.exists && prior.mtimeMs === mtimeMs && prior.size === size ? prior : undefined
+    const full = (groundedByRead && range === undefined) || (same?.groundedByRead && same.ranges === undefined)
+    const ranges = full ? undefined : range && groundedByRead
+      ? mergeRanges(same?.ranges ?? [], range)
+      : same?.ranges ?? []
     this.set(sessionID, filePath, {
       observedAtMs: Date.now(),
       exists: true,
       mtimeMs,
       size,
-      groundedByRead,
+      groundedByRead: Boolean(full || ranges?.length),
+      ranges,
     })
   }
 
@@ -67,6 +90,8 @@ export class ReadCache {
       mtimeMs,
       size,
       groundedByRead: prior?.groundedByRead === true || inheritGrounding,
+      // Writes advance freshness, but may shift line numbers. Do not transfer partial intervals.
+      ...(prior?.ranges === undefined ? {} : { ranges: [] }),
     })
   }
 
@@ -78,6 +103,7 @@ export class ReadCache {
       mtimeMs: 0,
       size: 0,
       groundedByRead: prior?.groundedByRead === true,
+      ...(prior?.ranges === undefined ? {} : { ranges: [] }),
     })
   }
 
@@ -97,6 +123,7 @@ export const enforce = Effect.fn("PriorRead.enforce")(function* (
   sessionID: string,
   filePath: string,
   strategy: string,
+  targets?: readonly LineRange[],
 ) {
   if (Option.isNone(cache)) return {}
   const record = cache.value.get(sessionID, filePath)
@@ -135,6 +162,13 @@ export const enforce = Effect.fn("PriorRead.enforce")(function* (
         `Line numbers may be stale. The edit was still validated against current contents; read the relevant text before line-targeted edits.`,
     }
   }
+  if (LINE_TARGETED.has(strategy) && record.ranges !== undefined &&
+      (!targets?.length || targets.some((target) => !record.ranges!.some((seen) => seen.start <= target.start && seen.end >= target.end)))) {
+    const uncovered = targets?.filter((target) => !record.ranges!.some((seen) => seen.start <= target.start && seen.end >= target.end))
+    return {
+      warning: `The file fingerprint is current, but prior delivered Read windows do not establish the targeted line range${uncovered?.length ? " (" + uncovered.slice(0, 8).map((r) => r.start === r.end ? String(r.start) : `${r.start}-${r.end}`).join(", ") + ")" : ""}. The edit was validated against current contents; read the relevant lines when their position is uncertain.`,
+    }
+  }
   return {}
 })
 
@@ -167,7 +201,8 @@ export const noteMove = Effect.fn("PriorRead.noteMove")(function* (
   sourcePath: string,
   destinationPath: string,
 ) {
-  const inheritGrounding = cache.get(sessionID, sourcePath)?.groundedByRead === true
+  const source = cache.get(sessionID, sourcePath)
+  const inheritGrounding = source?.groundedByRead === true && source.ranges === undefined
   cache.recordDelete(sessionID, sourcePath)
   yield* noteWrite(cache, afs, sessionID, destinationPath, inheritGrounding)
 })

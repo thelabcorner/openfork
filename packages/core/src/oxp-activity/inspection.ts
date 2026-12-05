@@ -89,11 +89,11 @@ export class Service extends Context.Service<Service, Interface>()(
   "@opencode/core/OxpActivityInspection",
 ) {}
 
-const layer = Layer.effect(
-  Service,
-  Effect.gen(function* () {
-    const { readDb } = yield* Database.Service
-
+/** The exact existing OXP inspection queries, bound to ONE explicit reader.
+ * The source-only private HTTP adapter passes a generation-pinned SQLite
+ * snapshot here, not a process-global native Session Database.Service.
+ * This does not install, route, or authorize any HTTP endpoint. */
+export function forReader(readDb: Pick<Database.DatabaseShape, "select">): Interface {
     const list = Effect.fn("OxpActivityInspection.list")(function* (
       input: ParentListInput = {},
     ) {
@@ -276,6 +276,13 @@ const layer = Layer.effect(
     )
 
     return Service.of({ list, get, invocations, resource, invocationDetail })
+}
+
+const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const { readDb } = yield* Database.Service
+    return forReader(readDb)
   }),
 )
 

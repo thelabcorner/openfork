@@ -157,7 +157,14 @@ async function applyPlugin(load: PluginLoader.Loaded, input: PluginInput, hooks:
 }
 
 function backgroundEventOnly(hook: Hooks) {
-  return Object.entries(hook).every(([name, value]) => value == null || name === "event" || name === "dispose")
+  return Object.entries(hook).every(
+    ([name, value]) =>
+      value == null ||
+      name === "event" ||
+      name === "dispose" ||
+      name === "speculative" ||
+      name === "speculativeUnsafeProviders",
+  )
 }
 
 function disposeHooks(hooks: Hooks[]) {
@@ -272,7 +279,10 @@ const layer = Layer.effect(
         const plugins = flags.pure ? [] : (cfg.plugin_origins ?? [])
         const sessionPlugins = plugins.filter((item) => ConfigPlugin.pluginStartupLane(item.spec) === "session")
         const backgroundPlugins = plugins.filter((item) => ConfigPlugin.pluginStartupLane(item.spec) === "background-events")
-        if (sessionPlugins.length) yield* config.waitForDependencies()
+        const needsDependencyInstall = sessionPlugins.some(
+          (item) => !ConfigPlugin.pluginSpecifier(item.spec).startsWith("file://"),
+        )
+        if (needsDependencyInstall) yield* config.waitForDependencies()
 
         const loadExternal = (items: typeof plugins) =>
           Effect.promise(() =>

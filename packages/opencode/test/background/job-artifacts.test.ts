@@ -130,6 +130,41 @@ async function seed(id: string, options: SeedOptions = {}) {
 }
 
 describe("job artifact identity and preparation", () => {
+  test("bounded log pages recover long Unicode lines with exact byte continuation", async () => {
+    const id = uniqueID("log_pages")
+    const content = "first\n" + "a".repeat(32761) + "☃".repeat(24000) + "\nlast\n"
+    const paths = await seed(id, { logContent: content })
+    let byteOffset = 0
+    let recovered = ""
+    for (let pageIndex = 0; pageIndex < 8; pageIndex++) {
+      const page = await Effect.runPromise(JobArtifacts.readJobLogPage(id, paths.logPath, { byteOffset }))
+      if (page.state !== "ok") throw new Error("Expected log page")
+      expect(page.lossy).toBe(false)
+      expect(page.startByteOffset).toBe(byteOffset)
+      expect(page.endByteOffset - byteOffset).toBeLessThanOrEqual(32768)
+      recovered += page.text
+      byteOffset = page.endByteOffset
+      if (!page.more) break
+    }
+    expect(recovered).toBe(content)
+    const line = await Effect.runPromise(JobArtifacts.readJobLogPage(id, paths.logPath, { offset: 3, limit: 1 }))
+    expect(line).toMatchObject({ state: "ok", text: "last\n", more: false, lossy: false })
+    const past = await Effect.runPromise(JobArtifacts.readJobLogPage(id, paths.logPath, { byteOffset: byteOffset + 1 }))
+    expect(past.state).toBe("past-end")
+  })
+
+  test("log pages distinguish missing/empty, reject noncanonical paths, and support legacy logs", async () => {
+    const id = uniqueID("log_missing")
+    const paths = await seed(id, { log: false, legacy: true })
+    expect(await Effect.runPromise(JobArtifacts.readJobLogPage(id, paths.legacyLogPath, {}))).toEqual({ state: "missing" })
+    await nodeFs.writeFile(paths.legacyLogPath, "")
+    expect(await Effect.runPromise(JobArtifacts.readJobLogPage(id, paths.legacyLogPath, {}))).toMatchObject({ state: "ok", snapshotBytes: 0, text: "", more: false })
+    const rejected = await Effect.runPromiseExit(JobArtifacts.readJobLogPage(id, paths.legacyMetaPath, {}))
+    expect(Exit.isFailure(rejected)).toBe(true)
+    await nodeFs.writeFile(paths.legacyLogPath, "x".repeat(JobArtifacts.MAX_JOB_LOG_LINE_SCAN_BYTES + 1) + "\nnext")
+    expect(await Effect.runPromise(JobArtifacts.readJobLogPage(id, paths.legacyLogPath, { offset: 2 }))).toMatchObject({ state: "scan-limit" })
+  })
+
   test("validates IDs and preserves custom job_ aliases", () => {
     expect(validJobID("foo")).toBe(true)
     expect(validJobID("job_foo")).toBe(true)

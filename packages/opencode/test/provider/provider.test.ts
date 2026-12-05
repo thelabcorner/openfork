@@ -17,6 +17,7 @@ import { Auth } from "@/auth"
 import { Config } from "@/config/config"
 import { Env } from "../../src/env"
 import { Plugin } from "../../src/plugin/index"
+import { CodexAuthPlugin } from "../../src/plugin/openai/codex"
 import { Provider } from "@/provider/provider"
 
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -154,6 +155,52 @@ const it = testEffect(LayerNode.compile(LayerNode.group([Provider.node, Env.node
 const experimentalModels = testEffect(providerLayer({ enableExperimentalModels: true }))
 const fullProvider = testEffect(providerLayer())
 const providerWithoutBuiltins = testEffect(providerLayer({ disableDefaultPlugins: true }))
+
+fullProvider.instance(
+  "ChatGPT OAuth catalog removes API flex modes after provider initialization",
+  Effect.gen(function* () {
+    const metadata = yield* ModelsDev.Service
+    const plugin = yield* Plugin.Service
+    const auth = yield* Auth.Service
+    const auths = spyOn(auth, "all").mockImplementation(() => Effect.succeed({
+      openai: { type: "oauth", access: "test", refresh: "test", expires: Date.now() + 60_000 },
+    } as any))
+    const hooks = yield* Effect.promise(() => CodexAuthPlugin({} as never))
+    const catalog = {
+      id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai",
+      models: { "gpt-6-luna": {
+        id: "gpt-6-luna", name: "GPT-6 Luna", release_date: "2026-01-01",
+        attachment: false, reasoning: true, temperature: false, tool_call: true,
+        limit: { context: 128, output: 32 },
+        experimental: { modes: {
+          flex: { provider: { body: { service_tier: "flex" } } },
+          fast: { provider: { body: { service_tier: "priority" } } },
+        } },
+      } },
+    } as unknown as ModelsDev.Provider
+    const cached = spyOn(metadata, "getCached").mockImplementation(() => Effect.succeed({ openai: catalog }))
+    const plugins = spyOn(plugin, "list").mockImplementation(() => Effect.succeed([{
+      provider: {
+        id: "openai",
+        models: (provider: any) => hooks.provider!.models!(provider, { auth: { type: "oauth" } } as never),
+      },
+    } as any]))
+    yield* Effect.gen(function* () {
+      const provider = yield* Provider.use.getProvider(ProviderV2.ID.make("openai"))
+      expect(provider?.models["gpt-6-luna"]).toBeDefined()
+      expect(provider?.models["gpt-6-luna-fast"]?.options.serviceTier).toBe("priority")
+      expect(provider?.models["gpt-6-luna-flex"]).toBeUndefined()
+      const unavailable = yield* Provider.use.getModel(
+        ProviderV2.ID.make("openai"), ModelV2.ID.make("gpt-6-luna-flex"),
+      ).pipe(Effect.exit)
+      expect(unavailable._tag).toBe("Failure")
+    }).pipe(Effect.ensuring(Effect.sync(() => {
+      cached.mockRestore()
+      plugins.mockRestore()
+      auths.mockRestore()
+    })))
+  }),
+)
 
 for (const providerCount of [1, 3, 6]) {
   providerWithoutBuiltins.instance(
@@ -1131,6 +1178,45 @@ it.instance("registers Claude Subscription separately from Claude API Key", () =
   }),
 )
 
+it.instance(
+  "native Claude ignores OpenFork-stored credentials while Claude API Key keeps its own",
+  () =>
+    Effect.gen(function* () {
+      stubHostedFreeCatalog()
+      yield* setProcessEnv("ANTHROPIC_API_KEY", "sk-ant-environment-key")
+      // Reproduce the historical placeholder key plus a genuine API-key entry.
+      // The native subscription is CLI-owned and must never consume either,
+      // including through a configured provider env list.
+      yield* setProcessEnv(
+        "OPENCODE_AUTH_CONTENT",
+        JSON.stringify({
+          claude: { type: "api", key: "claude" },
+          "claude-api": { type: "api", key: "sk-ant-api-key" },
+          "claude-code": { type: "api", key: "sk-ant-external-plugin" },
+        }),
+      )
+      const providers = yield* list
+      const native = providers[ProviderV2.ID.make("claude")]
+      const api = providers[ProviderV2.ID.make("claude-api")]
+
+      expect(native).toBeDefined()
+      expect(native.source).not.toBe("api")
+      expect(native.source).not.toBe("env")
+      expect(native.key).toBeUndefined()
+      expect(api?.source).toBe("api")
+      expect(api?.key).toBe("sk-ant-api-key")
+      // First-party wiring never registers the external plugin identity.
+      expect(providers[ProviderV2.ID.make("claude-code")]).toBeUndefined()
+    }),
+  {
+    config: {
+      formatter: false,
+      lsp: false,
+      provider: { claude: { env: ["ANTHROPIC_API_KEY"] } },
+    },
+  },
+)
+
 it.instance("refreshes a materialized Claude provider when the account model catalog changes", () =>
   Effect.gen(function* () {
     stubHostedFreeCatalog()
@@ -1146,7 +1232,7 @@ it.instance("refreshes a materialized Claude provider when the account model cat
     const svc = yield* Provider.Service
     const first = yield* svc.list()
     expect(first[ProviderV2.ID.make("claude")]?.models["claude-sonnet-5"]).toBeDefined()
-    expect(first[ProviderV2.ID.make("claude")]?.models["claude-opus-5-5[1m]"]).toBeUndefined()
+    expect(first[ProviderV2.ID.make("claude")]?.models["claude-opus-5-5"]).toBeUndefined()
 
     recordClaudeSubscriptionModels([
       {
@@ -1157,7 +1243,7 @@ it.instance("refreshes a materialized Claude provider when the account model cat
     ])
 
     const second = yield* svc.list()
-    expect(second[ProviderV2.ID.make("claude")]?.models["claude-opus-5-5[1m]"]).toBeDefined()
+    expect(second[ProviderV2.ID.make("claude")]?.models["claude-opus-5-5"]).toBeDefined()
     expect(second[ProviderV2.ID.make("claude")]?.models["claude-sonnet-5"]).toBeUndefined()
   }),
 )
@@ -1645,6 +1731,60 @@ it.instance(
           npm: "@ai-sdk/openai-compatible",
           env: [],
           models: { "test-model": { name: "Test Model", tool_call: true, limit: { context: 128000, output: 4096 } } },
+          options: { apiKey: "test-key" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "unpublished cache prices are charged at the input rate and flagged as assumed",
+  Effect.gen(function* () {
+    const providers = yield* list
+    const models = providers[ProviderV2.ID.make("test-provider")].models
+    const assumed = models[ModelV2.ID.make("assumed-cache")].cost
+    expect(assumed.input).toBe(3)
+    expect(assumed.cache.read).toBe(3)
+    expect(assumed.cache.write).toBe(0)
+    expect(assumed.cache.readAssumed).toBe(true)
+
+    const published = models[ModelV2.ID.make("published-cache")].cost
+    expect(published.cache.read).toBe(0.3)
+    expect(published.cache.readAssumed).toBeUndefined()
+
+    // An explicit zero is a published price (free re-reads), not a missing one.
+    const explicitZero = models[ModelV2.ID.make("published-zero-cache")].cost
+    expect(explicitZero.cache.read).toBe(0)
+    expect(explicitZero.cache.readAssumed).toBeUndefined()
+  }),
+  {
+    config: {
+      provider: {
+        "test-provider": {
+          name: "Test Provider",
+          npm: "@ai-sdk/openai-compatible",
+          env: [],
+          models: {
+            "assumed-cache": {
+              name: "Assumed Cache",
+              tool_call: true,
+              limit: { context: 128000, output: 4096 },
+              cost: { input: 3, output: 15 },
+            },
+            "published-cache": {
+              name: "Published Cache",
+              tool_call: true,
+              limit: { context: 128000, output: 4096 },
+              cost: { input: 3, output: 15, cache_read: 0.3 },
+            },
+            "published-zero-cache": {
+              name: "Published Zero Cache",
+              tool_call: true,
+              limit: { context: 128000, output: 4096 },
+              cost: { input: 3, output: 15, cache_read: 0, cache_write: 0 },
+            },
+          },
           options: { apiKey: "test-key" },
         },
       },

@@ -41,9 +41,26 @@ export const ProviderApi = HttpApi.make("provider")
           success: described(
             Schema.Struct({
               providerID: Schema.String,
-              status: Schema.Literals(["fresh", "cached", "failed", "retry-after", "unavailable"]),
+              status: Schema.Literals(["fresh", "cached", "degraded", "failed", "retry-after", "unavailable"]),
               modelCount: Schema.Number,
               lastSuccessAt: Schema.optional(Schema.Number),
+              rates: Schema.optional(Schema.Record(Schema.String, Schema.Struct({
+                credits: Schema.Number,
+                creditsFree: Schema.Boolean,
+                creditsLabel: Schema.String,
+                promotionLabel: Schema.optional(Schema.String),
+                promotionExpiresAt: Schema.optional(Schema.Number),
+                promotionBaseCredits: Schema.optional(Schema.Number),
+                promotionBaseFree: Schema.optional(Schema.Boolean),
+                promotionBaseLabel: Schema.optional(Schema.String),
+              }))),
+              diagnostics: Schema.optional(Schema.Struct({
+                checkedAccounts: Schema.Number,
+                lastCheckedAt: Schema.optional(Schema.Number),
+                global: Schema.Record(Schema.String, Schema.Number),
+                enterprise: Schema.Record(Schema.String, Schema.Number),
+                cachedEnterpriseAccounts: Schema.Number,
+              })),
             }),
             "Provider-scoped model catalog revalidation",
           ),
@@ -51,7 +68,7 @@ export const ProviderApi = HttpApi.make("provider")
           OpenApi.annotations({
             identifier: "provider.catalog.refresh",
             summary: "Refresh one provider's model catalog on demand",
-            description: "Tier-2 explicitly located, model-picker-driven discovery; no unrelated providers are refreshed.",
+            description: "Tier-2 explicitly located, model-picker-driven discovery. Does not refresh unrelated providers.",
           }),
         ),
         HttpApiEndpoint.get("auth", `${root}/auth`, {

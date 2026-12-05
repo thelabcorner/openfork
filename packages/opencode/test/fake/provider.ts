@@ -54,6 +54,9 @@ export namespace ProviderTest {
         Provider.Service,
         Provider.Service.of({
           list: Effect.fn("TestProvider.list")(() => Effect.succeed({ [row.id]: row })),
+          refreshCatalog: Effect.fn("TestProvider.refreshCatalog")((providerID) =>
+            Effect.succeed({ providerID, status: "cached" as const, modelCount: Object.keys(row.models).length }),
+          ),
           listAccountModelProjections: Effect.fn("TestProvider.listAccountModelProjections")(() => Effect.succeed([])),
           getProvider: Effect.fn("TestProvider.getProvider")((providerID) => {
             if (providerID === row.id) return Effect.succeed(row)
@@ -87,8 +90,6 @@ export namespace ProviderTest {
             Effect.succeed({ providerID: row.id, modelID: mdl.id }),
           ),
           ...override,
-          refreshCatalog: override.refreshCatalog ?? ((providerID) =>
-            Effect.succeed({ providerID, status: "unavailable" as const, modelCount: 0 })),
         }),
       ),
     }

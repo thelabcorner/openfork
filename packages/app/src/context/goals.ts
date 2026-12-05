@@ -43,7 +43,6 @@ export type GoalCreateAndFocusInput = {
   objective: string
   criteria?: string[]
   constraints?: string[]
-  steps?: Array<{ title: string; description?: string }>
   auditorPolicy?: GoalAuditorPolicy
   start?: boolean
 }
@@ -297,7 +296,6 @@ export const { use: useGoals, provider: GoalsProvider } = createSimpleContext({
           objective: string
           criteria?: string[]
           constraints?: string[]
-          steps?: Array<{ title: string; description?: string }>
           auditorPolicy?: GoalAuditorPolicy
         },
       ) {
@@ -312,7 +310,6 @@ export const { use: useGoals, provider: GoalsProvider } = createSimpleContext({
             objective: input.objective,
             criteria: input.criteria,
             constraints: input.constraints,
-            steps: input.steps,
             auditorPolicy: input.auditorPolicy,
           },
           { throwOnError: true },
@@ -413,7 +410,7 @@ export const { use: useGoals, provider: GoalsProvider } = createSimpleContext({
       /**
        * Realtime brief edit for a live Goal. The backend only allows
        * title/objective (plus policy) replacement once a Goal has left
-       * draft, so criteria/steps stay read-only here by construction.
+       * draft, so criteria stay read-only here by construction.
        * The updated detail flows through the durable Goal STATE projection.
        * Callers that need an immediate worker turn use `dispatch("update")`,
        * which publishes only user action intent and never copies Goal state.

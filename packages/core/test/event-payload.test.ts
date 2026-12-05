@@ -154,7 +154,7 @@ describe("Event payload ownership", () => {
             quietGate: makeSqliteMaintenanceQuietGate(db, { quietMs: 0 }),
             quietWaitBudgetMs: 200,
           })
-          expect(released).toEqual({ reclaimed: 1, hasMore: false })
+          expect(released).toEqual({ reclaimed: 1, hasMore: false, deferred: false })
           expect(yield* db.get(sql`SELECT refs FROM event_payload_meta WHERE payload_id = 'quiet-budget'`)).toBeUndefined()
         }).pipe(Effect.provide(sqliteLayer({ filename: path }))),
       )
@@ -191,9 +191,9 @@ describe("Event payload ownership", () => {
           `).pipe(Effect.orDie)
 
           const first = yield* reclaimOrphanedEventPayloads(db, { now, limit: 1 })
-          expect(first).toEqual({ reclaimed: 1, hasMore: true })
+          expect(first).toEqual({ reclaimed: 1, hasMore: true, deferred: false })
           const second = yield* reclaimOrphanedEventPayloads(db, { now, limit: 8 })
-          expect(second).toEqual({ reclaimed: 1, hasMore: false })
+          expect(second).toEqual({ reclaimed: 1, hasMore: false, deferred: false })
 
           expect(
             yield* db.all<{ payloadID: string; refs: number }>(sql`

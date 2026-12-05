@@ -14,6 +14,16 @@
       });
   };
 
+  // ../../packages/browser-visual/src/gifenc-safe.ts
+  var exports_gifenc_safe = {};
+  __export(exports_gifenc_safe, {
+    GIFEncoder: () => GIFEncoder,
+    applyPalette: () => applyPalette,
+    default: () => gifenc_safe_default,
+    encodeGifFrames: () => encodeGifFrames,
+    quantize: () => quantize
+  });
+
   // ../../node_modules/.bun/@zumer+snapdiff@0.3.1+aa218024cd227037/node_modules/@zumer/snapdiff/src/diff.js
   var MAX_YIQ = 35215;
   function rgb2y(r, g, b) {
@@ -914,16 +924,6 @@
       }
     };
   }
-
-  // ../../packages/browser-visual/src/gifenc-safe.ts
-  var exports_gifenc_safe = {};
-  __export(exports_gifenc_safe, {
-    GIFEncoder: () => GIFEncoder,
-    applyPalette: () => applyPalette,
-    default: () => gifenc_safe_default,
-    encodeGifFrames: () => encodeGifFrames,
-    quantize: () => quantize
-  });
 
   // ../../node_modules/.bun/gifenc@1.0.3/node_modules/gifenc/src/stream.js
   function createStream(initialCapacity = 256) {

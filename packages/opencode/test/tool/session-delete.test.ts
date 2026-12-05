@@ -1,4 +1,5 @@
 import { afterEach, describe, expect } from "bun:test"
+import { randomUUID } from "node:crypto"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Effect, Exit } from "effect"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -6,6 +7,7 @@ import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Database } from "@opencode-ai/core/database/database"
+import { TaskFeedback } from "@opencode-ai/core/session/task-feedback"
 import { SessionMetadataOwnership } from "@opencode-ai/core/session/metadata-ownership"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { eq } from "drizzle-orm"
@@ -13,6 +15,8 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { Project } from "@/project/project"
 import { Question } from "@/question"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
+import { SessionTelemetry } from "@opencode-ai/core/session/telemetry"
+import { Usage } from "@/usage/usage"
 import { Session } from "@/session/session"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionRunState } from "@/session/run-state"
@@ -45,8 +49,11 @@ const layer = LayerNode.compile(
     Truncate.node,
     ToolRegistry.node,
     Database.node,
+    TaskFeedback.node,
     RuntimeFlags.node,
     Ripgrep.node,
+    Usage.node,
+    SessionTelemetry.node,
   ]),
 )
 
@@ -105,6 +112,50 @@ const runDelete = Effect.fn("SessionDeleteTest.runDelete")(function* (input: {
 const deleteMessage = (exit: Exit.Exit<unknown, unknown>) => (Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "")
 
 describe("session tool delete action", () => {
+  it.instance("Dreamer capped Session search preserves ranked evidence under a full native output budget", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const caller = yield* createSession({ title: "Dreamer historical AX caller" })
+      const { db } = yield* Database.Service
+      const original = yield* db.select().from(SessionTable).where(eq(SessionTable.id, caller.id)).get()
+      expect(original).toBeDefined()
+      if (!original) return
+
+      // Real local SQL rows whose title projections exceed 48 KiB across
+      // Session summaries and title matches. Force Dreamer's 20-hit policy
+      // from a requested 100, then exercise the actual native Session leaf.
+      const suffix = randomUUID().slice(0, 8)
+      yield* db.insert(SessionTable).values(Array.from({ length: 30 }, (_, i) => ({
+        ...original,
+        id: SessionID.make(`ses_ax_dreamer_search_${suffix}_${i}`),
+        slug: `ax-dreamer-search-${suffix}-${i}`,
+        title: `dreamerindexoverflow ${"historical evidence ".repeat(145)} ${i}`,
+        time_created: 1000 + i,
+        time_updated: 1000 + i,
+      }))).run().pipe(Effect.orDie)
+
+      const tool = yield* provideInstance(test.directory)(Tool.init(yield* SessionTool))
+      const result = yield* provideInstance(test.directory)(tool.execute({
+        action: "search", scope: "project", query: "dreamerindexoverflow", limit: 100,
+      } as any, { ...ctx(caller.id, MessageID.ascending()), agent: "dreamer" }))
+      const body = JSON.parse(result.output) as {
+        status?: string
+        limitCapped?: boolean
+        effectiveLimit?: number
+        sessions?: Array<{ sessionId: string }>
+        projection?: { status: string; available: { titles: number }; delivered: { titles: number } }
+      }
+      expect(body.status).not.toBe("budget-exhausted")
+      expect(body).toMatchObject({ limitCapped: true, effectiveLimit: 20 })
+      expect(body.sessions!.length).toBeGreaterThan(0)
+      expect(body.sessions!.length).toBeLessThanOrEqual(20)
+      expect(body.projection).toMatchObject({ status: "byte-capped", available: { titles: 20 } })
+      expect(body.projection!.delivered.titles).toBeLessThan(20)
+      expect(Buffer.byteLength(result.output, "utf8")).toBeLessThanOrEqual(48 * 1024)
+      expect(result.metadata).toMatchObject({ limitCapped: true, truncated: true })
+    }),
+  )
+
   it.instance("Dreamer caps broad discovery requests and marks historical status as unobserved", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance
@@ -199,6 +250,35 @@ describe("session tool delete action", () => {
       }
       const survivor = yield* provideInstance(test.directory)(sessions.get(caller.id))
       expect(survivor.id).toBe(caller.id)
+    }),
+  )
+
+  it.instance("deleting a launch session cancels its project-owned background job", () =>
+    Effect.gen(function* () {
+      const caller = yield* createSession({ title: "Caller" })
+      const launcher = yield* createSession({ title: "Launcher" })
+      const jobs = yield* BackgroundJob.Service
+      const owned = yield* jobs.start({
+        id: `job_launcher_${process.pid}`,
+        type: "shell",
+        title: "launcher-owned shell",
+        metadata: { ownerSessionID: String(launcher.id) },
+        run: Effect.never,
+      })
+      const unrelated = yield* jobs.start({
+        id: `job_unrelated_${process.pid}`,
+        type: "shell",
+        title: "unrelated shell",
+        metadata: { ownerSessionID: String(caller.id) },
+        run: Effect.never,
+      })
+      try {
+        yield* runDelete({ callerID: caller.id, params: { sessionId: String(launcher.id) } })
+        expect((yield* jobs.get(owned.id))?.status).toBe("cancelled")
+        expect((yield* jobs.get(unrelated.id))?.status).toBe("running")
+      } finally {
+        yield* jobs.cancel(unrelated.id).pipe(Effect.ignore)
+      }
     }),
   )
 

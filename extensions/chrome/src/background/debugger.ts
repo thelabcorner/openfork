@@ -3,7 +3,13 @@
 
 // Keep this file free of chrome.* globals at import time so it can be unit-tested with mocks.
 
-export type DebuggerErrorTag = "BrowserDebuggerConflict" | "BrowserNotAttached" | "BrowserOperationFailed"
+import { isRestrictedPageError } from "../shared/restricted-page.js"
+
+export type DebuggerErrorTag =
+  | "BrowserDebuggerConflict"
+  | "BrowserNotAttached"
+  | "BrowserUnsupportedOperation"
+  | "BrowserOperationFailed"
 
 export class DebuggerError extends Error {
   readonly tag: DebuggerErrorTag
@@ -27,6 +33,19 @@ export class BrowserNotAttachedError extends DebuggerError {
     super("BrowserNotAttached", message, true)
   }
 }
+
+/**
+ * Chrome refuses chrome.debugger attachment and content-script injection on
+ * browser-internal pages and on extension pages owned by another extension
+ * (raw runtime.lastError: "Cannot access a chrome-extension:// URL of
+ * different extension"). Non-retryable: the target itself is unusable.
+ */
+export class BrowserRestrictedPageError extends DebuggerError {
+  constructor(message = "This browser tab is a browser internal or extension page that OpenFork cannot inspect or control.") {
+    super("BrowserUnsupportedOperation", message, false)
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // chrome.debugger surface (injectable for tests)
@@ -73,6 +92,8 @@ export class DebuggerManager {
   private readonly attached = new Map<number, AttachedTab>()
   /** Coalesce concurrent operations racing to attach the same Chrome tab. */
   private readonly attaching = new Map<number, Promise<void>>()
+  private readonly eventListeners = new Set<(tabId: number, method: string, params: unknown) => void>()
+  private readonly detachListeners = new Set<(tabId: number, reason: string) => void>()
   private readonly opts: DebuggerOptions
 
   constructor(opts: DebuggerOptions) {
@@ -85,6 +106,24 @@ export class DebuggerManager {
 
   dispose(): void {
     this.opts.debuggerApi.onDetach.removeListener(this.handleDebuggerDetach)
+    if (this.eventListeners.size > 0) this.opts.debuggerApi.onEvent.removeListener(this.handleDebuggerEvent)
+    this.eventListeners.clear()
+    this.detachListeners.clear()
+  }
+
+  /** Lazily subscribe only during a bounded, owned-tab observation session. */
+  onEvent(listener: (tabId: number, method: string, params: unknown) => void): () => void {
+    if (this.eventListeners.size === 0) this.opts.debuggerApi.onEvent.addListener(this.handleDebuggerEvent)
+    this.eventListeners.add(listener)
+    return () => {
+      this.eventListeners.delete(listener)
+      if (this.eventListeners.size === 0) this.opts.debuggerApi.onEvent.removeListener(this.handleDebuggerEvent)
+    }
+  }
+
+  onDetach(listener: (tabId: number, reason: string) => void): () => void {
+    this.detachListeners.add(listener)
+    return () => { this.detachListeners.delete(listener) }
   }
 
   getAttachedTabIds(): number[] {
@@ -108,7 +147,9 @@ export class DebuggerManager {
         if (err) {
           // Chrome sets lastError.message like "Another debugger is already attached to the tab"
           const msg = err.message ?? "unknown debugger error"
-          if (/another debugger/i.test(msg) || /already attached/i.test(msg)) {
+          if (isRestrictedPageError(msg)) {
+            reject(new BrowserRestrictedPageError())
+          } else if (/another debugger/i.test(msg) || /already attached/i.test(msg)) {
             reject(new BrowserDebuggerConflictError(msg))
           } else if (/no tab with id/i.test(msg)) {
             reject(new BrowserNotAttachedError(`No tab with id ${tabId}: ${msg}`))
@@ -178,7 +219,8 @@ export class DebuggerManager {
         const err = this.opts.runtime.lastError
         if (err) {
           const msg = err.message ?? `CDP ${method} failed`
-          if (/not attached/i.test(msg)) reject(new BrowserNotAttachedError(msg))
+          if (isRestrictedPageError(msg)) reject(new BrowserRestrictedPageError())
+          else if (/not attached/i.test(msg)) reject(new BrowserNotAttachedError(msg))
           else if (/another debugger/i.test(msg) || /already attached/i.test(msg))
             reject(new BrowserDebuggerConflictError(msg))
           else reject(new DebuggerError("BrowserOperationFailed", msg, true))
@@ -189,9 +231,15 @@ export class DebuggerManager {
     })
   }
 
+  private handleDebuggerEvent = (source: { tabId: number }, method: string, params: unknown): void => {
+    if (!this.attached.has(source.tabId)) return
+    for (const listener of this.eventListeners) listener(source.tabId, method, params)
+  }
+
   private handleDebuggerDetach = (source: { tabId: number }, reason: string): void => {
     // reason ∈ {target_closed, canceled_by_user, ...} per docs
     this.attached.delete(source.tabId)
+    for (const listener of this.detachListeners) listener(source.tabId, reason)
     this.opts.log?.("debugger onDetach", { tabId: source.tabId, reason })
   }
 }

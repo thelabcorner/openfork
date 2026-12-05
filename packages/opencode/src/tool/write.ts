@@ -46,6 +46,13 @@ export const WriteTool = Tool.define(
         Effect.gen(function* () {
           if (params.filePath.trim().length === 0) return yield* Effect.fail(new Error("filePath must not be empty"))
           if (params.filePath.includes("\0")) return yield* Effect.fail(new Error("filePath must not contain a NUL byte"))
+          // Inline typechecking spawns an independently executing child process.
+          // A CSM-gated exact write cannot silently authorize that second leaf.
+          // Refuse before any path/permission/filesystem work; ordinary writes
+          // retain the existing optional typecheck behavior.
+          if (params.runTypecheck && (ctx.authorizeBeforeWriteMutation || ctx.recheckBeforeWriteMutation)) {
+            return yield* Effect.fail(new Error("CSM-gated write cannot run inline typecheck; authorize it separately"))
+          }
           const instance = yield* InstanceState.context
           const requestedPath = path.isAbsolute(params.filePath)
             ? path.resolve(params.filePath)
@@ -71,6 +78,14 @@ export const WriteTool = Tool.define(
           // A whole-file write that already matches is not a mutation: skip
           // permission, formatter, events, and LSP churn just like edit no-ops.
           if (exists && contentNew === contentOld && desiredBom === source.bom) {
+            // The native caller may have reserved an exclusive CSM claim
+            // before its own no-op pre-read. Never return success for a
+            // CSM-gated no-op: doing so would let the host settle "applied"
+            // despite zero human/leaf authorization witnesses and no effect.
+            // Ordinary ungated writes retain their existing no-op success.
+            if (ctx.authorizeBeforeWriteMutation || ctx.recheckBeforeWriteMutation) {
+              return yield* Effect.fail(new Error("CSM-gated write is a no-op; no effect to apply"))
+            }
             const metadata = {
               diff: "",
               filediff: { file: filepath, patch: "", additions: 0, deletions: 0 },
@@ -120,9 +135,42 @@ export const WriteTool = Tool.define(
                 }
               }
 
+              // Host-owned CSM entitlement, when installed for an explicitly
+              // supported route. Run at the last reversible point, under the
+              // same file lock and AFTER the human permission request and
+              // final file-version check. No hook means the ordinary guidance
+              // or disabled path is unchanged.
+              if (ctx.authorizeBeforeWriteMutation) {
+                yield* ctx.authorizeBeforeWriteMutation({
+                  filePath: filepath, relativePath: relative,
+                  content: contentNew, bom: desiredBom,
+                })
+                // A concurrent operator Stop / permission revocation may land
+                // while the hook runs: re-check the host abort signal after
+                // the hook returns, before the first externalizing syscall.
+                // Cooperative only — not linearizable with the syscall.
+                if (ctx.abort.aborted) {
+                  return yield* Effect.fail(
+                    new Error(`Write aborted after final authorization for ${filepath}. Nothing was written.`),
+                  )
+                }
+                // Live revocation probe at the last instant before the first
+                // externalizing syscall: re-reads permission/Stop state that
+                // may have changed while the hook above was running. A
+                // permission-only flip (no abort signal) is caught here.
+                // Cooperative only — not linearizable with the syscall.
+                if (ctx.recheckBeforeWriteMutation) {
+                  yield* ctx.recheckBeforeWriteMutation({ filePath: filepath, relativePath: relative })
+                }
+              }
               yield* atomicWrite(fs, filepath, Bom.join(contentNew, desiredBom))
               let text = contentNew
-              if (yield* format.file(filepath)) {
+              // A formatter is a separate executable that may mutate this file
+              // (and others) outside the native leaf's CSM final-effect fence.
+              // A host-gated write must preserve only its exactly approved bytes.
+              // Keep ordinary formatting unchanged when no host fence is present.
+              if (!ctx.authorizeBeforeWriteMutation && !ctx.recheckBeforeWriteMutation &&
+                (yield* format.file(filepath))) {
                 const formatted = yield* Bom.readFile(fs, filepath)
                 text = adaptWriteTerminators(contentNew, formatted.text)
                 if (formatted.bom !== desiredBom || text !== formatted.text) {

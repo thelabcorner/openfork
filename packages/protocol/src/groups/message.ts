@@ -21,33 +21,36 @@ export const SessionMessagesQuery = Schema.Struct({
   ),
 }).annotate({ identifier: "SessionMessagesQuery" })
 
+/** The same schema is used by the HTTP boundary's single-pass serializer. */
+export const SessionMessagesResponse = Schema.Struct({
+  data: Schema.Array(SessionMessage.Message),
+  windowed: Schema.Array(
+    Schema.Struct({
+      messageID: SessionMessage.ID,
+      omittedContentItems: Schema.Number,
+      truncatedStrings: Schema.Number,
+    }),
+  ),
+  bytes: Schema.Number.annotate({ description: "UTF-8 byte length of the encoded JSON data array, excluding the response envelope." }),
+  cursor: Schema.Struct({
+    previous: Schema.String.pipe(Schema.optional),
+    next: Schema.String.pipe(Schema.optional),
+  }),
+}).annotate({ identifier: "SessionMessagesResponse" })
+
 export const MessageGroup = HttpApiGroup.make("server.message")
   .add(
     HttpApiEndpoint.get("session.messages", "/api/session/:sessionID/message", {
       params: { sessionID: Session.ID },
       query: SessionMessagesQuery,
-      success: Schema.Struct({
-        data: Schema.Array(SessionMessage.Message),
-        windowed: Schema.Array(
-          Schema.Struct({
-            messageID: SessionMessage.ID,
-            omittedContentItems: Schema.Number,
-            truncatedStrings: Schema.Number,
-          }),
-        ),
-        bytes: Schema.Number,
-        cursor: Schema.Struct({
-          previous: Schema.String.pipe(Schema.optional),
-          next: Schema.String.pipe(Schema.optional),
-        }),
-      }).annotate({ identifier: "SessionMessagesResponse" }),
+      success: SessionMessagesResponse,
       error: [InvalidCursorError, SessionNotFoundError, UnknownError],
     }).annotateMerge(
       OpenApi.annotations({
         identifier: "v2.session.messages",
         summary: "Get session messages",
         description:
-          "Retrieve byte-bounded timeline message projections for a session. Windowed messages include omission counts and remain available through the keyed full-message endpoint. Items keep the requested order across pages; use cursor.next or cursor.previous to move through the ordered timeline.",
+          "Retrieve lossless timeline message pages for a session. The limit counts messages, not bytes; bytes is the UTF-8 byte length of the encoded JSON data array (excluding the envelope), and windowed is retained for compatibility. Items keep the requested order across pages; use cursor.next or cursor.previous to move through the ordered timeline.",
       }),
     ),
   )

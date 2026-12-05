@@ -173,6 +173,46 @@ export function telemetryStatusTransition(input: {
   return wasActive ? "idle" : undefined
 }
 
+/**
+ * Whether a renderer-claimed live session currently lacks live execution
+ * proof and therefore must be re-proven by the authoritative session.active()
+ * repair.
+ *
+ * A terminal status/execution event can be lost without ever tripping the
+ * stream-gap or reconnect repair paths, leaving the local working projection
+ * latched while the server is idle. Telemetry snapshots alone cannot clear
+ * that latch: telemetryStatusTransition only reconciles on a live -> idle
+ * edge, and the server snapshot returns *missing* (not idle) for sessions
+ * with no telemetry row — while a stale live-phase row (for example a bare
+ * requesting row with no turn anchor after live-state eviction) never
+ * produces that edge either. Live telemetry phases within a freshness bound
+ * are proof the turn is real, so they never verify; a retry whose next
+ * attempt is still scheduled is proof-backed backoff, not a stuck flag. Only
+ * the evidence-free latch (claimed working, no fresh live telemetry, no
+ * pending retry deadline) repairs.
+ *
+ * The repair itself is safe for long tool calls: a genuinely executing
+ * session still has owner proof in session.active(), so the repair confirms
+ * rather than clears. The 10s coalescing fence in verifySessionActivity
+ * bounds the Tier-0 request rate for that case.
+ */
+export const STUCK_WORKING_PROOF_MS = 30_000
+export function shouldVerifySessionActivity(input: {
+  working: boolean
+  status: SessionStatus | undefined
+  telemetry:
+    | Pick<SessionTelemetryInfo, "phase" | "updatedAt">
+    | undefined
+  nowMs?: number
+}): boolean {
+  if (!input.working) return false
+  const now = input.nowMs ?? Date.now()
+  if (input.status?.type === "retry" && input.status.next > now) return false
+  const telemetry = input.telemetry
+  if (telemetry === undefined || telemetry.phase === "idle") return true
+  return now - telemetry.updatedAt > STUCK_WORKING_PROOF_MS
+}
+
 export const loadMcpQuery = (
   scope: ServerScope,
   directory: string,
@@ -804,6 +844,36 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
     const now = performance.now()
     if (now - lastForegroundProofAt < 10_000) return
     lastForegroundProofAt = now
+    scheduleActivityRepair()
+  }
+  // A terminal status/execution event can also be lost without ever tripping
+  // the stream-gap or reconnect repair paths (queue-overflow repair drops
+  // backlog, hidden-tab shedding drops content, replay can reorder). The
+  // local working flag then stays latched while the server is idle — the
+  // composer shows Waiting…/stop/0s for a session with no live execution.
+  // Telemetry snapshots alone cannot clear it: telemetryStatusTransition only
+  // clears on a live -> idle edge, and the server snapshot returns *missing*
+  // (not idle) for sessions with no telemetry row. The only owner that can
+  // disprove a stuck busy is the authoritative session.active() projection,
+  // which runActivityRepair already consults — so a surface that paints a
+  // session as live with no live telemetry evidence may demand that same
+  // coalesced repair. Candidates are sessions the renderer already claims
+  // live, never the session list: dense rows keep consuming O(1) row state.
+  const claimedLiveWithoutLiveProof = (sessionID: string) => {
+    if (!sessionID) return false
+    return shouldVerifySessionActivity({
+      working: session.data.session_working(sessionID),
+      status: session.data.session_status[sessionID],
+      telemetry: globalStore.telemetry[sessionID],
+    })
+  }
+  let lastVerifySessionAt = 0
+  const verifySessionActivity = (sessionID: string | undefined) => {
+    if (!sessionID || activityRepairDisposed) return
+    if (!claimedLiveWithoutLiveProof(sessionID)) return
+    const now = performance.now()
+    if (now - lastVerifySessionAt < 10_000) return
+    lastVerifySessionAt = now
     scheduleActivityRepair()
   }
   if (typeof window !== "undefined" && typeof document !== "undefined") {
@@ -1628,6 +1698,7 @@ export function createServerSyncContextInner(serverSDK: ServerSDK) {
     },
     session,
     homeSessions,
+    verifySessionActivity,
     mcp: {
       toggle: async (directory: string, name: string) => {
         const key = directoryKey(directory)

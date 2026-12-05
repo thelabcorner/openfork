@@ -1,5 +1,6 @@
 import { describe, test, expect } from "bun:test"
-import { buildFuzzyPricingFallbackMap, buildPricingFallbackMap, type CheapnessModel } from "./model-cost"
+import { buildFuzzyPricingFallbackMap, buildPricingFallbackMap, resolveEffectiveCost, type CheapnessModel } from "./model-cost"
+import { barePricingModelID } from "./model-account-identity"
 import { computeSubsidy, priceTokens, subsidyRatePerMillion, subsidyShare, type SubsidyUsageRow } from "./usage-subsidy"
 
 const tokens = (over: Partial<SubsidyUsageRow["tokens"]> = {}) => ({
@@ -138,5 +139,76 @@ describe("computeSubsidy", () => {
     })
     expect(report.rows[0].source).toBe("self")
     expect(report.total).toBeCloseTo(15, 6)
+  })
+})
+
+describe("decorated model ids resolve to their priced sibling", () => {
+  const paidSibling: CheapnessModel = {
+    id: "hy4-flash",
+    name: "Hy4 Flash",
+    provider: { id: "openrouter" },
+    cost: { input: 0.5, output: 2, cache: { read: 0.05, write: 0 } },
+  }
+
+  // Mirrors use-usage-valuation: the fuzzy target is registered under the bare
+  // pricing id, and the decorated usage row is not itself in the catalog.
+  function valuationFor(decoratedID: string) {
+    const bareID = barePricingModelID(decoratedID)
+    const target: CheapnessModel = {
+      id: bareID,
+      name: bareID,
+      provider: { id: "workbuddy" },
+      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    }
+    const exact = buildPricingFallbackMap([paidSibling])
+    const fuzzy = buildFuzzyPricingFallbackMap([paidSibling, target])
+    const used: CheapnessModel = {
+      id: decoratedID,
+      name: decoratedID,
+      provider: { id: "workbuddy" },
+      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    }
+    return { exact, fuzzy, used }
+  }
+
+  for (const decoratedID of [
+    "hy4flash-free#ctx-600000",
+    "hy4flash-free@wb-5d3b",
+    "hy4flash-free#ctx-600000@wb-5d3b",
+  ]) {
+    test(`values ${decoratedID} at the paid sibling's rate`, () => {
+      const { exact, fuzzy, used } = valuationFor(decoratedID)
+      const effective = resolveEffectiveCost(used, exact, fuzzy)
+      expect(effective.borrowed).toBe(true)
+      expect(effective.cost.input).toBe(0.5)
+
+      const report = computeSubsidy({
+        rows: [
+          row({
+            providerID: "workbuddy",
+            modelID: decoratedID,
+            tokens: tokens({ input: 1_000_000, output: 100_000 }),
+          }),
+        ],
+        catalogByKey: new Map([[`workbuddy:${decoratedID}`, used]]),
+        exactFallback: exact,
+        fuzzyFallback: fuzzy,
+      })
+      expect(report.unvalued.models).toBe(0)
+      // 1M input @0.5 + 100k output @2 = 0.5 + 0.2
+      expect(report.total).toBeCloseTo(0.7, 6)
+    })
+  }
+
+  test("an all-zero model is still never a pricing donor", () => {
+    const zeroCost: CheapnessModel = {
+      id: "hy4-flash",
+      name: "Hy4 Flash",
+      provider: { id: "vendor-a" },
+      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    }
+    const map = buildPricingFallbackMap([zeroCost, paidSibling])
+    // The real paid rate wins regardless of the zero-cost sibling's position.
+    expect(map.get("hy4-flash")?.input).toBe(0.5)
   })
 })

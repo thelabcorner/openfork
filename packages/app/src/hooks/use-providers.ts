@@ -3,7 +3,7 @@ import { decode64 } from "@/utils/base64"
 import { useParams } from "@solidjs/router"
 import { Iterable, pipe } from "effect"
 import { createEffect, createMemo, type Accessor } from "solid-js"
-import { selectProviderCatalog } from "./provider-catalog"
+import { createProviderCatalogSelector, selectProviderCatalog } from "./provider-catalog"
 
 export const popularProviders = [
   "opencode",
@@ -27,6 +27,7 @@ export function useProviders(
 ) {
   const serverSync = useServerSync()
   const params = useParams()
+  const selector = createProviderCatalogSelector(serverSync)
   const dir = () => (directory ? directory() : decode64(params.dir))
   // Undefined means "location not resolved", never "use process.cwd()".
   // The compatibility global catalog is opt-in only; new server-level UI uses
@@ -44,13 +45,13 @@ export function useProviders(
     const value = dir()
     const projectStore = value ? serverSync().child(value, { bootstrap: false })[0] : undefined
     if (value)
-      return selectProviderCatalog({
+      return selector.select({
         explicit: true,
         directory: value,
         catalog: projectStore && { ready: projectStore.provider_ready, providers: projectStore.provider },
       })
     if (!options.allowGlobal) return EMPTY
-    return selectProviderCatalog({
+    return selector.select({
       explicit: false,
       directory: value,
       catalog: projectStore && { ready: projectStore.provider_ready, providers: projectStore.provider },

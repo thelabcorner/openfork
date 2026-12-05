@@ -7,6 +7,7 @@ import {
   toneForRemaining,
   sortWindows,
   resolveTierGate,
+  retainLastGoodUsage,
   worstRemainingFromWindows,
   type TierGate,
   type UsageWindow,
@@ -29,11 +30,6 @@ export interface LimitProvider {
  */
 const REFRESH_FLOOR_MS = 5_000
 
-// Mirrors the backend's CLAUDE_429_DEFAULT_MS. Kept client-side because the
-// backend's own nextRefreshAt only reports a cooldown once it has been
-// observed on a later read — this covers the gap on the read that GETS the
-// 429, where the pane would otherwise re-enable immediately.
-const CLAUDE_429_BACKOFF_MS = 300_000
 
 type QuotaProviderList = {
   providers: Array<{ providerId: string; providerName: string; configured: boolean }>
@@ -132,7 +128,6 @@ export function useLimits(options?: { now?: Accessor<number>; active?: Accessor<
 
   const [tick, setTick] = createSignal(0)
   const [lastRefreshedAt, setLastRefreshedAt] = createSignal(0)
-  const [lastRateLimitedAt, setLastRateLimitedAt] = createSignal(0)
 
   const cooldownRemainingMs = () => Math.max(0, cooldownUntil() - now())
   const isCoolingDown = () => cooldownRemainingMs() > 0
@@ -170,17 +165,11 @@ export function useLimits(options?: { now?: Accessor<number>; active?: Accessor<
     return "Request failed"
   }
 
-  const getEffectiveResult = (r: ProviderResult): ProviderResult => {
-    if (r.ok || !isRateLimited(r.error)) return r
-    const prev = lastGoodQuotas.get(r.providerId)
-    if (prev && prev.usage) {
-      return {
-        ...prev,
-        ok: false,
-        error: r.error,
-      }
-    }
-    return r
+  const getEffectiveResult = (result: ProviderResult): ProviderResult =>
+    retainLastGoodUsage(result, isRateLimited(result.error) ? lastGoodQuotas.get(result.providerId) : undefined)
+  const remember = (result: ProviderResult) => {
+    if (!result.configured || (result.ok && !result.usage)) lastGoodQuotas.delete(result.providerId)
+    else if (result.usage) lastGoodQuotas.set(result.providerId, result)
   }
 
   // --- Persistent cache hydration ---
@@ -189,13 +178,7 @@ export function useLimits(options?: { now?: Accessor<number>; active?: Accessor<
   if (initialCache) {
     for (const r of initialCache.results) {
       initialMap.set(r.providerId, r)
-      if (r.ok && r.usage) lastGoodQuotas.set(r.providerId, r)
-    }
-    // Prime 429 backoff if cached entry was rate-limited
-    for (const r of initialCache.results) {
-      if (!r.ok && isRateLimited(r.error) && r.providerId === "claude") {
-        setLastRateLimitedAt(r.fetchedAt)
-      }
+      remember(r)
     }
   }
   // Hydrate from the server-scoped in-memory transport after persistent cache
@@ -211,7 +194,7 @@ export function useLimits(options?: { now?: Accessor<number>; active?: Accessor<
     const result = cached.value.data as ProviderResult | undefined
     if (!result?.providerId) continue
     initialMap.set(result.providerId, result)
-    if (result.ok && result.usage) lastGoodQuotas.set(result.providerId, result)
+    remember(result)
   }
 
   const [providersRes] = createResource(
@@ -304,10 +287,9 @@ export function useLimits(options?: { now?: Accessor<number>; active?: Accessor<
             result = response.data as ProviderResult
           }
           if (generation !== fetchGeneration) return
+          result = getEffectiveResult(result)
           resultsThisGen.set(result.providerId, result)
-          if (result.ok && result.usage) lastGoodQuotas.set(result.providerId, result)
-          if (result.ok && result.providerId === "claude") setLastRateLimitedAt(0)
-          else if (!result.ok && isRateLimited(result.error) && result.providerId === "claude") setLastRateLimitedAt(Date.now())
+          remember(result)
           setQuotaMap((prev) => {
             if (prev.get(result.providerId) === result) return prev
             const next = new Map(prev)
@@ -316,8 +298,9 @@ export function useLimits(options?: { now?: Accessor<number>; active?: Accessor<
           })
         } catch (err) {
           if (generation !== fetchGeneration) return
-          const result = fallback(entry, err instanceof Error ? err.message : String(err))
+          const result = getEffectiveResult(fallback(entry, err instanceof Error ? err.message : String(err)))
           resultsThisGen.set(result.providerId, result)
+          remember(result)
           setQuotaMap((prev) => {
             if (prev.get(result.providerId) === result) return prev
             const next = new Map(prev)
@@ -415,12 +398,13 @@ export function useLimits(options?: { now?: Accessor<number>; active?: Accessor<
   // Structural quota/provider changes recompute the absolute deadline. A
   // once-per-second `now()` tick only performs one subtraction instead of
   // rescanning every provider/window projection.
+  // The cooldown is owned by the server: every throttled adapter publishes
+  // nextRefreshAt (end of its 429 backoff), and providerCooldownUntil takes
+  // the max across providers. No client-side mirror of any backend backoff
+  // constant — a stale mirror either blocks refresh after the server already
+  // recovered or re-enables before its backoff ends.
   const cooldownUntil = createMemo(() =>
-    Math.max(
-      lastRefreshedAt() > 0 ? lastRefreshedAt() + REFRESH_FLOOR_MS : 0,
-      lastRateLimitedAt() > 0 ? lastRateLimitedAt() + CLAUDE_429_BACKOFF_MS : 0,
-      providerCooldownUntil(),
-    ),
+    Math.max(lastRefreshedAt() > 0 ? lastRefreshedAt() + REFRESH_FLOOR_MS : 0, providerCooldownUntil()),
   )
 
   const isLoading = () => {

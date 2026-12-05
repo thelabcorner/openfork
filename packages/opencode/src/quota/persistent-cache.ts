@@ -1,5 +1,6 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
+import { createHash } from "node:crypto"
 import { Global } from "@opencode-ai/core/global"
 
 const VERSION = 1
@@ -11,6 +12,26 @@ type PersistedEntry = {
   fetchedAt: number
   result: unknown
   cooldownUntil: number
+  credentialKey?: string
+  measuredAt?: number
+}
+
+export type PersistentQuotaEntry<T> = PersistedEntry & { result: T }
+export type PersistentQuotaMetadata = {
+  credentialKey?: string
+  measuredAt?: number
+}
+
+export function fingerprintQuotaCredential(credential: string): string {
+  return createHash("sha256").update(credential).digest("hex")
+}
+
+export function persistentQuotaEntryExpired(entry: { fetchedAt: number; measuredAt?: number }, now = Date.now()): boolean {
+  return now - (entry.measuredAt ?? entry.fetchedAt) > MAX_AGE_MS
+}
+
+export function persistentQuotaEntryMatchesCredential(entry: { credentialKey?: string }, credential: string): boolean {
+  return entry.credentialKey === fingerprintQuotaCredential(credential)
 }
 
 type PersistedFile = {
@@ -73,7 +94,8 @@ function loadMemory(): Record<string, PersistedEntry> {
     const filtered: Record<string, PersistedEntry> = {}
     for (const [key, entry] of Object.entries(file.entries)) {
       if (!entry || typeof entry.fetchedAt !== "number") continue
-      if (now - entry.fetchedAt > MAX_AGE_MS) continue
+      if (entry.measuredAt !== undefined && typeof entry.measuredAt !== "number") continue
+      if (persistentQuotaEntryExpired(entry, now)) continue
       filtered[key] = entry
     }
     memoryEntries = filtered
@@ -96,22 +118,28 @@ function scheduleWrite() {
   if (typeof (writeTimer as any).unref === "function") (writeTimer as any).unref()
 }
 
-export function loadPersistentQuotaEntry<T>(persistentKey: string): { fetchedAt: number; result: T; cooldownUntil: number } | undefined {
+export function loadPersistentQuotaEntry<T>(persistentKey: string): PersistentQuotaEntry<T> | undefined {
   if (isTestEnv()) return undefined
   const entries = loadMemory()
   const entry = entries[persistentKey]
   if (!entry) return undefined
-  if (Date.now() - entry.fetchedAt > MAX_AGE_MS) {
+  if (persistentQuotaEntryExpired(entry)) {
     delete entries[persistentKey]
     return undefined
   }
-  return entry as { fetchedAt: number; result: T; cooldownUntil: number }
+  return entry as PersistentQuotaEntry<T>
 }
 
-export function savePersistentQuotaEntry<T>(persistentKey: string, fetchedAt: number, result: T, cooldownUntil: number) {
+export function savePersistentQuotaEntry(
+  persistentKey: string,
+  fetchedAt: number,
+  result: unknown,
+  cooldownUntil: number,
+  metadata: PersistentQuotaMetadata = {},
+) {
   if (isTestEnv()) return
   const entries = loadMemory()
-  entries[persistentKey] = { fetchedAt, result, cooldownUntil }
+  entries[persistentKey] = { fetchedAt, result, cooldownUntil, ...metadata }
   // debounce write
   pendingEntries = { ...entries }
   scheduleWrite()

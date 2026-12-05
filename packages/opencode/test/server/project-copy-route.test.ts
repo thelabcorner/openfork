@@ -100,6 +100,7 @@ function harness(kind: "public" | "account" | "direct") {
     modelProfile: () => Effect.die("unused"),
     pricingCatalog: () => Effect.die("unused"),
     sessionContext: () => Effect.die("unused"),
+    sessionUsage: (sessionID) => Effect.die("project copy fixture must not read session usage (" + sessionID + ")"),
     recordMaintenance: (input) =>
       Effect.sync(() => {
         maintenance.push(input)

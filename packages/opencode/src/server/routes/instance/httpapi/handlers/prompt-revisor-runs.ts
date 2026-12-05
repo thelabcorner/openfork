@@ -12,7 +12,7 @@ export const promptRevisorRunHandlers = HttpApiBuilder.group(RootHttpApi, "promp
   Effect.gen(function* () {
     return handlers
       .handle("status", (ctx: { query: typeof PromptRevisorRunQuery.Type }) =>
-        PromptRevisorRuns.status({ kind: ctx.query.kind, key: ctx.query.key }).pipe(
+        PromptRevisorRuns.status({ kind: ctx.query.kind, key: ctx.query.key }, ctx.query.operationID).pipe(
           Effect.map((value) => value ?? null),
         ),
       )

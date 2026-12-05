@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import type { NormalizedProviderListResponse } from "@opencode-ai/session-ui/context"
-import { resolveDefaultModel, selectProviderCatalog } from "./provider-catalog"
+import { createProviderCatalogSelector, resolveDefaultModel, selectProviderCatalog } from "./provider-catalog"
 
 const catalog = (id: string): NormalizedProviderListResponse => ({
   all: new Map([[id, { id, name: id, source: "api", env: [], options: {}, models: {} }]]),
@@ -29,6 +29,64 @@ test("returns an empty catalog while an explicit directory is unresolved", () =>
       catalog: { ready: false, providers: catalog("directory") },
     }),
   ).toEqual({ all: new Map(), connected: [], default: {} })
+})
+
+test("retains the previous directory catalog while a project switch query resolves", () => {
+  const scope = {}
+  const selector = createProviderCatalogSelector(() => scope)
+  const empty = { all: new Map(), connected: [], default: {} }
+  const first = catalog("first")
+
+  expect(
+    selector.select({
+      explicit: true,
+      directory: "/first",
+      catalog: { ready: true, providers: first },
+    }),
+  ).toBe(first)
+
+  // The directory key changed, but the new scoped query has not resolved. The
+  // picker must keep the prior project's catalog instead of flashing empty.
+  expect(
+    selector.select({
+      explicit: true,
+      directory: "/second",
+      catalog: { ready: false, providers: empty },
+    }),
+  ).toBe(first)
+  // The project switch remounts the directory-scoped consumer. Retention is
+  // shared per server connection so the remounted selector still sees it.
+  const remounted = createProviderCatalogSelector(() => scope)
+  expect(remounted.select({ explicit: true, directory: "/second" })).toBe(first)
+
+  const second = catalog("second")
+  expect(
+    remounted.select({
+      explicit: true,
+      directory: "/second",
+      catalog: { ready: true, providers: second },
+    }),
+  ).toBe(second)
+
+  // Retention follows the latest authoritative directory, never becoming a
+  // directory-less/global catalog.
+  expect(
+    selector.select({
+      explicit: true,
+      directory: "/third",
+      catalog: { ready: false, providers: empty },
+    }),
+  ).toBe(second)
+
+  // A first-ever cold load has no prior catalog to retain.
+  const cold = createProviderCatalogSelector(() => ({}))
+  expect(
+    cold.select({
+      explicit: true,
+      directory: "/first",
+      catalog: { ready: false, providers: empty },
+    }),
+  ).toEqual(empty)
 })
 
 test("uses the route catalog when it is ready", () => {

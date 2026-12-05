@@ -2,6 +2,7 @@ import { afterEach, describe, expect } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { SessionTurnProvenance } from "@opencode-ai/core/v1/session-turn-provenance"
 import { Database } from "@opencode-ai/core/database/database"
+import { TaskFeedback } from "@opencode-ai/core/session/task-feedback"
 import { SessionInput } from "@opencode-ai/core/session/input"
 import { SessionMessage } from "@opencode-ai/core/session/message"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -9,7 +10,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { Deferred, Effect, Layer, Ref } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer, Ref } from "effect"
 import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
@@ -26,11 +27,15 @@ import { SessionIngress } from "@/session/ingress"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
 import { SubagentSupervision, classifyWorker, type WorkerState } from "@/session/subagent-supervision"
+import { TaskForegroundGroup } from "@/session/task-foreground-group"
 import { SupervisorRegistryTag } from "@/session/subagent-supervision-contract"
 import * as SubagentSupervisionMetadata from "@/session/subagent-supervision-metadata"
 import type { HostPromptProvenance, SessionPromptOps } from "@/session/prompt-contract"
 import { TaskTool } from "@/tool/task"
+import { TaskFeedbackTool } from "@/tool/task-feedback"
 import { SessionTool } from "@/tool/session"
+import { Usage } from "@/usage/usage"
+import { SessionTelemetry } from "@opencode-ai/core/session/telemetry"
 import { Tool } from "@/tool/tool"
 import { Truncate } from "@/tool/truncate"
 import { ToolRegistry } from "@/tool/registry"
@@ -61,12 +66,16 @@ const layer = LayerNode.compile(
     Truncate.node,
     ToolRegistry.node,
     Database.node,
+    TaskFeedback.node,
     RuntimeFlags.node,
     Ripgrep.node,
     Permission.node,
     Question.node,
     SessionIngress.node,
     SubagentSupervision.node,
+    TaskForegroundGroup.node,
+    Usage.node,
+    SessionTelemetry.node,
   ]),
   [
     [RuntimeFlags.node, RuntimeFlags.layer({})],
@@ -259,7 +268,7 @@ function launch(input: {
     description: string
     prompt?: string
     subagent_type: string
-    mode: "supervisor"
+    mode: "foreground" | "background" | "supervisor"
     task_id?: string
   }
 }) {
@@ -334,6 +343,173 @@ const toolContext = (sessionID: SessionID, messageID: MessageID) => ({
 // ---------------------------------------------------------------------------
 // Step 1-2: partition + launch four supervisor-mode workers in ONE turn
 // ---------------------------------------------------------------------------
+
+// Foreground Task-only provider group: a child must never synchronously await
+// its parent while sibling Task tool calls are still pending. Opt-in yield
+// promotes all foreground siblings without duplicating their child executions.
+describe("foreground Task cooperative question yield", () => {
+  it.instance("releases two parallel foreground Task calls on one child's explicit parent-decision yield", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seedSupervisor("Parallel foreground Task decision")
+      const log: OpsLog = { prompts: [], steers: [], gates: new Map() }
+      const promptOps = makeOps(log)()
+      const launched = yield* Effect.all([
+        launch({
+          parentSessionID: chat.id, assistantMessageID: assistant.id, promptOps,
+          params: { description: "First foreground worker", prompt: "Investigate first scope", subagent_type: "general", mode: "foreground" },
+        }),
+        launch({
+          parentSessionID: chat.id, assistantMessageID: assistant.id, promptOps,
+          params: { description: "Second foreground worker", prompt: "Investigate second scope", subagent_type: "general", mode: "foreground" },
+        }),
+      ], { concurrency: "unbounded" }).pipe(Effect.forkChild)
+      yield* waitForChildPrompts(log, 2)
+      const child = log.prompts[0]!.sessionID
+      const feedback = yield* Tool.init(yield* TaskFeedbackTool)
+      const sent = yield* feedback.execute({
+        action: "send", kind: "question", requestKey: "needs-parent-now",
+        body: "DECISION_PRIVATE_UNTRUSTED_CHILD_TEXT",
+        yieldToParent: true,
+      } as never, toolContext(child, assistant.id) as never)
+      expect(JSON.parse(sent.output).foregroundYield).toBe("cooperative_group_yielded")
+      const results = yield* Fiber.join(launched)
+      expect(results).toHaveLength(2)
+      expect(results.every((x) => x.metadata.background === true)).toBe(true)
+      expect(results.every((x) => x.metadata.taskYield === "needs_parent")).toBe(true)
+      expect(results.every((x) => x.output.includes('state="running"'))).toBe(true)
+      expect(results.every((x) => !x.output.includes("DECISION_PRIVATE_UNTRUSTED_CHILD_TEXT"))).toBe(true)
+      expect(results.every((x) => x.metadata.requestingChildSessionID === child)).toBe(true)
+      const jobs = yield* BackgroundJob.Service
+      for (const result of results) {
+        expect((yield* jobs.get(result.metadata.sessionId))?.status).toBe("running")
+      }
+      expect(log.prompts).toHaveLength(2)
+      yield* releaseAllWorkers(log)
+    }),
+    { config: { agent: { general: { mode: "subagent" } } } },
+  )
+
+  it.instance("fails closed on two simultaneous foreground Task calls to the same child without starting a competing generation", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seedSupervisor("Same-child foreground conflict")
+      const log: OpsLog = { prompts: [], steers: [], gates: new Map() }
+      const ops = makeOps(log)()
+      const first = yield* launch({
+        parentSessionID: chat.id, assistantMessageID: assistant.id, promptOps: ops,
+        params: {
+          description: "Original child foreground call",
+          prompt: "Work until released",
+          subagent_type: "general", mode: "foreground",
+        },
+      }).pipe(Effect.forkChild)
+      yield* waitForChildPrompts(log, 1)
+      const child = log.prompts[0]!.sessionID
+      const second = yield* launch({
+        parentSessionID: chat.id, assistantMessageID: assistant.id, promptOps: ops,
+        params: {
+          description: "Unsafe competing foreground attach",
+          subagent_type: "general", task_id: String(child), mode: "foreground",
+        },
+      }).pipe(Effect.exit)
+      expect(Exit.isFailure(second)).toBe(true)
+      const job = yield* (yield* BackgroundJob.Service).get(child)
+      expect(job?.status).toBe("running")
+      expect(log.prompts).toHaveLength(1)
+      expect(log.steers).toEqual([])
+      yield* releaseWorker(log, child)
+      const original = yield* Fiber.join(first)
+      expect(original.metadata.sessionId).toBe(String(child))
+      expect(original.metadata.background).toBe(false)
+      expect(original.output).toContain('state="completed"')
+    }),
+    { config: { agent: { general: { mode: "subagent" } } } },
+  )
+
+  it.instance("releases foreground-group registration on cancellation while preserving owned child quiescence", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seedSupervisor("Abort cooperative foreground Task")
+      const log: OpsLog = { prompts: [], steers: [], gates: new Map() }
+      const foreground = yield* launch({
+        parentSessionID: chat.id,
+        assistantMessageID: assistant.id,
+        promptOps: makeOps(log)(),
+        params: {
+          description: "Cancel Task safely",
+          prompt: "Hold open until cancelled",
+          subagent_type: "general",
+          mode: "foreground",
+        },
+      }).pipe(Effect.forkChild)
+      yield* waitForChildPrompts(log, 1)
+      const child = log.prompts[0]!.sessionID
+      const group = yield* TaskForegroundGroup.Service
+      expect(yield* group.current({
+        parentSessionID: chat.id, assistantMessageID: assistant.id,
+      })).toBeUndefined()
+      // Interruption must not strand a foreground membership or start a
+      // competing child generation merely to settle the provider tool call.
+      yield* Fiber.interrupt(foreground)
+      const attempt = yield* group.requestYield({
+        parentSessionID: chat.id, childSessionID: child,
+        questionID: "tfs_not_admitted",
+      })
+      expect(attempt.state).toBe("no_active_foreground_group")
+      const jobs = yield* BackgroundJob.Service
+      const job = yield* jobs.get(child)
+      expect(job?.status === "running").toBe(false)
+      yield* releaseAllWorkers(log)
+    }),
+    { config: { agent: { general: { mode: "subagent" } } } },
+  )
+
+  it.instance("late foreground siblings inherit a group decision until the provider step closes", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seedSupervisor("Late foreground Task dispatch")
+      const log: OpsLog = { prompts: [], steers: [], gates: new Map() }
+      const promptOps = makeOps(log)()
+      const first = yield* launch({
+        parentSessionID: chat.id, assistantMessageID: assistant.id, promptOps,
+        params: { description: "First Task child", prompt: "Do the first independent task", subagent_type: "general", mode: "foreground" },
+      }).pipe(Effect.forkChild)
+      yield* waitForChildPrompts(log, 1)
+      const child = log.prompts[0]!.sessionID
+      const feedback = yield* Tool.init(yield* TaskFeedbackTool)
+      const sent = yield* feedback.execute({
+        action: "send", kind: "question", requestKey: "late-group",
+        body: "HOST_MUST_NOT_PROMOTE_UNTRUSTED_BODY",
+        yieldToParent: true,
+      } as never, toolContext(child, assistant.id) as never)
+      expect(JSON.parse(sent.output).foregroundYield).toBe("cooperative_group_yielded")
+      const released = yield* Fiber.join(first)
+      expect(released.metadata.taskYield).toBe("needs_parent")
+
+      // Provider may dispatch an additional tool call after one already
+      // returned. The previous group signal must still detach this sibling.
+      const late = yield* launch({
+        parentSessionID: chat.id, assistantMessageID: assistant.id, promptOps,
+        params: { description: "Late Task sibling", prompt: "A late independent task", subagent_type: "general", mode: "foreground" },
+      })
+      expect(late.metadata.taskYield).toBe("needs_parent")
+      expect(late.metadata.background).toBe(true)
+      expect(late.metadata.requestingChildSessionID).toBe(child)
+      expect(log.prompts).toHaveLength(2)
+
+      const group = yield* TaskForegroundGroup.Service
+      yield* group.close({ parentSessionID: chat.id, assistantMessageID: assistant.id })
+      expect(yield* group.current({ parentSessionID: chat.id, assistantMessageID: assistant.id }))
+        .toBeUndefined()
+      // Both original workers are still detached; release their gated prompts
+      // after verifying the group is no longer retained.
+      yield* releaseAllWorkers(log)
+
+      // The subsequent-turn no-leak invariant is separately covered by the
+      // isolated TaskForegroundGroup tests; do not start a synthetic provider
+      // turn without a real SessionInput admission here.
+    }),
+    { config: { agent: { general: { mode: "subagent" } } } },
+  )
+
+})
 
 describe("supervisor integration :: launch and cohort grouping", () => {
   it.instance(
@@ -478,6 +654,230 @@ describe("supervisor integration :: launch and cohort grouping", () => {
 // ---------------------------------------------------------------------------
 // Steps 3-5 + 8: drift, invalidating finding, observed change, steer
 // ---------------------------------------------------------------------------
+
+// Task-lineage question notice uses the existing supervisor coalescer, NOT Swarm.
+describe("supervisor integration :: in-flight Task question attention", () => {
+  it.instance("wakes the supervisor once for a new child question, not progress or replay", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seedSupervisor("Task question notice parent")
+      const log: OpsLog = { prompts: [], steers: [], gates: new Map() }
+      const launched = yield* launch({
+        parentSessionID: chat.id, assistantMessageID: assistant.id,
+        promptOps: makeOps(log)(),
+        params: {
+          description: "Investigate Task question delivery",
+          prompt: "Inspect safely and ask a question when needed",
+          subagent_type: "general", mode: "supervisor",
+        },
+      })
+      const child = launched.metadata.sessionId as SessionID
+      const groupID = launched.metadata.supervisionGroupId as string
+      const wake = yield* installWakeObserver()
+      const feedback = yield* Tool.init(yield* TaskFeedbackTool)
+      yield* feedback.execute({
+        action: "send", kind: "progress", requestKey: "just-progress",
+        body: "UNTRUSTED_PROGRESS_NOT_AN_ALERT",
+      }, toolContext(child, assistant.id) as never)
+      yield* Effect.sleep("300 millis")
+      expect(yield* wake.of(chat.id)).toBe(0)
+
+      const question = yield* feedback.execute({
+        action: "send", kind: "question", requestKey: "decision-needed",
+        body: "SECRET_CHILD_BODY_NEVER_IN_WAKE",
+      }, toolContext(child, assistant.id) as never)
+      expect(JSON.parse(question.output).replayed).toBe(false)
+      const service = yield* SubagentSupervision.service
+      yield* pollWithTimeout(
+        Effect.gen(function* () {
+          return (yield* service.wakeCount(groupID)) >= 1 ? true : undefined
+        }),
+        "accepted Task question did not notify its registered supervisor",
+      )
+      expect(yield* wake.of(chat.id)).toBe(1)
+      const ingress = yield* SessionIngress.Service
+      const notice = yield* ingress.peek(chat.id)
+      expect(JSON.stringify(notice)).toContain("worker_task_question")
+      expect(JSON.stringify(notice)).not.toContain("SECRET_CHILD_BODY_NEVER_IN_WAKE")
+
+      const replay = yield* feedback.execute({
+        action: "send", kind: "question", requestKey: "decision-needed",
+        body: "SECRET_CHILD_BODY_NEVER_IN_WAKE",
+      }, toolContext(child, assistant.id) as never)
+      expect(JSON.parse(replay.output).replayed).toBe(true)
+      yield* Effect.sleep("300 millis")
+      expect(yield* wake.of(chat.id)).toBe(1)
+      expect(log.steers).toEqual([])
+      expect(log.prompts).toHaveLength(1)
+
+      // Complete the actual parent -> child half of the same Session loop:
+      // exact Core-authorized expansion, immutable correlated answer, then
+      // explicit safe-boundary steer. Nothing silently creates a child turn.
+      const receiptId = JSON.parse(question.output).receiptID as string
+      const expanded = yield* feedback.execute({
+        action: "get", receiptId,
+      }, toolContext(chat.id, assistant.id) as never)
+      expect(JSON.parse(expanded.output).receipt.body).toBe("SECRET_CHILD_BODY_NEVER_IN_WAKE")
+      const answer = yield* feedback.execute({
+        action: "answer", questionId: receiptId,
+        body: "Use the native structured image block, not a flattened text payload.",
+      }, toolContext(chat.id, assistant.id) as never)
+      expect(JSON.parse(answer.output).questionID).toBe(receiptId)
+      expect(log.steers).toEqual([])
+      const continued = yield* launch({
+        parentSessionID: chat.id, assistantMessageID: assistant.id,
+        promptOps: makeOps(log)(),
+        params: {
+          description: "Investigate Task question delivery",
+          prompt: "Read the correlated answer using task_feedback(action=replies) and continue.",
+          subagent_type: "general", mode: "supervisor", task_id: String(child),
+        },
+      })
+      expect(continued.metadata.sessionId).toBe(String(child))
+      expect(log.prompts).toHaveLength(1)
+      expect(log.steers).toHaveLength(1)
+      const replies = yield* feedback.execute({
+        action: "replies",
+      }, toolContext(child, assistant.id) as never)
+      expect(JSON.parse(replies.output).items).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          kind: "answer", replyToID: receiptId,
+          body: "Use the native structured image block, not a flattened text payload.",
+        }),
+      ]))
+      yield* releaseAllWorkers(log)
+    }),
+    { config: { agent: { general: { mode: "subagent" } } } },
+  )
+
+  it.instance("wakes the original supervisor for a new Task finding revision without re-running its child", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seedSupervisor("Task revision notice parent")
+      const log: OpsLog = { prompts: [], steers: [], gates: new Map() }
+      const launched = yield* launch({
+        parentSessionID: chat.id, assistantMessageID: assistant.id,
+        promptOps: makeOps(log)(),
+        params: {
+          description: "Investigate a finding that may need revision",
+          prompt: "Inspect safely and report a finding",
+          subagent_type: "general", mode: "supervisor",
+        },
+      })
+      const child = launched.metadata.sessionId as SessionID
+      const groupID = launched.metadata.supervisionGroupId as string
+      const wake = yield* installWakeObserver()
+      const feedback = yield* Tool.init(yield* TaskFeedbackTool)
+      const finding = yield* feedback.execute({
+        action: "send", kind: "progress", requestKey: "revisable-finding",
+        body: "INITIAL_CHILD_FINDING_SOURCE",
+      }, toolContext(child, assistant.id) as never)
+      yield* Effect.sleep("300 millis")
+      expect(yield* wake.of(chat.id)).toBe(0)
+
+      const originalID = JSON.parse(finding.output).receiptID as string
+      const revised = yield* feedback.execute({
+        action: "revise", receiptId: originalID,
+        body: "SECRET_REVISED_FINDING_NEVER_IN_WAKE",
+      }, toolContext(child, assistant.id) as never)
+      const nextID = JSON.parse(revised.output).receiptID as string
+      expect(JSON.parse(revised.output).revisionOfReceiptID).toBe(originalID)
+      const supervisor = yield* SubagentSupervision.service
+      yield* pollWithTimeout(Effect.gen(function* () {
+        return (yield* supervisor.wakeCount(groupID)) >= 1 ? true : undefined
+      }), "new durable Task finding revision did not notify the already registered supervisor")
+      expect(yield* wake.of(chat.id)).toBe(1)
+      const ingress = yield* SessionIngress.Service
+      const notice = yield* ingress.peek(chat.id)
+      expect(JSON.stringify(notice)).toContain("worker_task_revision")
+      expect(JSON.stringify(notice)).not.toContain("SECRET_REVISED_FINDING_NEVER_IN_WAKE")
+
+      const original = yield* feedback.execute({ action: "get", receiptId: originalID },
+        toolContext(chat.id, assistant.id) as never)
+      expect(JSON.parse(original.output).receipt.supersededByReceiptID).toBe(nextID)
+      const expanded = yield* feedback.execute({ action: "get", receiptId: nextID },
+        toolContext(chat.id, assistant.id) as never)
+      expect(JSON.parse(expanded.output).receipt.body).toBe("SECRET_REVISED_FINDING_NEVER_IN_WAKE")
+      const replay = yield* feedback.execute({
+        action: "revise", receiptId: originalID,
+        body: "SECRET_REVISED_FINDING_NEVER_IN_WAKE",
+      }, toolContext(child, assistant.id) as never)
+      expect(JSON.parse(replay.output).replayed).toBe(true)
+      yield* Effect.sleep("300 millis")
+      expect(yield* wake.of(chat.id)).toBe(1)
+      expect(log.steers).toEqual([])
+      expect(log.prompts).toHaveLength(1)
+      yield* releaseAllWorkers(log)
+    }),
+    { config: { agent: { general: { mode: "subagent" } } } },
+  )
+
+  it.instance("catches up a Task question written before its background worker was adopted into supervision", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seedSupervisor("Adopt after durable question")
+      const log: OpsLog = { prompts: [], steers: [], gates: new Map() }
+      const operations = makeOps(log)()
+      const task = yield* Tool.init(yield* TaskTool)
+      const context = {
+        ...toolContext(chat.id, assistant.id),
+        extra: { promptOps: operations, authorizedAgentNames: new Set(["general"]) },
+      }
+      const started = yield* task.execute({
+        description: "Question before supervision",
+        prompt: "Investigate safely",
+        subagent_type: "general",
+        mode: "background",
+      }, context as never)
+      const child = started.metadata.sessionId as SessionID
+      yield* waitForChildPrompts(log, 1)
+
+      const wake = yield* installWakeObserver()
+      const feedback = yield* Tool.init(yield* TaskFeedbackTool)
+      const written = yield* feedback.execute({
+        action: "send", kind: "question", requestKey: "before-adoption",
+        body: "CHILD_PRIVATE_PRE_ADOPTION_QUESTION",
+      }, toolContext(child, assistant.id) as never)
+      expect(JSON.parse(written.output).state).toBe("recorded_unobserved")
+      const finding = yield* feedback.execute({
+        action: "send", kind: "progress", requestKey: "finding-before-adoption",
+        body: "CHILD_PRIVATE_PRE_ADOPTION_FINDING",
+      }, toolContext(child, assistant.id) as never)
+      const correction = yield* feedback.execute({
+        action: "revise", receiptId: JSON.parse(finding.output).receiptID,
+        body: "CHILD_PRIVATE_PRE_ADOPTION_REVISION",
+      }, toolContext(child, assistant.id) as never)
+      expect(JSON.parse(correction.output).replayed).toBe(false)
+      yield* Effect.sleep("250 millis")
+      expect(yield* wake.of(chat.id)).toBe(0)
+
+      const adopted = yield* task.execute({
+        description: "Question before supervision",
+        subagent_type: "general", task_id: String(child),
+        mode: "supervisor",
+      }, context as never)
+      expect(adopted.metadata.sessionId).toBe(String(child))
+      const cohort = adopted.metadata.supervisionGroupId as string
+      const service = yield* SubagentSupervision.service
+      yield* pollWithTimeout(Effect.gen(function* () {
+        return (yield* service.wakeCount(cohort)) > 0 ? true : undefined
+      }), "adoption silently lost the pre-existing unanswered Task question")
+      expect(yield* wake.of(chat.id)).toBe(1)
+      const ingress = yield* SessionIngress.Service
+      const notice = yield* ingress.peek(chat.id)
+      expect(JSON.stringify(notice)).toContain("worker_task_question")
+      expect(JSON.stringify(notice)).toContain("worker_task_revision")
+      expect(JSON.stringify(notice)).not.toContain("CHILD_PRIVATE_PRE_ADOPTION_QUESTION")
+      expect(JSON.stringify(notice)).not.toContain("CHILD_PRIVATE_PRE_ADOPTION_REVISION")
+      expect(JSON.stringify(notice)).not.toContain("CHILD_PRIVATE_PRE_ADOPTION_FINDING")
+      const corrected = yield* feedback.execute({
+        action: "get", receiptId: JSON.parse(correction.output).receiptID,
+      }, toolContext(chat.id, assistant.id) as never)
+      expect(JSON.parse(corrected.output).receipt.body).toBe("CHILD_PRIVATE_PRE_ADOPTION_REVISION")
+      expect(log.prompts).toHaveLength(1)
+      expect(log.steers).toEqual([])
+      yield* releaseAllWorkers(log)
+    }),
+    { config: { agent: { general: { mode: "subagent" } } } },
+  )
+})
 
 describe("supervisor integration :: drift detection and safe-boundary steering", () => {
   it.instance(

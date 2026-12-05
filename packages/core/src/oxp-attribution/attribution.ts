@@ -168,10 +168,19 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/core/OxpAttribution") {}
 
-const layer = Layer.effect(
-  Service,
+/**
+ * Construct the EXISTING canonical attribution projection against an explicit
+ * database owner. P6 source-only private OXP history consumers can use this
+ * same calculator without binding global/native Database.Service or creating
+ * a second implementation of context/coverage/workload rules.
+ *
+ * The caller MUST independently prove its scoped database identity, ACTIVE
+ * generation, and authenticated visibility: this factory is only calculation.
+ * A private consumer can construct a fresh instance per request to avoid
+ * reusing cache generations or process-global revision journals across owners.
+ */
+export const forDatabase = (database: Database.Interface): Effect.Effect<Interface> =>
   Effect.gen(function* () {
-    const database = yield* Database.Service
     const MAX_ACTIVITY_CACHES = 8
 
     const readRows = (
@@ -428,8 +437,9 @@ const layer = Layer.effect(
     })
 
     return Service.of({ snapshot })
-  }),
-)
+  })
+
+const layer = Layer.effect(Service, Effect.flatMap(Database.Service, forDatabase))
 
 export const node = makeGlobalNode({
   service: Service,

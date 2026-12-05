@@ -71,6 +71,8 @@ export type CapacityWindowView = {
   kind: CapacityWindowKind
   /** Full-window total capacity; absent when no band could be drawn. */
   total?: CapacityTotalView
+  /** Server-owned point when no same-source sensitivity band is available. */
+  totalPoint?: number
   /** Requests still left in this window — always subordinate to `total`. */
   remaining?: CapacityRangeView
   /**
@@ -158,6 +160,11 @@ export function resolveCapacityRange(
       case "learning":
         return { state: "learning", ...tail }
       case "unavailable":
+        // The new catalog prior invalidates the old range calibration, not the
+        // server's independently computed point. Other unavailable reasons
+        // still fail the count closed.
+        if (range.reason === "economics-prior-changed" && pointValue !== undefined)
+          return { state: "ready", point: pointValue, ...tail }
         return { state: "unavailable", ...(range.reason ? { reason: range.reason } : {}) }
       default:
         break
@@ -202,6 +209,8 @@ export function resolveCapacitySection(input: {
   estimatedRequests?: number | null
   predictiveRange?: CapacityRangeInput | null
   status?: "ready" | "learning" | "unavailable" | "unlimited" | undefined
+  /** Never reprice a catalog-based point using another source's rates. */
+  authoritativePoints?: boolean
 }): CapacitySectionView {
   if (input.status === "unlimited") return { windows: [], hasCapacity: false }
 
@@ -213,8 +222,10 @@ export function resolveCapacitySection(input: {
     if (!window) continue
     const kind = capacityWindowKindFor(window.id)
     if (!kind || seen.has(kind)) continue
-    const band = bandFor(bands, kind)
-    const bandRemaining = bands.find((entry) => capacityWindowKindFor(entry.window) === kind)?.remaining
+    const band = input.authoritativePoints ? undefined : bandFor(bands, kind)
+    const bandRemaining = input.authoritativePoints ? undefined : bands.find((entry) => capacityWindowKindFor(entry.window) === kind)?.remaining
+    const totalPoint = input.authoritativePoints && isFiniteNumber(window.pointRequests) && window.pointRequests >= 0
+      ? window.pointRequests : undefined
     const observedRemaining = window.remaining?.remainingRequests
     const remainingSource = isFiniteNumber(observedRemaining)
       ? observedRemaining
@@ -223,12 +234,13 @@ export function resolveCapacitySection(input: {
         : undefined
     const remaining = resolveCapacityRange(undefined, remainingSource)
     const observedPercent = window.remaining?.remainingPercent
-    const hasFact = !!band || remaining.state !== "unavailable" || isFiniteNumber(observedPercent)
+    const hasFact = !!band || totalPoint !== undefined || remaining.state !== "unavailable" || isFiniteNumber(observedPercent)
     if (!hasFact) continue
     seen.add(kind)
     views.push({
       kind,
       ...(band ? { total: band } : {}),
+      ...(totalPoint !== undefined ? { totalPoint } : {}),
       ...(remaining.state !== "unavailable" ? { remaining } : {}),
       ...(isFiniteNumber(observedPercent) ? { remainingPercent: observedPercent } : {}),
     })

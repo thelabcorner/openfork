@@ -1213,6 +1213,49 @@ describe("projectSessionContextSnapshot", () => {
             variant: null,
             providerName: "OpenAI",
             modelName: "GPT Test",
+            accountIDs: ["account-a", "account-b"],
+            accountDetails: [
+              {
+                accountID: "account-a",
+                providerID: "openai",
+                modelID: "gpt-test",
+                variant: null,
+                messages: 7,
+                toolCalls: 3,
+                cost: 0.75,
+                freeMessages: 1,
+                tokens: { input: 600, cacheRead: 1200, cacheWrite: 20, output: 250, reasoning: 60 },
+                freeTokens: { input: 10, cacheRead: 20, cacheWrite: 0, output: 5, reasoning: 0 },
+                generatedMs: 3000,
+                toolMs: 1800,
+                ttftMs: 1400,
+                ttftRecords: 2,
+                upstreamTTFTMs: 700,
+                upstreamTTFTRecords: 2,
+                firstMessageTime: 2,
+                lastMessageTime: 6,
+              },
+              {
+                accountID: "account-b",
+                providerID: "openai",
+                modelID: "gpt-test",
+                variant: null,
+                messages: 4,
+                toolCalls: 1,
+                cost: 0.5,
+                freeMessages: 0,
+                tokens: { input: 400, cacheRead: 800, cacheWrite: 10, output: 150, reasoning: 40 },
+                freeTokens: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+                generatedMs: 2000,
+                toolMs: 1200,
+                ttftMs: 1000,
+                ttftRecords: 2,
+                upstreamTTFTMs: 500,
+                upstreamTTFTRecords: 2,
+                firstMessageTime: 4,
+                lastMessageTime: 8,
+              },
+            ],
             messages: 11,
             toolCalls: 4,
             cost: 1.25,
@@ -1252,6 +1295,13 @@ describe("projectSessionContextSnapshot", () => {
     expect(result.models).toHaveLength(1)
     expect(result.models[0].providerLabel).toBe("OpenAI")
     expect(result.models[0].modelLabel).toBe("GPT Test")
+    expect(result.models[0].accountIDs).toEqual(["account-a", "account-b"])
+    expect(result.models[0].accountDetails?.map((detail) => detail.accountID)).toEqual([
+      "account-a",
+      "account-b",
+    ])
+    expect(result.models[0].accountDetails?.map((detail) => detail.messageCount)).toEqual([7, 4])
+    expect(result.models[0].accountDetails?.map((detail) => detail.total)).toEqual([2130, 1400])
     expect(result.models[0].messageCount).toBe(11)
     expect(result.models[0].freeTokens.input).toBe(10)
   })

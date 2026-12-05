@@ -7,6 +7,7 @@ import type { WslServersPlatform } from "../wsl/types"
 import type { UpdaterPlatform } from "../updater"
 import type { DraftStore } from "@/utils/draft-store"
 import type { OxpPlatform } from "@/oxp/platform"
+import type { CompletionControlPlatform } from "@/components/supervision-completion-control"
 
 type PickerPaths = string | string[] | null
 type OpenDirectoryPickerOptions = { title?: string; multiple?: boolean }
@@ -104,6 +105,8 @@ type PlatformBase = {
 
   /** First-party ChatGPT/OpenAI Exchange Protocol controls (desktop only). */
   oxp?: OxpPlatform
+  /** Private local desktop confirmation; absent on web/remote adapters. */
+  completionControl?: CompletionControlPlatform
 
   /** Get the preferred display backend (desktop only) */
   getDisplayBackend?(): Promise<DisplayBackend | null> | DisplayBackend | null

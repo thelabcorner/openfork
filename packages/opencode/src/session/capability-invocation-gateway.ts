@@ -45,6 +45,15 @@ export class CapabilityNotCallableError extends Schema.TaggedErrorClass<Capabili
   }
 }
 
+export class CapabilityRestrictedError extends Schema.TaggedErrorClass<CapabilityRestrictedError>()(
+  "CapabilityRestrictedError",
+  { ref: Schema.String, reason: Schema.String },
+) {
+  override get message() {
+    return `Capability ${this.ref} is restricted in this session: ${this.reason}`
+  }
+}
+
 export class CapabilityCallLimitError extends Schema.TaggedErrorClass<CapabilityCallLimitError>()(
   "CapabilityCallLimitError",
   { limit: Schema.Number },
@@ -408,8 +417,8 @@ export const openWithServices = Effect.fn("CapabilityInvocationGateway.openWithS
           }),
       }
 
-      const semantic = Effect.gen(function* () {
-        yield* plugin.trigger(
+        const semantic = Effect.gen(function* () {
+          yield* plugin.trigger(
           "tool.execute.before",
           { tool: hookID, sessionID: leafContext.sessionID, callID: leafContext.callID },
           { args: invocation.args },
@@ -434,16 +443,28 @@ export const openWithServices = Effect.fn("CapabilityInvocationGateway.openWithS
         }),
       )
 
-      const admitted = registration.authorize({ authority, args: invocation.args, context: leafContext }).pipe(
-        Effect.andThen(
-          registration.classifyWorkspaceMutation(invocation.args)
-            ? Effect.gen(function* () {
-                if (leafContext.markWorkspaceMutation) yield* leafContext.markWorkspaceMutation()
-                return yield* workspace.withMutation(semantic, `capability:${registration.identity.ref}`)
-              })
-            : semantic,
-        ),
-      )
+      const admitted = Effect.gen(function* () {
+        // Host-owned supervision fence runs before leaf permissions and mutation.
+        if (leafContext.ensureSupervisionDispatch) {
+          yield* leafContext.ensureSupervisionDispatch({
+            source: "nested_capability", name: registration.identity.ref,
+            callID: frameID,
+          })
+        }
+        yield* registration.authorize({ authority, args: invocation.args, context: leafContext })
+        // Preserve the newer route-specific capability availability restriction.
+        if (registration.availability &&
+          ((input.caller ?? "code") === "code" ? !registration.availability.code : !registration.availability.broker))
+          return yield* Effect.fail(new CapabilityRestrictedError({
+            ref: registration.identity.ref,
+            reason: registration.availability.reason ?? "The selected invocation route is unavailable.",
+          }))
+        if (registration.classifyWorkspaceMutation(invocation.args)) {
+          if (leafContext.markWorkspaceMutation) yield* leafContext.markWorkspaceMutation()
+          return yield* workspace.withMutation(semantic, "capability:" + registration.identity.ref)
+        }
+        return yield* semantic
+      })
 
       const startedAt = Date.now()
       return yield* admitted.pipe(

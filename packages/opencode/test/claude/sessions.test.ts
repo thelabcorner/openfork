@@ -250,14 +250,14 @@ describe("ClaudeSessions binding lifecycle", () => {
       { count: 1, hash: "h1", leafUuid: "leaf-1" },
       { count: 2, hash: "h2", leafUuid: "leaf-2" },
     ])
-    expect(matchTurnHistory(settled.turns ?? [], ["h1", "h2"])).toEqual({ kind: "latest" })
+    expect(matchTurnHistory(settled.turns ?? [], ["h1", "h2"])).toEqual({ kind: "latest", count: 2 })
     expect(matchTurnHistory(settled.turns ?? [], ["h1"])).toEqual({
       kind: "rewind",
       index: 0,
       leafUuid: "leaf-1",
     })
     expect(matchTurnHistory(settled.turns ?? [], ["different"])).toEqual({ kind: "diverged" })
-    expect(historyBoundary(["h1", "h2"])).toEqual({ count: 2, hash: "h2" })
+    expect(historyBoundary(["h1", "h2"])).toEqual({ count: 2, hash: "h2", digest: expect.any(String) })
   })
 
   test("rebindBindingModel preserves transcript history while adopting Claude's effective fallback model", () => {
@@ -324,7 +324,12 @@ describe("ClaudeSessions binding lifecycle", () => {
     expect(decision.binding?.leafUuid).toBe("leaf-1")
     expect(decision.binding?.turns).toEqual([
       { count: 1, hash: "h1", leafUuid: "leaf-1" },
-      { count: 2, hash: "h3", leafUuid: "leaf-1" },
+      {
+        count: 2,
+        hash: "h3",
+        leafUuid: "leaf-1",
+        digest: historyBoundary(["h1", "h3"])!.digest,
+      },
     ])
   })
 
@@ -349,7 +354,7 @@ describe("ClaudeSessions binding lifecycle", () => {
       modelID: "claude-sonnet-4-5",
       settings: { theme: "dark" },
       leafUuid: "leaf-1",
-      turnBoundary: { count: 1, hash: "h1" },
+      turnBoundary: historyBoundary(["h1"])!,
     })
     await Effect.runPromise(storage.write(bindingKey(binding.projectID, binding.openCodeSessionID), binding))
     writes = 0
@@ -469,5 +474,45 @@ describe("Claude transcript lookup", () => {
     } finally {
       await rm(config, { recursive: true, force: true })
     }
+  })
+})
+
+
+describe("OpenFork-owned compaction invalidates a pre-checkpoint Claude transcript", () => {
+  test("uses host summary history rather than resuming Claude's old full-context transcript", async () => {
+    const storage = makeMemoryStorage()
+    const binding = createBinding({
+      openCodeSessionID: "sess-host-compaction",
+      claudeSessionID: "claude-before-host-checkpoint",
+      projectID: "proj-1",
+      worktree: "/repo/proj1",
+      directory: "/repo/proj1",
+      cwd: "/repo/proj1",
+      modelID: "claude-sonnet-4-5",
+      settings: { theme: "dark" },
+      leafUuid: "old-leaf",
+      turnBoundary: historyBoundary(["original-user-one", "original-user-two"])!,
+    })
+    await Effect.runPromise(storage.write(bindingKey(binding.projectID, binding.openCodeSessionID), binding))
+    const decision = await Effect.runPromise(resolveResumeEffect({
+      storage,
+      projectID: binding.projectID,
+      openCodeSessionID: binding.openCodeSessionID,
+      ctx: baseCtx({ modelFamily: binding.modelFamily, settingsDigest: binding.settingsDigest }),
+      historyMessages: [
+        { role: "user", content: "OpenFork special-agent summary from another provider" },
+        { role: "user", content: "Continue after the checkpoint" },
+      ],
+      historyFingerprints: ["new-host-summary", "new-turn"],
+      priorHistoryFingerprints: ["new-host-summary"],
+      transcriptExists: () => Effect.succeed(true),
+      transcriptHasEntry: () => Effect.succeed(true),
+    }))
+    expect(decision.strategy).toBe("historyTransfer")
+    expect(decision.resumeSessionAt).toBeUndefined()
+    expect(decision.binding?.invalidationReason).toBe("stale")
+    expect(decision.historyTransfer?.messages[0]?.content).toContain("special-agent summary")
+    // The Claude transcript is still on disk, but its pre-compaction history
+    // is not authority to bypass OpenFork's reduced effective context.
   })
 })

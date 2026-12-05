@@ -14,6 +14,7 @@ import { GitLabWorkflowLanguageModel } from "gitlab-ai-provider"
 import { ProviderTransform } from "@/provider/transform"
 import { Config } from "@/config/config"
 import type { Agent } from "@/agent/agent"
+import type { MessageV2 } from "./message-v2"
 import { Plugin } from "@/plugin"
 import { Permission } from "@/permission"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -28,6 +29,7 @@ import { Storage } from "@/storage/storage"
 import { ClaudeBindingPersistence } from "@/claude/binding-persistence"
 import { ClaudeToolBridge } from "@/claude/tool-bridge"
 import { ClaudeSessions } from "@/claude/sessions"
+import { claudeHostSystemAppend } from "@/claude/host-context"
 import type { UsageRouteAttribution } from "@opencode-ai/core/usage/route-attribution"
 import * as Option from "effect/Option"
 import * as OtelTracer from "@effect/opentelemetry/Tracer"
@@ -43,8 +45,10 @@ import { createLaceAISdkObserver, laceObserveAIEnabled } from "./llm/lace-ai-sdk
 import { bindPermission } from "./llm/permission-binding"
 import { healLegacyFindCall } from "./llm/tool-call-heal"
 import { restoreMuseToolEvent } from "./llm/muse-tool-names"
+import { inspectMuseRequestShape } from "./llm/muse-request-shape"
 import { Identifier } from "@/id/id"
 import { requiresAccountBackedHostedRoute } from "@/special-agent/hosted-route-policy"
+import type { ClaudeSteeringSource } from "./llm/claude-runtime"
 
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
 
@@ -85,6 +89,11 @@ export type StreamInput = {
    * Auth.Service must not independently select or inject another credential.
    */
   route?: UsageRouteAttribution.Committed
+  /**
+   * Read-only mid-turn user-message handoff. Consumed only by the first-party
+   * Claude runtime; other runtimes ignore it.
+   */
+  steering?: ClaudeSteeringSource
 }
 
 export type StreamRequest = StreamInput & {
@@ -301,9 +310,9 @@ const live: Layer.Layer<
             stream: ClaudeRuntimeAdapter.stream({
               sessionID: input.sessionID,
               system: prepared.system,
-              // Carry explicitly owned instruction sources instead of scraping
-              // the merged provider system prompt, which may duplicate CLAUDE.md.
-              agentPrompt: input.agent.prompt,
+               // Forward only independently authored host instructions. Never
+               // double-load generic provider boilerplate or Claude Code CLAUDE.md.
+               agentPrompt: claudeHostSystemAppend(input.agent.prompt, prepared.system, { cwd: context.directory }),
               userSystem: input.user.system,
               messages: prepared.messages,
               tools: prepared.tools,
@@ -327,6 +336,7 @@ const live: Layer.Layer<
               transcriptExists: (claudeSessionID, cwd) => ClaudeSessions.transcriptExists(claudeSessionID, { cwd }),
               transcriptHasEntry: (claudeSessionID, uuid, cwd) =>
                 ClaudeSessions.transcriptHasEntry(claudeSessionID, uuid, { cwd }),
+              ...(input.steering ? { steering: input.steering } : {}),
             }),
           }
         }
@@ -439,6 +449,9 @@ const live: Layer.Layer<
         : undefined
       // Default runtime path: AI SDK owns provider execution and tool dispatch;
       // LLMAISDK.toLLMEvents below normalizes fullStream parts for the processor.
+      // This witness contains counts/flags only, never prompt text, tool
+      // arguments, tool names, call IDs, or provider response contents.
+      let museRequestShape: ReturnType<typeof inspectMuseRequestShape> | undefined
       return {
         type: "ai-sdk" as const,
         result: streamText({
@@ -452,6 +465,7 @@ const live: Layer.Layer<
                 agent: input.agent.name,
                 mode: input.agent.mode,
                 error,
+                ...(museRequestShape ? { museRequestShape } : {}),
               }),
             )
           },
@@ -511,6 +525,18 @@ const live: Layer.Layer<
                       input.model,
                       prepared.messageTransformOptions,
                     )
+                    // Preserve only structural request facts for failed hosted
+                    // Muse calls. Never let diagnostic collection fail a turn.
+                    try {
+                      museRequestShape = inspectMuseRequestShape(
+                        input.model,
+                        args.params.prompt as unknown as ModelMessage[],
+                        args.params.tools,
+                        args.params.providerOptions,
+                      )
+                    } catch {
+                      museRequestShape = undefined
+                    }
                     // Read-only, post-transform AI SDK V3 witness (not HTTP bytes).
                     // Observation is never allowed to fail the provider call.
                     if (laceAIScope) {

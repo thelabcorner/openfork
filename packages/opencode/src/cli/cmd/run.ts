@@ -24,8 +24,9 @@ import { EOL } from "os"
 import { Filesystem } from "@/util/filesystem"
 import { createOpencodeClient, type OpencodeClient, type ToolPart } from "@opencode-ai/sdk/v2"
 import { FormatError, FormatUnknownError } from "../error"
-import { INTERACTIVE_INPUT_ERROR, resolveInteractiveStdin } from "./run/runtime.stdin"
+import { INTERACTIVE_INPUT_ERROR, readPipedStdin, resolveInteractiveStdin } from "./run/runtime.stdin"
 import { isAmbiguousTsPath, resolveAttachmentMime } from "@/util/media"
+import { errorMessage } from "@/util/error"
 import { remuxMpegTransportStream } from "@/exchange/media-preview"
 
 type ModelInput = Parameters<OpencodeClient["session"]["prompt"]>[0]["model"]
@@ -436,12 +437,16 @@ export const RunCommand = effectCmd({
         }
       }
 
-      const piped = process.stdin.isTTY ? undefined : await Bun.stdin.text()
-      message = resolveRunInput(message, piped) ?? ""
-      const initialInput = resolveRunInput(rawMessage, piped)
+      const piped = await readPipedStdin()
+      message = resolveRunInput(message, piped.text) ?? ""
+      const initialInput = resolveRunInput(rawMessage, piped.text)
 
       if (message.trim().length === 0 && !args.command && !interactive) {
-        UI.error("You must provide a message or a command")
+        UI.error(
+          piped.error
+            ? `Failed to read piped input: ${errorMessage(piped.error)}`
+            : "You must provide a message or a command",
+        )
         process.exit(1)
       }
 

@@ -8,6 +8,11 @@ import {
   parseVersionOutput,
   checkAvailability,
 } from "../../src/claude/availability"
+import {
+  claudeSubscriptionAccountBinding,
+  resetClaudeSubscriptionModelCacheForTest,
+} from "../../src/claude/models"
+import { claudeAccountFingerprint } from "../../src/claude/auth"
 import type { ClaudeProcessPort, ExecResult } from "../../src/claude/process"
 
 const ok = (stdout = ""): ExecResult => ({ code: 0, signal: null, stdout, stderr: "" })
@@ -118,6 +123,57 @@ describe("checkAvailability aggregation", () => {
     expect(report.readiness).toBe("needs-login")
     expect(report.sdkAvailable).toBe(true)
     expect(report.loggedIn).toBe(false)
+    expect(claudeSubscriptionAccountBinding()).toEqual({ state: "signed-out" })
+  })
+
+  test("ready status reports and binds the CLI account without exposing credentials", async () => {
+    resetClaudeSubscriptionModelCacheForTest()
+    const port = fakePort()
+    port.exec = async (_file, args) => {
+      if (args[0] === "--version") return ok("1.0.0")
+      return ok(
+        JSON.stringify({
+          loggedIn: true,
+          authMethod: "claude.ai",
+          apiProvider: "firstParty",
+          email: "user@example.com",
+          orgId: "org_123",
+          orgName: "Example Org",
+          subscriptionType: "pro",
+          accessToken: "sk-ant-fake-secret",
+        }),
+      )
+    }
+    const report = await checkAvailability({
+      process: port,
+      env: { PATH: "/usr/bin", ANTHROPIC_API_KEY: "sk-ant-should-not-leak" },
+      exists: () => true,
+      platform: "linux",
+      loadSdk: sdkLoader,
+    })
+    expect(report).toMatchObject({
+      readiness: "ready",
+      loggedIn: true,
+      authMethod: "claude.ai",
+      account: {
+        email: "user@example.com",
+        orgId: "org_123",
+        orgName: "Example Org",
+        subscriptionType: "pro",
+        apiProvider: "firstParty",
+      },
+    })
+    expect(report.accountFingerprint).toBe(claudeAccountFingerprint(report.account))
+    const fingerprint = report.accountFingerprint
+    expect(fingerprint).toBeDefined()
+    expect(claudeSubscriptionAccountBinding()).toEqual({
+      state: "account",
+      fingerprint: fingerprint!,
+    })
+    expect(JSON.stringify(report)).not.toContain("sk-ant-fake-secret")
+    // The CLI status child env still strips credential overrides.
+    expect(port.execCalls.every((call) => call.env?.ANTHROPIC_API_KEY === undefined)).toBe(true)
+    resetClaudeSubscriptionModelCacheForTest()
   })
 
   test("SDK load failure reports missing-sdk with sanitized detail", async () => {

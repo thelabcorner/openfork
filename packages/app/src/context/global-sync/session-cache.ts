@@ -48,6 +48,43 @@ function roughValueBytes(value: unknown, seen: Set<object>): number {
 }
 
 /**
+ * Approximate the retained bytes of one session status record. Status changes
+ * are lifecycle events, so the owning cache can patch its incremental byte
+ * aggregate by this delta without re-walking a hydrated message history.
+ */
+export function estimateSessionStatusBytes(status: SessionStatus | undefined) {
+  return roughValueBytes(status, new Set())
+}
+
+/**
+ * Approximate the bytes added by one fetched page on top of an established
+ * session weight. Shared session-level array headers are already counted there,
+ * so only new slots and genuinely new part/window values are additive.
+ */
+export function estimateSessionPageBytes(input: {
+  messages: readonly unknown[]
+  source?: readonly unknown[]
+  parts?: Readonly<Record<string, readonly unknown[] | undefined>>
+  partTextDelta?: Readonly<Record<string, unknown>>
+  windows?: Readonly<Record<string, unknown>>
+}) {
+  const seen = new Set<object>()
+  let bytes = 0
+  for (const message of input.messages) bytes += 8 + roughValueBytes(message, seen)
+  for (const message of input.source ?? []) bytes += 8 + roughValueBytes(message, seen)
+  for (const [messageID, parts] of Object.entries(input.parts ?? {})) {
+    if (!parts) continue
+    bytes += 24 + parts.length * 8 + roughValueBytes(input.windows?.[messageID], seen)
+    for (const part of parts) {
+      bytes += roughValueBytes(part, seen)
+      const id = part && typeof part === "object" && "id" in part ? (part as { id?: unknown }).id : undefined
+      if (typeof id === "string") bytes += roughValueBytes(input.partTextDelta?.[id], seen)
+    }
+  }
+  return bytes
+}
+
+/**
  * Approximate one session's retained renderer cache without serializing it.
  * Called at background/cache lifecycle boundaries, never for each stream delta.
  */
@@ -63,8 +100,8 @@ export function estimateSessionCacheBytes(store: SessionCache, sessionID: string
   bytes += roughValueBytes(store.question[sessionID], seen)
 
   const messageIDs = new Set<string>()
-  for (const message of store.message[sessionID] ?? []) messageIDs.add(message.id)
-  for (const message of store.session_message[sessionID] ?? []) messageIDs.add(message.id)
+  for (const message of store.message[sessionID] ?? []) if (message) messageIDs.add(message.id)
+  for (const message of store.session_message[sessionID] ?? []) if (message) messageIDs.add(message.id)
   if (messageIDs.size > 0) {
     for (const messageID of messageIDs) bytes += roughValueBytes(store.message_window?.[messageID], seen)
     // The part cache is keyed by message ID. Walk this session's known messages
@@ -76,7 +113,7 @@ export function estimateSessionCacheBytes(store: SessionCache, sessionID: string
       const parts = store.part[messageID]
       if (!parts) continue
       bytes += roughValueBytes(parts, seen)
-      for (const part of parts) bytes += roughValueBytes(store.part_text_accum_delta[part.id], seen)
+      for (const part of parts) if (part) bytes += roughValueBytes(store.part_text_accum_delta[part.id], seen)
     }
   } else {
     // Preserve accounting for orphaned part entries when the session's message
@@ -160,13 +197,15 @@ export function pickSessionCacheEvictions(input: {
   preserve?: Iterable<string>
   weights?: ReadonlyMap<string, number>
   maxBytes?: number
+  /** Precomputed sum of `weights` for `seen`; avoids a second O(seen) walk on the hot path. */
+  retainedBytes?: number
 }) {
   const stale: string[] = []
   const keep = new Set([input.keep, ...Array.from(input.preserve ?? [])])
   if (input.seen.has(input.keep)) input.seen.delete(input.keep)
   input.seen.add(input.keep)
-  let retainedBytes = 0
-  if (input.weights && input.maxBytes !== undefined) {
+  let retainedBytes = input.retainedBytes ?? 0
+  if (input.retainedBytes === undefined && input.weights && input.maxBytes !== undefined) {
     for (const id of input.seen) retainedBytes += input.weights.get(id) ?? 0
   }
   for (const id of input.seen) {

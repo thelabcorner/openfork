@@ -20,10 +20,13 @@ import {
   AccountRouter,
   AccountVault,
   accountLabels,
+  normalizeAccountRoutingStrategy,
   stableAccountIdentity,
+  strategyFromRouteIntent,
   workBuddyProviderAccounts,
   pollWorkBuddyOAuth,
   startWorkBuddyOAuth,
+  hasWorkBuddyAccounts,
   type Credential,
   type AccountRouteGenerationOptions,
   type AccountRouteGenerationResult,
@@ -131,6 +134,14 @@ export function resetWorkBuddyProfile() { wbProfileData.clear() }
  */
 
 const PROVIDER_ID = "workbuddy"
+
+/**
+ * Internal route-intent transport header. The picker's persisted strategy is
+ * carried by Session user messages; chat.headers projects it here so the
+ * loopback proxy can apply it without changing the upstream request body or
+ * any public wire contract.
+ */
+const ROUTING_STRATEGY_HEADER = "x-workbuddy-routing-strategy"
 const NPM = "@ai-sdk/openai-compatible"
 /**
  * Official desktop user agent (see workbuddy-identity.ts). The previous
@@ -268,6 +279,12 @@ type CatalogEntry = {
   creditsLabel: string
   /** Active promotion badge, e.g. "Free now". */
   promotionLabel?: string
+  /** Published pre-discount pricing, for fail-closed expiry without a network. */
+  promotionBaseCredits?: number
+  promotionBaseFree?: boolean
+  promotionBaseLabel?: string
+  /** Absolute expiration from the explicitly-offset promotion schedule. */
+  promotionExpiresAt?: number
 }
 
 const CONTEXT_MODEL_MARKER = "#ctx-"
@@ -861,6 +878,13 @@ export function setDiscoveryCacheForTest(accountId: string, catalog: CatalogEntr
   discoveryCache.set(accountId, { at: Date.now(), catalog })
 }
 
+/** Test-only: force a fresh remote revalidation without waiting for wall-clock TTL. */
+export function expireWorkBuddyDiscoveryForTest(accountId: string): void {
+  const cached = discoveryCache.get(accountId)
+  if (cached) cached.at = 0
+  discoveryRetryAfter.delete(accountId)
+}
+
 /**
  * Positive thinking-mode evidence: some assistant turn already carries
  * `reasoning_content`, or the requested model is a known reasoning model.
@@ -933,7 +957,75 @@ async function listen(server: Server, host: string, port = 0): Promise<number> {
 const discoveryCache = new Map<string, { at: number; catalog: CatalogEntry[] }>()
 const discoveryInflight = new Map<string, Promise<CatalogEntry[]>>()
 const discoveryRetryAfter = new Map<string, number>()
+// The official ModelsProductProvider retains its last successful enterprise
+// SmartMerge contribution when that separate endpoint fails. Without this
+// source-scoped fallback, a healthy global refresh would incorrectly delete
+// previously authenticated enterprise-only chat models.
+const enterpriseSourceCache = new Map<string, unknown>()
+const MAX_ENTERPRISE_SOURCE_CACHE = 64
 const DISCOVERY_FAILURE_BACKOFF_MS = 30_000
+
+/** Sanitized transport provenance. Never persist or emit remote JSON or auth. */
+type CatalogSourceClass =
+  | "http-2xx"
+  | "auth-401"
+  | "auth-403"
+  | "http-4xx"
+  | "http-5xx"
+  | "invalid-payload"
+  | "timeout"
+  | "network-error"
+  | "not-applicable"
+type CatalogSourceEvidence = {
+  checkedAt: number
+  global: CatalogSourceClass
+  enterprise: CatalogSourceClass
+  enterpriseCacheUsed: boolean
+}
+const catalogSourceEvidence = new Map<string, CatalogSourceEvidence>()
+const sourceClassForHTTP = (status: number): CatalogSourceClass =>
+  status === 401 ? "auth-401" :
+  status === 403 ? "auth-403" :
+  status >= 500 ? "http-5xx" : "http-4xx"
+const sourceClassForThrown = (error: unknown): CatalogSourceClass =>
+  error instanceof SyntaxError ? "invalid-payload" :
+  error instanceof Error && /^(TimeoutError|AbortError)$/.test(error.name) ? "timeout" : "network-error"
+
+export type WorkBuddyCatalogDiagnostics = {
+  checkedAccounts: number
+  lastCheckedAt?: number
+  global: Record<string, number>
+  enterprise: Record<string, number>
+  cachedEnterpriseAccounts: number
+}
+
+/** Only the currently enrolled account roster contributes to the response. */
+export function workBuddyCatalogHasSourceFailure(snapshot: WorkBuddyCatalogDiagnostics): boolean {
+  return (
+    Object.entries(snapshot.global).some(([status, count]) => status !== "http-2xx" && count > 0) ||
+    Object.entries(snapshot.enterprise).some(([status, count]) =>
+      status !== "http-2xx" && status !== "not-applicable" && count > 0)
+  )
+}
+
+export function workBuddyCatalogDiagnostics(): WorkBuddyCatalogDiagnostics {
+  const result: WorkBuddyCatalogDiagnostics = {
+    checkedAccounts: 0,
+    global: Object.create(null),
+    enterprise: Object.create(null),
+    cachedEnterpriseAccounts: 0,
+  }
+  for (const account of accountRegistry.all()) {
+    const evidence = catalogSourceEvidence.get(account.id)
+    if (!evidence) continue
+    result.checkedAccounts++
+    result.global[evidence.global] = (result.global[evidence.global] ?? 0) + 1
+    result.enterprise[evidence.enterprise] = (result.enterprise[evidence.enterprise] ?? 0) + 1
+    if (evidence.enterpriseCacheUsed) result.cachedEnterpriseAccounts++
+    result.lastCheckedAt = Math.max(result.lastCheckedAt ?? 0, evidence.checkedAt)
+  }
+  return result
+}
 
 /**
  * Live catalog from the product-configuration endpoint. Best-effort; returns
@@ -965,21 +1057,34 @@ async function discoverCatalogDetailed(cred: Credential): Promise<{
   // Parallelize the two catalog sources - worst-case 15s not 30s
   const [fromConfig, fromEnterprise] = await Promise.all([discoverFromConfig(cred), discoverFromEnterprise(cred)])
   const attempted = cred.enterpriseId ? [fromConfig, fromEnterprise] : [fromConfig]
-  // WorkBuddy's ModelsProductProvider merges chat-eligible enterprise
-  // additions with the global CLI allowlist, rather than picking one source.
+  const key = stableAccountIdentity(cred)
+  catalogSourceEvidence.delete(key)
+  catalogSourceEvidence.set(key, {
+    checkedAt: Date.now(),
+    global: fromConfig.sourceClass,
+    enterprise: fromEnterprise.sourceClass,
+    enterpriseCacheUsed: fromEnterprise.cached === true,
+  })
+  while (catalogSourceEvidence.size > MAX_ENTERPRISE_SOURCE_CACHE)
+    catalogSourceEvidence.delete(catalogSourceEvidence.keys().next().value!)
+  // The installed CLI's ModelsProductProvider uses SmartMerge, not
+  // first-success-wins. Compose the authorized global CLI allowlist with
+  // enterprise chat-tagged additions and raw overlapping metadata, then
+  // parse the resolved schema once for pricing and promotions.
   const composed = cred.enterpriseId
     ? mergeWorkBuddyProductPayload(
         fromConfig.entries ? fromConfig.payload : undefined,
         fromEnterprise.entries ? fromEnterprise.payload : undefined,
       )
     : undefined
-  const key = stableAccountIdentity(cred)
-  // A healthy enterprise-only answer cannot certify withdrawal of global IDs.
-  // Keep the complete last-good catalog when the global source is unavailable.
-  const globalUnavailableWithCachedCatalog =
-    !fromConfig.entries && !!discoveryCache.get(key)?.catalog.length
+  // A healthy enterprise endpoint cannot certify that missing global IDs
+  // were withdrawn. If the global endpoint is down and this account has a
+  // previous complete catalog, reject partial replacement; retain its
+  // last-known-good union and retry after backoff instead.
+  const globalUnavailableWithKnownCatalog =
+    fromConfig.sourceClass !== "http-2xx" && !!discoveryCache.get(key)?.catalog.length
   return {
-    entries: globalUnavailableWithCachedCatalog
+    entries: globalUnavailableWithKnownCatalog
       ? null
       : cred.enterpriseId ? parseConfigPayload(composed) : fromConfig.entries,
     unauthorized: attempted.length > 0 && attempted.every((source) => source.unauthorized),
@@ -997,6 +1102,85 @@ async function discoverCatalogDetailed(cred: Credential): Promise<{
  * Best-effort: returns an empty map when the catalog is unreachable rather than
  * throwing — a missing rate degrades the picker to no bar, never to an error.
  */
+export type WorkBuddyPublishedRate = {
+  credits: number
+  creditsFree: boolean
+  creditsLabel: string
+  promotionLabel?: string
+  promotionExpiresAt?: number
+  promotionBaseCredits?: number
+  promotionBaseFree?: boolean
+  promotionBaseLabel?: string
+}
+
+/**
+ * Nonsecret, account-scoped projection of the authoritative catalogs already
+ * fetched by discovery. A passive fallback is intentionally excluded: its
+ * missing rate means unknown, not free. Never initiate network activity here.
+ */
+export function workBuddyCatalogRateSnapshot(now = Date.now()): Record<string, WorkBuddyPublishedRate> {
+  const accounts = accountRegistry.all()
+  const out: Record<string, WorkBuddyPublishedRate> = Object.create(null)
+  const rate = (entry: CatalogEntry): WorkBuddyPublishedRate => {
+    // An offline/stale catalog cannot keep advertising an expired "Free now"
+    // promotion. Restore the explicitly published base price (or unknown) at
+    // the scheduled instant, independent of provider refresh cadence.
+    if (entry.promotionExpiresAt !== undefined && now >= entry.promotionExpiresAt) {
+      return {
+        credits: entry.promotionBaseCredits ?? entry.credits,
+        creditsFree: entry.promotionBaseFree ?? entry.creditsFree,
+        creditsLabel: entry.promotionBaseLabel ?? entry.creditsLabel,
+      }
+    }
+    return {
+      credits: entry.credits,
+      creditsFree: entry.creditsFree,
+      creditsLabel: entry.creditsLabel,
+      ...(entry.promotionLabel ? { promotionLabel: entry.promotionLabel } : {}),
+      ...(entry.promotionExpiresAt !== undefined ? { promotionExpiresAt: entry.promotionExpiresAt } : {}),
+      ...(entry.promotionBaseCredits !== undefined ? { promotionBaseCredits: entry.promotionBaseCredits } : {}),
+      ...(entry.promotionBaseFree !== undefined ? { promotionBaseFree: entry.promotionBaseFree } : {}),
+      ...(entry.promotionBaseLabel !== undefined ? { promotionBaseLabel: entry.promotionBaseLabel } : {}),
+    }
+  }
+  const candidates = new Map<string, WorkBuddyPublishedRate[]>()
+  let completeRoster = accounts.length > 0
+  for (const account of accounts) {
+    const catalog = discoveryCache.get(account.id)
+    if (!catalog) {
+      completeRoster = false
+      continue
+    }
+    for (const entry of catalog.catalog) {
+      const published = rate(entry)
+      out[`${entry.id}@${account.id}`] = published
+      const variants = candidates.get(entry.id) ?? []
+      variants.push(published)
+      candidates.set(entry.id, variants)
+    }
+  }
+  // A bare model routes automatically to any model-eligible enrolled account,
+  // never to "the first account". Only publish a specific price when every
+  // eligible account agrees. Otherwise suppress price/free claims (a
+  // non-free, zero-credit unknown sentinel), including stale quota fallbacks.
+  if (completeRoster) {
+    for (const [id, variants] of candidates) {
+      const first = variants[0]!
+      out[id] = variants.every((entry) =>
+        entry.credits === first.credits &&
+        entry.creditsFree === first.creditsFree &&
+        entry.creditsLabel === first.creditsLabel &&
+        entry.promotionLabel === first.promotionLabel &&
+        entry.promotionExpiresAt === first.promotionExpiresAt &&
+        entry.promotionBaseCredits === first.promotionBaseCredits &&
+        entry.promotionBaseFree === first.promotionBaseFree &&
+        entry.promotionBaseLabel === first.promotionBaseLabel,
+      ) ? first : { credits: 0, creditsFree: false, creditsLabel: "" }
+    }
+  }
+  return out
+}
+
 export async function discoverWorkBuddyCatalog(
   cred: Credential,
 ): Promise<Map<string, { credits: number; creditsFree: boolean; creditsLabel: string; promotionLabel?: string }>> {
@@ -1028,15 +1212,15 @@ function parseConfigPayload(json: any): CatalogEntry[] | null {
 
   const agents: any[] = Array.isArray(data?.agents) ? data.agents : []
   const cli = agents.find((a) => a?.name === "cli")
-  // A product universe is not an execution allowlist. Only the WorkBuddy CLI's
-  // explicit model roster can establish callable global model identity.
-  // Direct enterprise arrays are only parsed before safe composition.
+  // The global product config MUST identify the CLI-eligible subset. Missing,
+  // malformed or empty declarations never imply that its entire universe is
+  // callable. Only the enterprise model-array schema omits this field.
   if (!Array.isArray(data) && (!Array.isArray(data?.agents) || !cli || !Array.isArray(cli.models))) return null
   const cliIds = new Set<string>(
     (cli?.models ?? []).map((m: any) => (typeof m === "string" ? m : m?.id)).filter(Boolean),
   )
   if (cli && cliIds.size === 0) return null
-  const promotions = promotionLabels(data?.modelPromotions)
+  const promotions = activeWorkBuddyPromotions(data?.modelPromotions)
 
   const out: CatalogEntry[] = []
   for (const m of allModels) {
@@ -1047,7 +1231,10 @@ function parseConfigPayload(json: any): CatalogEntry[] | null {
     // empty CLI list would otherwise hide every model.
     if (cli && !cliIds.has(id)) continue
     const credits = parseCreditRate(m?.credits)
-    const context = Number(m?.maxInputTokens ?? m?.contextWindow?.defaultLength ?? m?.maxAllowedSize ?? 0) || 0
+    const promotion = promotions.get(id)
+    const isFree = credits.free || promotion?.zeroRate === true
+    // The desktop's default choice is distinct from the largest selectable window.
+    const context = Number(m?.contextWindow?.defaultLength ?? m?.maxInputTokens ?? m?.maxAllowedSize ?? 0) || 0
     const contextWindows = parseWorkBuddyContextWindows(m?.contextWindow, context)
     out.push({
       id,
@@ -1059,10 +1246,18 @@ function parseConfigPayload(json: any): CatalogEntry[] | null {
       reasoning: Boolean(m?.supportsReasoning ?? m?.reasoning),
       release: typeof m?.release === "string" ? m.release : "",
       attachment: Boolean(m?.supportsImages ?? m?.supportsImage),
-      credits: credits.rate,
-      creditsFree: credits.free,
-      creditsLabel: credits.label,
-      ...(promotions.get(id) ? { promotionLabel: promotions.get(id) } : {}),
+      credits: isFree ? 0 : credits.rate,
+      creditsFree: isFree,
+      creditsLabel: isFree ? "x0.00" : credits.label,
+      ...(promotion ? {
+        ...(promotion.label ? { promotionLabel: promotion.label } : {}),
+        ...(promotion.expiresAt !== undefined ? { promotionExpiresAt: promotion.expiresAt } : {}),
+      } : {}),
+      ...(promotion?.zeroRate ? {
+        promotionBaseCredits: credits.rate,
+        promotionBaseFree: credits.free,
+        promotionBaseLabel: credits.label,
+      } : {}),
     })
   }
   const ret = out.length ? out : null
@@ -1122,13 +1317,18 @@ export function parseWorkBuddyContextWindows(raw: unknown, fallback: number): nu
  * published rate (`undefined`) yields `rate: 0`, which callers must treat as
  * "unknown", NOT as free — `creditsFree` distinguishes a real `0x` promotion.
  */
-function parseCreditRate(raw: unknown): { rate: number; free: boolean; label: string } {
-  if (typeof raw !== "string" && typeof raw !== "number") return { rate: 0, free: false, label: "" }
+export function parseCreditRate(raw: unknown): { rate: number; free: boolean; label: string } {
+  const unknown = { rate: 0, free: false, label: "" }
+  if (typeof raw !== "string" && typeof raw !== "number") return unknown
   const label = String(raw).trim()
-  const match = label.match(/x\s*([0-9]*\.?[0-9]+)/i)
-  const rate = match ? Number(match[1]) : Number(label)
-  const parsed = Number.isFinite(rate) ? rate : 0
-  return { rate: parsed, free: parsed <= 0 && label !== "", label }
+  // Exact credit formats verified in official product configuration:
+  // "x0.00", "x3.47", "x0.79 credits", or an explicit numeric value.
+  // A failed parse must NEVER turn an arbitrary nonempty string into "Free".
+  const match = label.match(/^(?:x\s*)?((?:\d+(?:\.\d*)?|\.\d+))(?:\s*credits?)?$/i)
+  if (!match) return unknown
+  const rate = Number(match[1])
+  if (!Number.isFinite(rate) || rate < 0) return unknown
+  return { rate, free: rate === 0, label }
 }
 
 /**
@@ -1138,21 +1338,53 @@ function parseCreditRate(raw: unknown): { rate: number; free: boolean; label: st
  * non-zero base rate while being free right now. Only enabled promotions are
  * surfaced, and the badge label is preferred over a generic "Free".
  */
-function promotionLabels(raw: unknown): Map<string, string> {
-  const out = new Map<string, string>()
+type ActivePromotion = { label?: string; zeroRate: boolean; expiresAt?: number }
+
+/** A scheduled promotion has two separate facts: its badge and its actual
+ * billing discount. A label never makes a paid model free on its own.
+ */
+function activeWorkBuddyPromotions(raw: unknown, now = Date.now()): Map<string, ActivePromotion> {
+  const out = new Map<string, ActivePromotion>()
   if (!Array.isArray(raw)) return out
   for (const promo of raw) {
-    if (!promo || promo?.enabled === false) continue
-    const id = promo?.id
-    if (typeof id !== "string" || !id) continue
-    const label = promo?.badge?.label
-    // Promotion ids are `<modelId>-fr…`; match the model by prefix so a
-    // suffix-decorated id still resolves to its model.
-    for (const key of [id, id.replace(/-fr.*$/, "")]) {
-      if (key && typeof label === "string" && label && !out.has(key)) out.set(key, label)
+    if (!promo || typeof promo !== "object" || promo.enabled === false) continue
+    const rawLabel = promo.badge?.label
+    const label = typeof rawLabel === "string" && rawLabel.trim() ? rawLabel.trim() : undefined
+    // Economic terms are independent of decorative badge presentation. An
+    // explicit zero factor remains free even when no badge was supplied.
+    const zeroRate = promo.discount?.factor === 0
+    if (!label && !zeroRate) continue
+    if (!Array.isArray(promo.modelIds) || !promo.modelIds.length) continue
+    const schedule = promo.schedule
+    let expiresAt: number | undefined
+    if (schedule !== undefined && schedule !== null) {
+      if (!schedule || typeof schedule !== "object") continue
+      const { timezone, validFrom, validUntil } = schedule
+      if (typeof timezone !== "string" || typeof validFrom !== "string" || typeof validUntil !== "string") continue
+      if (![validFrom, validUntil].every((time) => /(?:Z|[+-]\\d{2}:\\d{2})$/i.test(time))) continue
+      try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }) } catch { continue }
+      const start = Date.parse(validFrom)
+      const end = Date.parse(validUntil)
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end || now < start || now >= end) continue
+      expiresAt = end
+    }
+    // Other discount factors intentionally are not converted into guessed rates.
+    for (const id of promo.modelIds) {
+      if (typeof id !== "string" || !id || out.has(id)) continue
+      out.set(id, {
+        zeroRate,
+        ...(label ? { label } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      })
     }
   }
   return out
+}
+
+export function promotionLabels(raw: unknown, now = Date.now()): Map<string, string> {
+  return new Map([...activeWorkBuddyPromotions(raw, now)].flatMap(([id, promotion]) =>
+    promotion.label ? [[id, promotion.label] as const] : [],
+  ))
 }
 
 /** Model family from the id, falling back to the vendor code in the payload. */
@@ -1174,7 +1406,13 @@ function familyFor(id: string, vendor?: unknown): string {
 }
 
 /** One catalog source fetch: entries on success, plus whether auth rejected it. */
-type ConfigSourceResult = { entries: CatalogEntry[] | null; unauthorized: boolean; payload?: unknown }
+type ConfigSourceResult = {
+  entries: CatalogEntry[] | null
+  unauthorized: boolean
+  payload?: unknown
+  sourceClass: CatalogSourceClass
+  cached?: boolean
+}
 
 /** Primary source: the product configuration the WorkBuddy app itself uses. */
 async function discoverFromConfig(cred: Credential): Promise<ConfigSourceResult> {
@@ -1184,11 +1422,16 @@ async function discoverFromConfig(cred: Credential): Promise<ConfigSourceResult>
       headers: upstreamGetHeaders(cred),
       signal: AbortSignal.timeout(15_000),
     })
-    if (!res.ok) return { entries: null, unauthorized: res.status === 401 || res.status === 403 }
+    if (!res.ok) return {
+      entries: null,
+      unauthorized: res.status === 401 || res.status === 403,
+      sourceClass: sourceClassForHTTP(res.status),
+    }
     const payload: unknown = await res.json()
-    return { entries: parseConfigPayload(payload), payload, unauthorized: false }
-  } catch {
-    return { entries: null, unauthorized: false }
+    const entries = parseConfigPayload(payload)
+    return { entries, unauthorized: false, payload, sourceClass: entries ? "http-2xx" : "invalid-payload" }
+  } catch (error) {
+    return { entries: null, unauthorized: false, sourceClass: sourceClassForThrown(error) }
   }
 }
 
@@ -1200,7 +1443,25 @@ async function discoverFromEnterprise(cred: Credential): Promise<ConfigSourceRes
   const enterpriseId = cred.enterpriseId
   // Not attempted (no enterprise) is NOT unauthorized — the combiner in
   // discoverCatalogDetailed only counts attempted sources.
-  if (!enterpriseId) return { entries: null, unauthorized: false }
+  if (!enterpriseId) return { entries: null, unauthorized: false, sourceClass: "not-applicable" }
+  // A new OAuth enrollment or refreshed token must not inherit the prior
+  // authority's cached enterprise list, even when the stable Tencent UID is
+  // unchanged. This key remains private and is never emitted as telemetry.
+  const key = `${stableAccountIdentity(cred)}\u0000${cred.enrollmentEpoch ?? ""}\u0000${cred.expiresAt}`
+  const fallback = (sourceClass: CatalogSourceClass): ConfigSourceResult => {
+    // Explicit 401/403 and permanent HTTP 4xx are authoritative denials, not
+    // transient outages. In particular, never resurrect revoked enterprise
+    // entitlements from the last-good source cache.
+    const denied = sourceClass === "auth-401" || sourceClass === "auth-403" || sourceClass === "http-4xx"
+    if (denied) enterpriseSourceCache.delete(key)
+    const payload = denied ? undefined : enterpriseSourceCache.get(key)
+    return {
+      entries: payload ? parseConfigPayload(payload) : null,
+      unauthorized: sourceClass === "auth-401" || sourceClass === "auth-403",
+      sourceClass,
+      ...(payload ? { payload, cached: true } : {}),
+    }
+  }
   try {
     const res = await fetch(
       `${backendFor(cred)}/console/enterprises/${encodeURIComponent(enterpriseId)}/config/models`,
@@ -1209,11 +1470,17 @@ async function discoverFromEnterprise(cred: Credential): Promise<ConfigSourceRes
         signal: AbortSignal.timeout(15_000),
       },
     )
-    if (!res.ok) return { entries: null, unauthorized: res.status === 401 || res.status === 403 }
+    if (!res.ok) return fallback(sourceClassForHTTP(res.status))
     const payload: unknown = await res.json()
-    return { entries: parseConfigPayload(payload), payload, unauthorized: false }
-  } catch {
-    return { entries: null, unauthorized: false }
+    const entries = parseConfigPayload(payload)
+    if (!entries) return fallback("invalid-payload")
+    enterpriseSourceCache.delete(key)
+    enterpriseSourceCache.set(key, payload)
+    while (enterpriseSourceCache.size > MAX_ENTERPRISE_SOURCE_CACHE)
+      enterpriseSourceCache.delete(enterpriseSourceCache.keys().next().value!)
+    return { entries, unauthorized: false, payload, sourceClass: "http-2xx" }
+  } catch (error) {
+    return fallback(sourceClassForThrown(error))
   }
 }
 
@@ -1339,28 +1606,30 @@ function mergeCatalog(staticCatalog: CatalogEntry[], live: CatalogEntry[]): Cata
       out.push(e)
       continue
     }
-    // Never advertise a SMALLER context than we already know (conservative).
+    // The remote model owns its default context and boolean capabilities.
+    // Larger static maxima are NOT proof that a now-smaller default or an
+    // undisclosed selectable length is accepted by the current backend.
+    const context = e.context > 0 ? e.context : cur.context
     out.push({
       ...e,
       name: e.name || cur.name,
       family: e.family && e.family !== "unknown" ? e.family : cur.family,
-      context: Math.max(cur.context, e.context),
+      context,
       contextWindows: contextWindowsFor({
-        ...cur,
         ...e,
-        context: Math.max(cur.context, e.context),
-        contextWindows: [...(cur.contextWindows ?? []), ...(e.contextWindows ?? [])],
+        context,
+        contextWindows: e.contextWindows?.length ? e.contextWindows : [context],
       }),
       output: e.output || cur.output,
-      reasoning: e.reasoning || cur.reasoning,
-      attachment: e.attachment || cur.attachment,
+      reasoning: e.reasoning,
+      attachment: e.attachment,
       release: e.release || cur.release,
-      // The live payload owns the rate; only borrow the static value when the
-      // live entry published none (`0` means unknown, not free).
-      credits: e.credits || cur.credits,
-      creditsFree: e.credits > 0 ? e.creditsFree : e.creditsFree || cur.creditsFree,
-      creditsLabel: e.creditsLabel || cur.creditsLabel,
-      promotionLabel: e.promotionLabel ?? cur.promotionLabel,
+      // In particular a real zero-credit promotion must never inherit an
+      // earlier static paid rate/badge; absent pricing remains unknown.
+      credits: e.credits,
+      creditsFree: e.creditsFree,
+      creditsLabel: e.creditsLabel,
+      promotionLabel: e.promotionLabel,
     })
   }
   return out
@@ -1606,6 +1875,7 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, payl
     (req.headers["x-request-id"] as string | undefined) ??
     randomBytes(12).toString("hex")
   const explicitAccount = decoded.accountId ?? (req.headers["x-workbuddy-account"] as string | undefined)
+  const strategy = normalizeAccountRoutingStrategy(req.headers[ROUTING_STRATEGY_HEADER])
 
   const messages = Array.isArray(payload?.messages) ? [...payload.messages] : []
   // Backend contract (code 11128): the first message must be a system prompt.
@@ -1642,6 +1912,7 @@ async function handleCompletions(req: IncomingMessage, res: ServerResponse, payl
       requestedModel,
       session,
       explicitAccountId: explicitAccount,
+      ...(strategy ? { strategy } : {}),
       signal: cancellation.signal,
       isExpired: (account) => isExpired(account.credential),
       refresh: (account) => singleflightRefresh(account).then(toRefreshResult),
@@ -1881,31 +2152,48 @@ function makeProxyHandler(token: string) {
         if (req.method === "GET" && (path === "/v1/models" || path === "/models")) {
           const accounts = accountRegistry.all()
           const selectedId = url.searchParams.get("account") ?? undefined
-          const selected = selectedId ? accounts.find((account) => account.id === selectedId) : accounts[0]
-        const output: any[] = []
-        const seen = new Set<string>()
-        for (const account of accounts) {
-            if (selected && account.id !== selected.id && selectedId) continue
-            const catalog = await catalogFor(account)
-            for (const entry of catalog) {
-              for (const item of exposedModels("", entry, selectedId ? undefined : account.id)) {
-                if (seen.has(item.id)) continue
-                seen.add(item.id)
-                output.push({ id: item.id, object: "model", created: 0, owned_by: `${PROVIDER_ID}:${account.id}`, context: item.limit.context })
-              }
+          const selected = selectedId ? accounts.find((account) => account.id === selectedId) : undefined
+          if (selectedId && !selected) {
+            // Fail closed: unknown pins must not unexpectedly expose every
+            // enrolled account's models under unqualified IDs.
+            return sendJson(res, 404, { error: { message: "WorkBuddy account not found", type: "not_found" } })
+          }
+          const catalogs = await Promise.all(
+            (selected ? [selected] : accounts).map(async (account) => ({
+              account,
+              catalog: await catalogFor(account),
+            })),
+          )
+          const output: any[] = []
+          const seen = new Set<string>()
+          const emit = (entry: CatalogEntry, accountID?: string) => {
+            for (const item of exposedModels("", entry, accountID)) {
+              if (seen.has(item.id)) continue
+              seen.add(item.id)
+              output.push({
+                id: item.id,
+                object: "model",
+                created: 0,
+                owned_by: accountID ? `${PROVIDER_ID}:${accountID}` : PROVIDER_ID,
+                context: item.limit.context,
+              })
             }
           }
-          // Keep the ergonomic default `workbuddy/hy4-preview` for automatic
-          // assignment when no explicit account is requested.
-          if (!selectedId && selected) {
-            const catalog = await catalogFor(selected)
-            for (const entry of catalog) {
-              for (const item of exposedModels("", entry)) {
-                if (seen.has(item.id)) continue
-                seen.add(item.id)
-                output.push({ id: item.id, object: "model", created: 0, owned_by: PROVIDER_ID, context: item.limit.context })
+          // A requested account emits only models eligible for that account.
+          // The unqualified catalog instead mirrors Provider materialization:
+          // pinned variants for every account plus the entire eligible union,
+          // never only whichever account was enrolled first.
+          if (selected) {
+            for (const entry of catalogs[0]?.catalog ?? []) emit(entry)
+          } else {
+            const union = new Map<string, CatalogEntry>()
+            for (const { account, catalog } of catalogs) {
+              for (const entry of catalog) {
+                emit(entry, account.id)
+                if (!union.has(entry.id)) union.set(entry.id, entry)
               }
             }
+            for (const entry of union.values()) emit(entry)
           }
           return sendJson(res, 200, { object: "list", data: output })
         }
@@ -2032,9 +2320,13 @@ async function materializeWorkBuddyModels(
 ): Promise<Record<string, Model>> {
   const accounts = accountRegistry.all()
   if (accounts.length === 0) return mode === "local" ? provider.models : {}
+  const roster = accounts.map((account) => account.id).join("\u0000")
 
   const proxy = await ensureProxy().catch(() => undefined)
-  if (!proxy) return mode === "local" ? provider.models : {}
+  // Local/catalog display path must remain bootstrap-friendly: produce static or
+  // cached model rows even when the loopback proxy cannot start yet. Real
+  // requests always flow through ensureProxy/discover live refresh.
+  if (!proxy && mode !== "local") return {}
 
   // Heal stale cached models (e.g. an old ephemeral 59731 from before the
   // stable-port fix). Reviving the old listener makes the immediate retry
@@ -2047,18 +2339,46 @@ async function materializeWorkBuddyModels(
     const match = url.match(/http:\/\/127\.0\.0\.1:(\d+)\/v1/)
     if (!match) continue
     const port = Number(match[1])
-    if (Number.isSafeInteger(port) && port !== proxy.port) stale.add(port)
+    if (Number.isSafeInteger(port) && (!proxy || port !== proxy.port)) stale.add(port)
   }
-  for (const port of stale) void ensureExtraServer(port, proxy.token).catch(() => {})
+  if (proxy) {
+    for (const port of stale) void ensureExtraServer(port, proxy.token).catch(() => {})
+  }
 
-  const baseURL = `http://127.0.0.1:${proxy.port}/v1`
-  const headers = { Authorization: `Bearer ${proxy.token}` }
+  const baseURL = proxy ? `http://127.0.0.1:${proxy.port}/v1` : "http://127.0.0.1:0/v1"
+  const headers: Record<string, string> = proxy ? { Authorization: `Bearer ${proxy.token}` } : {}
   const labels = accountLabels(accounts)
-  const catalogs = new Map<string, CatalogEntry[]>(
-    mode === "live"
-      ? await Promise.all(accounts.map(async (account) => [account.id, await catalogFor(account)] as const))
-      : accounts.map((account) => [account.id, catalogForLocal(account)] as const),
-  )
+  let catalogs: Map<string, CatalogEntry[]>
+  if (mode === "live") {
+    // Bounded concurrency: 15+ accounts in parallel causes thundering-herd on
+    // global + enterprise catalog endpoints, auth recovery, and can exceed the
+    // client's 35s request budget. Process in small batches so partial progress
+    // is observable and the longest tail does not multiply the wall time.
+    catalogs = new Map<string, CatalogEntry[]>()
+    const concurrency = 3
+    for (let i = 0; i < accounts.length; i += concurrency) {
+      const chunk = accounts.slice(i, i + concurrency)
+      const results = await Promise.all(
+        chunk.map(async (account) => [account.id, await catalogFor(account)] as const),
+      )
+      for (const [id, cat] of results) catalogs.set(id, cat)
+    }
+  } else {
+    catalogs = new Map(accounts.map((account) => [account.id, catalogForLocal(account)] as const))
+  }
+  if (mode === "live" && accountRegistry.all().map((account) => account.id).join("\u0000") !== roster) {
+    // A login/account enrollment changed while upstream discovery was in
+    // flight. Do not publish a mixed old/new account catalog.
+    throw new Error("WorkBuddy account roster changed during catalog discovery")
+  }
+  if (mode === "live" && accounts.some((account) => {
+    const cached = discoveryCache.get(account.id)
+    return !cached || Date.now() - cached.at >= DISCOVERY_TTL_MS
+  })) {
+    // Passive models remain available, but a failed remote lookup is not an
+    // authoritative replacement. Let Provider retain its last successful set.
+    throw new Error("WorkBuddy model discovery unavailable")
+  }
   const merged: Record<string, Model> = mode === "local" ? { ...provider.models } : {}
 
   // Account selection is independent of per-account model entitlement. A
@@ -2085,14 +2405,12 @@ async function materializeWorkBuddyModels(
     }
   }
 
-  // Preserve the ergonomic automatic-assignment model ids. They route to
-  // whichever account the session router binds, never by per-turn rotation.
-  const first = accounts[0]
-  if (first) {
-    for (const entry of catalogs.get(first.id) ?? []) {
-      if (merged[entry.id]) continue
-      for (const item of exposedModels(baseURL, entry, undefined, undefined, headers)) merged[item.id] = item
-    }
+  // Bare ids must reflect the union of model-eligible accounts, not only
+  // whichever credential happened to be enrolled first. Account selection
+  // itself remains the existing session-affine router's responsibility.
+  for (const entry of union.values()) {
+    if (merged[entry.id]) continue
+    for (const item of exposedModels(baseURL, entry, undefined, undefined, headers)) merged[item.id] = item
   }
   return merged
 }
@@ -2145,15 +2463,20 @@ export async function WorkBuddyPlugin(_input: PluginInput): Promise<Hooks> {
       },
       discoveryMode: "replace",
       catalogRevision() {
-        // No secrets or display labels. A login/credential change cannot
-        // silently keep the previous account's catalog until TTL expiry.
+        // Internal revision only; no credentials or account labels. A new
+        // enrollment or refreshed credential must not wait out the model TTL.
         return accountRegistry.all()
-          .map((account) => `${account.id}:${account.credential.expiresAt}`)
+          .map((account) => `${account.id}:${account.credential.enrollmentEpoch ?? ""}:${account.credential.expiresAt}`)
           .sort()
           .join("\u0000")
       },
     },
 
+    // Header identity is deterministic. The token refresh below performs live
+    // network I/O, so speculative maintenance is only eligible for models of
+    // other providers (where this hook returns without side effects).
+    speculative: ["chat.headers"],
+    speculativeUnsafeProviders: [PROVIDER_ID],
     "chat.headers": async (input, output) => {
       if (input.model.providerID !== PROVIDER_ID) return
       // OpenFork's normal provider path supplies x-session-affinity and
@@ -2161,6 +2484,15 @@ export async function WorkBuddyPlugin(_input: PluginInput): Promise<Hooks> {
       // The message id is the logical-generation identity used to prevent a
       // duplicate transport attempt from being mistaken for a new request.
       output.headers["x-opencode-session"] = input.sessionID
+      // The durable route intent describes how a bare model should choose
+      // among the live account roster. A catalog-qualified account pin is
+      // carried by the model's X-WorkBuddy-Account header and always wins in
+      // the proxy router; it is never converted into a strategy here.
+      const messageModel = input.message?.model as
+        | { routeIntent?: { kind: string; strategy?: string } }
+        | undefined
+      const strategy = strategyFromRouteIntent(messageModel?.routeIntent)
+      if (strategy) output.headers[ROUTING_STRATEGY_HEADER] = strategy
       if (input.message?.id) {
         // Multiple distinct generations can share one Session affinity. Title
         // generation now uses its own host-owned V1 special-agent anchor rather
@@ -2222,4 +2554,18 @@ export async function WorkBuddyPlugin(_input: PluginInput): Promise<Hooks> {
       await Promise.all(extras.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))))
     },
   }
+}
+
+/** Re-export for light catalog paths (no full runtime instance required). */
+export { hasWorkBuddyAccounts } from "./workbuddy-accounts"
+
+/**
+ * Returns the current local (static + cached) models for WorkBuddy based on enrolled accounts.
+ * Used by the light provider catalog to ensure the provider row appears in initial lists
+ * whenever accounts exist, breaking the demand-only refresh gate.
+ */
+export async function getWorkBuddyLocalModels(): Promise<Record<string, Model>> {
+  if (!hasWorkBuddyAccounts()) return {}
+  const dummy = { models: {} as Record<string, Model> }
+  return materializeWorkBuddyModels(dummy, "local")
 }

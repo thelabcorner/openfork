@@ -14,6 +14,7 @@
 // Claude (com.anthropic.claude_code_browser_extension) patterns.
 
 import { existsSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
 
 const NATIVE_HOST_NAME = "com.opencode.desktop"
 const MAX_HOST_TO_EXT = 1 * 1024 * 1024
@@ -146,16 +147,26 @@ function loadHostConfig(): HostConfig | null {
   }
 
   // Try reading from well-known file locations (desktop writes this)
-  // On macOS/Linux: $XDG_STATE_HOME or ~/.local/state/opencode / ~/Library/Application Support/opencode
+  // Desktop writes both canonical OpenFork and older OpenCode-compatible
+  // aliases. Probe exactly the same directory families on every OS; otherwise
+  // a paired Chrome extension can launch its host but never discover Desktop.
   // We probe a few candidates; the desktop installer ensures one exists.
   const candidates: string[] = []
   const xdgState = process.env.XDG_STATE_HOME
-  if (xdgState) candidates.push(`${xdgState}/opencode/browser-host.json`)
-  const home = process.env.HOME ?? process.env.USERPROFILE
+  if (xdgState) {
+    candidates.push(`${xdgState}/openfork/browser-host.json`)
+    candidates.push(`${xdgState}/opencode/browser-host.json`)
+  }
+  // Match Desktop's node:os.homedir() resolution, including Windows profiles
+  // where a separate HOME variable may point to an unrelated MSYS directory.
+  const home = homedir()
   if (home) {
-    candidates.push(`${home}/.local/state/opencode/browser-host.json`)
-    candidates.push(`${home}/Library/Application Support/opencode/browser-host.json`)
-    candidates.push(`${home}/AppData/Roaming/opencode/browser-host.json`)
+    for (const app of ["openfork", "opencode"]) {
+      candidates.push(`${home}/.local/state/${app}/browser-host.json`)
+      candidates.push(`${home}/Library/Application Support/${app}/browser-host.json`)
+      candidates.push(`${home}/AppData/Roaming/${app}/browser-host.json`)
+      candidates.push(`${home}/AppData/Local/${app}/browser-host.json`)
+    }
   }
   // Also try relative to executable
   candidates.push("./browser-host.json")

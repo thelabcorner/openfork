@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import {
   accountShortLabel,
+  barePricingModelID,
   canonicalModelName,
   isAccountQualified,
   joinAccountModelID,
   splitMultiAccountModelID,
+  stripModelDecorations,
 } from "./model-account-identity"
 
 const vectors = [
@@ -58,5 +60,38 @@ describe("account model identity", () => {
   test("does not qualify unrelated at-signs", () => {
     expect(isAccountQualified("weird@model-name")).toBe(false)
     expect(isAccountQualified("hy4-preview@wb-account")).toBe(true)
+  })
+})
+
+describe("model decoration stripping for pricing identity", () => {
+  test("splits both the account suffix and the context alias", () => {
+    expect(stripModelDecorations("hy4-preview#ctx-262144@wb-3f1c9a")).toEqual({
+      baseModelID: "hy4-preview",
+      accountID: "wb-3f1c9a",
+      contextWindowTokens: 262144,
+      aliasMarker: "#ctx-",
+    })
+  })
+
+  test("barePricingModelID is stable across all transport decorations", () => {
+    for (const id of [
+      "hy4flash-free",
+      "hy4flash-free#ctx-600000",
+      "hy4flash-free@wb-5d3b",
+      "hy4flash-free#ctx-600000@wb-5d3b",
+    ]) {
+      expect(barePricingModelID(id)).toBe("hy4flash-free")
+    }
+  })
+
+  test("leaves unrelated models and malformed aliases untouched", () => {
+    expect(barePricingModelID("gpt-4.1")).toBe("gpt-4.1")
+    expect(barePricingModelID("weird@model-name")).toBe("weird@model-name")
+    expect(barePricingModelID("hy4#ctx-0")).toBe("hy4#ctx-0")
+    expect(barePricingModelID("hy4#ctx-abc")).toBe("hy4#ctx-abc")
+  })
+
+  test("splitAccountModelID still retains the alias for catalog identity", () => {
+    expect(splitMultiAccountModelID("hy4-preview#ctx-262144")).toEqual({ baseModelID: "hy4-preview#ctx-262144" })
   })
 })

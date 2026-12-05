@@ -123,7 +123,14 @@ describe("GoCapacityPrior", () => {
       fetch: async () => {
         calls++
         if (fail) return new Response("nope", { status: 503 })
-        return new Response(DOC, { status: 200 })
+        return Response.json({
+          object: "list",
+          data: ["glm-5.3", "glm-5.2", "kimi-k2.6", "gpt-5.6-luna", "deepseek-v4.1-flash"].map((id) => ({
+            id, name: id, type: "chat",
+            cost: { text: { input: { price: 1, cache: { read: 0.01 } }, output: { price: 1 } } },
+            go: { monthly_usage: { go: 15, "go-plus": 60, "go-teams": 20 } },
+          })),
+        })
       },
     })
 

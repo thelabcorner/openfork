@@ -7,6 +7,7 @@ import * as AppBackgroundJob from "../../src/background/job"
 import * as SessionMetadataOwnership from "@opencode-ai/core/session/metadata-ownership"
 import { GoalAutomation } from "@opencode-ai/core/goal/automation"
 import { mkdir } from "node:fs/promises"
+import { get as httpGet } from "node:http"
 import path from "node:path"
 import { Cause, Config, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter, HttpServer } from "effect/unstable/http"
@@ -2102,17 +2103,104 @@ describe("session HttpApi", () => {
         const test = yield* TestInstance
         const headers = { "x-opencode-directory": test.directory }
         const session = yield* createSession({ title: "messages" })
-        yield* createTextMessage(session.id, "first")
-        yield* createTextMessage(session.id, "second")
+        const first = yield* createTextMessage(session.id, "first")
+        const second = yield* createTextMessage(session.id, "second")
         const route = `${pathFor(SessionPaths.messages, { sessionID: session.id })}?limit=1`
 
         const response = yield* request(route, { headers })
 
+        expect(response.status).toBe(200)
+        const latest = (yield* response.json) as Array<{ info: { id: string }; parts: Array<{ id: string }> }>
+        expect(latest).toHaveLength(1)
+        expect(latest[0]?.info.id).toBe(second.info.id)
+        expect(latest[0]?.parts.map(part => part.id)).toEqual([second.part.id])
         expect(response.headers["x-next-cursor"]).toBeTruthy()
         expect(response.headers["link"]).toContain("limit=1")
         expect(response.headers["access-control-expose-headers"]?.toLowerCase()).toContain("x-next-cursor")
+        const older = yield* request(`${route}&before=${encodeURIComponent(response.headers["x-next-cursor"]!)}`, { headers })
+        expect(older.status).toBe(200)
+        const previous = (yield* older.json) as typeof latest
+        expect(previous).toHaveLength(1)
+        expect(previous[0]?.info.id).toBe(first.info.id)
+        expect(previous[0]?.parts.map(part => part.id)).toEqual([first.part.id])
       }),
     { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "native HTTP disconnect interrupts queued and admitted timeline reads without stranding their lease",
+    () => Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const session = yield* createSession({ title: "cancelled timeline reads" })
+      const message = yield* createTextMessage(session.id, "surviving content")
+      const route = `${pathFor(SessionPaths.messages, { sessionID: session.id })}?limit=1`
+      const headers = { "x-opencode-directory": directory }
+      const server = yield* HttpServer.HttpServer
+      const url = new URL(route, HttpServer.formatAddress(server.address))
+      const database = yield* Database.Service
+      const lease = database.withScanDb!
+      expect(lease).toBeDefined()
+      // Warm the full production route before installing a test-only witness.
+      expect((yield* request(route, { headers })).status).toBe(200)
+      const holdEntered = yield* Deferred.make<void>()
+      const holdRelease = yield* Deferred.make<void>()
+      // This suite uses the isolated in-memory database with one reader.
+      // A separate file-backed native gate covers actual subprocess execution.
+      const holder = yield* Effect.forkScoped(lease(() => Deferred.succeed(holdEntered, undefined).pipe(
+        Effect.andThen(Deferred.await(holdRelease)),
+      ), { workload: "interactive-timeline" }))
+      yield* Deferred.await(holdEntered)
+      const queued = yield* Deferred.make<void>()
+      const queuedExit = yield* Deferred.make<boolean>()
+      const admitted = yield* Deferred.make<void>()
+      const admittedExit = yield* Deferred.make<boolean>()
+      let mode: "queued" | "active" | "normal" = "queued"
+      let cancelledBodies = 0
+      database.withScanDb = (read, options) => Effect.suspend(() => {
+        if (options?.workload !== "interactive-timeline" || mode === "normal") return lease(read, options)
+        const phase = mode
+        const body = (reader: Database.DatabaseShape) => Effect.gen(function* () {
+          if (phase === "queued") cancelledBodies++
+          else {
+            yield* Deferred.succeed(admitted, undefined)
+            yield* Effect.never
+          }
+          return yield* read(reader)
+        })
+        return Deferred.succeed(queued, undefined).pipe(
+          Effect.andThen(lease(body, options)),
+          Effect.onExit(exit => Deferred.succeed(phase === "queued" ? queuedExit : admittedExit,
+            Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause))),
+        )
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => { database.withScanDb = lease }))
+      const disconnectable = () => Effect.acquireRelease(Effect.sync(() => {
+        const client = httpGet(url, { headers, agent: false }, response => response.resume())
+        client.on("error", () => {})
+        return client
+      }), client => Effect.sync(() => { client.destroy() }))
+      const abandoned = yield* disconnectable()
+      yield* awaitWithTimeout(Deferred.await(queued), "timeline request never reached scan admission", "3 seconds")
+      abandoned.destroy()
+      expect(yield* awaitWithTimeout(Deferred.await(queuedExit), "disconnected waiter did not interrupt", "2 seconds")).toBe(true)
+      expect(cancelledBodies).toBe(0)
+      yield* Deferred.succeed(holdRelease, undefined)
+      yield* Fiber.join(holder)
+      mode = "active"
+      const active = yield* disconnectable()
+      yield* awaitWithTimeout(Deferred.await(admitted), "timeline request never acquired its lease", "3 seconds")
+      active.destroy()
+      expect(yield* awaitWithTimeout(Deferred.await(admittedExit), "disconnected active read did not interrupt", "2 seconds")).toBe(true)
+      mode = "normal"
+      const response = yield* awaitWithTimeout(request(route, { headers }), "reader was stranded after cancellation", "3 seconds")
+      expect(response.status).toBe(200)
+      const page = (yield* response.json) as Array<{ info: { id: string }; parts: Array<{ id: string }> }>
+      expect(page.map(item => item.info.id)).toEqual([message.info.id])
+      expect(page[0]?.parts.map(part => part.id)).toEqual([message.part.id])
+      expect(cancelledBodies).toBe(0)
+    }),
+    { git: true, config: { formatter: false, lsp: false, share: "disabled" } },
+    { timeout: 30000 },
   )
 
   it.instance(
@@ -3231,8 +3319,55 @@ describe("session HttpApi", () => {
           (yield* requestJson<Session.Info>(pathFor(SessionPaths.get, { sessionID: session.id }), { headers }))
             .pausedAt,
         ).toBeUndefined()
+        // No user turn exists. Resume is an unpause, not a trigger for an
+        // empty provider run with a bogus "No user message found" failure.
+        // Let any detached wake start before inspecting durable ownership.
+        yield* Effect.sleep("100 millis")
+        const owner = yield* SessionExecutionOwner.Service
+        expect((yield* owner.snapshot(session.id)).generation).toBe(0)
+        expect((yield* Session.use.messages({ sessionID: session.id })).length).toBe(0)
       }),
     { git: true, config: { formatter: false, lsp: false } },
+    15_000,
+  )
+
+  it.instance(
+    "unpauses a settled conversation without executing a duplicate assistant turn",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const session = yield* createSession({ title: "completed conversation" })
+        const sessions = yield* Session.Service
+        const user = yield* createTextMessage(session.id, "already answered")
+        yield* sessions.updateMessage({
+          id: MessageID.ascending(),
+          sessionID: session.id,
+          role: "assistant",
+          parentID: user.info.id,
+          modelID: ModelV2.ID.make("test"),
+          providerID: ProviderV2.ID.make("test"),
+          mode: "build",
+          agent: "build",
+          path: { cwd: test.directory, root: test.directory },
+          time: { created: Date.now(), completed: Date.now() },
+          cost: 0,
+          finish: "stop",
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        })
+        const headers = { "x-opencode-directory": test.directory }
+        expect((yield* request(pathFor(SessionPaths.pause, { sessionID: session.id }), {
+          method: "POST", headers,
+        })).status).toBe(204)
+        expect((yield* request(pathFor(SessionPaths.resume, { sessionID: session.id }), {
+          method: "POST", headers,
+        })).status).toBe(204)
+        yield* Effect.sleep("100 millis")
+        const owner = yield* SessionExecutionOwner.Service
+        expect((yield* owner.snapshot(session.id)).generation).toBe(0)
+        expect((yield* sessions.messages({ sessionID: session.id })).length).toBe(2)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+    15_000,
   )
 
   it.instance(

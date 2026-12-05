@@ -14,6 +14,32 @@ export function isGoalTerminal(status: GoalLifecycleStatus | string) {
   return status === "completed" || status === "cancelled" || status === "failed"
 }
 
+/** Statuses where the Goal timer is counting. Verifying keeps counting so audit time is included. */
+export function isGoalCountingStatus(status: GoalLifecycleStatus | string) {
+  return status === "active" || status === "verifying"
+}
+
+/**
+ * Durable active working time: folded `activeMs` plus the still-open
+ * `activeSince` segment when one exists. Drafts never open a segment;
+ * paused/blocked/terminal Goals have no open segment so the value freezes.
+ */
+export function goalActiveElapsedMs(
+  goal: {
+    status: string
+    time: { activeMs?: number | string | null; activeSince?: number | string | null }
+  },
+  now: number,
+): number {
+  const base = Number(goal.time.activeMs ?? 0) || 0
+  const since = goal.time.activeSince
+  if (since == null || since === "") return base
+  const started = typeof since === "number" ? since : Number(since)
+  if (!Number.isFinite(started)) return base
+  if (!isGoalCountingStatus(goal.status)) return base
+  return base + Math.max(0, now - started)
+}
+
 export function goalLifecycleAction(status: GoalLifecycleStatus | string): GoalLifecycleAction | undefined {
   if (status === "draft") return "start"
   if (status === "active") return "pause"
@@ -30,17 +56,6 @@ export function nextCriterionStatus(status: string) {
   if (status === "pending") return "passed" as const
   if (status === "passed") return "failed" as const
   return "pending" as const
-}
-
-export function goalProgress(input: {
-  criteria: ReadonlyArray<{ status: string }>
-  steps: ReadonlyArray<{ status: string }>
-}) {
-  const criteriaDone = input.criteria.reduce((count, item) => count + (item.status === "passed" ? 1 : 0), 0)
-  const stepsDone = input.steps.reduce((count, item) => count + (item.status === "completed" ? 1 : 0), 0)
-  const total = input.criteria.length + input.steps.length
-  const done = criteriaDone + stepsDone
-  return { done, total, percent: total === 0 ? 0 : Math.round((done / total) * 100) }
 }
 
 export function formatGoalElapsed(ms: number) {

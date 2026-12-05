@@ -286,6 +286,9 @@ describe("Tool.define", () => {
       expect(metadata.outputPath).toBe(producerPath)
       expect(typeof metadata.providerOutputPath).toBe("string")
       expect(metadata.providerOutputPath).not.toBe(producerPath)
+      expect(result.output).toContain("producer evidence was already capped or paged")
+      expect(result.output).toContain("producer's own continuation")
+      expect(result.output).not.toContain("Full output saved to")
       expect(Buffer.byteLength(result.output, "utf-8")).toBeLessThanOrEqual(Truncate.MAX_BYTES)
     }),
   )

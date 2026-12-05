@@ -38,6 +38,13 @@ export function stableZenIdentity(apiKey: string): string {
   return `zen-${hash.slice(0, 12)}`
 }
 
+const STABLE_ZEN_IDENTITY = /^zen-[a-f0-9]{12}$/
+
+/** True for the exact non-secret routing identity emitted by `stableZenIdentity`. */
+export function isStableZenIdentity(value: string): boolean {
+  return STABLE_ZEN_IDENTITY.test(value)
+}
+
 function pushEnvKey(raw: string | undefined, path: string, out: ZenEnvCredential[]) {
   if (!raw) return
   const value = raw.trim()

@@ -63,6 +63,33 @@ if (process.argv.includes("--sleeper")) {
         JSON.stringify({
           level: "WARN",
           msg: "dispatcher received MCP upstream error; posted error response to control plane",
+          rpc_method: "tools/call",
+        }),
+      )
+    }
+    if (effectiveMode === "mcp-discovery-upstream-error") {
+      console.error(
+        JSON.stringify({
+          level: "WARN",
+          msg: "dispatcher received MCP upstream error; posted error response to control plane",
+          rpc_method: "server/discover",
+          status_code: 502,
+          failure_source: "target_transport",
+          request_id: "diagnostic-request-id",
+          error: "connection refused at https://internal.example.test/private?token=unlisted",
+          response_content_type: "application/json",
+        }),
+      )
+    }
+    if (effectiveMode === "mcp-probe-unauthorized") {
+      console.error(JSON.stringify({ level: "INFO", msg: "MCP OAuth startup probe got HTTP 401 Unauthorized" }))
+    }
+    if (effectiveMode === "mcp-upstream-forbidden") {
+      console.error(
+        JSON.stringify({
+          level: "WARN",
+          msg: "dispatcher received MCP upstream error; posted error response to control plane",
+          error: "HTTP 403 Forbidden",
         }),
       )
     }

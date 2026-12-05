@@ -9,6 +9,20 @@ import { Swarm } from "@opencode-ai/schema/swarm"
 import { SwarmRuntimeRetention } from "./runtime-retention"
 import { SwarmSessionAdmission } from "./session-admission"
 
+const GOAL_DIRECTIVE =
+  /\b(?:create|make|set(?:\s*up)?|start|launch|initiate|open|establish|activate|enable|enter|use|run|begin|kick\s*off|spin\s*up)\s+(?:(?:me|us)\s+)?(?:(?:a|the|this|that|my|our)\s+)?(?:(?:new|durable|persistent|active|automatic|autonomous|long[- ]running|ongoing|unattended|manual|draft|tracked)\s+){0,2}goals?(?:\s+mode)?\b/i
+
+export function goalInstructionCarrier(task: Swarm.Task): { instruction: string; senderSessionID: string; targetSessionID?: string } | undefined {
+  const metadata = task.metadata as Record<string, unknown> | undefined
+  const raw = metadata?.agentGoalInstruction
+  if (!raw || typeof raw !== "object") return undefined
+  const instruction = typeof (raw as { instruction?: unknown }).instruction === "string" ? (raw as { instruction: string }).instruction.trim() : ""
+  const senderSessionID = typeof (raw as { senderSessionID?: unknown }).senderSessionID === "string" ? (raw as { senderSessionID: string }).senderSessionID.trim() : ""
+  const targetSessionID = typeof (raw as { targetSessionID?: unknown }).targetSessionID === "string" ? (raw as { targetSessionID: string }).targetSessionID.trim() : ""
+  if (instruction === "" || senderSessionID === "" || !GOAL_DIRECTIVE.test(instruction)) return undefined
+  return { instruction, senderSessionID, ...(targetSessionID !== "" ? { targetSessionID } : {}) }
+}
+
 export type Result =
   | {
       readonly state: "admitted"
@@ -75,6 +89,31 @@ export const layer = Layer.effect(
         .pipe(Effect.exit)
       if (admitted._tag === "Success") {
         yield* ownership.reconcile()
+        // Wire the agent-originated Goal seam: when the task was created with
+        // an explicit agent Goal-instruction carrier, additionally admit a
+        // trusted `agent.goal-instruction` prompt into the member Session.
+        // The Goal-tool policy authorizes the member's `goal` call from that
+        // stamped prompt, never from model-written prose alone. Absence is
+        // no-op; each routine cadence wakes this hook, so membership, lease
+        // authority, fencing and audit are not waived here.
+        const carrier = goalInstructionCarrier(assignment.task)
+        if (carrier) {
+          const delegation = yield* admission
+            .agentGoalInstruction({
+              sessionInputID: SessionMessage.ID.create(),
+              targetSessionID: carrier.targetSessionID ?? claimed.value.token.sessionID,
+              senderSessionID: carrier.senderSessionID,
+              instruction: carrier.instruction,
+            })
+            .pipe(Effect.exit)
+          if (delegation._tag === "Failure") {
+            yield* Effect.logWarning("Swarm task executor: agent Goal instruction admission failed", {
+              taskID: assignment.task.id,
+              runID,
+              cause: delegation.cause,
+            })
+          }
+        }
         return {
           state: "admitted",
           taskID: assignment.task.id,

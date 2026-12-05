@@ -40,38 +40,62 @@ export async function createBlobReference(blob: Blob): Promise<BlobReference> {
 }
 
 export function createDraftStore(driver: Driver): DraftStore {
-  const versions = new Map<string, number>()
-  const pending = new Map<string, { value: string; timer: ReturnType<typeof setTimeout> }>()
+  type Mutation = { value: string | null }
+  type Entry = { latest: Mutation; pending?: Mutation; running?: Promise<void>; timer?: ReturnType<typeof setTimeout> }
+  const entries = new Map<string, Entry>()
   const putBlob = async (blob: Blob) => {
     const id = await driver.putBlob(blob)
     return { id, url: blobUrl(id, blob) }
   }
-  // Draft prompts can be hundreds of KB; encoding is a full JSON round-trip, so
-  // keystroke-driven writes are coalesced and only the latest value ever commits.
-  const commit = async (key: string, value: string) => {
-    const version = (versions.get(key) ?? 0) + 1
-    versions.set(key, version)
-    const encoded = JSON.stringify(await encode(JSON.parse(value)))
-    if (versions.get(key) === version) await driver.set(key, encoded)
+  // A flush is a durability barrier, including writes already encoding or
+  // waiting on the driver. Serialize each key (including deletes), retain a
+  // failed latest mutation for retry, and coalesce newer queued edits.
+  const drain = (key: string, entry: Entry): Promise<void> => {
+    if (entry.timer !== undefined) clearTimeout(entry.timer)
+    entry.timer = undefined
+    if (entry.running) return entry.running.then(() => entry.pending ? drain(key, entry) : undefined)
+    const running = Promise.resolve().then(async () => {
+      while (entry.pending) {
+        const mutation = entry.pending
+        entry.pending = undefined
+        try {
+          if (mutation.value === null) await driver.remove(key)
+          else {
+            const encoded = JSON.stringify(await encode(JSON.parse(mutation.value)))
+            if (entry.latest === mutation) await driver.set(key, encoded)
+          }
+        } catch (error) {
+          // A newer mutation is authoritative. Otherwise retry the same value
+          // on the next explicit flush or user edit instead of losing it.
+          entry.pending ??= mutation
+          throw error
+        }
+      }
+    }).finally(() => {
+      entry.running = undefined
+      if (!entry.pending && entries.get(key) === entry) {
+        if (entry.timer !== undefined) clearTimeout(entry.timer)
+        entries.delete(key)
+      }
+    })
+    entry.running = running
+    return running
   }
-  const schedule = (key: string, value: string) => {
-    const queued = pending.get(key)
-    if (queued) clearTimeout(queued.timer)
-    const timer = setTimeout(() => {
-      pending.delete(key)
-      void commit(key, value).catch(() => undefined)
+  const enqueue = (key: string, value: string | null) => {
+    const mutation = { value }
+    const entry = entries.get(key) ?? { latest: mutation }
+    entry.latest = mutation
+    entry.pending = mutation
+    entries.set(key, entry)
+    if (entry.timer !== undefined) clearTimeout(entry.timer)
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined
+      void drain(key, entry).catch(() => undefined)
     }, DRAFT_WRITE_DEBOUNCE_MS)
-    pending.set(key, { value, timer })
+    return entry
   }
   const flush = async () => {
-    const entries = [...pending]
-    pending.clear()
-    await Promise.all(
-      entries.map(async ([key, entry]) => {
-        clearTimeout(entry.timer)
-        await commit(key, entry.value)
-      }),
-    )
+    await Promise.all([...entries].map(([key, entry]) => drain(key, entry)))
   }
   const encode = async (value: unknown): Promise<unknown> => {
     if (Array.isArray(value)) return Promise.all(value.map(encode))
@@ -111,22 +135,18 @@ export function createDraftStore(driver: Driver): DraftStore {
   }
   return {
     getItem: async (key) => {
-      const queued = pending.get(key)?.value
-      if (queued !== undefined) return queued
+      const queued = entries.get(key)
+      if (queued) return queued.latest.value
       const value = await driver.get(key)
-      return value === null ? null : JSON.stringify(await decode(JSON.parse(value)))
+      const decoded = value === null ? null : JSON.stringify(await decode(JSON.parse(value)))
+      const current = entries.get(key)
+      return current ? current.latest.value : decoded
     },
     setItem: async (key, value) => {
-      schedule(key, value)
+      enqueue(key, value)
     },
     removeItem: async (key) => {
-      const queued = pending.get(key)
-      if (queued) {
-        clearTimeout(queued.timer)
-        pending.delete(key)
-      }
-      versions.set(key, (versions.get(key) ?? 0) + 1)
-      await driver.remove(key)
+      await drain(key, enqueue(key, null))
     },
     putBlob,
     flush,
@@ -177,6 +197,7 @@ export function createBrowserDraftStore(): DraftStore {
     return new Promise<void>((resolve, reject) => {
       transaction.addEventListener("complete", () => resolve())
       transaction.addEventListener("error", () => reject(transaction.error))
+      transaction.addEventListener("abort", () => reject(transaction.error ?? new Error("Draft transaction aborted")))
     })
   }
   const store = createDraftStore({

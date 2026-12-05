@@ -4,7 +4,15 @@ import type { Strategy } from "@opencode-ai/schema/model-select/provider-route-i
 
 export const isHostedAccountProvider = (providerID: string) => providerID === "opencode" || providerID === "opencode-go"
 
-const HOSTED_ROUTING_STRATEGIES = ["adaptive", "round-robin"] as const satisfies readonly Strategy[]
+/**
+ * Providers whose bare-model picker can persist Adaptive/Round Robin. WorkBuddy
+ * uses its own provider-owned executor, so it is a strategy provider without
+ * becoming a hosted account-pin provider.
+ */
+export const isAccountRoutingProvider = (providerID: string) =>
+  isHostedAccountProvider(providerID) || providerID === "workbuddy"
+
+const ROUTING_STRATEGIES = ["adaptive", "round-robin"] as const satisfies readonly Strategy[]
 
 /**
  * Routing strategies only choose among live accounts. With zero or one
@@ -12,7 +20,17 @@ const HOSTED_ROUTING_STRATEGIES = ["adaptive", "round-robin"] as const satisfies
  * Uses the live roster count, never catalog variants.
  */
 export const hostedAccountRoutingStrategies = (providerID: string, supportsRouteIntent: boolean, accountCount: number) =>
-  isHostedAccountProvider(providerID) && supportsRouteIntent && accountCount > 1 ? HOSTED_ROUTING_STRATEGIES : undefined
+  isAccountRoutingProvider(providerID) && supportsRouteIntent && accountCount > 1 ? ROUTING_STRATEGIES : undefined
+
+/**
+ * WorkBuddy keeps its bare catalog model as an explicit Provider-default row in
+ * addition to the strategy section, so the picker never appears to force a
+ * policy onto the provider's own default route.
+ */
+export const showsProviderDefaultRow = (
+  providerID: string,
+  routingOptions: readonly Strategy[] | undefined,
+) => providerID === "workbuddy" && routingOptions !== undefined
 
 /**
  * Hosted Zen/Go routing choices are session intent, never a model identity.

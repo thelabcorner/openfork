@@ -22,10 +22,13 @@ import { NamedError } from "@opencode-ai/core/util/error"
 import { APICallError, convertToModelMessages, LoadAPIKeyError, type ModelMessage, type UIMessage } from "ai"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2 } from "@opencode-ai/core/event"
+import { EventTrace } from "@opencode-ai/core/event-trace"
 import { SessionEvent } from "@opencode-ai/core/session/event"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { NotFoundError } from "@/storage/storage"
 import { and } from "drizzle-orm"
+import { CompactionAdmission } from "@opencode-ai/core/session/compaction-admission"
+import { RecoveryBudget } from "./recovery-budget"
 import { asc } from "drizzle-orm"
 import { desc } from "drizzle-orm"
 import { eq } from "drizzle-orm"
@@ -56,6 +59,7 @@ import * as DateTime from "effect/DateTime"
 import { SessionTurnProvenance } from "@opencode-ai/core/v1/session-turn-provenance"
 import type { SessionTurnProvenance as SharedTurnProvenance } from "@opencode-ai/schema/session-turn-provenance"
 import { hasUsableCompactionCheckpoint } from "./compaction-checkpoint"
+import { beginV1DrainResidency, residentPartPayloadCodeUnits } from "./v1-drain-residency"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
 interface FetchDecompressionError extends Error {
@@ -110,7 +114,7 @@ const info = (row: typeof MessageTable.$inferSelect) =>
     sessionID: row.session_id,
   }) as Info
 
-const part = (row: typeof PartTable.$inferSelect) =>
+const part = (row: Pick<typeof PartTable.$inferSelect, "id" | "session_id" | "message_id" | "data">) =>
   ({
     ...row.data,
     id: row.id,
@@ -135,34 +139,94 @@ function hydrateRows(rows: (typeof MessageTable.$inferSelect)[], partRows: (type
   }))
 }
 
-function hydrate(db: Pick<Database.Interface["db"], "select">, rows: (typeof MessageTable.$inferSelect)[]) {
+// Large tool outputs must never make one SQL response hydrate fifty full
+// messages at once. Small index-backed slices bound worker acknowledgements
+// and per-statement memory while preserving complete V1 parts and their order.
+const PART_HYDRATION_MESSAGE_BATCH = 12
+
+function hydrate(
+  db: Pick<Database.Interface["db"], "select">,
+  rows: (typeof MessageTable.$inferSelect)[],
+) {
   const ids = rows.map((row) => row.id)
   return Effect.gen(function* () {
     if (!ids.length) return []
-    const partRows = yield* db
-      .select()
-      .from(PartTable)
-      .where(inArray(PartTable.message_id, ids))
-      .orderBy(PartTable.message_id, PartTable.id)
-      .all()
-      .pipe(Effect.orDie)
+    const partRows: (typeof PartTable.$inferSelect)[] = []
+    for (let offset = 0; offset < ids.length; offset += PART_HYDRATION_MESSAGE_BATCH) {
+      const chunk = ids.slice(offset, offset + PART_HYDRATION_MESSAGE_BATCH)
+      const selected = yield* db
+        .select()
+        .from(PartTable)
+        .where(inArray(PartTable.message_id, chunk))
+        .orderBy(PartTable.message_id, PartTable.id)
+        .all()
+        .pipe(Effect.orDie)
+      partRows.push(...selected)
+    }
     return hydrateRows(rows, partRows)
   })
 }
 
-function hydrateSession(db: Pick<Database.Interface["db"], "select">, sessionID: SessionID, rows: (typeof MessageTable.$inferSelect)[]) {
+// A running V1 drain retains the entire selected transcript for its lifetime.
+// Returning ALL PartTable JSON rows in one SQL worker response temporarily
+// duplicates the entire session's Part payload before materialization. Live
+// multi-session resume showed >35k retained Parts and several GiB of transient
+// heap pressure. Bound both the SQLite result and JS materialization batch,
+// without changing the required single-WAL-snapshot read transaction.
+const DRAIN_HYDRATION_MESSAGE_BATCH = 128
+const DRAIN_HYDRATION_PART_PAGE = 512
+
+function hydrateSession(db: Pick<Database.Interface["db"], "all">, sessionID: SessionID, rows: (typeof MessageTable.$inferSelect)[]) {
   return Effect.gen(function* () {
     if (!rows.length) return []
-    // The session predicate keeps SQLite bind count independent of transcript
-    // length. PartTable.session_id is indexed for this snapshot query.
-    const partRows = yield* db
-      .select()
-      .from(PartTable)
-      .where(eq(PartTable.session_id, sessionID))
-      .orderBy(PartTable.message_id, PartTable.id)
-      .all()
-      .pipe(Effect.orDie)
-    return hydrateRows(rows, partRows)
+    const result: WithParts[] = rows.map((row) => ({ info: info(row), parts: [] }))
+    for (let offset = 0; offset < result.length; offset += DRAIN_HYDRATION_MESSAGE_BATCH) {
+      const group = result.slice(offset, offset + DRAIN_HYDRATION_MESSAGE_BATCH)
+      const byID = new Map(group.map((item) => [item.info.id, item]))
+      const ids = group.map((item) => item.info.id)
+      let cursor: { messageID: MessageID; partID: PartID } | undefined
+      for (;;) {
+        // Planner evidence: the ORM query with session_id AND 128 message IDs
+        // chose part_session_idx and repeatedly scanned every Part in the
+        // session, with a temporary ORDER BY sort. Explicitly pin the EXISTING
+        // (message_id,id) index, and select ONLY the four V1 projection fields:
+        // PartTable.search_text and context sidecars can duplicate large text.
+        // Preserve the original session predicate and one WAL snapshot.
+        const selected = yield* db.all<{
+          id: PartID
+          message_id: MessageID
+          session_id: SessionID
+          data: string
+        }>(sql`
+          SELECT id, message_id, session_id, data
+          FROM part INDEXED BY part_message_id_id_idx
+          WHERE session_id = ${sessionID}
+            AND message_id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+            ${cursor ? sql`AND (
+              message_id > ${cursor.messageID}
+              OR (message_id = ${cursor.messageID} AND id > ${cursor.partID})
+            )` : sql``}
+          ORDER BY message_id, id
+          LIMIT ${DRAIN_HYDRATION_PART_PAGE}
+        `).pipe(Effect.orDie)
+        for (const row of selected) byID.get(row.message_id)?.parts.push(part({
+          ...row,
+          // Raw SQL returns JSON text; the ORM's data mode previously parsed
+          // this field after transferring every full Part row. Parsing only
+          // bounded, selected pages preserves the same V1 Part representation.
+          data: JSON.parse(row.data),
+        }))
+        if (selected.length < DRAIN_HYDRATION_PART_PAGE) break
+        const tail = selected.at(-1)!
+        // Bound paginated reads by a monotonically increasing key, never a
+        // large OFFSET whose scan cost grows with the transcript length.
+        if (cursor && (tail.message_id < cursor.messageID ||
+          tail.message_id === cursor.messageID && tail.id <= cursor.partID))
+          return yield* Effect.die(new Error("V1 Part pagination did not advance"))
+        cursor = { messageID: tail.message_id, partID: tail.id }
+      }
+    }
+    return result
   })
 }
 
@@ -179,6 +243,28 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
 }) {
   let messages: WithParts[] | undefined
   const indexByID = new Map<MessageID, number>()
+  // Store logical positions instead of physical array indices. A new head
+  // message changes only this offset; every existing ID retains O(1) lookup.
+  // Rare middle insertions/reorders still repair their affected suffix.
+  let headOffset = 0
+  const positionOf = (id: MessageID) => {
+    const logical = indexByID.get(id)
+    return logical === undefined ? undefined : logical - headOffset
+  }
+  const reindexFrom = (start: number) => {
+    for (let index = start; index < messages!.length; index++) {
+      indexByID.set(messages![index]!.info.id, index + headOffset)
+    }
+  }
+  const removeIndexed = (id: MessageID) => {
+    const index = positionOf(id)
+    if (index === undefined || messages![index]?.info.id !== id) return false
+    messages!.splice(index, 1)
+    indexByID.delete(id)
+    if (index === 0) headOffset++
+    else reindexFrom(index)
+    return true
+  }
   let frontier = -1
   let loading = true
   let stale = false
@@ -188,6 +274,28 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
   let compactedHistory: WithParts[] | undefined
   const buffered: EventV2.Payload[] = []
   const pendingBySeq = new Map<number, EventV2.Payload>()
+  let closed = false
+  let residency: ReturnType<typeof beginV1DrainResidency> | undefined
+  let residentParts = 0
+  let residentPayloadCodeUnits = 0
+  const accountPart = (part: Part, sign: 1 | -1) => {
+    residentParts += sign
+    residentPayloadCodeUnits += sign * residentPartPayloadCodeUnits(part)
+  }
+  const invalidateCompactedHistory = () => {
+    historyRevision++
+    compactedHistory = undefined
+  }
+  const publishResidency = () => residency?.updateResidentState({
+    residentMessages: messages?.length ?? 0,
+    residentParts,
+    residentPayloadCodeUnits,
+    compactedMessages: compactedHistory?.length ?? 0,
+    bufferedEvents: buffered.length,
+    pendingEvents: pendingBySeq.size,
+    staleDrains: stale ? 1 : 0,
+    loadingDrains: loading ? 1 : 0,
+  })
   const buffer = (event: EventV2.Payload) => {
     if (buffered.length >= 2048) {
       buffered.length = 0
@@ -212,7 +320,12 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
       else high = middle
     }
     messages!.splice(low, 0, message)
-    for (let index = low; index < messages!.length; index++) indexByID.set(messages![index]!.info.id, index)
+    if (low === 0) {
+      headOffset--
+      indexByID.set(message.info.id, headOffset)
+    } else {
+      reindexFrom(low)
+    }
   }
 
   const applyOne = (event: EventV2.Payload) => {
@@ -222,31 +335,40 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
     if (stale || !messages) return
     const data = event.data as { readonly sessionID?: string }
     if (data.sessionID !== input.sessionID) return
-    // `filterCompacted` scans and allocates across the full transcript. The
-    // prompt loop may ask for history several times at the same safe boundary
-    // (for example after reconciliation reports no changes), so memoize this
-    // derived order until the durable projection actually changes.
-    historyRevision++
-    compactedHistory = undefined
-
+    // Many durable Session events (step boundaries, tool progress, execution
+    // ownership, etc.) advance the event frontier without changing the V1
+    // Message/Part projection. They must not invalidate the O(N) compacted
+    // transcript on every provider step. Only the legacy row writers below
+    // can change the effective V1 history.
+    const affectsHistory =
+      event.type === SessionV1.Event.MessageUpdated.type ||
+      event.type === SessionV1.Event.PartUpdated.type ||
+      event.type === SessionV1.Event.PartRemoved.type ||
+      event.type === SessionV1.Event.MessageRemoved.type ||
+      event.type === SessionEvent.Prompted.type ||
+      event.type === SessionEvent.SyntheticPromoted.type ||
+      event.type === SessionEvent.RevertEvent.Committed.type
+    if (!affectsHistory) return
     switch (event.type) {
       case SessionV1.Event.MessageUpdated.type: {
+        // Message metadata can change ordering, summary identity and
+        // compaction membership; replacing an info object also leaves old
+        // array entries stale unless the selection is rebuilt.
+        invalidateCompactedHistory()
         const value = event.data as typeof SessionV1.Event.MessageUpdated.Type["data"]
-        const currentIndex = indexByID.get(value.info.id)
+        const currentIndex = positionOf(value.info.id)
         const current = currentIndex === undefined ? undefined : messages[currentIndex]
         const next = { info: value.info as unknown as Info, parts: current?.parts ?? [] } satisfies WithParts
         if (!current) insert(next)
         else if (current.info.time.created !== next.info.time.created) {
-          const index = indexByID.get(value.info.id)
-          if (index !== undefined) {
-            messages.splice(index, 1)
-            indexByID.delete(value.info.id)
-            for (let cursor = index; cursor < messages.length; cursor++) indexByID.set(messages[cursor]!.info.id, cursor)
+          if (!removeIndexed(value.info.id)) {
+            stale = true
+            return
           }
           insert(next)
         } else {
-          const index = indexByID.get(value.info.id)
-          if (index === undefined) {
+          const index = positionOf(value.info.id)
+          if (index === undefined || messages[index]?.info.id !== value.info.id) {
             stale = true
             return
           }
@@ -256,34 +378,67 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
       }
       case SessionV1.Event.PartUpdated.type: {
         const value = event.data as typeof SessionV1.Event.PartUpdated.Type["data"]
-        const messageIndex = indexByID.get(value.part.messageID)
+        const messageIndex = positionOf(value.part.messageID)
         const message = messageIndex === undefined ? undefined : messages[messageIndex]
         if (!message) {
           stale = true
           return
         }
-        const index = message.parts.findIndex((item) => item.id === value.part.id)
+        // Compacted history is an array of the original WithParts objects,
+        // not a deep copy. Ordinary assistant Part updates mutate those
+        // objects in place, so the cached selection immediately sees the
+        // latest streamed text/tool output without an O(history) re-filter.
+        // User Parts can create/remove a compaction marker, and summary
+        // assistant Parts determine checkpoint admission; those must rebuild.
+        if (message.info.role !== "assistant" || message.info.summary === true)
+          invalidateCompactedHistory()
         const next = value.part as unknown as Part
-        if (index < 0) message.parts.push(next)
-        else message.parts[index] = next
-        message.parts.sort((left, right) => (left.id === right.id ? 0 : left.id < right.id ? -1 : 1))
+        // The initial SQLite snapshot orders Parts by ID, and subsequent
+        // insertions preserve that order. Resolve both updates and insertions
+        // with one binary search; streaming a Part must never scan every
+        // sibling or re-sort all previous tool results on every token.
+        let low = 0
+        let high = message.parts.length
+        while (low < high) {
+          const middle = (low + high) >>> 1
+          if (message.parts[middle]!.id < next.id) low = middle + 1
+          else high = middle
+        }
+        if (message.parts[low]?.id === next.id) {
+          // A streamed update cannot change its Part ID. Replacing the same
+          // slot preserves ordering without re-sorting every sibling Part.
+          accountPart(message.parts[low]!, -1)
+          message.parts[low] = next
+          accountPart(next, 1)
+        } else {
+          // New Parts are rarer than updates; only these splice/shift slots.
+          message.parts.splice(low, 0, next)
+          accountPart(next, 1)
+        }
         return
       }
       case SessionV1.Event.PartRemoved.type: {
         const value = event.data as typeof SessionV1.Event.PartRemoved.Type["data"]
-        const messageIndex = indexByID.get(value.messageID)
+        const messageIndex = positionOf(value.messageID)
         const message = messageIndex === undefined ? undefined : messages[messageIndex]
         if (!message) return
-        message.parts = message.parts.filter((item) => item.id !== value.partID)
+        if (message.info.role !== "assistant" || message.info.summary === true)
+          invalidateCompactedHistory()
+        message.parts = message.parts.filter((item) => {
+          if (item.id !== value.partID) return true
+          accountPart(item, -1)
+          return false
+        })
         return
       }
       case SessionV1.Event.MessageRemoved.type: {
         const value = event.data as typeof SessionV1.Event.MessageRemoved.Type["data"]
-        const index = indexByID.get(value.messageID)
-        if (index !== undefined) {
-          messages.splice(index, 1)
-          indexByID.delete(value.messageID)
-          for (let cursor = index; cursor < messages.length; cursor++) indexByID.set(messages[cursor]!.info.id, cursor)
+        const index = positionOf(value.messageID)
+        const previous = index === undefined ? undefined : messages[index]
+        if (indexByID.has(value.messageID)) {
+          invalidateCompactedHistory()
+          if (!removeIndexed(value.messageID)) stale = true
+          else if (previous) for (const part of previous.parts) accountPart(part, -1)
         }
         return
       }
@@ -292,6 +447,7 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
       case SessionEvent.RevertEvent.Committed.type:
         // These producers materialize legacy rows in their projector without
         // publishing the corresponding V1 message/part events.
+        invalidateCompactedHistory()
         stale = true
         return
     }
@@ -318,16 +474,40 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
   }
 
   const onEvent = (event: EventV2.Payload) => {
+    if (closed) return Effect.void
     if (loading || stale || !messages) {
       buffer(event)
+      publishResidency()
       return Effect.void
     }
-    return Effect.sync(() => apply(event))
+    return Effect.sync(() => {
+      if (closed) return
+      apply(event)
+      publishResidency()
+    })
   }
 
-  const close = yield* input.events.listenAggregate(input.sessionID, onEvent)
+  const unsubscribe = yield* input.events.listenAggregate(input.sessionID, onEvent)
+  residency = beginV1DrainResidency()
+  publishResidency()
+  // Release owned object graphs even when a completed drain's handle or an
+  // already-dispatched listener remains referenced elsewhere.
+  const close = Effect.uninterruptible(Effect.suspend(() => {
+    if (closed) return Effect.void
+    closed = true
+    messages = undefined
+    compactedHistory = undefined
+    buffered.length = 0
+    pendingBySeq.clear()
+    indexByID.clear()
+    residentParts = 0
+    residentPayloadCodeUnits = 0
+    residency?.close()
+    return unsubscribe
+  }))
 
   const reload = Effect.fnUntraced(function* () {
+    const tracing = EventTrace.active()
     loading = true
     // Events buffered before this snapshot are represented by the database
     // state at its first read. Reset first so only events racing this snapshot
@@ -335,7 +515,8 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
     buffered.length = 0
     pendingBySeq.clear()
     overflowed = false
-    const snapshot = yield* input.db.transaction((tx) =>
+    publishResidency()
+    const snapshotOn = (reader: Database.DatabaseShape) => reader.transaction((tx) =>
       Effect.gen(function* () {
         // Pair the legacy rows with the durable event frontier from one WAL
         // snapshot so listener events can be replayed without a race.
@@ -351,11 +532,42 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
         return { seq, messages: hydrated }
       }),
     )
+    // Prompt execution loads the entire V1 session. Keep this pinned snapshot
+    // away from the interactive reader. Standalone test fixtures without the
+    // ambient Database service continue using their explicitly supplied DB.
+    const database = yield* Effect.serviceOption(Database.Service)
+    const scanStarted = tracing ? performance.now() : 0
+    const snapshot = yield* (database._tag === "Some" && database.value.withScanDb
+      ? database.value.withScanDb(snapshotOn, {
+          admissionTimeoutMs: HISTORY_SCAN_ADMISSION_MS,
+          workload: "session-history",
+        })
+      : snapshotOn(input.db))
+    // This wall duration includes async scan admission and row transfer.
+    // Account the subsequent synchronous JS projection separately below.
+    if (tracing) EventTrace.timing("v1.history.snapshotScan", performance.now() - scanStarted)
+    if (closed) return yield* Effect.die(new Error("V1 drain history is closed"))
     messages = snapshot.messages
     historyRevision++
     compactedHistory = undefined
     indexByID.clear()
-    for (const [index, message] of messages.entries()) indexByID.set(message.info.id, index)
+    headOffset = 0
+    residentParts = 0
+    residentPayloadCodeUnits = 0
+    const indexStarted = tracing ? performance.now() : 0
+    for (const [index, message] of messages.entries()) {
+      indexByID.set(message.info.id, index)
+      for (const part of message.parts) accountPart(part, 1)
+    }
+    if (tracing) {
+      EventTrace.timing("v1.history.residencyIndex", performance.now() - indexStarted)
+      EventTrace.sum("v1.history.reloadedMessages", messages.length)
+      EventTrace.sum("v1.history.reloadedParts", residentParts)
+      EventTrace.histogram("v1.history.reload.parts", residentParts >= 20000
+        ? "20000+" : residentParts >= 5000 ? "5000-19999"
+          : residentParts >= 1000 ? "1000-4999" : "under 1000")
+    }
+    residency?.updateHydratedSnapshot(messages.length, residentParts)
     frontier = snapshot.seq
     stale = false
     while (buffered.length > 0) {
@@ -366,16 +578,22 @@ export const makeDrainHistory = Effect.fn("MessageV2.makeDrainHistory")(function
     if (pendingBySeq.size > 0 && !pendingBySeq.has(frontier + 1)) stale = true
     if (overflowed) stale = true
     loading = false
+    publishResidency()
   })
 
   const history = Effect.fn("MessageV2.drainHistory")(function* () {
+    if (closed) return yield* Effect.die(new Error("V1 drain history is closed"))
     if (pendingBySeq.size > 0 && !pendingBySeq.has(frontier + 1)) stale = true
     if (!messages || stale) yield* reload()
     if (stale) yield* reload()
     if (!compactedHistory || compactedRevision !== historyRevision) {
+      const tracing = EventTrace.active()
+      const filterStarted = tracing ? performance.now() : 0
       compactedHistory = filterCompacted(messages!)
+      if (tracing) EventTrace.timing("v1.history.filterCompacted", performance.now() - filterStarted)
       compactedRevision = historyRevision
     }
+    publishResidency()
     return compactedHistory
   })
 
@@ -1413,12 +1631,17 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
 })
 
 /**
- * Full-fidelity V1 history reads can hydrate very large tool parts, so they
- * must not compete with the latency-sensitive interactive SQLite reader.
- * Lease the existing worker-backed scan pool for one canonical history page.
- * Injected/legacy Database fixtures without a scan pool retain the same
- * authoritative pageOn behavior.
+ * Full-fidelity V1 history hydration may load very large tool parts. It must
+ * not occupy the one latency-sensitive interactive reader used for small
+ * Session, OXP and UI queries. The existing leased, worker-backed scan pool
+ * keeps that work on a separate read-only connection and bounds admission.
+ *
+ * Each page holds its lease only for its own SQL/hydration. Callers which need
+ * a coherent multi-page WAL snapshot must use withScanDb around the complete
+ * transaction instead (for example, streamCompacted).
  */
+// Execution-critical history must not fail behind a 3-second analytics
+// admission deadline when multiple managed agents need complete transcripts.
 const HISTORY_SCAN_ADMISSION_MS = 30_000
 
 export const historyPage = Effect.fn("MessageV2.historyPage")(function* (input: {
@@ -1430,9 +1653,10 @@ export const historyPage = Effect.fn("MessageV2.historyPage")(function* (input: 
   if (database.withScanDb) {
     return yield* database.withScanDb(
       (reader) => pageOn(input, reader),
-      { admissionTimeoutMs: HISTORY_SCAN_ADMISSION_MS },
+      { admissionTimeoutMs: HISTORY_SCAN_ADMISSION_MS, workload: "session-history" },
     )
   }
+  // Injected transactional/legacy fixtures retain the original service DB.
   return yield* pageOn(input, database.db)
 })
 
@@ -1858,15 +2082,30 @@ export const timelinePage = Effect.fn("MessageV2.timelinePage")(function* (input
   const slice = more ? rows.slice(0, limit) : rows
   const ids = slice.map((row) => row.id)
   const perMessageBytes = Math.max(1024, Math.floor(TIMELINE_PART_PAGE_BYTES / Math.max(1, slice.length)))
+  // Only the newest eligible parts can survive the timeline window. Seek
+  // each owner's indexed prefix before ranking, rather than sorting every
+  // historical payload. Keep selection and hydration in one SQL snapshot.
+  // Drizzle wraps a Select builder passed to inArray, but raw SQL must
+  // provide its own subquery parentheses. Without these SQLite sees IN SELECT.
+  const candidateIDs = sql`(
+    select candidate.value
+    from ${MessageTable}
+    join json_each((
+      select json_group_array(id)
+      from (
+        select ${PartTable.id} as id
+        from ${PartTable}
+        where ${PartTable.message_id} = ${MessageTable.id}
+          and length(cast(${PartTable.data} as blob)) <= ${perMessageBytes}
+        order by ${PartTable.id} desc
+        limit ${TIMELINE_PARTS_PER_MESSAGE}
+      )
+    )) candidate
+    where ${inArray(MessageTable.id, ids)}
+  )`
   const ranked = db
     .select({
       id: PartTable.id,
-      message_id: PartTable.message_id,
-      session_id: PartTable.session_id,
-      data: PartTable.data,
-      rank: sql<number>`row_number() over (partition by ${PartTable.message_id} order by ${PartTable.id} desc)`.as(
-        "rank",
-      ),
       // SQLite length(TEXT) counts Unicode code points, not encoded bytes.
       // The timeline budget is a transport/heap bound, so count the UTF-8
       // bytes stored in the JSON column instead.
@@ -1876,19 +2115,15 @@ export const timelinePage = Effect.fn("MessageV2.timelinePage")(function* (input
       )`.as("bytes"),
     })
     .from(PartTable)
-    .where(
-      and(
-        inArray(PartTable.message_id, ids),
-        lte(sql<number>`length(cast(${PartTable.data} as blob))`, perMessageBytes),
-      ),
-    )
+    .where(inArray(PartTable.id, candidateIDs))
     .as("timeline_part_window")
+  const selectedIDs = db.select({ id: ranked.id }).from(ranked).where(lte(ranked.bytes, perMessageBytes))
   const [partRows, counts] = yield* Effect.all([
     db
-      .select({ id: ranked.id, message_id: ranked.message_id, session_id: ranked.session_id, data: ranked.data })
-      .from(ranked)
-      .where(and(lte(ranked.rank, TIMELINE_PARTS_PER_MESSAGE), lte(ranked.bytes, perMessageBytes)))
-      .orderBy(asc(ranked.message_id), asc(ranked.id))
+      .select({ id: PartTable.id, message_id: PartTable.message_id, session_id: PartTable.session_id, data: PartTable.data })
+      .from(PartTable)
+      .where(inArray(PartTable.id, selectedIDs))
+      .orderBy(asc(PartTable.message_id), asc(PartTable.id))
       .all()
       .pipe(Effect.orDie),
     db
@@ -1923,7 +2158,7 @@ export function stream(sessionID: SessionID) {
     const result = [] as WithParts[]
     let before: string | undefined
     while (true) {
-      const next = yield* page({ sessionID, limit: size, before }).pipe(
+      const next = yield* historyPage({ sessionID, limit: size, before }).pipe(
         Effect.catchIf(NotFoundError.isInstance, () =>
           Effect.succeed({ items: [] as WithParts[], more: false, cursor: undefined }),
         ),
@@ -1953,6 +2188,118 @@ export function parts(messageID: MessageID) {
     return rows.map(part)
   })
 }
+
+/**
+ * Read one authoritative V1 message's persisted Info, without materializing
+ * any Part rows or walking the Session timeline. The compound session guard
+ * prevents cross-Session ID probing. Missing rows are represented as absence,
+ * matching the historical callers that inspected a fully hydrated array.
+ */
+export const getInfo = Effect.fn("MessageV2.getInfo")(function* (input: {
+  sessionID: SessionID
+  messageID: MessageID
+}) {
+  const { db } = yield* Database.Service
+  const row = yield* db.select().from(MessageTable)
+    .where(and(eq(MessageTable.id, input.messageID), eq(MessageTable.session_id, input.sessionID)))
+    .get()
+    .pipe(Effect.orDie)
+  return row ? info(row) : undefined
+})
+
+/**
+ * Exact V1 structural turn read: the addressed message plus its direct
+ * assistant children. V1 summary/diff settlement needs only this turn's
+ * snapshot envelope, not a second hydration of the complete Session history
+ * concurrent with inference.
+ *
+ * The relationship is the producer-persisted `parentID`, not a timestamp,
+ * offset, or blind page limit. That preserves multiple assistants per target,
+ * host-owned synthetic user turns, orphaned assistants, compaction, and
+ * revert-removal semantics. Rows are returned in the same chronological order
+ * as Session.messages (time_created, then id as the tie-breaker), and only the
+ * selected rows' Parts are hydrated.
+ */
+const turnOwnership = (input: { sessionID: SessionID; messageID: MessageID }) => {
+  // Malformed unrelated historical Message rows are not turn members. The
+  // selected target still goes through the authoritative V1 row decoder.
+  const validData = sql`CASE WHEN json_valid(${MessageTable.data}) THEN ${MessageTable.data} ELSE '{}' END`
+  return and(
+    eq(MessageTable.session_id, input.sessionID),
+    or(
+      eq(MessageTable.id, input.messageID),
+      and(
+        sql`json_extract(${validData}, '$.role') = 'assistant'`,
+        sql`json_extract(${validData}, '$.parentID') = ${String(input.messageID)}`,
+      ),
+    ),
+  )
+}
+
+export const turnMessages = Effect.fn("MessageV2.turnMessages")(function* (input: {
+  sessionID: SessionID
+  messageID: MessageID
+}) {
+  const { db } = yield* Database.Service
+  // Message.data is producer-owned JSON. A malformed historical row must not
+  // abort the narrow relation query; feed json_extract a valid document while
+  // leaving selected-row hydration on the canonical V1 decoder (so malformed
+  // selected content still fails exactly as the full-history read does).
+  const rows = yield* db
+    .select()
+    .from(MessageTable)
+    .where(turnOwnership(input))
+    .orderBy(asc(MessageTable.time_created), asc(MessageTable.id))
+    .all()
+    .pipe(Effect.orDie)
+  return yield* hydrate(db, rows)
+})
+
+/** Shared snapshot boundary semantics for both materialized revert ranges and
+ * the narrow durable summary projection. The first nonempty start and last
+ * nonempty finish in canonical message/part order own the diff. */
+export function snapshotBounds(parts: Iterable<Part>) {
+  let from: string | undefined
+  let to: string | undefined
+  for (const item of parts) {
+    if (!from && item.type === "step-start" && item.snapshot) from = item.snapshot
+    if (item.type === "step-finish" && item.snapshot) to = item.snapshot
+  }
+  return { from, to }
+}
+
+/** Summary requires the exact user Info and two snapshot boundary IDs, not
+ * every assistant Info and tool/file/text Part in a potentially huge turn.
+ * Use producer-certified Part kinds where available, legacy JSON otherwise;
+ * opaque historical cells must still be decoded through the normal reader.
+ * One deferred read snapshot prevents mixing owner selection and boundaries.
+ */
+export const turnSnapshotEnvelope = Effect.fn("MessageV2.turnSnapshotEnvelope")(function* (input: {
+  sessionID: SessionID
+  messageID: MessageID
+}) {
+  const database = yield* Database.Service
+  const read = (reader: Database.DatabaseShape) => reader.transaction((tx) => Effect.gen(function* () {
+    const row = yield* tx.select().from(MessageTable)
+      .where(and(eq(MessageTable.session_id, input.sessionID), eq(MessageTable.id, input.messageID)))
+      .get().pipe(Effect.orDie)
+    const target = row ? info(row) : undefined
+    if (!target || target.role !== "user") return { target: undefined, from: undefined, to: undefined }
+    const markers = yield* tx.select({ id: PartTable.id, message_id: PartTable.message_id, session_id: PartTable.session_id, data: PartTable.data })
+      .from(MessageTable)
+      .innerJoin(PartTable, eq(PartTable.message_id, MessageTable.id))
+      .where(and(turnOwnership(input), or(
+        inArray(legacyPartKind, ["step-start", "step-finish"]),
+        sql`${legacyPartOpaque} = 1`,
+      )))
+      .orderBy(asc(MessageTable.time_created), asc(MessageTable.id), asc(PartTable.id))
+      .all().pipe(Effect.orDie)
+    return { target, ...snapshotBounds(markers.map(part)) }
+  }), { behavior: "deferred" })
+  return yield* (database.withScanDb
+    ? database.withScanDb(read, { admissionTimeoutMs: 30_000, workload: "analytics" })
+    : read(database.readDb))
+})
 
 export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: SessionID; messageID: MessageID }) {
   const { db } = yield* Database.Service
@@ -2204,6 +2551,292 @@ export function filterCompacted(msgs: Iterable<WithParts>) {
   return collector.finish()
 }
 
+type MembershipRow = {
+  readonly id: string
+  readonly time_created: number
+  readonly role: string | null
+  readonly parent_id: string | null
+  readonly summary: number | boolean | null
+}
+
+type EffectiveWindow = {
+  readonly boundary?: { readonly messageID: string; readonly checkpointMessageID: string }
+  readonly whole: boolean
+  readonly window?: string
+  readonly anchors?: {
+    readonly marker: { readonly time: number; readonly id: string }
+    readonly summary?: { readonly time: number; readonly id: string }
+    readonly tail?: { readonly time: number; readonly id: string }
+  }
+}
+
+const messageTuple = (time: number, id: string) => `${String(time).padStart(16, "0")}${id}`
+
+const isAbandonedSummary = (
+  row: MembershipRow,
+  boundary: { readonly messageID: string; readonly checkpointMessageID: string },
+) =>
+  row.role === "assistant" &&
+  (row.summary === 1 || row.summary === true) &&
+  row.parent_id === boundary.messageID &&
+  row.id !== boundary.checkpointMessageID
+
+/**
+ * Resolves the selector's visible window (admitted boundary + retained-tail
+ * anchor + promoted summary) without materializing history. Shared by
+ * `effectiveMembership` and `readEffectiveTail`.
+ */
+const resolveEffectiveWindow = (db: Database.Interface["db"], sessionID: SessionID) =>
+  Effect.gen(function* () {
+    const boundary = yield* CompactionAdmission.latestAdmittedBoundary(db, sessionID)
+    if (!boundary) return { whole: true } satisfies EffectiveWindow
+    const tailRows = yield* db
+      .all<{ readonly id: string | null }>(sql`
+        SELECT json_extract(p.data, '$.tail_start_id') AS id
+        FROM part p
+        WHERE p.session_id = ${String(sessionID)}
+          AND p.message_id = ${boundary.messageID}
+          AND json_extract(p.data, '$.type') = 'compaction'
+        LIMIT 1
+      `)
+      .pipe(Effect.orDie)
+    const tailID = tailRows[0]?.id ?? undefined
+    const anchorIDs = [boundary.messageID, boundary.checkpointMessageID, ...(tailID ? [tailID] : [])]
+    const anchors = yield* db
+      .all<{ readonly id: string; readonly time_created: number }>(sql`
+        SELECT m.id, m.time_created
+        FROM message m
+        WHERE m.session_id = ${String(sessionID)}
+          AND m.id IN (${sql.join(anchorIDs.map((id) => sql`${id}`), sql`, `)})
+      `)
+      .pipe(Effect.orDie)
+    const anchorTime = new Map(anchors.map((row) => [row.id, row.time_created]))
+    const marker = messageTuple(anchorTime.get(boundary.messageID) ?? boundary.createdAt, boundary.messageID)
+    const summaryTime = anchorTime.get(boundary.checkpointMessageID)
+    const tailTime = tailID ? anchorTime.get(tailID) : undefined
+    const summary = summaryTime === undefined ? undefined : messageTuple(summaryTime, boundary.checkpointMessageID)
+    const tail = tailID !== undefined && tailTime !== undefined ? messageTuple(tailTime, tailID) : undefined
+    // The selector only opens the retained-tail window when the tail anchor is
+    // genuinely older than the marker and the promoted summary is newer;
+    // otherwise it exposes the whole visible history.
+    const markerTime2 = anchorTime.get(boundary.messageID) ?? boundary.createdAt
+    const tupleAnchors = {
+      marker: { time: markerTime2, id: boundary.messageID },
+      ...(summaryTime === undefined ? {} : { summary: { time: summaryTime, id: boundary.checkpointMessageID } }),
+      ...(tailID !== undefined && tailTime !== undefined ? { tail: { time: tailTime, id: tailID } } : {}),
+    }
+    const degenerate =
+      summary === undefined ||
+      (tailID !== undefined && tail === undefined) ||
+      (tail !== undefined && tail >= marker) ||
+      (summary !== undefined && summary <= marker)
+    if (degenerate) return { boundary, whole: true, anchors: tupleAnchors } satisfies EffectiveWindow
+    return {
+      boundary,
+      whole: false,
+      window: tail !== undefined && tail < marker ? tail : marker,
+      anchors: tupleAnchors,
+    } satisfies EffectiveWindow
+  })
+
+/**
+ * Caller-scoped recovery-budget epoch: the real CALLER Session plus its
+ * admitted compaction boundary (never the inspected target, never wall clock).
+ * Defaults to the "none" boundary before any admitted compaction.
+ */
+export const recoveryEpoch = Effect.fn("MessageV2.recoveryEpoch")(function* (
+  db: Database.Interface["db"],
+  sessionID: SessionID,
+) {
+  const boundary = yield* CompactionAdmission.latestAdmittedBoundary(db, sessionID).pipe(
+    Effect.catch(() => Effect.succeed(undefined)),
+  )
+  return { sessionID: String(sessionID), boundary: boundary?.messageID ?? "none" } satisfies RecoveryBudget.Epoch
+})
+
+/**
+ * Bounded retained-membership for a small set of hit IDs (recall/context).
+ *
+ * `readCompactedFrom` materializes the ENTIRE effective tail just to answer
+ * "is this message inside current context?". This helper mirrors
+ * compactionCollector.finish()'s visible window from the admitted boundary,
+ * the retained-tail anchor and the promoted summary with a constant number of
+ * indexed statements, so a 1-hit response at extreme history size does not
+ * page/hydrate the full tail.
+ *
+ * The visible-window rules mirror the selector: pre-tail history is excluded,
+ * the retained tail before the marker is included, post-checkpoint messages
+ * are included, and abandoned summary candidates are excluded. Degenerate
+ * durable shapes (missing summary row, tail anchor newer than the marker, or a
+ * promoted summary older than the marker) fall back to the selector's whole
+ * visible-history result instead of inventing a narrower window.
+ */
+export function effectiveMembership(
+  db: Database.Interface["db"],
+  sessionID: SessionID,
+  ids: readonly string[],
+) {
+  return Effect.gen(function* () {
+    const unique = [...new Set(ids.map(String))]
+    if (unique.length === 0) return new Set<string>()
+    const win = yield* resolveEffectiveWindow(db, sessionID)
+    const hitRows = yield* db
+      .all<MembershipRow>(sql`
+        SELECT m.id, m.time_created,
+               json_extract(m.data, '$.role') AS role,
+               json_extract(m.data, '$.parentID') AS parent_id,
+               json_extract(m.data, '$.summary') AS summary
+        FROM message m
+        WHERE m.session_id = ${String(sessionID)}
+          AND m.id IN (${sql.join(unique.map((id) => sql`${id}`), sql`, `)})
+      `)
+      .pipe(Effect.orDie)
+    const retained = new Set<string>()
+    for (const row of hitRows) {
+      if (win.boundary && isAbandonedSummary(row, win.boundary)) continue
+      if (win.whole || (win.window !== undefined && messageTuple(row.time_created, row.id) >= win.window)) {
+        retained.add(row.id)
+      }
+    }
+    return retained
+  })
+}
+
+export type EffectiveTailEntry = {
+  readonly id: string
+  readonly role: string | null
+  readonly time_created: number
+}
+
+/**
+ * Bounded effective-history tail: at most `limit` newest retained messages in
+ * the SELECTOR's segment order, without hydrating parts and without
+ * materializing the whole effective history.
+ *
+ * compactionCollector.finish() intentionally reorders the visible history as
+ * `[marker .. promoted summary] ++ [tail_start .. marker) ++ (summary .. end]`,
+ * so the last-N suffix is NOT global chronology. This reader collects the
+ * bounded suffix of each segment (post-summary, retained pre-marker tail,
+ * marker-through-summary) and concatenates them in that order. Abandoned
+ * summary candidates are excluded in SQL rather than paged over in JS.
+ *
+ * If a segment needs more pages than the hard cap, it fails closed with
+ * ContextHistoryScanRequired instead of returning a silently partial tail.
+ */
+export function readEffectiveTail(
+  db: Database.Interface["db"],
+  sessionID: SessionID,
+  limit: number,
+) {
+  return Effect.gen(function* () {
+    if (limit <= 0) return [] as EffectiveTailEntry[]
+    const win = yield* resolveEffectiveWindow(db, sessionID)
+
+    // Fixed-size indexed keyset pages with a TRUE examined-row budget. The
+    // abandoned-candidate predicate is evaluated in JS, not SQL: a SQL WHERE
+    // applies before LIMIT, so one "8-row page" could otherwise scan an
+    // unbounded summary tail. DB work is bounded by `examined`, not by output.
+    const PAGE = 64
+    const examined = { remaining: 4096 }
+
+    const collectNewest = (input: {
+      readonly limit: number
+      readonly lower?: { readonly at: { readonly time: number; readonly id: string }; readonly inclusive: boolean }
+      readonly upper?: { readonly at: { readonly time: number; readonly id: string }; readonly inclusive: boolean }
+    }) =>
+      Effect.gen(function* () {
+        const rowsOut: MembershipRow[] = []
+        let before: { readonly time: number; readonly id: string } | undefined
+        for (;;) {
+          if (rowsOut.length >= input.limit) return { rows: rowsOut, exhausted: false }
+          const pageSize = Math.min(PAGE, examined.remaining)
+          if (pageSize <= 0) return { rows: rowsOut, exhausted: true }
+          const lower = input.lower
+          const upper = input.upper
+          const lowerClause = lower
+            ? lower.inclusive
+              ? sql`AND (m.time_created > ${lower.at.time} OR (m.time_created = ${lower.at.time} AND m.id >= ${lower.at.id}))`
+              : sql`AND (m.time_created > ${lower.at.time} OR (m.time_created = ${lower.at.time} AND m.id > ${lower.at.id}))`
+            : sql``
+          const upperClause = upper
+            ? upper.inclusive
+              ? sql`AND (m.time_created < ${upper.at.time} OR (m.time_created = ${upper.at.time} AND m.id <= ${upper.at.id}))`
+              : sql`AND (m.time_created < ${upper.at.time} OR (m.time_created = ${upper.at.time} AND m.id < ${upper.at.id}))`
+            : sql``
+          const cursorClause = before
+            ? sql`AND (m.time_created < ${before.time} OR (m.time_created = ${before.time} AND m.id < ${before.id}))`
+            : sql``
+          const rows = yield* db
+            .all<MembershipRow>(sql`
+              SELECT m.id, m.time_created,
+                     json_extract(m.data, '$.role') AS role,
+                     json_extract(m.data, '$.parentID') AS parent_id,
+                     json_extract(m.data, '$.summary') AS summary
+              FROM message m
+              WHERE m.session_id = ${String(sessionID)}
+                ${lowerClause} ${upperClause} ${cursorClause}
+              ORDER BY m.time_created DESC, m.id DESC
+              LIMIT ${pageSize}
+            `)
+            .pipe(Effect.orDie)
+          examined.remaining -= rows.length
+          if (rows.length === 0) return { rows: rowsOut, exhausted: false }
+          for (const row of rows) {
+            if (rowsOut.length >= input.limit) break
+            if (win.boundary && isAbandonedSummary(row, win.boundary)) continue
+            rowsOut.push(row)
+          }
+          const oldest = rows[rows.length - 1]!
+          before = { time: oldest.time_created, id: oldest.id }
+          if (rows.length < pageSize) return { rows: rowsOut, exhausted: false }
+        }
+      })
+
+    const collect = (input: Parameters<typeof collectNewest>[0]) =>
+      Effect.gen(function* () {
+        const result = yield* collectNewest(input)
+        if (result.exhausted && result.rows.length < input.limit) {
+          return yield* Effect.fail(new ContextHistoryScanRequired())
+        }
+        return result.rows
+      })
+
+    if (win.whole || !win.anchors) {
+      // No admitted/degenerate boundary: visible history is chronology.
+      const rows = yield* collect({ limit })
+      return rows.reverse().map((row: MembershipRow) => ({ id: row.id, role: row.role, time_created: row.time_created }))
+    }
+
+    const { marker, summary, tail } = win.anchors
+    const segments: MembershipRow[][] = []
+    let need = limit
+
+    // Segment order is marker..summary ++ tail..marker ++ summary..end, so the
+    // suffix is collected from the END backward: post-summary, then tail, then
+    // marker-through-summary. Each segment returns its NEWEST `need` rows.
+    const postSummary = summary!
+    const s3 = yield* collect({ limit: need, lower: { at: postSummary, inclusive: false } })
+    segments.push(s3)
+    need -= s3.length
+    if (need > 0 && tail) {
+      const s2 = yield* collect({ limit: need, lower: { at: tail, inclusive: true }, upper: { at: marker, inclusive: false } })
+      segments.push(s2)
+      need -= s2.length
+    }
+    if (need > 0) {
+      const s1 = yield* collect({ limit: need, lower: { at: marker, inclusive: true }, upper: { at: postSummary, inclusive: true } })
+      segments.push(s1)
+    }
+
+    // segments were pushed in suffix-consumption order; overall order is the
+    // reverse (S1 ++ S2 ++ S3), each segment chronological.
+    return segments
+      .reverse()
+      .flatMap((rows) => rows.reverse())
+      .map((row: MembershipRow) => ({ id: row.id, role: row.role, time_created: row.time_created })) satisfies EffectiveTailEntry[]
+  })
+}
+
 /** Internal signal to retry large history reads on the dedicated scan lane. */
 export class ContextHistoryScanRequired extends Error {
   constructor() {
@@ -2254,13 +2887,19 @@ export function readCompactedFrom(
 }
 
 export const streamCompacted = Effect.fnUntraced(function* (sessionID: SessionID) {
-  // DEFERRED WAL snapshot is consistent across cursor pages without taking
-  // ownership of the primary writer's connection.
-  const { readDb } = yield* Database.Service
-  return yield* readDb.transaction(
+  // Pin a coherent DEFERRED WAL snapshot on a dedicated scan reader, never on
+  // the shared interactive reader. Full context history can span many pages.
+  const database = yield* Database.Service
+  const read = (reader: Database.DatabaseShape) => reader.transaction(
     (tx) => readCompactedFrom(sessionID, tx),
     { behavior: "deferred" },
   )
+  return yield* (database.withScanDb
+    ? database.withScanDb(read, {
+        admissionTimeoutMs: HISTORY_SCAN_ADMISSION_MS,
+        workload: "session-history",
+      })
+    : read(database.readDb))
 })
 
 export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: SessionID) {

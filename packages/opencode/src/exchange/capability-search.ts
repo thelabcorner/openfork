@@ -60,6 +60,7 @@ const ALIASES: Readonly<Record<string, string>> = {
   "file.transfer": "upload transfer attachments import files",
   models: "model catalog variants pricing context provider",
   git: "git status diff commit commits branch history stage staged unstaged uncommitted modified changes checkout working tree worktree files release",
+  docker: "docker compose container containers daemon engine image images service services logs health healthcheck unhealthy restarting crashloop crashing startup readiness topology dependencies published ports bindings environment status discover inspect diagnose running lifecycle preview restart start stop plan",
   refactor: "refactor rename renaming variable safely symbols codebase references project wide",
   archive: "archive zip tar tarball unpack extract compressed decompress entries",
   sympy: "sympy symbolic symbolically polynomial differentiate integrate antiderivative integration primitive derivative equation algebra",

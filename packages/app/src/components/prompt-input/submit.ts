@@ -25,7 +25,7 @@ import { createPromptSubmissionState } from "./submission-state"
 import { correctPromptParts, shouldCorrectPromptSubmission } from "./correction"
 import { normalizeSessionInfo } from "@/utils/session"
 import { Event } from "@opencode-ai/schema/event"
-import { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
+import { canonicalize as canonicalRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
 import { blobDataUrl } from "@/utils/draft-store"
 
 type PendingPrompt = {
@@ -34,6 +34,35 @@ type PendingPrompt = {
 }
 
 const pending = new Map<string, PendingPrompt>()
+
+type PromptAdmissionTarget = ReturnType<ReturnType<typeof usePrompt>["capture"]>
+type PromptSubmitOptions = {
+  skipCorrection?: boolean
+  selectedPatchStarts?: readonly number[]
+}
+
+// The captured composer is stable across handler/component remounts. Acquire
+// before any async setup, not after the input has already been consumed.
+const draftAdmissions = new WeakSet<PromptAdmissionTarget>()
+
+function claimDraftAdmission(initial: PromptAdmissionTarget) {
+  const owned = new Set<PromptAdmissionTarget>()
+  const claim = (target: PromptAdmissionTarget) => {
+    if (owned.has(target)) return true
+    if (draftAdmissions.has(target)) return false
+    draftAdmissions.add(target)
+    owned.add(target)
+    return true
+  }
+  if (!claim(initial)) return
+  return {
+    claim,
+    release() {
+      for (const target of owned) draftAdmissions.delete(target)
+      owned.clear()
+    },
+  }
+}
 
 export type FollowupDraft = {
   sessionID: string
@@ -359,13 +388,23 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     })
   }
 
-  const handleSubmit = async (event: Event, options?: {
-    skipCorrection?: boolean
-    selectedPatchStarts?: readonly number[]
-  }): Promise<boolean> => {
+  const handleSubmit = async (event: Event, options?: PromptSubmitOptions): Promise<boolean> => {
     event.preventDefault()
-
     const target = prompt.capture()
+    const admission = claimDraftAdmission(target)
+    if (!admission) return false
+    try {
+      return await submitCaptured(target, admission, options)
+    } finally {
+      admission.release()
+    }
+  }
+
+  const submitCaptured = async (
+    target: PromptAdmissionTarget,
+    admission: NonNullable<ReturnType<typeof claimDraftAdmission>>,
+    options?: PromptSubmitOptions,
+  ): Promise<boolean> => {
     const submission = createPromptSubmissionState({
       target,
       prompt: snapshotPrompt(target.current()),
@@ -428,9 +467,11 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       ? { name: local.agent.explicitSession() ?? worker.agent ?? local.agent.current()?.name ?? "" }
       : local.agent.current()
     const variant = selectedModel ? modelSelection.variant.current() : worker?.model?.variant ?? modelSelection.variant.current()
-    const routeIntent = ProviderRouteIntent.canonicalize(
-      selectedModel ? modelSelection.routeIntent.current() : worker?.model?.routeIntent,
-    )
+    const rawRouteIntent = selectedModel ? modelSelection.routeIntent.current() : worker?.model?.routeIntent
+    // The worker/session SDK can still carry the obsolete saved "auto"
+    // discriminator. Decode once at the prompt admission boundary and only
+    // emit the canonical strategy/public/account wire choices.
+    const routeIntent = rawRouteIntent === undefined ? undefined : canonicalRouteIntent(rawRouteIntent)
     const subProvider =
       currentModel?.provider.id === "openrouter"
         ? modelSelection.subProvider.current()
@@ -561,6 +602,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         }
         seed(sessionDirectory, created)
         session = created
+        let retargetConflict = false
         await startTransition(() => {
           if (!session) return
           // Materialize the effective new-session auto-accept as an explicit
@@ -581,8 +623,17 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           const draftID = search.draftId
           if (draftID) tabs.promoteDraft(draftID, { server: tabs.draft(draftID).server, sessionId: session.id })
           else navigate(`/${base64Encode(sessionDirectory)}/session/${session.id}`)
-          submission.retarget(prompt.capture({ dir: base64Encode(sessionDirectory), id: session.id }))
+          const nextTarget = prompt.capture({ dir: base64Encode(sessionDirectory), id: session.id })
+          if (!admission.claim(nextTarget)) {
+            retargetConflict = true
+            return
+          }
+          submission.retarget(nextTarget)
         })
+        if (retargetConflict) {
+          restoreGoalArm()
+          return false
+        }
       }
     }
     if (!session) {
@@ -642,6 +693,8 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       submission.clear()
       input.setMode("normal")
       input.setPopover(null)
+      // A genuinely new draft may be composed after this one is consumed.
+      admission.release()
     }
 
     const restoreInput = () => {
@@ -714,7 +767,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
             arguments: args.join(" "),
             agent,
             model: { id: model.modelID, providerID: model.providerID, variant },
-            routeIntent: ProviderRouteIntent.canonicalize(model.routeIntent),
+            routeIntent: canonicalRouteIntent(model.routeIntent),
             files: await Promise.all(
               images.map(async (attachment) => ({
                 uri: await blobDataUrl(attachment.blob, attachment.mime),

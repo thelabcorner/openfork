@@ -271,6 +271,11 @@ const layer = Layer.effect(
               defaults,
               Permission.fromConfig({
                 todowrite: "deny",
+                // An explicitly configured nesting depth is an opt-in to
+                // approval-gated Task delegation for ordinary general workers.
+                // Default depth remains one; configured and inherited denies
+                // are still authoritative, including in existing Sessions.
+                ...((cfg.subagent_depth ?? 1) > 1 ? { task: "ask" as const } : {}),
               }),
               user,
             ),
@@ -291,6 +296,10 @@ const layer = Layer.effect(
                 webfetch: "allow",
                 websearch: "allow",
                 read: "allow",
+                // Ordinary read-only Task children may report bounded, lineage-
+                // checked progress/questions without gaining filesystem writes,
+                // Swarm membership, or authority over a parent Session.
+                task_feedback: "allow",
                 external_directory: readonlyExternalDirectory,
               }),
               user,

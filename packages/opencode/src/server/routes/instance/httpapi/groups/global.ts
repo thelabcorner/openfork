@@ -462,6 +462,18 @@ const OxpInvocationDetailInfo = Schema.Struct({
   outcome: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
 }).annotate({ identifier: "OxpInvocationDetailInfo" })
 
+const OxpCaptureState = Schema.Struct({
+  enabled: Schema.Boolean,
+  storedFiles: Schema.Number,
+  storedBytes: Schema.Number,
+  maxFiles: Schema.Number,
+  maxBytes: Schema.Number,
+  sensitive: Schema.Literal(true),
+}).annotate({ identifier: "OxpCaptureState" })
+
+// Legacy clients can explicitly enable recording; disabling it is no longer supported.
+export const OxpCapturePatch = Schema.Struct({ enabled: Schema.Literal(true) }).annotate({ identifier: "OxpCapturePatch" })
+
 export const GlobalOxpActivityPatch = Schema.Struct({
   title: Schema.optional(Schema.String.check(Schema.isMaxLength(256))),
   clearTitle: Schema.optional(Schema.Boolean),
@@ -471,6 +483,8 @@ export const GlobalOxpActivityPatch = Schema.Struct({
 
 const GlobalOxpActivityDeleteResult = Schema.Struct({
   deleted: Schema.Boolean,
+  // Post-commit capture cleanup is not part of the SQL transaction.
+  captureCleanup: Schema.optional(Schema.Literals(["complete", "failed"])),
 }).annotate({ identifier: "GlobalOxpActivityDeleteResult" })
 
 export const GlobalEventInterestInput = Schema.Struct({
@@ -559,6 +573,7 @@ export const GlobalPaths = {
   oxpActivity: "/global/oxp/activity/:activityID",
   oxpInvocations: "/global/oxp/activity/:activityID/invocations",
   oxpInvocationDetail: "/global/oxp/invocation/:invocationID/detail",
+  oxpCapture: "/global/oxp/tool-capture",
   oxpResource: "/global/oxp/resource",
   oxpAttribution: "/global/oxp/attribution",
   projects: "/global/project",
@@ -733,6 +748,21 @@ export const GlobalApi = HttpApi.make("global").add(
             "Read the bounded, redacted request and outcome payload for one invocation. Detail is intentionally separate from invocation-list rows so activity timelines stay compact until a user expands a tool call.",
         }),
       ),
+      HttpApiEndpoint.get("oxpCaptureGet", GlobalPaths.oxpCapture, {
+        success: described(OxpCaptureState, "OXP local tool transcript capture state"),
+      }).annotateMerge(OpenApi.annotations({
+        identifier: "global.oxpCaptureGet",
+        summary: "Read local OXP tool I/O capture state",
+        description: "Bootstrap-free always-on local recording state and bounded storage statistics. No captured content is returned.",
+      })),
+      HttpApiEndpoint.patch("oxpCaptureSet", GlobalPaths.oxpCapture, {
+        payload: OxpCapturePatch,
+        success: described(OxpCaptureState, "OXP local tool transcript capture state"),
+      }).annotateMerge(OpenApi.annotations({
+        identifier: "global.oxpCaptureSet",
+        summary: "Legacy compatibility for enabling local OXP tool I/O capture",
+        description: "Capture is always on; legacy enable requests are accepted, but disable requests are invalid. Content remains in a quota-bounded separate local store.",
+      })),
       HttpApiEndpoint.get("oxpResource", GlobalPaths.oxpResource, {
         query: GlobalOxpResourceQuery,
         success: described(

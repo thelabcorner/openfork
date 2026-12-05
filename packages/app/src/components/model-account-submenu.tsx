@@ -61,6 +61,7 @@ export function AccountOptionList<T extends AccountModelItem>(props: {
   selectedAuto?: boolean
   onSelectAuto?: () => void
   routingOptions?: readonly ProviderRouteStrategy[]
+  providerDefaultRow?: boolean
   selectedRoutingStrategy?: ProviderRouteStrategy
   onSelectRoutingStrategy?: (strategy: ProviderRouteStrategy) => void
   selectedAccountID?: string
@@ -71,68 +72,72 @@ export function AccountOptionList<T extends AccountModelItem>(props: {
   const language = useLanguage()
   return (
     <>
-      <Show when={(props.auto && props.onSelectAuto) || props.routingOptions}>
+      <Show when={props.routingOptions}>
+        {(options) => (
+          <div data-slot="pick-section">
+            <div data-slot="section-head">
+              <Icon name="status" size="small" class="size-3 shrink-0" />
+              <span data-slot="section-label">{language.t("dialog.model.account.section.routing")}</span>
+            </div>
+            <div data-slot="pick-list">
+              <For each={options()}>
+                {(strategy) => {
+                  const adaptive = strategy === "adaptive"
+                  const label = () =>
+                    language.t(
+                      adaptive ? "dialog.model.account.adaptive" : "dialog.model.account.roundRobin",
+                    )
+                  const description = () =>
+                    language.t(
+                      adaptive
+                        ? "dialog.model.account.adaptiveDescription"
+                        : "dialog.model.account.roundRobinDescription",
+                    )
+                  const selected = () => props.selectedRoutingStrategy === strategy
+                  return (
+                    <MenuV2.Item
+                      data-slot="pick-row"
+                      data-selected={selected() ? true : undefined}
+                      aria-label={`${label()}. ${description()}`}
+                      title={description()}
+                      onSelect={() => props.onSelectRoutingStrategy?.(strategy)}
+                    >
+                      <span data-slot="pick-state" aria-hidden="true">
+                        <i data-slot="dot" />
+                      </span>
+                      <span data-slot="pick-title">{label()}</span>
+                      <Show when={selected()}>
+                        <Icon name="check" size="small" data-slot="pick-check" />
+                      </Show>
+                    </MenuV2.Item>
+                  )
+                }}
+              </For>
+            </div>
+          </div>
+        )}
+      </Show>
+      <Show when={!!props.auto && !!props.onSelectAuto && (!props.routingOptions || props.providerDefaultRow)}>
         <div data-slot="pick-section">
           <div data-slot="section-head">
             <Icon name="status" size="small" class="size-3 shrink-0" />
-            <span data-slot="section-label">
-              {language.t(props.routingOptions ? "dialog.model.account.section.routing" : "dialog.model.account.section.default")}
-            </span>
+            <span data-slot="section-label">{language.t("dialog.model.account.section.default")}</span>
           </div>
           <div data-slot="pick-list">
-            <Show when={props.routingOptions}>
-              {(options) => (
-                <For each={options()}>
-                  {(strategy) => {
-                    const adaptive = strategy === "adaptive"
-                    const label = () =>
-                      language.t(
-                        adaptive ? "dialog.model.account.adaptive" : "dialog.model.account.roundRobin",
-                      )
-                    const description = () =>
-                      language.t(
-                        adaptive
-                          ? "dialog.model.account.adaptiveDescription"
-                          : "dialog.model.account.roundRobinDescription",
-                      )
-                    const selected = () => props.selectedRoutingStrategy === strategy
-                    return (
-                      <MenuV2.Item
-                        data-slot="pick-row"
-                        data-selected={selected() ? true : undefined}
-                        aria-label={`${label()}. ${description()}`}
-                        title={description()}
-                        onSelect={() => props.onSelectRoutingStrategy?.(strategy)}
-                      >
-                        <span data-slot="pick-state" aria-hidden="true">
-                          <i data-slot="dot" />
-                        </span>
-                        <span data-slot="pick-title">{label()}</span>
-                        <Show when={selected()}>
-                          <Icon name="check" size="small" data-slot="pick-check" />
-                        </Show>
-                      </MenuV2.Item>
-                    )
-                  }}
-                </For>
-              )}
-            </Show>
-            <Show when={!props.routingOptions && props.auto && props.onSelectAuto}>
-              <MenuV2.Item
-                data-slot="pick-row"
-                data-selected={props.selectedAuto ? true : undefined}
-                aria-label={language.t("dialog.model.account.providerDefault")}
-                onSelect={props.onSelectAuto}
-              >
-                <span data-slot="pick-state" aria-hidden="true">
-                  <i data-slot="dot" />
-                </span>
-                <span data-slot="pick-title">{language.t("dialog.model.account.providerDefault")}</span>
-                <Show when={props.selectedAuto}>
-                  <Icon name="check" size="small" data-slot="pick-check" />
-                </Show>
-              </MenuV2.Item>
-            </Show>
+            <MenuV2.Item
+              data-slot="pick-row"
+              data-selected={props.selectedAuto ? true : undefined}
+              aria-label={language.t("dialog.model.account.providerDefault")}
+              onSelect={props.onSelectAuto}
+            >
+              <span data-slot="pick-state" aria-hidden="true">
+                <i data-slot="dot" />
+              </span>
+              <span data-slot="pick-title">{language.t("dialog.model.account.providerDefault")}</span>
+              <Show when={props.selectedAuto}>
+                <Icon name="check" size="small" data-slot="pick-check" />
+              </Show>
+            </MenuV2.Item>
           </div>
         </div>
       </Show>

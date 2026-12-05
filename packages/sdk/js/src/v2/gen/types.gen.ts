@@ -956,6 +956,10 @@ export type GlobalEvent = {
         properties: {
           sessionID: string
           info: Message
+          execution?: {
+            ownerID: string
+            generation: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          }
         }
       }
     | {
@@ -973,6 +977,10 @@ export type GlobalEvent = {
           sessionID: string
           part: Part
           time: number
+          promotion?: {
+            assistant: AssistantMessage
+            parts: Array<Part>
+          }
         }
       }
     | {
@@ -1025,6 +1033,7 @@ export type GlobalEvent = {
           sessionID: string
           messageID: string
           prompt: Prompt
+          execution?: SessionInputUserExecution
           delivery: "steer" | "queue"
           provenance?: SessionMessageProvenance
         }
@@ -1037,6 +1046,7 @@ export type GlobalEvent = {
           sessionID: string
           messageID: string
           prompt: Prompt
+          execution?: SessionInputUserExecution
           delivery: "steer" | "queue"
           provenance?: SessionMessageProvenance
         }
@@ -2531,6 +2541,19 @@ export type OxpInvocationDetailInfo = {
   }
 }
 
+export type OxpCaptureState = {
+  enabled: boolean
+  storedFiles: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  storedBytes: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  maxFiles: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  maxBytes: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  sensitive: true
+}
+
+export type OxpCapturePatch = {
+  enabled: true
+}
+
 export type OxpResourceProvenanceInfo = {
   activityID: string
   invocationID: string
@@ -2761,6 +2784,7 @@ export type GlobalOxpActivityPatch = {
 
 export type GlobalOxpActivityDeleteResult = {
   deleted: boolean
+  captureCleanup?: "complete" | "failed"
 }
 
 export type Project = {
@@ -2916,7 +2940,7 @@ export type ProviderConfig = {
       attachment?: boolean
       reasoning?: boolean
       /**
-       * Reasoning controls the model accepts, used to build its variants
+       * Reasoning controls accepted by the model; used to build its variants
        */
       reasoning_options?: Array<
         | {
@@ -3208,9 +3232,12 @@ export type Config = {
     mcp_timeout?: number
     policies?: Array<ConfigV2ExperimentalPolicy>
     spad_recovery?: boolean
+    background_compaction?: boolean
     spad_observe_only?: boolean
     spad_auditor?: boolean
     spad_auditor_model?: string
+    continuous_supervision?: boolean
+    continuous_supervision_model?: string
   }
 }
 
@@ -3333,6 +3360,14 @@ export type TelegramQuotaSettings = {
   scheduled: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
 }
 
+export type EffectHttpApiErrorInternalServerError = {
+  _tag: "InternalServerError"
+}
+
+export type EffectHttpApiErrorServiceUnavailable = {
+  _tag: "ServiceUnavailable"
+}
+
 export type Agent = {
   name: string
   description?: string
@@ -3356,6 +3391,94 @@ export type Agent = {
   steps?: number
 }
 
+export type AgentSummary = {
+  name: string
+  description?: string
+  mode: "subagent" | "primary" | "all"
+  native?: boolean
+  hidden?: boolean
+  color?: string
+  model?: {
+    modelID: string
+    providerID: string
+    accountID?: string
+  }
+  variant?: string
+  steps?: number
+}
+
+export type DirectoryMetadata = {
+  directory: string
+  providers: {
+    [key: string]: {
+      id: string
+      name: string
+      models: {
+        [key: string]: {
+          id: string
+          providerID: string
+          name: string
+          family?: string
+          primitive?: ModelPrimitive
+          limit: {
+            context: number
+            input?: number
+            output: number
+          }
+          variants?: {
+            [key: string]: {
+              [key: string]: unknown
+            }
+          }
+        }
+      }
+    }
+  }
+  modelOptions: Array<{
+    providerID: string
+    providerName: string
+    modelID: string
+    modelName: string
+  }>
+  variantsByModel: {
+    [key: string]: {
+      [key: string]: {
+        [key: string]: unknown
+      }
+    }
+  }
+  availableModes: Array<{
+    id: string
+    name: string
+    description?: string
+  }>
+  defaultModeID: string
+  availableCommands: Array<{
+    name: string
+    description?: string
+    agent?: string
+    model?: string
+    source?: "command" | "mcp" | "skill"
+    subtask?: boolean
+    hints: Array<string>
+  }>
+  defaultModel?: {
+    providerID: string
+    modelID: string
+    accountID?: string
+  }
+  revision?: string
+}
+
+export type DirectoryMetadataError = {
+  name: "DirectoryMetadataError"
+  data: {
+    message: string
+    service?: string
+    errorName?: string
+  }
+}
+
 export type Model = {
   id: string
   providerID: string
@@ -3366,6 +3489,7 @@ export type Model = {
   }
   name: string
   family?: string
+  canonicalModelID?: string
   primitive?: ModelPrimitive
   capabilities: {
     temperature: boolean
@@ -3398,6 +3522,7 @@ export type Model = {
     cache: {
       read: number
       write: number
+      readAssumed?: boolean
     }
     tiers?: Array<{
       input: number
@@ -3405,6 +3530,7 @@ export type Model = {
       cache: {
         read: number
         write: number
+        readAssumed?: boolean
       }
       tier: {
         type: "context"
@@ -3417,6 +3543,7 @@ export type Model = {
       cache: {
         read: number
         write: number
+        readAssumed?: boolean
       }
     }
   }
@@ -3479,10 +3606,6 @@ export type OpenRouterEndpoint = {
 
 export type OpenRouterEndpoints = Array<OpenRouterEndpoint>
 
-export type EffectHttpApiErrorInternalServerError = {
-  _tag: "InternalServerError"
-}
-
 export type OpenRouterTelemetryItem = {
   endpointId: string
   providerName: string
@@ -3492,6 +3615,14 @@ export type OpenRouterTelemetryItem = {
 }
 
 export type OpenRouterTelemetry = Array<OpenRouterTelemetryItem>
+
+export type ArtificialAnalysisKeyInvalid = {
+  message: string
+}
+
+export type ArtificialAnalysisCredentialFailure = {
+  message: string
+}
 
 export type OpenRouterFreeUsageModel = {
   model: string
@@ -4990,6 +5121,12 @@ export type PromptAgentAttachment = {
   source?: PromptSource
 }
 
+export type SessionInputUserExecution = {
+  runtime: "v1"
+  agent: string
+  model: ModelRef
+}
+
 export type SessionSyntheticContent = {
   text: string
   files?: Array<PromptFileAttachment>
@@ -5134,6 +5271,8 @@ export type GoalInfo = {
     created: number
     updated: number
     completed?: number
+    activeMs?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    activeSince?: number
   }
 }
 
@@ -5821,6 +5960,10 @@ export type SyncEventMessageUpdated = {
     data: {
       sessionID: string
       info: Message
+      execution?: {
+        ownerID: string
+        generation: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
     }
   }
 }
@@ -5852,6 +5995,10 @@ export type SyncEventMessagePartUpdated = {
       sessionID: string
       part: Part
       time: number
+      promotion?: {
+        assistant: AssistantMessage
+        parts: Array<Part>
+      }
     }
   }
 }
@@ -5939,6 +6086,7 @@ export type SyncEventSessionNextPrompted = {
       sessionID: string
       messageID: string
       prompt: Prompt
+      execution?: SessionInputUserExecution
       delivery: "steer" | "queue"
       provenance?: SessionMessageProvenance
     }
@@ -5958,6 +6106,7 @@ export type SyncEventSessionNextPromptAdmitted = {
       sessionID: string
       messageID: string
       prompt: Prompt
+      execution?: SessionInputUserExecution
       delivery: "steer" | "queue"
       provenance?: SessionMessageProvenance
     }
@@ -6972,6 +7121,7 @@ export type OfxpGrant = {
   automation: boolean
   messaging: boolean
   sessionSupervision: OfxpSessionSupervision
+  sessionControl: boolean
   requestSupervision: boolean
   delegation: OfxpDelegation
   nestedDelegation: boolean
@@ -7216,6 +7366,26 @@ export type SwarmHttpApiRecoveryResponse = {
   }>
 }
 
+export type SupervisionCompletionStatus = {
+  state:
+    | "not_armed"
+    | "not_reviewed"
+    | "stale"
+    | "review_pending"
+    | "outcome_unknown"
+    | "unavailable"
+    | "no_objection"
+    | "objected"
+    | "operator_ended"
+  rootMessageID: string | null
+  assistantMessageID: string | null
+  decisionID: string | null
+  correction: "none" | "queued" | "promoted" | "revoked" | "unknown"
+  allowOneCorrection: boolean
+  reason: string | null
+  independentTaskProof: false
+}
+
 export type SessionAttachmentEligibility = "eligible" | "unsupported-origin" | "unsupported-mime" | "over-budget"
 
 export type SessionAttachmentIndexEntry = {
@@ -7334,26 +7504,9 @@ export type GoalCriterion = {
   status: GoalCriterionStatus
 }
 
-export type GoalStepStatus = "pending" | "active" | "blocked" | "completed" | "cancelled"
-
-export type GoalStep = {
-  id: string
-  position: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-  title: string
-  description: string
-  status: GoalStepStatus
-  assignedSessionID?: string
-  attempts: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-  time: {
-    started?: number
-    completed?: number
-  }
-}
-
 export type GoalDetail = {
   goal: GoalInfo
   criteria: Array<GoalCriterion>
-  steps: Array<GoalStep>
 }
 
 export type GoalEvidence = {
@@ -7610,6 +7763,7 @@ export type SessionInputAdmitted = {
   id: string
   sessionID: string
   prompt: Prompt
+  execution?: SessionInputUserExecution
   delivery: "steer" | "queue"
   provenance?: SessionMessageProvenance
   timeCreated: number
@@ -7921,6 +8075,7 @@ export type SessionNextPrompted = {
     sessionID: string
     messageID: string
     prompt: Prompt
+    execution?: SessionInputUserExecution
     delivery: "steer" | "queue"
     provenance?: SessionMessageProvenance
   }
@@ -7943,6 +8098,7 @@ export type SessionNextPromptAdmitted = {
     sessionID: string
     messageID: string
     prompt: Prompt
+    execution?: SessionInputUserExecution
     delivery: "steer" | "queue"
     provenance?: SessionMessageProvenance
   }
@@ -8945,6 +9101,10 @@ export type MessageUpdated = {
   data: {
     sessionID: string
     info: Message
+    execution?: {
+      ownerID: string
+      generation: number | "NaN" | "Infinity" | "-Infinity"
+    }
   }
 }
 
@@ -8982,6 +9142,10 @@ export type MessagePartUpdated = {
     sessionID: string
     part: Part
     time: number
+    promotion?: {
+      assistant: AssistantMessage
+      parts: Array<Part>
+    }
   }
 }
 
@@ -9225,6 +9389,8 @@ export type GoalInfo1 = {
     created: number
     updated: number
     completed?: number
+    activeMs?: number | "NaN" | "Infinity" | "-Infinity"
+    activeSince?: number
   }
 }
 
@@ -11045,6 +11211,10 @@ export type EventMessageUpdated = {
   properties: {
     sessionID: string
     info: Message
+    execution?: {
+      ownerID: string
+      generation: number | "NaN" | "Infinity" | "-Infinity"
+    }
   }
 }
 
@@ -11064,6 +11234,10 @@ export type EventMessagePartUpdated = {
     sessionID: string
     part: Part
     time: number
+    promotion?: {
+      assistant: AssistantMessage
+      parts: Array<Part>
+    }
   }
 }
 
@@ -11121,6 +11295,7 @@ export type EventSessionNextPrompted = {
     sessionID: string
     messageID: string
     prompt: Prompt
+    execution?: SessionInputUserExecution
     delivery: "steer" | "queue"
     provenance?: SessionMessageProvenance
   }
@@ -11134,6 +11309,7 @@ export type EventSessionNextPromptAdmitted = {
     sessionID: string
     messageID: string
     prompt: Prompt
+    execution?: SessionInputUserExecution
     delivery: "steer" | "queue"
     provenance?: SessionMessageProvenance
   }
@@ -11678,6 +11854,8 @@ export type GoalInfo2 = {
     created: number
     updated: number
     completed?: number
+    activeMs?: number | "NaN" | "Infinity" | "-Infinity"
+    activeSince?: number
   }
 }
 
@@ -14060,6 +14238,56 @@ export type GlobalOxpInvocationDetailResponses = {
 export type GlobalOxpInvocationDetailResponse =
   GlobalOxpInvocationDetailResponses[keyof GlobalOxpInvocationDetailResponses]
 
+export type GlobalOxpCaptureGetData = {
+  body?: never
+  path?: never
+  query?: never
+  url: "/global/oxp/tool-capture"
+}
+
+export type GlobalOxpCaptureGetErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type GlobalOxpCaptureGetError = GlobalOxpCaptureGetErrors[keyof GlobalOxpCaptureGetErrors]
+
+export type GlobalOxpCaptureGetResponses = {
+  /**
+   * OXP local tool transcript capture state
+   */
+  200: OxpCaptureState
+}
+
+export type GlobalOxpCaptureGetResponse = GlobalOxpCaptureGetResponses[keyof GlobalOxpCaptureGetResponses]
+
+export type GlobalOxpCaptureSetData = {
+  body?: OxpCapturePatch
+  path?: never
+  query?: never
+  url: "/global/oxp/tool-capture"
+}
+
+export type GlobalOxpCaptureSetErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type GlobalOxpCaptureSetError = GlobalOxpCaptureSetErrors[keyof GlobalOxpCaptureSetErrors]
+
+export type GlobalOxpCaptureSetResponses = {
+  /**
+   * OXP local tool transcript capture state
+   */
+  200: OxpCaptureState
+}
+
+export type GlobalOxpCaptureSetResponse = GlobalOxpCaptureSetResponses[keyof GlobalOxpCaptureSetResponses]
+
 export type GlobalOxpResourceData = {
   body?: never
   path?: never
@@ -15569,6 +15797,47 @@ export type UsageSessionContextResponses = {
         providerID: string
         modelID: string
         variant: string
+        accountIDs?: Array<string>
+        accountDetails?: Array<{
+          accountID: string
+          providerID: string
+          modelID: string
+          variant: string
+          messages: number
+          toolCalls: number
+          cost: number
+          freeMessages: number
+          tokens: {
+            input: number
+            cacheRead: number
+            cacheWrite: number
+            output: number
+            reasoning: number
+          }
+          freeTokens: {
+            input: number
+            cacheRead: number
+            cacheWrite: number
+            output: number
+            reasoning: number
+          }
+          generatedMs: number
+          toolMs: number
+          ttftMs: number
+          ttftRecords: number
+          upstreamTTFTMs: number
+          upstreamTTFTRecords: number
+          firstMessageTime: number
+          lastMessageTime: number
+          costRate?: {
+            input: number
+            output: number
+            cache: {
+              read: number
+              write: number
+            }
+          }
+        }>
         providerName: string
         modelName: string
         messages: number
@@ -15610,6 +15879,7 @@ export type UsageSessionContextResponses = {
         providerID: string
         modelID: string
         variant?: string
+        accountID?: string
         providerName: string
         modelName: string
         contextLimit?: number
@@ -15698,6 +15968,57 @@ export type UsageSessionContextResponses = {
 }
 
 export type UsageSessionContextResponse = UsageSessionContextResponses[keyof UsageSessionContextResponses]
+
+export type UsageSessionUsageData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: never
+  url: "/usage/session/{sessionID}/usage"
+}
+
+export type UsageSessionUsageErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type UsageSessionUsageError = UsageSessionUsageErrors[keyof UsageSessionUsageErrors]
+
+export type UsageSessionUsageResponses = {
+  /**
+   * Compact session usage projection
+   */
+  200: {
+    sessionID: string
+    totalCost: number
+    timeUpdated: number
+    latestAssistant?: {
+      messageID: string
+      providerID?: string
+      modelID?: string
+      cost: number
+      tokens: {
+        input: number
+        output: number
+        reasoning: number
+        cache: {
+          read: number
+          write: number
+        }
+      }
+      completed?: number
+    }
+  }
+}
+
+export type UsageSessionUsageResponse = UsageSessionUsageResponses[keyof UsageSessionUsageResponses]
 
 export type WakatimeStatusData = {
   body?: never
@@ -16530,6 +16851,7 @@ export type PromptRevisionRunStatusData = {
   query: {
     kind: "prompt" | "goal" | "scheduled_task"
     key: string
+    operationID?: string
   }
   url: "/prompt/revise/run"
 }
@@ -16545,7 +16867,7 @@ export type PromptRevisionRunStatusError = PromptRevisionRunStatusErrors[keyof P
 
 export type PromptRevisionRunStatusResponses = {
   /**
-   * In-flight or recently failed revision run, or null when untracked
+   * In-flight or recently failed revision run; exact operation lookup also returns bounded terminal receipts
    */
   200:
     | {
@@ -16557,7 +16879,21 @@ export type PromptRevisionRunStatusResponses = {
     | {
         state: "failed"
         sourceFingerprint: string
+        operationID?: string
         message: string
+        at: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+    | {
+        state: "completed"
+        sourceFingerprint: string
+        operationID: string
+        artifactID?: string
+        at: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+    | {
+        state: "cancelled"
+        sourceFingerprint: string
+        operationID: string
         at: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
       }
 }
@@ -16586,7 +16922,7 @@ export type PromptCancelRevisionError = PromptCancelRevisionErrors[keyof PromptC
 
 export type PromptCancelRevisionResponses = {
   /**
-   * Whether an in-flight run was cancelled
+   * Whether an in-flight run was cancelled or an exact operation fenced before admission
    */
   200: boolean
 }
@@ -18358,6 +18694,282 @@ export type SessionLimitRecoveryWakeResponses = {
 export type SessionLimitRecoveryWakeResponse =
   SessionLimitRecoveryWakeResponses[keyof SessionLimitRecoveryWakeResponses]
 
+export type SessionSupervisionGetData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: never
+  url: "/session/{sessionID}/supervision"
+}
+
+export type SessionSupervisionGetErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * InternalServerError
+   */
+  500: EffectHttpApiErrorInternalServerError
+  /**
+   * ServiceUnavailable
+   */
+  503: EffectHttpApiErrorServiceUnavailable
+}
+
+export type SessionSupervisionGetError = SessionSupervisionGetErrors[keyof SessionSupervisionGetErrors]
+
+export type SessionSupervisionGetResponses = {
+  /**
+   * Durable supervision with process-local live phase only when an attached owner is verified
+   */
+  200: {
+    workerSessionID: string
+    enabled: boolean
+    phase:
+      | "disabled"
+      | "starting"
+      | "observing"
+      | "reviewing"
+      | "degraded"
+      | "intervention_pending"
+      | "held"
+      | "paused"
+      | "recovery"
+      | "unknown"
+    capabilities: {
+      observe: boolean
+      softSteer: boolean
+      hardSteer: boolean
+      enforce: boolean
+      completionReview: boolean
+    }
+    latestDisposition: string | null
+    coverage: {
+      producedThrough: number
+      relayedThrough: number
+      observedThrough: number
+      reviewedThrough: number
+      gap?: {
+        from: number
+        to: number
+      }
+      availableReasoning: "exposed" | "summary" | "unavailable"
+      bytes: number
+    } | null
+    blocked: string | null
+    cursor: string | null
+    pair: {
+      supervisionID: string
+      workerSessionID: string
+      epoch: number
+      enabled: boolean
+      revision: number
+      objectiveRevision: number
+      auditorSessionID: string | null
+      createdAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      updatedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    } | null
+    completion?: SupervisionCompletionStatus
+  }
+}
+
+export type SessionSupervisionGetResponse = SessionSupervisionGetResponses[keyof SessionSupervisionGetResponses]
+
+export type SessionSupervisionEnableData = {
+  body?: {
+    policy: {
+      tier: "guidance" | "enforced"
+      model: {
+        providerID: string
+        modelID: string
+        accountID?: string
+      }
+      allowCrossRoute: boolean
+    }
+    expectedRevision: number
+    consent?: {
+      experimentalOptIn: boolean
+      dataSharing: boolean
+    }
+  }
+  path: {
+    sessionID: string
+  }
+  query?: never
+  url: "/session/{sessionID}/supervision/enable"
+}
+
+export type SessionSupervisionEnableErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * InternalServerError
+   */
+  500: EffectHttpApiErrorInternalServerError
+  /**
+   * ServiceUnavailable
+   */
+  503: EffectHttpApiErrorServiceUnavailable
+}
+
+export type SessionSupervisionEnableError = SessionSupervisionEnableErrors[keyof SessionSupervisionEnableErrors]
+
+export type SessionSupervisionEnableResponses = {
+  /**
+   * Supervision pairing after enable
+   */
+  200: {
+    supervisionID: string
+    workerSessionID: string
+    epoch: number
+    enabled: boolean
+    revision: number
+    objectiveRevision: number
+    auditorSessionID: string | null
+    createdAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    updatedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  }
+}
+
+export type SessionSupervisionEnableResponse =
+  SessionSupervisionEnableResponses[keyof SessionSupervisionEnableResponses]
+
+export type SessionSupervisionDisableData = {
+  body?: {
+    expectedRevision: number
+    key?: {
+      supervisionID: string
+      epoch: number
+    }
+  }
+  path: {
+    sessionID: string
+  }
+  query?: never
+  url: "/session/{sessionID}/supervision/disable"
+}
+
+export type SessionSupervisionDisableErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * InternalServerError
+   */
+  500: EffectHttpApiErrorInternalServerError
+  /**
+   * ServiceUnavailable
+   */
+  503: EffectHttpApiErrorServiceUnavailable
+}
+
+export type SessionSupervisionDisableError = SessionSupervisionDisableErrors[keyof SessionSupervisionDisableErrors]
+
+export type SessionSupervisionDisableResponses = {
+  /**
+   * Supervision pairing after disable
+   */
+  200: {
+    supervisionID: string
+    workerSessionID: string
+    epoch: number
+    enabled: boolean
+    revision: number
+    objectiveRevision: number
+    auditorSessionID: string | null
+    createdAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    updatedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  }
+}
+
+export type SessionSupervisionDisableResponse =
+  SessionSupervisionDisableResponses[keyof SessionSupervisionDisableResponses]
+
+export type SessionSupervisionRepairData = {
+  body?: {
+    expectedRevision: number
+  }
+  path: {
+    sessionID: string
+  }
+  query?: never
+  url: "/session/{sessionID}/supervision/repair"
+}
+
+export type SessionSupervisionRepairErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * InternalServerError
+   */
+  500: EffectHttpApiErrorInternalServerError
+  /**
+   * ServiceUnavailable
+   */
+  503: EffectHttpApiErrorServiceUnavailable
+}
+
+export type SessionSupervisionRepairError = SessionSupervisionRepairErrors[keyof SessionSupervisionRepairErrors]
+
+export type SessionSupervisionRepairResponses = {
+  /**
+   * Existing enabled supervision pair after explicit child setup reconciliation
+   */
+  200: {
+    supervisionID: string
+    workerSessionID: string
+    epoch: number
+    enabled: boolean
+    revision: number
+    objectiveRevision: number
+    auditorSessionID: string
+    createdAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    updatedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  }
+}
+
+export type SessionSupervisionRepairResponse =
+  SessionSupervisionRepairResponses[keyof SessionSupervisionRepairResponses]
+
 export type SessionAttachmentIndexData = {
   body?: never
   path: {
@@ -18444,6 +19056,57 @@ export type AppAgentsResponses = {
 }
 
 export type AppAgentsResponse = AppAgentsResponses[keyof AppAgentsResponses]
+
+export type AppAgentSummariesData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/agent/summary"
+}
+
+export type AppAgentSummariesResponses = {
+  /**
+   * Narrow picker projection of configured agents
+   */
+  200: Array<AgentSummary>
+}
+
+export type AppAgentSummariesResponse = AppAgentSummariesResponses[keyof AppAgentSummariesResponses]
+
+export type DirectoryMetadataData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/directory/metadata"
+}
+
+export type DirectoryMetadataErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * DirectoryMetadataError
+   */
+  500: DirectoryMetadataError
+}
+
+export type DirectoryMetadataError2 = DirectoryMetadataErrors[keyof DirectoryMetadataErrors]
+
+export type DirectoryMetadataResponses = {
+  /**
+   * Tier-2 directory picker metadata
+   */
+  200: DirectoryMetadata
+}
+
+export type DirectoryMetadataResponse = DirectoryMetadataResponses[keyof DirectoryMetadataResponses]
 
 export type ProviderListData = {
   body?: never
@@ -18545,6 +19208,132 @@ export type ExperimentalOpenrouterTelemetryGetResponses = {
 
 export type ExperimentalOpenrouterTelemetryGetResponse =
   ExperimentalOpenrouterTelemetryGetResponses[keyof ExperimentalOpenrouterTelemetryGetResponses]
+
+export type ExperimentalArtificialAnalysisModelsGetData = {
+  body?: never
+  path?: never
+  query?: never
+  url: "/experimental/artificial-analysis-models"
+}
+
+export type ExperimentalArtificialAnalysisModelsGetErrors = {
+  /**
+   * InternalServerError
+   */
+  500: EffectHttpApiErrorInternalServerError
+}
+
+export type ExperimentalArtificialAnalysisModelsGetError =
+  ExperimentalArtificialAnalysisModelsGetErrors[keyof ExperimentalArtificialAnalysisModelsGetErrors]
+
+export type ExperimentalArtificialAnalysisModelsGetResponses = {
+  /**
+   * Artificial Analysis language model intelligence scores
+   */
+  200: {
+    status: "fresh" | "cached" | "stale" | "unconfigured" | "unavailable"
+    indexVersion: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    fetchedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    models: Array<{
+      slug: string
+      name: string
+      creator: string
+      intelligenceIndex: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }>
+  }
+}
+
+export type ExperimentalArtificialAnalysisModelsGetResponse =
+  ExperimentalArtificialAnalysisModelsGetResponses[keyof ExperimentalArtificialAnalysisModelsGetResponses]
+
+export type ExperimentalArtificialAnalysisCredentialRemoveData = {
+  body?: never
+  path?: never
+  query?: never
+  url: "/experimental/artificial-analysis-credential"
+}
+
+export type ExperimentalArtificialAnalysisCredentialRemoveErrors = {
+  /**
+   * ArtificialAnalysisCredentialFailure
+   */
+  500: ArtificialAnalysisCredentialFailure
+}
+
+export type ExperimentalArtificialAnalysisCredentialRemoveError =
+  ExperimentalArtificialAnalysisCredentialRemoveErrors[keyof ExperimentalArtificialAnalysisCredentialRemoveErrors]
+
+export type ExperimentalArtificialAnalysisCredentialRemoveResponses = {
+  /**
+   * AA key status after removal
+   */
+  200: {
+    configured: boolean
+    saved: boolean
+    source: "none" | "environment" | "saved" | "credential"
+  }
+}
+
+export type ExperimentalArtificialAnalysisCredentialRemoveResponse =
+  ExperimentalArtificialAnalysisCredentialRemoveResponses[keyof ExperimentalArtificialAnalysisCredentialRemoveResponses]
+
+export type ExperimentalArtificialAnalysisCredentialStatusData = {
+  body?: never
+  path?: never
+  query?: never
+  url: "/experimental/artificial-analysis-credential"
+}
+
+export type ExperimentalArtificialAnalysisCredentialStatusResponses = {
+  /**
+   * AA key configuration without secrets
+   */
+  200: {
+    configured: boolean
+    saved: boolean
+    source: "none" | "environment" | "saved" | "credential"
+  }
+}
+
+export type ExperimentalArtificialAnalysisCredentialStatusResponse =
+  ExperimentalArtificialAnalysisCredentialStatusResponses[keyof ExperimentalArtificialAnalysisCredentialStatusResponses]
+
+export type ExperimentalArtificialAnalysisCredentialSetData = {
+  body?: {
+    key: string
+  }
+  path?: never
+  query?: never
+  url: "/experimental/artificial-analysis-credential"
+}
+
+export type ExperimentalArtificialAnalysisCredentialSetErrors = {
+  /**
+   * ArtificialAnalysisKeyInvalid
+   */
+  400: ArtificialAnalysisKeyInvalid
+  /**
+   * ArtificialAnalysisCredentialFailure
+   */
+  500: ArtificialAnalysisCredentialFailure
+}
+
+export type ExperimentalArtificialAnalysisCredentialSetError =
+  ExperimentalArtificialAnalysisCredentialSetErrors[keyof ExperimentalArtificialAnalysisCredentialSetErrors]
+
+export type ExperimentalArtificialAnalysisCredentialSetResponses = {
+  /**
+   * AA key status after save
+   */
+  200: {
+    configured: boolean
+    saved: boolean
+    source: "none" | "environment" | "saved" | "credential"
+  }
+}
+
+export type ExperimentalArtificialAnalysisCredentialSetResponse =
+  ExperimentalArtificialAnalysisCredentialSetResponses[keyof ExperimentalArtificialAnalysisCredentialSetResponses]
 
 export type ExperimentalOpenrouterFreeUsageGetData = {
   body?: never
@@ -21487,6 +22276,64 @@ export type PermissionListResponses = {
 
 export type PermissionListResponse = PermissionListResponses[keyof PermissionListResponses]
 
+export type ProviderCatalogRefreshData = {
+  body?: never
+  path: {
+    providerID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/provider/{providerID}/catalog/refresh"
+}
+
+export type ProviderCatalogRefreshErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ProviderCatalogRefreshError = ProviderCatalogRefreshErrors[keyof ProviderCatalogRefreshErrors]
+
+export type ProviderCatalogRefreshResponses = {
+  /**
+   * Provider-scoped model catalog revalidation
+   */
+  200: {
+    providerID: string
+    status: "fresh" | "cached" | "degraded" | "failed" | "retry-after" | "unavailable"
+    modelCount: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    lastSuccessAt?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    rates?: {
+      [key: string]: {
+        credits: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        creditsFree: boolean
+        creditsLabel: string
+        promotionLabel?: string
+        promotionExpiresAt?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        promotionBaseCredits?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        promotionBaseFree?: boolean
+        promotionBaseLabel?: string
+      }
+    }
+    diagnostics?: {
+      checkedAccounts: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      lastCheckedAt?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      global: {
+        [key: string]: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+      enterprise: {
+        [key: string]: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+      cachedEnterpriseAccounts: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }
+  }
+}
+
+export type ProviderCatalogRefreshResponse = ProviderCatalogRefreshResponses[keyof ProviderCatalogRefreshResponses]
+
 export type ProviderAuthData = {
   body?: never
   path?: never
@@ -21716,6 +22563,10 @@ export type SessionResumeErrors = {
    * SessionNotFoundError
    */
   404: SessionNotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
 }
 
 export type SessionResumeError = SessionResumeErrors[keyof SessionResumeErrors]
@@ -21728,6 +22579,45 @@ export type SessionResumeResponses = {
 }
 
 export type SessionResumeResponse = SessionResumeResponses[keyof SessionResumeResponses]
+
+export type SessionWakeReviewedTaskData = {
+  body?: {
+    rootMessageID: string
+    supervisionID: string
+    epoch: number
+    expectedRevision: number
+  }
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/wake-reviewed-task"
+}
+
+export type SessionWakeReviewedTaskErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * SessionNotFoundError
+   */
+  404: SessionNotFoundError
+}
+
+export type SessionWakeReviewedTaskError = SessionWakeReviewedTaskErrors[keyof SessionWakeReviewedTaskErrors]
+
+export type SessionWakeReviewedTaskResponses = {
+  /**
+   * Queued task wake accepted
+   */
+  204: void
+}
+
+export type SessionWakeReviewedTaskResponse = SessionWakeReviewedTaskResponses[keyof SessionWakeReviewedTaskResponses]
 
 export type SessionRegenerateTitleData = {
   body?: {
@@ -23092,10 +23982,6 @@ export type GoalCreateData = {
     objective: string
     constraints?: Array<string>
     criteria?: Array<string>
-    steps?: Array<{
-      title: string
-      description?: string
-    }>
     auditorPolicy?: GoalAuditorPolicy
   }
   path?: never
@@ -23171,10 +24057,6 @@ export type GoalUpdateData = {
     objective?: string
     constraints?: Array<string>
     criteria?: Array<string>
-    steps?: Array<{
-      title: string
-      description?: string
-    }>
     auditorPolicy?: GoalAuditorPolicy
   }
   path: {
@@ -23298,46 +24180,6 @@ export type GoalCriterionResponses = {
 
 export type GoalCriterionResponse = GoalCriterionResponses[keyof GoalCriterionResponses]
 
-export type GoalStepData = {
-  body?: {
-    expectedRevision: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
-    status?: GoalStepStatus
-    assignedSessionID?: string
-  }
-  path: {
-    goalID: string
-    stepID: string
-  }
-  query?: never
-  url: "/goal/{goalID}/step/{stepID}"
-}
-
-export type GoalStepErrors = {
-  /**
-   * BadRequest | InvalidRequestError
-   */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
-  /**
-   * NotFoundError
-   */
-  404: NotFoundError
-  /**
-   * ConflictError
-   */
-  409: ConflictError
-}
-
-export type GoalStepError = GoalStepErrors[keyof GoalStepErrors]
-
-export type GoalStepResponses = {
-  /**
-   * Updated Goal step
-   */
-  200: GoalDetail
-}
-
-export type GoalStepResponse = GoalStepResponses[keyof GoalStepResponses]
-
 export type GoalEvidenceData = {
   body?: never
   path: {
@@ -23377,7 +24219,6 @@ export type GoalAddEvidenceData = {
   body?: {
     expectedRevision: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
     criterionID?: string
-    stepID?: string
     type: string
     sessionID?: string
     messageID?: string
@@ -23604,10 +24445,6 @@ export type GoalPrepareData = {
     objective: string
     constraints?: Array<string>
     criteria?: Array<string>
-    steps?: Array<{
-      title: string
-      description?: string
-    }>
     auditorPolicy?: GoalAuditorPolicy
     start?: boolean
   }

@@ -107,3 +107,35 @@ surface adapters, permission model, parity evidence, exceptions, tests,
 have been reviewed together. A new transport inherits this invariant on
 day one. Preserve existing dirty/unrelated worktree edits; do not use
 broad reset, restore, stash, clean, or mass rewrites to satisfy parity.
+
+## November 7, 2026 — page WebMCP parity entry
+
+| Entry point | Executable path | Status and limitation |
+| --- | --- | --- |
+| Native V1 Sessions / workers / ACP via Session | `BrowserTool` → `browser_webmcp_list` / `browser_webmcp_call` → `BrowserHostBroker` | Implemented and typed; Session-owned tab, permission ask, host dispatch. ACP inherits Session tools rather than a parallel unguarded WebMCP connection. |
+| Desktop Electron embedded browser | `BrowserOperations.webMcp` → MAIN-world CDP with main-frame loader ID | Implemented, dispatcher-backed test; available only when page exposes WebMCP. |
+| Chrome extension bridge | authenticated native relay → Chrome MV3 MAIN-world `scripting.executeScript` | Implemented, service-worker integration tests. No debugger attachment/banner; Chrome main-frame document IDs are pinned for calls. Installed extension must reload before live certification. |
+| OXP / Code Mode | `OxpBrowser` typed `webmcp_list`/`webmcp_call` capability through existing external principal | Implemented, in-memory broker dispatch and mutation semantics tested; OXP may not claim another principal's Chrome tab. |
+| OFXP | `ExchangeBrowser` typed `webmcp_list`/`webmcp_call` and `isMutating` | Implemented, ambiguous-dispatch failure and no-retry classifier tested. Peer transport still requires explicit existing operator authorization. |
+| General MCP tool gateway | No independent `mcp://webmcp` server; browser-native registered tools are exposed only via OpenFork's existing authorized browser tools | **Reviewed exception:** no implicit website tool re-export to arbitrary MCP clients, no credential/ownership bypass. |
+
+See `extensions/chrome/INTEGRATION.md`, `packages/desktop/src/main/browser/browser-webmcp.ts`, and `packages/protocol/src/groups/browser.ts`. Source-level tests do not certify an unreloaded installed Chrome extension or sites without experimental `document.modelContext` support.
+
+**WebMCP completion note (November 7):** The extension relay now propagates `dispatched_unconfirmed` on uncertain page-tool invocation and prevents automatic replay of a possibly committed call; Chrome uses `chrome.scripting` MAIN world with an exact main-frame document ID instead of `chrome.debugger` for these two operations. Latest focused test set: 144 passing, 0 failing across Chrome, Desktop, and OXP/OFXP, with Desktop typecheck and extension bundle check passing. No live-reloaded-extension certification. Chrome's separate declarative-form WebMCP API is an explicit out-of-scope experimental path, not silently represented as complete.
+
+
+## November 13, 2026 — OXP-only batch orchestration disposition
+
+The new direct `openfork_batch` is a compositional **external OXP** transport operation over existing read/find leaf executors, not a V1 native builtin. Its only supported entry point is OXP MCP; existing `read`/`find` continue to execute through their established native/Code/OXP/OFXP/ACP/MCP owners. Exporting the OXP external-principal batch into a genuine native Session, a peer, or a third-party inbound MCP server without independent owner/permission review is a **narrow security/lifecycle exception**, not an implicit parity claim. The OXP MCP call has a real dispatcher-backed test and cannot execute process, Git, writes, external MCP calls, browser automation or AI-worker creation under read-only annotations. See [OXP batch architecture](./oxp-autonomous-batching-2026-11-13.md) and the [OXP-specific parity ledger](./oxp-native-tool-parity.md). Actual deployed-host identity and autonomous agent selection remain independent release gates.
+
+## November 30, 2026 - Goal step action retirement
+
+Goal Mode no longer exposes a second writable task plan. The native `goal`
+tool remains objective-only; legacy `claim_step`/`release_step`, step
+create/update/amend fields, the HTTP `goal.step` endpoint, and OXP-advertised
+step fields/actions are retired. Historical `goal_step` rows, `Goal.Evidence.stepID`,
+and `step_updated` audit records remain readable archival data; they are not
+executable dispatch, and retired-field payloads are rejected rather than
+silently converted into Goal-level evidence. The Session-scoped native Todo
+list (`todowrite`) is the only mutable execution plan, with real V1/Core adapter,
+HTTP, OXP dispatcher, generated SDK/OpenAPI, and archived-row evidence tests.

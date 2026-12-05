@@ -97,6 +97,17 @@ describe("tool.symbols", () => {
     }),
   )
 
+  rooted.live("reports incomplete candidate coverage instead of false absence", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      yield* Effect.promise(() => Bun.write(path.join(dir, "large.ts"), " ".repeat(4 * 1024 * 1024) + "export const hiddenSymbol = 1\n"))
+      const tool = yield* initTool()
+      const result = yield* provideInstance(dir)(tool.execute({ action: "search", query: "hiddenSymbol", path: dir }, ctx))
+      expect(result.output).toContain("Absence is not established")
+      expect(result.metadata).toMatchObject({ coverageIncomplete: true, truncated: true, results: 0 })
+    }),
+  )
+
   rooted.live("outline groups symbols and indents class members", () =>
     Effect.gen(function* () {
       const tool = yield* initTool()

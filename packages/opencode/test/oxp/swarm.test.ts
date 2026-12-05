@@ -139,6 +139,42 @@ describe("OxpSwarm", () => {
     expect(foundationID.startsWith("swt_b_")).toBe(true)
   }))
 
+  it.live("reports initial OXP attachment tasks as failed instead of silently dropping their mission", Effect.gen(function* () {
+    const { swarm, root } = yield* prepare()
+    const created = yield* swarm.execute({
+      rootID: root.id, action: "delegate", swarmName: "Initial connector attachment isolation",
+      tasks: [
+        { key: "needs-mission", title: "Requires pasted mission", attachments: ["upload-1"] },
+        { key: "independent", title: "Independent task" },
+      ],
+    })
+    const detail = created.structured as {
+      admission: { failures: Array<{ key: string; reason: string }> }
+      tasks: Array<{ title: string }>
+    }
+    expect(detail.admission.failures[0]?.key).toBe("needs-mission")
+    expect(detail.admission.failures[0]?.reason).toContain("native coordinator Session")
+    expect(detail.tasks.map((task) => task.title)).toEqual(["Independent task"])
+  }))
+
+  it.live("rejects task.batch user-upload handles when OXP has no source Session", Effect.gen(function* () {
+    const { swarm, root } = yield* prepare()
+    const created = yield* swarm.execute({
+      rootID: root.id, action: "delegate", swarmName: "Connector attachment isolation",
+    })
+    const swarmID = (created.structured as { swarm: { id: string } }).swarm.id
+    const staged = yield* swarm.execute({
+      rootID: root.id, action: "task.batch", swarmId: swarmID,
+      tasks: [
+        { key: "blocked", title: "Cannot borrow upload", attachments: ["upload-1"] },
+        { key: "safe", title: "No upload selected" },
+      ],
+    })
+    const receipts = (staged.structured as { receipts: Array<{ status: string; reason?: string }> }).receipts
+    expect(receipts.map((receipt) => receipt.status)).toEqual(["failed", "created"])
+    expect(receipts[0]?.reason).toContain("authenticated native coordinator")
+  }))
+
   it.live("creates a connector-owned unbound coordinator without leaking its ownership tag", Effect.gen(function* () {
     const { swarm, directory, root } = yield* prepare()
     const created = yield* swarm.execute({

@@ -199,6 +199,10 @@ export type AuthOAuthResult = { url: string; instructions: string } & (
                 enterpriseUrl?: string
               }
             | { key: string; metadata?: Record<string, string> }
+            // CLI-owned authentication: the external CLI already stored the
+            // credential, so success deliberately carries no OpenCode
+            // credential material for the host to persist.
+            | { keyless: true }
           ))
         | {
             type: "failed"
@@ -220,6 +224,8 @@ export type AuthOAuthResult = { url: string; instructions: string } & (
                 enterpriseUrl?: string
               }
             | { key: string; metadata?: Record<string, string> }
+            // See the auto-method note above.
+            | { keyless: true }
           ))
         | {
             type: "failed"
@@ -256,8 +262,9 @@ export type ProviderHook = {
    */
   discoveryMode?: "merge" | "replace"
   /**
-   * Secret-free local eligibility/account revision for an explicitly requested
-   * catalog refresh. A changed revision invalidates prior TTL and backoff.
+   * Local, nonsecret revision of account eligibility/configuration that affects
+   * model discovery. If it changes, an explicit refresh bypasses the normal
+   * success TTL and must reject a result computed for the old revision.
    */
   catalogRevision?: () => string
   /**
@@ -274,6 +281,15 @@ export interface Hooks {
   dispose?: () => Promise<void>
   event?: (input: { event: Event }) => Promise<void>
   config?: (input: Config) => Promise<void>
+  /**
+   * Transport hooks eligible for speculative host-owned maintenance requests.
+   * If omitted while the plugin has chat.params/chat.headers hooks, the host
+   * skips background compaction rather than repeating potentially impure hooks.
+   * Eligibility requires deterministic, side-effect-free behavior.
+   */
+  speculative?: readonly ("chat.params" | "chat.headers")[]
+  /** Provider IDs for which speculative transport hooks must never execute. */
+  speculativeUnsafeProviders?: readonly string[]
   tool?: {
     [key: string]: ToolDefinition
   }

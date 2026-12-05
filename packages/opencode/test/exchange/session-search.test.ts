@@ -19,6 +19,7 @@ import {
   SessionTable,
 } from "@opencode-ai/core/session/sql"
 import { ExchangeSessionSearch } from "@/exchange/session-search"
+import { RecoveryBudget } from "@/session/recovery-budget"
 import { testEffect } from "../lib/effect"
 
 const layer = AppNodeBuilder.build(
@@ -252,6 +253,60 @@ describe("ExchangeSessionSearch", () => {
       })
       expect(result.metadata.toolHits).toBe(1)
       expect(result.metadata.truncated).toBe(true)
+    }),
+  )
+
+  it.effect("retains ranked search evidence with an explicit shared 48 KiB ceiling on every surface", () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      yield* db.insert(ProjectTable).values({
+        id: ProjectV2.ID.global, worktree: AbsolutePath.make("/native/root"), sandboxes: [],
+      }).run().pipe(Effect.orDie)
+
+      // Real SQLite title search yields far more than 48 KiB when the same
+      // evidence appears in per-session summaries and channel projections.
+      // Exercise the producer query and Exchange serialization, not a mock.
+      yield* db.insert(SessionTable).values(Array.from({ length: 100 }, (_, i) => ({
+        id: SessionSchema.ID.make(`ses_exchange_large_${i.toString().padStart(3, "0")}`),
+        project_id: ProjectV2.ID.global,
+        slug: `search-large-${i}`,
+        directory: "/native/root/large",
+        title: `oversizeindex ${"repeated forensic evidence ".repeat(45)} ${i}`,
+        version: "test",
+        time_created: i + 1,
+        time_updated: i + 1,
+      }))).run().pipe(Effect.orDie)
+
+      for (const surface of ["native-discovery", "oxp", "ofxp"] as const) {
+        const result = yield* ExchangeSessionSearch.execute(db, {
+          query: "oversizeindex",
+          directoryPrefixes: ["/native/root"],
+          limit: 100,
+        }, {
+          budgetSurface: surface,
+          ...(surface === "native-discovery" ? { nativeResultLimitCapped: 20 } : {}),
+        })
+        expect(result.metadata.byteCapped).toBe(true)
+        expect(result.metadata.truncated).toBe(true)
+        expect(result.metadata.effectiveLimit).toBeGreaterThan(0)
+        expect(result.metadata.effectiveLimit).toBeLessThan(100)
+        expect(Buffer.byteLength(result.output, "utf8")).toBeLessThanOrEqual(RecoveryBudget.INVOCATION_LIMIT_BYTES)
+        expect(JSON.parse(result.output)).toEqual(result.structured)
+        if (surface === "native-discovery") {
+          expect(result.structured).toMatchObject({ limitCapped: true, effectiveLimit: 20 })
+          expect((result.structured as { status?: string }).status).not.toBe("budget-exhausted")
+        }
+        const projection = result.structured.projection as {
+          status: string
+          available: { titles: number }
+          delivered: { titles: number }
+          note: string
+        }
+        expect(projection.status).toBe("byte-capped")
+        expect(projection.available.titles).toBe(100)
+        expect(projection.delivered.titles).toBeLessThan(100)
+        expect(projection.note).toContain("no continuation cursor")
+      }
     }),
   )
 

@@ -79,7 +79,7 @@ export const containAcknowledgedEffects = Effect.fn("SessionContainment.containA
   // boundary, even when its provider failed before the first tool call. Do
   // not CAS-release first or the next generation may inherit a ghost stream.
   const transcript = yield* SessionRecoveryTurn.sealInterruptedGeneration(
-    db, events, token.sessionID, snapshot.acquiredAt,
+    db, events, token.sessionID, snapshot.acquiredAt, token,
   )
   if (transcript.state !== "sealed") {
     yield* Effect.logWarning("Explicit Session containment cannot verify abandoned transcript", {
@@ -88,7 +88,13 @@ export const containAcknowledgedEffects = Effect.fn("SessionContainment.containA
     return { state: "uncontained" as const, hazards: remaining, sealed }
   }
 
+  const late = yield* executionHazards(db, token.sessionID)
+  if (late.currentTool || late.legacyTool)
+    return { state: "uncontained" as const, hazards: late, sealed }
+
   const release = yield* ownership.completeRecovery(token)
+  if (release === "effect-unknown")
+    return { state: "uncontained" as const, hazards: yield* executionHazards(db, token.sessionID), sealed }
   return { state: "contained" as const, token, sealed, release }
   }))
 })

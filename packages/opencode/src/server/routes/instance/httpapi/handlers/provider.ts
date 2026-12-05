@@ -1,5 +1,6 @@
 import { ProviderAuth } from "@/provider/auth"
 import { Provider } from "@/provider/provider"
+import { workBuddyCatalogDiagnostics, workBuddyCatalogHasSourceFailure, workBuddyCatalogRateSnapshot } from "@/plugin/workbuddy"
 import { Effect, Schema } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
@@ -35,9 +36,23 @@ export const providerHandlers = HttpApiBuilder.group(InstanceHttpApi, "provider"
     const refreshCatalog = Effect.fn("ProviderHttpApi.refreshCatalog")(function* (ctx: {
       params: { providerID: ProviderV2.ID }
     }) {
-      // The provider owner handles revision coalescing, TTL, backoff and
-      // credential-free failures; this boundary must not fetch independently.
-      return yield* provider.refreshCatalog(ctx.params.providerID)
+      const result = yield* provider.refreshCatalog(ctx.params.providerID)
+      // Rates are a read-only projection of the same account-authoritative
+      // catalog revision, not a separately timed quota fetch.
+      if (ctx.params.providerID !== "workbuddy") return result
+      const diagnostics = workBuddyCatalogDiagnostics()
+      return {
+        ...result,
+        // A successful provider replacement can still have used a last-good
+        // enterprise source after an upstream outage. Never call that fully
+        // fresh; the picker can keep these models but should show staleness.
+        status: (result.status === "fresh" || result.status === "cached") &&
+          workBuddyCatalogHasSourceFailure(diagnostics)
+          ? "degraded" as const
+          : result.status,
+        rates: workBuddyCatalogRateSnapshot(),
+        diagnostics,
+      }
     })
 
     const auth = Effect.fn("ProviderHttpApi.auth")(function* () {

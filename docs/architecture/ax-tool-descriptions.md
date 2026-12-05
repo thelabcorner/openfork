@@ -58,7 +58,17 @@ Documentation retention was verified against representative native OXP schemas:
 |---|---:|---:|---:|---:|
 | Swarm | 10,574 | 16,081 | 16,081 | 74 |
 | Delegated worker | 4,264 | 6,831 | 6,831 | 27 |
-| Browser | 32,165 | 32,165 | 32,165 | 0 (source schema lacks authored field-level descriptions) |
+| Browser (October 9 baseline) | 32,165 | 32,165 | 32,165 | 0 (original source schema lacked authored field-level descriptions) |
+
+**October 30 continuation:** the OXP browser union now attaches operation-specific
+`args` guidance to all 30 executable branches. Focused `navigate` and other
+single-operation descriptors therefore preserve actionable human-authored
+semantics (tab ownership, stale snapshot refs, visual root requirements,
+image result projection, DevTools debugger effects), without growing the
+permanent OXP direct-tool manifest. The October 9 byte figures above are
+historical measurements, **not current schema sizes**; rerun the schema
+measurement script before citing new values. This is source-only until
+the live OXP runtime reloads.
 | Scheduler | 10,840 | 12,777 | 12,777 | 25 |
 
 Reproduce with `bun packages/opencode/script/measure-ax-schema.ts` at the repository root. It prints schema JSON UTF-8 bytes, source-annotation coverage, focus reductions, and two decoder-backed guards. These numbers are not actual tokenizer counts, task-cost estimates, or live deployed-runtime results. Measurements can drift with concurrent source changes. The user-visible catalog remains compact; balanced/full annotations are only loaded at describe.

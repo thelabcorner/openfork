@@ -27,7 +27,7 @@ export const SERVER_INSTRUCTIONS = [
   "Delegation uses explicit valid caller selections, otherwise user-configured OXP defaults; missing required defaults fail closed. Defaults are preferences, not allowlists.",
   "Default model/agent changes require explicit user request; never change them autonomously.",
   "File mutations: write creates/replaces whole files; edit handles surgical changes; compatible create/missing-file shapes self-heal through atomic write semantics; patch handles verified multi-file changes. process remains general-purpose.",
-  "Use openfork_worker model_catalog for provider/model/variant discovery and agent_catalog for agents. If the direct worker schema is stale, capability describe/call the live contract.",
+  "Use openfork_worker model_catalog for provider/model/variant discovery and agent_catalog for agents. Every worker.start requires a model-authored task title; every batch_start requires a descriptive batch title and a meaningful title for each worker. Generic OXP labels are forbidden. If the direct worker schema is stale, capability describe/call the live contract.",
   "On the first openfork_info action=status, pass sessionTitle set to this conversation's own title (not the repo or root). Status re-checks it on later calls; a different value updates the session title.",
   "Delegated worker wait/result may return blocked with native request IDs. Resolve each blocker via openfork_request using blockedBy[].sessionID, then wait again. externalDirectory=true is reject-only. Without request supervision, preserve/report the block; never auto-answer or restart it.",
   "Do not infer worker staleness from quiet messages, unchanged updatedAt, or elapsed time; native permission/question Deferreds can pause workers. Use wait/result before replacing or cancelling.",
@@ -158,7 +158,8 @@ export const DEFINITIONS: readonly Definition[] = Object.freeze([
     title: "Find workspace content",
     description: OxpProse.directToolDescription("find"),
     schema: OxpFind.Parameters,
-    schemaConstraints: OxpFind.TransportStrategyConstraints,
+    // Flat direct envelope: ChatGPT connector projection has rejected valid
+    // glob/grep calls as overlapping oneOf branches. Runtime still validates.
     readOnly: true,
     destructive: false,
     idempotent: true,
@@ -334,7 +335,10 @@ export const TOOLS: readonly ChatGptTool[] = Object.freeze(
       description: definition.description,
       // Always keep the *permanently advertised* direct MCP tools lean. Rich
       // descriptions belong to on-demand capability.describe, not every turn.
-      inputSchema: OxpSchemaProjection.definitionInputSchema(definition, "compact"),
+      inputSchema: OxpSchemaProjection.chatGptFileParamsInputSchema(
+        OxpSchemaProjection.definitionInputSchema(definition, "compact"),
+        definition.fileParams ?? [],
+      ),
       outputSchema: OUTPUT_SCHEMA,
       annotations: {
         readOnlyHint: definition.readOnly,

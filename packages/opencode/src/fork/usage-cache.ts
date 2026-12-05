@@ -30,7 +30,9 @@ export const OFFICIAL_TTL_MS = 5 * 60 * 1000
 export const OFFICIAL_TIMEOUT_MS = 5_000
 export const LOCAL_TTL_MS = 15_000
 export const FIVE_HOURS_MS = 5 * 60 * 60 * 1000
-export const GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
+// Canonical endpoint from the upstream Go API documentation. The legacy
+// /zen/go/v1 path is still served but new clients use /inference/go/v1.
+export const GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
 export const CONSOLE_GO_STATUS_URL = "https://opencode.ai/console/api/go/status"
 
 // Generation counter ----------------------------------------------------------
@@ -375,12 +377,16 @@ function decodeOfficialUsage(input: unknown): OfficialUsage | undefined {
 
 function decodeOfficialWindow(input: unknown): OfficialWindow | undefined {
   if (!isRecord(input)) return undefined
-  if (typeof input.percent !== "number" || !Number.isFinite(input.percent) || typeof input.resetsAt !== "string") return undefined
+  if (typeof input.percent !== "number" || typeof input.resetsAt !== "string") return undefined
+  if (!Number.isFinite(input.percent) || input.percent < 0 || input.percent > 100) return undefined
+  // Older compatible responses omit status. An explicit unknown state is
+  // not permission to treat the corresponding meter as healthy.
+  if (input.status !== undefined && input.status !== "ok" && input.status !== "rate-limited") return undefined
   const resetsAt = Date.parse(input.resetsAt)
-  if (!Number.isFinite(resetsAt)) return undefined
+  if (!Number.isFinite(resetsAt) || resetsAt <= 0) return undefined
   return {
-    // Upstream Go may report over-limit usage. Surface a valid percentage
-    // rather than poisoning downstream remaining/consumption calculations.
+    // The documented upstream Go percentage is in [0, 100]. Reject
+    // out-of-contract values above rather than pretending to have fresh data.
     percent: Math.max(0, Math.min(100, input.percent)),
     resetsAt,
     status: typeof input.status === "string" ? input.status : undefined,

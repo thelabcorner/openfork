@@ -8,6 +8,7 @@ import { InstanceState } from "@/effect/instance-state"
 import * as Tool from "./tool"
 import DESCRIPTION from "./memory.txt"
 import { MemoryEvidence } from "@/exchange/memory-evidence"
+import { resolveCurrentEvidence } from "./memory-evidence-context"
 
 export const Parameters = ExchangeMemory.Parameters
 export type Metadata = ExchangeMemory.Metadata
@@ -41,7 +42,16 @@ export const MemoryTool = Tool.define<typeof Parameters, Metadata, Memory.Servic
             always: readOnly ? [`memory:${params.action}:*`] : [],
             metadata: { action: params.action },
           })
-           const result = yield* ExchangeMemory.execute(memory, scope, params, {
+            const resolved = params.action === "remember"
+              ? yield* Effect.try({
+                  try: () => ({ ...params, evidence: resolveCurrentEvidence(params.evidence, ctx) }),
+                  catch: (error) => new Tool.InvalidArgumentsError({
+                    tool: "memory",
+                    detail: error instanceof Error ? error.message : String(error),
+                  }),
+                })
+              : params
+            const result = yield* ExchangeMemory.execute(memory, scope, resolved, {
               trackAccess: ctx.agent !== "dreamer",
               verifySessionEvidence: (evidence, entryScope) => MemoryEvidence.verify(db, scope, evidence, entryScope),
              searchSessions: (query, limit, ranking) =>
@@ -51,12 +61,15 @@ export const MemoryTool = Tool.define<typeof Parameters, Metadata, Memory.Servic
                 ranking,
                  project: String(instance.project.id),
                })),
-          })
-          return {
-            title: result.title,
-            output: result.output,
-            metadata: result.metadata,
-          }
+           })
+            // Exchange owns the single bounded indexed-search projection.
+            // Re-admitting it at the native adapter would introduce a second
+            // independent budget decision and risk dropping valid prefixes.
+            return {
+              title: result.title,
+              output: result.output,
+              metadata: result.metadata,
+            }
         }).pipe(Effect.orDie),
     }
   }),

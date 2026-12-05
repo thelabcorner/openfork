@@ -13,8 +13,9 @@ import {
   statisticalKeyID,
   type YieldStatisticState,
 } from "@opencode-ai/core/usage/yield-statistics"
-import { splitAccountModelID } from "@opencode-ai/schema/model-account-identity"
+import { barePricingModelID } from "@opencode-ai/schema/model-account-identity"
 import { GoCapacityPrior } from "./go-prior"
+import * as GoCatalog from "./go-catalog"
 import * as ProviderCapacity from "./provider-capacity"
 import * as ResourceLearning from "./resource-learning"
 import * as GeneralUsage from "./general-usage"
@@ -58,7 +59,7 @@ export const GoPredictiveRange = Schema.Union([
     status: Schema.Literal("unavailable"),
     effectiveSamples: Schema.Finite,
     matureAt: Schema.Finite,
-    reason: Schema.Literal("incomplete-local-accounting"),
+    reason: Schema.Literals(["incomplete-local-accounting", "economics-prior-changed"]),
   }),
 ])
 export type GoPredictiveRange = Schema.Schema.Type<typeof GoPredictiveRange>
@@ -124,6 +125,13 @@ export const GoEstimate = Schema.Struct({
   remainingPercent: Schema.Finite,
   workloadMultiplier: Schema.Finite,
   workloadSource: Schema.Literals(["published-prior", "personal-base", "account-hierarchical"]),
+  economicsBasis: Schema.optional(Schema.Literal("official-catalog")),
+  entitlementBasis: Schema.optional(
+    Schema.Literals(["verified-plan", "configured-plan", "minimum-published-plan"]),
+  ),
+  subscriptionPlan: Schema.optional(Schema.Literals(["go", "go-plus", "go-teams"])),
+  economicsStatus: Schema.optional(Schema.Literals(["ok", "stale"])),
+  economicsFetchedAt: Schema.optional(Schema.Finite),
   personalized: Schema.Boolean,
   resetAt: Schema.Finite,
   quotaStatus: Schema.Literals(["ok", "stale"]),
@@ -174,6 +182,13 @@ export type Snapshot = Schema.Schema.Type<typeof Snapshot>
 
 export interface GoResource {
   readonly accountID: string
+  /**
+   * Set from independently verified entitlement or from an explicit local
+   * account configuration. `planSource` records which, so the projection never
+   * presents a local choice as verified billing truth.
+   */
+  readonly plan?: GoCapacityPrior.GoPlan
+  readonly planSource?: "verified" | "configured"
   readonly credentialID?: string
   readonly remainingFraction: number
   readonly resetAt: number
@@ -188,6 +203,26 @@ export interface GoResource {
    * read is involved; this is the already-merged weekly/monthly telemetry.
    */
   readonly observedWindows?: readonly GoObservedWindow[]
+}
+
+/**
+ * Apply explicit per-account plan overrides without erasing independent
+ * entitlement. A verified plan always wins; otherwise an account-scoped
+ * configured plan is attached with `planSource: "configured"`. Missing map
+ * entries mean "no evidence" and remain the minimum-published-plan assumption.
+ */
+export function withAccountPlans(
+  resources: readonly GoResource[],
+  plans: ReadonlyMap<string, GoCapacityPrior.GoPlan>,
+): GoResource[] {
+  return resources.map((resource) => {
+    if (resource.plan && resource.planSource !== "configured") return resource
+    const plan = plans.get(resource.accountID)
+    if (plan) return { ...resource, plan, planSource: "configured" as const }
+    if (!resource.plan && !resource.planSource) return resource
+    const { plan: _plan, planSource: _planSource, ...rest } = resource
+    return rest
+  })
 }
 
 /**
@@ -362,6 +397,7 @@ function predictiveRange(input: {
   readonly budgetRequests: number
   readonly effectiveSamples: number
   readonly projectionStatus: GoEstimate["projectionStatus"]
+  readonly catalogPrior?: boolean
 }): GoPredictiveRange {
   const matureAt = GO_CAPACITY_PREDICTIVE_RANGE.matureSessionEffectiveSamples
   if (input.projectionStatus !== "ok") {
@@ -371,6 +407,14 @@ function predictiveRange(input: {
       matureAt,
       reason: "incomplete-local-accounting",
     }
+  }
+  // Historical held-out coverage was calibrated against per-model published
+  // profiles, not the standardized catalog-derived price anchor.
+  if (input.catalogPrior) return {
+    status: "unavailable",
+    effectiveSamples: input.effectiveSamples,
+    matureAt,
+    reason: "economics-prior-changed",
   }
   if (input.effectiveSamples < matureAt) {
     return {
@@ -508,6 +552,8 @@ function workloadPosterior(input: {
 export function estimateGoModel(input: {
   readonly prior: GoCapacityPrior.ModelPrior
   readonly resource: GoResource
+  readonly economicsStatus?: "ok" | "stale"
+  readonly economicsFetchedAt?: number
   /** Account-neutral personal model history. */
   readonly state?: YieldStatisticState
   /** Sparse physical-account overlay, shrunk toward the base-model posterior. */
@@ -516,7 +562,7 @@ export function estimateGoModel(input: {
 }): GoEstimate {
   const at = input.at ?? Date.now()
   const remainingFraction = clampFraction(input.resource.remainingFraction)
-  const baselineRequests = GoCapacityPrior.requestsAt(input.prior, "5h", at)
+  const baselineRequests = GoCapacityPrior.requestsAt(input.prior, "5h", at, input.resource.plan)
   const publishedTypicalCost = GoCapacityPrior.priceTypical(input.prior)
 
   // Level 1: published model prior -> durable personal base-model posterior.
@@ -580,6 +626,7 @@ export function estimateGoModel(input: {
     budgetRequests: remainingTypicalRequests,
     effectiveSamples: predictiveEffectiveSamples,
     projectionStatus,
+    catalogPrior: !!input.prior.catalog,
   })
 
   // Full-window capacity: the published window limit personalized by the same
@@ -593,7 +640,7 @@ export function estimateGoModel(input: {
   // limit or the personal request-size posterior, so a capacity row stays
   // usable in precisely the case where the requests-left line fails closed.
   const windowCapacity = GO_CAPACITY_WINDOWS.flatMap((window): GoWindowCapacity[] => {
-    const windowBaseline = GoCapacityPrior.requestsAt(input.prior, window, at)
+    const windowBaseline = GoCapacityPrior.requestsAt(input.prior, window, at, input.resource.plan)
     if (!(Number.isFinite(windowBaseline) && windowBaseline > 0 && workloadMultiplier > 0)) return []
     const windowPoint = windowBaseline / workloadMultiplier
     if (!(Number.isFinite(windowPoint) && windowPoint > 0)) return []
@@ -630,6 +677,17 @@ export function estimateGoModel(input: {
     remainingPercent: remainingFraction * 100,
     workloadMultiplier,
     workloadSource,
+    ...(input.prior.catalog ? {
+      economicsBasis: "official-catalog" as const,
+      entitlementBasis: input.resource.plan
+        ? input.resource.planSource === "configured"
+          ? "configured-plan" as const
+          : "verified-plan" as const
+        : "minimum-published-plan" as const,
+      ...(input.resource.plan ? { subscriptionPlan: input.resource.plan } : {}),
+      ...(input.economicsStatus ? { economicsStatus: input.economicsStatus } : {}),
+      ...(input.economicsFetchedAt !== undefined ? { economicsFetchedAt: input.economicsFetchedAt } : {}),
+    } : {}),
     personalized,
     resetAt: input.resource.resetAt,
     quotaStatus: input.resource.status,
@@ -664,6 +722,7 @@ export function applyLocalDepletion(input: {
 }): GoResource[] {
   const at = input.at ?? Date.now()
   const priorByModel = new Map(input.prior.models.map((entry) => [entry.modelID, entry] as const))
+  const catalogByModel = new Map(input.prior.catalog?.map((entry) => [entry.id, entry] as const) ?? [])
   const byAccount = new Map(input.resources.map((resource) => [resource.accountID, resource] as const))
   const byCredential = new Map(
     input.resources.flatMap((resource) =>
@@ -736,7 +795,29 @@ export function applyLocalDepletion(input: {
     // a credential UUID and accidentally debit a different resource.
     if (!resource || !belongsToSnapshotWindow(resource, settlement.completedAt)) continue
 
-    const modelID = settlement.baseModelID ?? splitAccountModelID(settlement.modelID).baseModelID
+    // Resolve the canonical bare pricing identity: strips an account suffix and
+    // any provider context alias. The catalog is keyed by that exact id, so a
+    // decorated legacy row must not silently miss its model.
+    const modelID = barePricingModelID(settlement.baseModelID ?? settlement.modelID)
+    if (input.prior.catalog) {
+      const model = catalogByModel.get(modelID)
+      // Explicit free catalog entries consume no metered allowance. This
+      // does not imply unlimited throughput or guaranteed availability.
+      if (model && GoCatalog.isQuotaExempt(model)) continue
+      const cost = model ? GoCatalog.priceTokens(model, settlement.tokens, settlement.completedAt) : undefined
+      for (const window of windowsFor(resource)) {
+        if (!belongsToWindow(resource, window, settlement.completedAt)) continue
+        const current = currentFor(resource, window)
+        const budget = model ? GoCatalog.windowBudget(model, window, resource.plan) : undefined
+        if (cost === undefined || !(cost > 0) || budget === undefined || !(budget > 0)) {
+          current.unnormalized += 1
+          continue
+        }
+        current.fraction += cost / budget
+        current.requests += 1
+      }
+      continue
+    }
     const prior = priorByModel.get(modelID)
     const typicalCost = prior ? GoCapacityPrior.priceTypical(prior) : undefined
     const actualCost = prior ? GoCapacityPrior.priceTokens(prior, settlement.tokens) : undefined
@@ -854,6 +935,8 @@ export function buildGoSnapshot(input: {
         resource,
         state: baseStateFor(prior.modelID),
         accountState: accountStateFor(prior.modelID, resource.accountID),
+        ...(input.prior.status !== "error" ? { economicsStatus: input.prior.status } : {}),
+        economicsFetchedAt: input.prior.fetchedAt,
         at,
       }),
     )
@@ -878,6 +961,17 @@ export function buildGoSnapshot(input: {
 }
 
 export function goProviderView(snapshot: GoSnapshot): ProviderCapacity.Provider {
+  const source = (estimate: GoEstimate): ProviderCapacity.Source =>
+    estimate.economicsBasis === "official-catalog"
+      ? estimate.personalized ? "personal-current-price" : "standardized-workload-prior"
+      : "published-model-capacity"
+  const economicsNote = (estimate: GoEstimate) => [
+    estimate.entitlementBasis === "configured-plan"
+      ? "Subscription plan configured locally; not independently verified."
+      : undefined,
+    estimate.entitlementBasis === "minimum-published-plan" ? "Subscription plan unverified; smallest published model allowance used." : undefined,
+    estimate.economicsStatus === "stale" ? "Using last-known-good OpenCode Go economics." : undefined,
+  ].filter(Boolean).join(" ")
   // Go's published window ids are already its display labels ("5h", "week",
   // "month"), so the cross-provider view never invents a second label.
   const convertWindow = (
@@ -888,7 +982,7 @@ export function goProviderView(snapshot: GoSnapshot): ProviderCapacity.Provider 
     label: window.window,
     basis: window.remaining ? ("observed-remaining" as const) : ("personalized-total-capacity" as const),
     status: window.remaining?.status === "unavailable" ? ("unavailable" as const) : ("ready" as const),
-    source: "published-model-capacity",
+    source: source(estimate),
     // Personalization is a property of the workload posterior, which is shared
     // by every window of this estimate. It is never per-window.
     personalized: estimate.personalized,
@@ -916,13 +1010,13 @@ export function goProviderView(snapshot: GoSnapshot): ProviderCapacity.Provider 
     modelID: estimate.modelID,
     ...(estimate.accountID ? { accountID: estimate.accountID } : {}),
     status: estimate.projectionStatus === "ok" ? "ready" : "unavailable",
-    source: "published-model-capacity",
+    source: source(estimate),
     estimatedRequests: estimate.projectionStatus === "ok" ? estimate.estimatedRequests : null,
     remainingPercent: estimate.remainingPercent,
     resetAt: estimate.resetAt,
     personalized: estimate.personalized,
     ...(estimate.projectionStatus === "ok"
-      ? {}
+      ? economicsNote(estimate) ? { reason: economicsNote(estimate) } : {}
       : { reason: "Local post-snapshot resource consumption could not be normalized safely." }),
     ...(bindingWindow(estimate) ? { limitingWindow: bindingWindow(estimate)!.window } : {}),
     ...(estimate.windowCapacity.length

@@ -10,6 +10,8 @@ export interface Runner<A, E = never> {
 
 export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
 export class Busy extends Schema.TaggedErrorClass<Busy>()("RunnerBusy", {}) {}
+/** A caller captured an activation which no longer admits physical work. */
+export class Retired extends Schema.TaggedErrorClass<Retired>()("RunnerRetired", {}) {}
 
 interface RunHandle<A, E> {
   id: number
@@ -41,12 +43,15 @@ export const make = <A, E = never>(
   opts?: {
     onIdle?: Effect.Effect<void>
     onBusy?: Effect.Effect<void>
+    /** Checked inside the same lock as a new Idle -> Running/Shell transition. */
+    beforeStart?: Effect.Effect<void, E>
     onInterrupt?: Effect.Effect<A, E>
   },
 ): Runner<A, E> => {
   const ref = SynchronizedRef.makeUnsafe<State<A, E>>({ _tag: "Idle" })
   const idle = opts?.onIdle ?? Effect.void
   const onBusy = opts?.onBusy ?? Effect.void
+  const beforeStart = opts?.beforeStart ?? Effect.void
   const onInterrupt = opts?.onInterrupt
   let ids = 0
 
@@ -65,20 +70,22 @@ export const make = <A, E = never>(
     Deferred.await(done).pipe(Effect.catchTag("RunnerCancelled", (e) => onInterrupt ?? Effect.die(e)))
 
   const idleIfCurrent = () =>
-    SynchronizedRef.modify(ref, (st) => [st._tag === "Idle" ? idle : Effect.void, st] as const).pipe(Effect.flatten)
+    SynchronizedRef.modifyEffect(ref, Effect.fnUntraced(function* (st) {
+      if (st._tag === "Idle") yield* idle
+      return [undefined, st] as const
+    }))
 
   const finishRun = (id: number, done: Deferred.Deferred<A, E | Cancelled>, exit: Exit.Exit<A, E>) =>
-    SynchronizedRef.modify(
+    SynchronizedRef.modifyEffect(
       ref,
-      (st) =>
-        [
-          Effect.gen(function* () {
-            if (st._tag === "Running" && st.run.id === id) yield* idle
-            yield* complete(done, exit)
-          }),
-          st._tag === "Running" && st.run.id === id ? ({ _tag: "Idle" } as const) : st,
-        ] as const,
-    ).pipe(Effect.flatten)
+      Effect.fnUntraced(function* (st) {
+        const current = st._tag === "Running" && st.run.id === id
+        // Settlement owns the transition. Publishing Idle before the callback
+        // completes lets another caller run against an owner being released.
+        if (current) yield* idle
+        return [undefined, current ? ({ _tag: "Idle" } as const) : st] as const
+      }),
+    ).pipe(Effect.andThen(complete(done, exit)))
 
   const startRun = (work: Effect.Effect<A, E>, done: Deferred.Deferred<A, E | Cancelled>) =>
     Effect.gen(function* () {
@@ -95,7 +102,8 @@ export const make = <A, E = never>(
       ref,
       Effect.fnUntraced(function* (st) {
         if (st._tag === "Shell" && st.shell.id === id) {
-          return [idle, { _tag: "Idle" }] as const
+          yield* idle
+          return [Effect.void, { _tag: "Idle" }] as const
         }
         if (st._tag === "ShellThenRun" && st.shell.id === id) {
           const run = yield* startRun(st.run.work, st.run.done)
@@ -129,6 +137,7 @@ export const make = <A, E = never>(
             return [awaitDone(run.done), { _tag: "ShellThenRun", shell: st.shell, run }] as const
           }
           case "Idle": {
+            yield* beforeStart
             yield* onBusy
             const done = yield* Deferred.make<A, E | Cancelled>()
             const run = yield* startRun(work, done)
@@ -146,6 +155,7 @@ export const make = <A, E = never>(
           const reject: Effect.Effect<A, E | Busy> = Effect.fail(new Busy())
           return [reject, st] as const
         }
+        yield* beforeStart
         yield* onBusy
         const id = next()
         const cancelled = yield* Deferred.make<void>()

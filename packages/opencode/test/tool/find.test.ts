@@ -92,7 +92,7 @@ describe("tool.find", () => {
     }),
   )
 
-  it.instance("uses grep when a stray glob default accompanies a grep-only include", () =>
+  it.instance("accepts equal glob and include filters without silently widening a search", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance
       yield* Effect.promise(() => Bun.write(path.join(test.directory, "target.md"), "needle\n"))
@@ -111,18 +111,58 @@ describe("tool.find", () => {
     }),
   )
 
+  it.instance("supports a glob-filtered literal search and rejects conflicting filter aliases", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "target.ts"), "a.b\naxb\n"))
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "other.md"), "a.b\n"))
+      const info = yield* FindTool
+      const find = yield* info.init()
+      const literal = yield* find.execute({ grep: "a.b", glob: "*.ts", syntax: "literal", path: test.directory }, ctx)
+      expect(literal.metadata.matches).toBe(1)
+      expect(literal.output).toContain("a.b")
+      expect(literal.output).not.toContain("axb")
+      expect(literal.output).not.toContain("other.md")
+      const regex = yield* find.execute({ grep: "a.b", glob: "*.ts", syntax: "regex", path: test.directory }, ctx)
+      expect(regex.metadata.matches).toBe(2)
+      const conflict = yield* find.execute({ grep: "a.b", glob: "*.ts", include: "*.md", path: test.directory }, ctx).pipe(Effect.exit)
+      expect(conflict._tag).toBe("Failure")
+    }),
+  )
+
   it.instance("rejects ambiguous or invalid operation combinations", () =>
     Effect.gen(function* () {
       const info = yield* FindTool
       const find = yield* info.init()
-
       const neither = yield* find.execute({}, ctx).pipe(Effect.exit)
-      const both = yield* find.execute({ glob: "*.ts", grep: "needle" }, ctx).pipe(Effect.exit)
+      const conflict = yield* find.execute({ glob: "*.ts", grep: "needle", include: "*.md" }, ctx).pipe(Effect.exit)
+      const syntaxWithGlob = yield* find.execute({ glob: "*.ts", syntax: "regex" }, ctx).pipe(Effect.exit)
       const includeWithGlob = yield* find.execute({ glob: "*.ts", include: "*.ts" }, ctx).pipe(Effect.exit)
-
       expect(neither._tag).toBe("Failure")
-      expect(both._tag).toBe("Failure")
+      expect(conflict._tag).toBe("Failure")
+      expect(syntaxWithGlob._tag).toBe("Failure")
       expect(includeWithGlob._tag).toBe("Failure")
+    }),
+  )
+
+  it.instance("paginates native searches and preserves partial coverage with zero returned hits", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const file = path.join(test.directory, "large.txt")
+      yield* Effect.promise(() => Bun.write(file, "x".repeat(4 * 1024 * 1024) + "needle\nneedle second\nneedle third\n"))
+      const info = yield* FindTool
+      const find = yield* info.init()
+      const first = yield* find.execute({ grep: "needle", path: file, limit: 1, syntax: "literal" }, ctx)
+      expect(first.output).toContain("needle second")
+      expect(first.output).toContain("Incomplete search coverage")
+      expect(first.metadata).toMatchObject({ nextOffset: 1, hasMore: true, coverageIncomplete: true, complete: false })
+      const next = yield* find.execute({ grep: "needle", path: file, limit: 1, offset: 1, syntax: "literal" }, ctx)
+      expect(next.output).toContain("needle third")
+      expect(next.metadata).toMatchObject({ hasMore: false, coverageIncomplete: true, complete: false })
+      const zero = yield* find.execute({ grep: "xneedle", path: file, syntax: "literal" }, ctx)
+      expect(zero.output).toContain("Absence is not established")
+      expect(zero.output).not.toContain("No files found")
+      expect(zero.metadata).toMatchObject({ matches: 0, coverageIncomplete: true, complete: false })
     }),
   )
 

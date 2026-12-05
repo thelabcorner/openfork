@@ -16,6 +16,7 @@ test("wire codec base64 is strict and round-trips chunks without normal BrokerRe
   roots.push(root)
   const context: BrowserDispatchContext = {
     requestId: "req",
+    principal: { kind: "session", sessionId: "sess" },
     sessionId: "sess",
     windowId: "win",
     directory: root,

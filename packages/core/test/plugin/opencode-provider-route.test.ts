@@ -540,4 +540,258 @@ describe("OpenCode production provider-route composition", () => {
       expect(yield* routes.get(sessionID, affinityDomain)).toBeUndefined()
     }),
   )
+
+  const accountPin = (accountID: string) =>
+    ProviderRouteIntent.Info.make({ kind: "account", accountID, pin: "hard" })
+
+  it.effect("explicit account pin falls through when this source knows no candidate for the provider", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionSchema.ID.make("ses_opencode_route_account_unowned_empty")
+      yield* seedSession(sessionID)
+      const routes = yield* ProviderRoute.Service
+      const fake = fakeSource()
+      const domain = OpencodeProviderRoute.affinityDomain("workbuddy")
+      const runtime = compose({
+        routes,
+        source: {
+          ...fake.source,
+          list: () => {
+            fake.calls.list++
+            return Effect.succeed({ candidates: [], issues: [] })
+          },
+        },
+      })
+
+      const result = yield* runtime.resolveIfApplicable(
+        resolveInput(sessionID, {
+          providerID: "workbuddy",
+          modelID: "hy4-preview",
+          affinityDomain: domain,
+          routeIntent: accountPin("wb-unowned-account"),
+          allowPublic: false,
+          publicEligible: false,
+        }),
+      )
+
+      expect(result).toBeUndefined()
+      expect(fake.calls.list).toBe(1)
+      expect(fake.calls.revision).toBe(0)
+      expect(yield* routes.get(sessionID, domain)).toBeUndefined()
+    }),
+  )
+
+  it.effect("explicit account pin falls through when Console accounts exist but none serves the provider", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionSchema.ID.make("ses_opencode_route_account_unowned_unsupported")
+      yield* seedSession(sessionID)
+      const routes = yield* ProviderRoute.Service
+      const fake = fakeSource()
+      const domain = OpencodeProviderRoute.affinityDomain("workbuddy")
+      const source: OpencodeProviderRoute.CandidateSource = {
+        ...fake.source,
+        list: () =>
+          Effect.succeed({
+            candidates: [
+              {
+                ...fake.snapshot,
+                candidate: {
+                  ...fake.snapshot.candidate,
+                  providerID: "workbuddy",
+                  admissible: false,
+                  ineligibleReason: "model-unsupported",
+                },
+              },
+            ],
+            issues: [],
+          }),
+      }
+      const runtime = compose({ routes, source })
+
+      const result = yield* runtime.resolveIfApplicable(
+        resolveInput(sessionID, {
+          providerID: "workbuddy",
+          modelID: "hy4-preview",
+          affinityDomain: domain,
+          routeIntent: accountPin("wb-unowned-account"),
+          allowPublic: false,
+          publicEligible: false,
+        }),
+      )
+
+      expect(result).toBeUndefined()
+      expect(fake.calls.revision).toBe(0)
+      expect(yield* routes.get(sessionID, domain)).toBeUndefined()
+    }),
+  )
+
+  it.effect("explicit account pin keeps routing through a Console candidate that really serves the provider", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionSchema.ID.make("ses_opencode_route_account_console_owned")
+      yield* seedSession(sessionID)
+      const routes = yield* ProviderRoute.Service
+      const fake = fakeSource()
+      const domain = OpencodeProviderRoute.affinityDomain("console-served")
+      const source: OpencodeProviderRoute.CandidateSource = {
+        ...fake.source,
+        list: () => {
+          fake.calls.list++
+          return Effect.succeed({
+            candidates: [
+              {
+                ...fake.snapshot,
+                candidate: { ...fake.snapshot.candidate, providerID: "console-served" },
+              },
+            ],
+            issues: [],
+          })
+        },
+      }
+      const runtime = compose({ routes, source })
+
+      const result = yield* runtime.resolveIfApplicable(
+        resolveInput(sessionID, {
+          providerID: "console-served",
+          modelID: "alpha",
+          affinityDomain: domain,
+          routeIntent: accountPin(fake.account.accountID),
+          allowPublic: false,
+          publicEligible: false,
+        }),
+      )
+
+      expect(result?.lease.route).toEqual({
+        kind: "account",
+        providerID: "console-served",
+        accountID: fake.account.accountID,
+        credentialHandle: fake.credentialID,
+        credentialRevision: 7,
+      })
+      expect(fake.calls.list).toBe(1)
+    }),
+  )
+
+  it.effect("explicit account pin still fails closed when an issue implicates that exact account", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionSchema.ID.make("ses_opencode_route_account_implicated")
+      yield* seedSession(sessionID)
+      const routes = yield* ProviderRoute.Service
+      const fake = fakeSource()
+      const domain = OpencodeProviderRoute.affinityDomain("workbuddy")
+      const runtime = compose({
+        routes,
+        source: {
+          ...fake.source,
+          list: () =>
+            Effect.succeed({
+              candidates: [],
+              issues: [
+                {
+                  accountID: "wb-broken-account",
+                  credentialHandle: Credential.ID.make("cred-broken-workbuddy"),
+                  phase: "credential-resolution",
+                },
+              ],
+            }),
+        },
+      })
+
+      const failed = (yield* runtime
+        .resolveIfApplicable(
+          resolveInput(sessionID, {
+            providerID: "workbuddy",
+            modelID: "hy4-preview",
+            affinityDomain: domain,
+            routeIntent: accountPin("wb-broken-account"),
+            allowPublic: false,
+            publicEligible: false,
+          }),
+        )
+        .pipe(Effect.flip)) as { _tag?: string }
+
+      expect(failed._tag).toBe("ProviderRouteResolution.ExplicitAccountUnavailable")
+      expect(yield* routes.get(sessionID, domain)).toBeUndefined()
+    }),
+  )
+
+  it.effect("explicit account pin falls through despite issues on unrelated accounts", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionSchema.ID.make("ses_opencode_route_account_unrelated_issue")
+      yield* seedSession(sessionID)
+      const routes = yield* ProviderRoute.Service
+      const fake = fakeSource()
+      const domain = OpencodeProviderRoute.affinityDomain("workbuddy")
+      const runtime = compose({
+        routes,
+        source: {
+          ...fake.source,
+          list: () =>
+            Effect.succeed({
+              candidates: [],
+              issues: [
+                {
+                  accountID: "console-account-broken",
+                  credentialHandle: Credential.ID.make("cred-console-broken"),
+                  phase: "health",
+                },
+              ],
+            }),
+        },
+      })
+
+      const result = yield* runtime.resolveIfApplicable(
+        resolveInput(sessionID, {
+          providerID: "workbuddy",
+          modelID: "hy4-preview",
+          affinityDomain: domain,
+          routeIntent: accountPin("wb-unowned-account"),
+          allowPublic: false,
+          publicEligible: false,
+        }),
+      )
+
+      expect(result).toBeUndefined()
+      expect(yield* routes.get(sessionID, domain)).toBeUndefined()
+    }),
+  )
+
+  it.effect("explicit account pin never falls through for a Public-eligible hosted model", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionSchema.ID.make("ses_opencode_route_account_public_owned")
+      yield* seedSession(sessionID)
+      const routes = yield* ProviderRoute.Service
+      const fake = fakeSource()
+      const runtime = compose({
+        routes,
+        source: {
+          ...fake.source,
+          list: () =>
+            Effect.succeed({
+              candidates: [
+                {
+                  ...fake.snapshot,
+                  candidate: {
+                    ...fake.snapshot.candidate,
+                    admissible: false,
+                    ineligibleReason: "model-unsupported",
+                  },
+                },
+              ],
+              issues: [],
+            }),
+        },
+      })
+
+      const failed = (yield* runtime
+        .resolveIfApplicable(
+          resolveInput(sessionID, {
+            routeIntent: accountPin("unknown-hosted-account"),
+            publicEligible: true,
+          }),
+        )
+        .pipe(Effect.flip)) as { _tag?: string }
+
+      expect(failed._tag).toBe("ProviderRouteResolution.ExplicitAccountUnavailable")
+      expect(yield* routes.get(sessionID, affinityDomain)).toBeUndefined()
+    }),
+  )
 })

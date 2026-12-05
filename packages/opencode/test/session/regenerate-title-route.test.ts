@@ -378,3 +378,69 @@ describe("maintenance model resolution never owns a durable route", () => {
     expect(result?.route).toBeUndefined()
   })
 })
+
+describe("one-shot title picker routing", () => {
+  const sessionID = SessionSchema.ID.make("ses_title_picker_action")
+  const providerID = ProviderV2.ID.make("opencode-go")
+  const modelID = ModelV2.ID.make("deepseek-v4.1-flash")
+  const parentRoute: ProviderRouteResolution.RouteAttribution = {
+    sessionID,
+    affinityDomain: `opencode-provider/${providerID}`,
+    providerID,
+    routeRevision: 7,
+    routeKind: "account",
+    accountID: "parent-account",
+  }
+
+  test("the composer picker hard account pin is honored on a transient title request", async () => {
+    const requests: unknown[] = []
+    const model = { id: modelID, providerID } as never
+    const provider = {
+      resolveInheritedRoutedModel: () => Effect.die("must not replace the parent route"),
+      resolveTransientRoutedModel: (request: unknown) => {
+        requests.push(request)
+        return Effect.succeed({
+          model,
+          route: { route: { kind: "account" as const, providerID, accountID: "selected-account" } },
+        })
+      },
+      getModel: () => Effect.die("hosted title must not use direct credentials"),
+    } as unknown as Provider.Interface
+    const result = await Effect.runPromise(resolveMaintenanceModel(provider,
+      (p) => p === "opencode-go" || p === "opencode", {
+        sessionID, providerID, modelID, explicitOverride: true, route: parentRoute,
+        routeIntent: { kind: "account", accountID: "selected-account", pin: "hard" },
+      }))
+    expect(requests).toEqual([{
+      providerID, modelID,
+      routeIntent: { kind: "account", accountID: "selected-account", pin: "hard" },
+      executionPurpose: "special-agent",
+    }])
+    expect(result?.route).toEqual({ routeKind: "account", accountID: "selected-account" })
+  })
+
+  test("the selected account-routing strategy is not silently replaced by Adaptive", async () => {
+    const requests: unknown[] = []
+    const provider = {
+      resolveInheritedRoutedModel: () => Effect.die("explicit route uses a transient decision"),
+      resolveTransientRoutedModel: (request: unknown) => {
+        requests.push(request)
+        return Effect.succeed({
+          model: { id: modelID, providerID },
+          route: { route: { kind: "account" as const, accountID: "selected-by-strategy", providerID } },
+        })
+      },
+      getModel: () => Effect.die("hosted provider must not use direct fallback"),
+    } as unknown as Provider.Interface
+    const result = await Effect.runPromise(resolveMaintenanceModel(provider,
+      (p) => p === "opencode-go" || p === "opencode", {
+        sessionID, providerID, modelID, explicitOverride: true, route: parentRoute,
+        routeIntent: { kind: "strategy", strategy: "round-robin" },
+      }))
+    expect(requests).toEqual([{
+      providerID, modelID, routeIntent: { kind: "strategy", strategy: "round-robin" },
+      executionPurpose: "special-agent",
+    }])
+    expect(result?.route).toEqual({ routeKind: "account", accountID: "selected-by-strategy" })
+  })
+})

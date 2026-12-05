@@ -14,6 +14,9 @@ const worktreeStore = await preflightWorktreeStore({ channel })
 console.log(
   `worktree-store preflight: channel=${worktreeStore.channel} target=${worktreeStore.targetKey} source=${worktreeStore.source.kind}`,
 )
+// The OXP listener's static MCP schema is generated from the executable
+// capability owners. Refuse to bundle a sidecar whose two contracts differ.
+await $`cd ../opencode && bun script/generate-oxp-transport-manifest.ts --check`
 await $`bun ./scripts/copy-icons.ts ${channel}`
 await $`bun ./scripts/copy-metainfo.ts ${channel}`
 

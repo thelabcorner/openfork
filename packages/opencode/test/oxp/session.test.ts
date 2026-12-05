@@ -3,9 +3,13 @@ import fs from "fs/promises"
 import os from "os"
 import path from "path"
 import { randomUUID } from "crypto"
-import { eq } from "drizzle-orm"
+import { and, eq, sql } from "drizzle-orm"
 import { Effect, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
+import { boundedSqlitePermit } from "@opencode-ai/core/database/sqlite-acquire-timeout"
+import { GoalSchema } from "@opencode-ai/core/goal/schema"
+import { GoalTable } from "@opencode-ai/core/goal/sql"
+import { Goal } from "@opencode-ai/schema/goal"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Global } from "@opencode-ai/core/global"
@@ -15,11 +19,13 @@ import { AbsolutePath } from "@opencode-ai/core/schema"
 import { SessionSchema } from "@opencode-ai/core/session/schema"
 import { SessionSearch } from "@opencode-ai/core/session/search"
 import { partSearchText } from "@opencode-ai/core/session/search-text"
-import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, PartTable, SessionRecoveryBudgetTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { OxpConfig } from "@/oxp/config"
+import { RecoveryBudget } from "@/session/recovery-budget"
 import { OxpRoot } from "@/oxp/root"
 import { OxpSession } from "@/oxp/session"
+import { toolResult } from "@/oxp/server"
 import { OxpSessionControl } from "@/oxp/session-control"
 import { testEffect } from "../lib/effect"
 
@@ -57,6 +63,9 @@ const controlCalls: ControlCall[] = []
 let cancelTurnWait = false
 let turnFailure: Error | undefined
 let goalFailure: Error | undefined
+let goalDefect: Error | undefined
+let goalAfterRead: (() => Promise<void>) | undefined
+let goalCommitThenLoseAck: ((input: Parameters<OxpSessionControl.Interface["goal"]>[1]) => Effect.Effect<never, Error>) | undefined
 let supervisedTodos: Array<{ content: string; status: string; priority: string }> = []
 
 const guarded = <A>(
@@ -167,6 +176,11 @@ const controlLayer = Layer.succeed(
         Effect.gen(function* () {
           controlCalls.push({ action: "goal", target, input })
           if (goalFailure) return yield* Effect.fail(goalFailure)
+          if (goalDefect) return yield* Effect.die(goalDefect)
+          if (goalCommitThenLoseAck && input.action === "block") {
+            return yield* goalCommitThenLoseAck(input)
+          }
+          if (goalAfterRead && input.action === "status") yield* Effect.promise(goalAfterRead)
           return {
             action: input.action,
             goal: {
@@ -195,11 +209,15 @@ const layer = AppNodeBuilder.build(
   LayerNode.group([OxpSession.node, OxpRoot.node, OxpConfig.node, Database.node]),
   [
     [Global.node, Global.layerWith({ config: configDir, state: stateDir })],
+    // Per-run isolated database: the suite seeds fixed Session IDs and asserts
+    // an exact inventory, so it must never share the developer app database.
+    [Database.node, Database.layerFromPath(path.join(suite, "test.sqlite"))],
     [OxpSessionControl.node, controlLayer],
   ],
 )
 const it = testEffect(layer)
 
+const goalAckID = Goal.ID.make("gol_oxp_ack")
 const approvedID = SessionSchema.ID.make("ses_oxp_approved")
 const childID = SessionSchema.ID.make("ses_oxp_child")
 const outsideID = SessionSchema.ID.make("ses_oxp_outside")
@@ -209,6 +227,9 @@ beforeEach(async () => {
   cancelTurnWait = false
   turnFailure = undefined
   goalFailure = undefined
+  goalDefect = undefined
+  goalAfterRead = undefined
+  goalCommitThenLoseAck = undefined
   supervisedTodos = []
   await fs.rm(suite, { recursive: true, force: true })
   await fs.mkdir(configDir, { recursive: true })
@@ -271,6 +292,7 @@ const seed = (approvedDir: string, outsideDir: string) =>
           time_updated: now,
         },
       ])
+      .onConflictDoNothing()
       .run()
       .pipe(Effect.orDie)
 
@@ -289,6 +311,7 @@ const seed = (approvedDir: string, outsideDir: string) =>
           model: { providerID: "workbuddy", modelID: "deepseek-v4.1-flash@wb-test-account" },
         } as never,
       })
+      .onConflictDoNothing()
       .run()
       .pipe(Effect.orDie)
     yield* db
@@ -300,6 +323,7 @@ const seed = (approvedDir: string, outsideDir: string) =>
         data: { type: "text", text: "hello from supervised session", time: { start: now } } as never,
         search_text: "hello from supervised session",
       })
+      .onConflictDoNothing()
       .run()
       .pipe(Effect.orDie)
   })
@@ -326,7 +350,7 @@ describe("OxpSession", () => {
       version: "test",
       time_created: now + i,
       time_updated: now + i,
-    }))).run().pipe(Effect.orDie)
+    }))).onConflictDoNothing().run().pipe(Effect.orDie)
 
     yield* config.setEnabled(true)
     yield* config.setGrant({ sessionSupervision: "all-native" })
@@ -429,6 +453,62 @@ describe("OxpSession", () => {
     })
   }))
 
+  it.live("distinguishes Goal validation, SQLite contention and uncertain control outcomes from missing dependencies", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const approvedDir = path.join(suite, "approved")
+    const outsideDir = path.join(suite, "outside")
+    yield* Effect.promise(() => Promise.all([fs.mkdir(approvedDir), fs.mkdir(outsideDir)]))
+    yield* seed(approvedDir, outsideDir)
+    const root = yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+
+    const call = (goal: Parameters<OxpSessionControl.Interface["goal"]>[1]) =>
+      sessions.execute({ action: "goal", sessionID: approvedID, rootID: root.id, goal }).pipe(Effect.flip)
+
+    // GoalAgent.focused() returns exactly this tagged validation error when no Goal is focused.
+    // An absent Goal is not an absent native runtime service or a retryable dependency outage.
+    goalFailure = new GoalSchema.ValidationError({ reason: "this Session has no focused Goal" })
+    const missingGoal = yield* call({ action: "status" })
+    expect(missingGoal._tag).toBe("OXP_INVALID_ARGUMENT")
+    expect(missingGoal.detail).toContain("no focused Goal")
+
+    goalFailure = new GoalSchema.NotFoundError({ goalID: Goal.ID.make("gol_missing") })
+    const notFound = yield* call({ action: "status" })
+    expect(notFound._tag).toBe("OXP_NOT_FOUND")
+    expect(notFound.metadata).toMatchObject({ goalID: "gol_missing" })
+
+    goalFailure = new GoalSchema.InvalidTransitionError({
+      goalID: Goal.ID.make("gol_fixture"),
+      status: "paused",
+      action: "block",
+    })
+    const invalidTransition = yield* call({ action: "block", blocker: "Cannot block a paused Goal" })
+    expect(invalidTransition._tag).toBe("OXP_CONFLICT")
+    expect(invalidTransition.metadata).toMatchObject({ goalID: "gol_fixture", status: "paused", action: "block" })
+
+    // Native SQLite uses the existing Core busy classifier; a writer lock must not be
+    // misreported as a missing service, or automatically replay a mutation.
+    goalFailure = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" })
+    const busy = yield* call({ action: "status" })
+    expect(busy._tag).toBe("OXP_BUSY")
+    expect(busy.metadata).toMatchObject({ sqliteCode: "SQLITE_BUSY" })
+
+    // Preserve the distinction between an unexpected fault on a read and
+    // an uncertain acknowledgment AFTER a mutating native control callback.
+    goalFailure = new Error("private native failure context must not leak")
+    const internal = yield* call({ action: "status" })
+    expect(internal._tag).toBe("OXP_INTERNAL")
+    expect(internal.detail).not.toContain("private native failure context")
+
+    const uncertain = yield* call({ action: "block", blocker: "still blocked" })
+    expect(uncertain._tag).toBe("OXP_AMBIGUOUS_EXTERNAL_RESULT")
+    expect(uncertain.metadata).toMatchObject({ outcomeUnknown: true })
+    expect(uncertain.detail).not.toContain("private native failure context")
+  }))
+
   it.live("directs host-owned delegated Sessions to openfork_worker instead of retrying Session control", Effect.gen(function* () {
     const config = yield* OxpConfig.Service
     const roots = yield* OxpRoot.Service
@@ -522,6 +602,16 @@ describe("OxpSession", () => {
     expect(status.structured).toMatchObject({ sessionID: approvedID, action: "status" })
     expect(controlCalls.at(-1)).toMatchObject({ action: "goal", input: { action: "status" } })
 
+    yield* config.setGrant({ sessionSupervision: "none" })
+    const unauthorizedResume = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "resume", expectedRevision: 1 },
+    }).pipe(Effect.flip)
+    expect(unauthorizedResume._tag).toBe("OXP_AUTH_DENIED")
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+
     goalFailure = new OxpSessionControl.GoalRevisionConflict("goal_fixture", 4, 7)
     const conflict = yield* sessions
       .execute({
@@ -558,6 +648,357 @@ describe("OxpSession", () => {
       goal: { action: "status" },
     }).pipe(Effect.flip)
     expect(hidden._tag).toBe("OXP_NOT_FOUND")
+  }))
+
+  it.live("native Goal.block carries a true Session owner epoch and maps writer-owner drift as revoked, not missing dependency", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const approvedDir = path.join(suite, "approved")
+    const outsideDir = path.join(suite, "outside")
+    yield* Effect.promise(() => Promise.all([fs.mkdir(approvedDir), fs.mkdir(outsideDir)]))
+    yield* seed(approvedDir, outsideDir)
+    const root = yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+    const corrected = yield* sessions.execute({
+      action: "goal", sessionID: approvedID, rootID: root.id,
+      goal: { action: "block", expectedRevision: 1, blocker: "Release remains blocked" },
+    })
+    expect(corrected.mutation).toEqual({ attempted: true, committed: true })
+    const control = controlCalls.at(-1)
+    expect(control?.action).toBe("goal")
+    if (control?.action === "goal") {
+      const owner = control.target.goalExpectedOwner
+      expect(owner).toMatchObject({
+        sessionID: approvedID,
+        directory: approvedDir,
+      })
+      expect(typeof owner?.createdAt).toBe("number")
+      expect(owner?.projectID).toBeDefined()
+    }
+    goalFailure = new GoalSchema.OwnerChangedError({ sessionID: approvedID })
+    const refused = yield* sessions.execute({
+      action: "goal", sessionID: approvedID, rootID: root.id,
+      goal: { action: "block", expectedRevision: 1, blocker: "Must be refused" },
+    }).pipe(Effect.flip)
+    expect(refused._tag).toBe("OXP_AUTH_REVOKED")
+    expect(refused.metadata).toMatchObject({ causeClass: "native-goal-owner-changed" })
+    goalFailure = undefined
+    const status = yield* sessions.execute({
+      action: "goal", sessionID: approvedID, rootID: root.id,
+      goal: { action: "status" },
+    })
+    expect(status.structured).toMatchObject({ sessionID: approvedID, action: "status" })
+    const statusControl = controlCalls.at(-1)
+    if (statusControl?.action === "goal") expect(statusControl.target.goalExpectedOwner).toBeUndefined()
+  }))
+
+  it.live("Goal status refuses egress after native Session moves without any grant change", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const { db } = yield* Database.Service
+    const approvedDir = path.join(suite, "approved")
+    const outsideDir = path.join(suite, "outside")
+    yield* Effect.promise(() => Promise.all([fs.mkdir(approvedDir), fs.mkdir(outsideDir)]))
+    yield* seed(approvedDir, outsideDir)
+    const root = yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+
+    // Preserve the original grant unchanged: the Tier-3 status consumer read
+    // the old Session while an independent native owner rehomed it before
+    // egress. A grant revalidate alone cannot prove the Session still owns
+    // the original approved path, even if the grant itself remains valid.
+    goalAfterRead = () => Effect.runPromise(
+      db.update(SessionTable)
+        .set({ directory: outsideDir })
+        .where(eq(SessionTable.id, approvedID))
+        .run(),
+    ).then(() => {})
+    const denied = yield* sessions.execute({
+      action: "goal", sessionID: approvedID, rootID: root.id,
+      goal: { action: "status" },
+    }).pipe(Effect.flip)
+    expect(denied._tag).toBe("OXP_AUTH_REVOKED")
+    expect(JSON.stringify(denied)).not.toContain("goal_fixture")
+    expect(controlCalls.filter((call) => call.action === "goal")).toHaveLength(1)
+    const rehomed = yield* db.select({ directory: SessionTable.directory })
+      .from(SessionTable).where(eq(SessionTable.id, approvedID)).get()
+    expect(rehomed?.directory).toBe(outsideDir)
+  }))
+
+  it.live("Goal status egress rejects same-root Session rehome and creation-epoch replacement, not only grant revocation", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const { db } = yield* Database.Service
+    const approvedDir = path.join(suite, "approved")
+    const outsideDir = path.join(suite, "outside")
+    const movedDir = path.join(approvedDir, "relocated")
+    yield* Effect.promise(() => Promise.all([
+      fs.mkdir(approvedDir, { recursive: true }),
+      fs.mkdir(outsideDir, { recursive: true }),
+      fs.mkdir(movedDir, { recursive: true }),
+    ]))
+    yield* seed(approvedDir, outsideDir)
+    const root = yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+    const original = yield* db.select({ createdAt: SessionTable.time_created })
+      .from(SessionTable).where(eq(SessionTable.id, approvedID)).get()
+    expect(original).toBeDefined()
+
+    const call = () => sessions.execute({
+      action: "goal", sessionID: approvedID, rootID: root.id,
+      goal: { action: "status" },
+    }).pipe(Effect.flip)
+
+    // The new location is STILL inside the SAME approved root. An OXP
+    // grant check without the actual Session row epoch check would pass.
+    goalAfterRead = () => Effect.runPromise(
+      db.update(SessionTable).set({ directory: movedDir })
+        .where(eq(SessionTable.id, approvedID)).run(),
+    ).then(() => {})
+    const rehomed = yield* call()
+    expect(rehomed._tag).toBe("OXP_AUTH_REVOKED")
+    expect(JSON.stringify(rehomed)).not.toContain("goal_fixture")
+
+    // Restore the original approved location. Now a recreated Session's
+    // creation epoch changes without any root/path grant change at all.
+    yield* db.update(SessionTable).set({ directory: approvedDir })
+      .where(eq(SessionTable.id, approvedID)).run()
+    goalAfterRead = () => Effect.runPromise(
+      db.update(SessionTable).set({ time_created: original!.createdAt + 1 })
+        .where(eq(SessionTable.id, approvedID)).run(),
+    ).then(() => {})
+    const replaced = yield* call()
+    expect(replaced._tag).toBe("OXP_AUTH_REVOKED")
+    expect(JSON.stringify(replaced)).not.toContain("goal_fixture")
+    expect(controlCalls.filter((c) => c.action === "goal")).toHaveLength(2)
+  }))
+
+  it.live("revoking native Goal status supervision during Tier-3 read suppresses sensitive Goal egress", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const approvedDir = path.join(suite, "approved")
+    const outsideDir = path.join(suite, "outside")
+    yield* Effect.promise(() => Promise.all([fs.mkdir(approvedDir), fs.mkdir(outsideDir)]))
+    yield* seed(approvedDir, outsideDir)
+    const root = yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+    goalAfterRead = () => Effect.runPromise(config.setGrant({ sessionSupervision: "none" })).then(() => {})
+    const denied = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "status" },
+    }).pipe(Effect.flip)
+    expect(denied._tag).toBe("OXP_AUTH_REVOKED")
+    expect(JSON.stringify(denied)).not.toContain("goal_fixture")
+    expect(controlCalls.filter((call) => call.action === "goal")).toHaveLength(1)
+  }))
+
+  it.live("does not leak native Goal SQL defects or falsely classify them as missing dependencies", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const approvedDir = path.join(suite, "approved")
+    const outsideDir = path.join(suite, "outside")
+    yield* Effect.promise(() => Promise.all([fs.mkdir(approvedDir), fs.mkdir(outsideDir)]))
+    yield* seed(approvedDir, outsideDir)
+    const root = yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+
+    goalDefect = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" })
+    const mutation = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "block", blocker: "Needs an external decision", expectedRevision: 1 },
+    }).pipe(Effect.flip)
+    expect(mutation._tag).toBe("OXP_AMBIGUOUS_EXTERNAL_RESULT")
+    expect(mutation.metadata).toMatchObject({ outcomeUnknown: true, sqliteCode: "SQLITE_BUSY" })
+
+    const read = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "status" },
+    }).pipe(Effect.flip)
+    expect(read._tag).toBe("OXP_BUSY")
+    expect(read.metadata).toMatchObject({ sqliteCode: "SQLITE_BUSY" })
+
+    goalDefect = new Error("impossible invariant in native Goal SQL")
+    const internal = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "status" },
+    }).pipe(Effect.flip)
+    expect(internal._tag).toBe("OXP_INTERNAL")
+    expect(JSON.stringify(internal)).not.toContain("impossible invariant")
+  }))
+
+  it.live("preserves SQLite cause classification across a native V1 runPromise FiberFailure", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const approvedDir = path.join(suite, "approved")
+    const outsideDir = path.join(suite, "outside")
+    yield* Effect.promise(() => Promise.all([fs.mkdir(approvedDir), fs.mkdir(outsideDir)]))
+    yield* seed(approvedDir, outsideDir)
+    const root = yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+
+    // Effect.runPromise wraps a Core Goal Effect.die(SqlError) in the same
+    // FiberFailure object handled by the real V1 runtime bridge.
+    const wrapped = yield* Effect.promise(() =>
+      Effect.runPromise(
+        Effect.die(Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" })),
+      ).then(
+        () => new Error("expected a failing native Effect"),
+        (cause: unknown) => cause instanceof Error ? cause : new Error("unreadable native failure"),
+      ),
+    )
+    goalFailure = wrapped
+
+    const mutation = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "block", blocker: "Needs external approval", expectedRevision: 1 },
+    }).pipe(Effect.flip)
+    expect(mutation._tag).toBe("OXP_AMBIGUOUS_EXTERNAL_RESULT")
+    expect(mutation.metadata).toMatchObject({ outcomeUnknown: true, sqliteCode: "SQLITE_BUSY" })
+
+    const read = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "status" },
+    }).pipe(Effect.flip)
+    expect(read._tag).toBe("OXP_BUSY")
+    expect(read.metadata).toMatchObject({ sqliteCode: "SQLITE_BUSY" })
+
+    // The native permit deadline is a SqlError(reason.operation="acquire"),
+    // not SQLITE_BUSY. V1 runPromise wraps it as FiberFailure before OXP sees it.
+    const permitFailure = yield* Effect.promise(() =>
+      Effect.runPromise(boundedSqlitePermit(Effect.never, 2)).then(
+        () => new Error("expected expired SQLite permit"),
+        (cause: unknown) => cause instanceof Error ? cause : new Error("unreadable native permit failure"),
+      ),
+    )
+    goalFailure = permitFailure
+    const expiredRead = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "status" },
+    }).pipe(Effect.flip)
+    expect(expiredRead._tag).toBe("OXP_BUSY")
+    expect(expiredRead.metadata).toMatchObject({ causeClass: "sqlite-permit-timeout" })
+
+    const expiredMutation = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "block", blocker: "Needs external approval", expectedRevision: 1 },
+    }).pipe(Effect.flip)
+    expect(expiredMutation._tag).toBe("OXP_AMBIGUOUS_EXTERNAL_RESULT")
+    expect(expiredMutation.metadata).toMatchObject({
+      outcomeUnknown: true,
+      causeClass: "sqlite-permit-timeout",
+    })
+  }))
+
+  it.live("keeps a real committed native Goal blocker correction ambiguous after its terminal ACK is lost", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const { db } = yield* Database.Service
+    const approvedDir = path.join(suite, "approved")
+    const outsideDir = path.join(suite, "outside")
+    yield* Effect.promise(() => Promise.all([fs.mkdir(approvedDir), fs.mkdir(outsideDir)]))
+    yield* seed(approvedDir, outsideDir)
+    const root = yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+    yield* db.insert(GoalTable).values({
+      id: goalAckID,
+      project_id: Project.ID.global,
+      title: "Disposable blocked Goal ACK probe",
+      objective: "Correct blocker without releasing",
+      status: "blocked",
+      revision: 1,
+      blocker: "original blocker",
+    }).run().pipe(Effect.orDie)
+
+    goalCommitThenLoseAck = (input) => Effect.gen(function* () {
+      // The native SQL writer is already provided to this test's legitimate
+      // Session scope. Do not resolve another Database service inside the
+      // injected Tier-3 port: that would create an unbound ambient dependency.
+      const updated = yield* db.transaction(
+        (tx) => tx.update(GoalTable)
+          .set({
+            status: "blocked",
+            blocker: input.blocker!,
+            revision: sql`${GoalTable.revision} + 1`,
+          })
+          .where(and(
+            eq(GoalTable.id, goalAckID),
+            eq(GoalTable.revision, input.expectedRevision ?? -1),
+          ))
+          .returning({ revision: GoalTable.revision })
+          .get(),
+        { behavior: "immediate" },
+      ).pipe(Effect.orDie)
+      if (!updated) {
+        return yield* Effect.fail(new OxpSessionControl.GoalRevisionConflict(
+          goalAckID, input.expectedRevision ?? -1, 2,
+        ))
+      }
+      return yield* Effect.die(new Error("OXP Goal terminal response vanished after SQL COMMIT"))
+    })
+    const ambiguous = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "block", blocker: "corrected without release", expectedRevision: 1 },
+    }).pipe(Effect.flip)
+    expect(ambiguous._tag).toBe("OXP_AMBIGUOUS_EXTERNAL_RESULT")
+    expect(ambiguous.metadata).toMatchObject({ outcomeUnknown: true })
+
+    // Read authoritative SQL state after the uncertain response, BEFORE any
+    // explicit second request. The adapter does not automatically redispatch.
+    const current = yield* db.select().from(GoalTable).where(eq(GoalTable.id, goalAckID)).get().pipe(Effect.orDie)
+    expect(current).toMatchObject({
+      status: "blocked",
+      revision: 2,
+      blocker: "corrected without release",
+    })
+    expect(controlCalls.filter((call) => call.action === "goal")).toHaveLength(1)
+
+    // A separately initiated, stale expectedRevision attempt is refused by
+    // the real native SQL CAS; no second blocker correction can be committed.
+    const stale = yield* sessions.execute({
+      action: "goal",
+      sessionID: approvedID,
+      rootID: root.id,
+      goal: { action: "block", blocker: "must not overwrite", expectedRevision: 1 },
+    }).pipe(Effect.flip)
+    expect(stale._tag).toBe("OXP_CONFLICT")
+    const after = yield* db.select().from(GoalTable).where(eq(GoalTable.id, goalAckID)).get().pipe(Effect.orDie)
+    expect(after).toMatchObject({
+      status: "blocked",
+      revision: 2,
+      blocker: "corrected without release",
+    })
   }))
 
   it.live("reads and replaces todo state only through an explicitly supervised real Session", Effect.gen(function* () {
@@ -651,6 +1092,71 @@ describe("OxpSession", () => {
       order: "session_record_updated_desc",
     })
     expect((children.structured as { sessions: Array<any> }).sessions.map((item) => item.id)).toEqual([childID])
+
+    const { db } = yield* Database.Service
+    const older = Array.from({ length: 6 }, (_, i) => SessionSchema.ID.make("ses_oxp_child_page_" + i))
+    const hiddenChild = SessionSchema.ID.make("ses_oxp_secret_child_page")
+    const now = Date.now()
+    yield* db.insert(SessionTable).values([
+      ...older.map((id, i) => ({
+        id, project_id: Project.ID.global, parent_id: approvedID,
+        directory: approvedDir, title: "Approved paged child " + i,
+        slug: "oxp-child-" + i, version: "test",
+        time_created: now - 1_000 - i, time_updated: now - 2_000 - i,
+      })),
+      {
+        id: hiddenChild, project_id: Project.ID.global, parent_id: approvedID,
+        directory: outsideDir, title: "HIDDEN-OXP-CHILD",
+        slug: "hidden-oxp-child", version: "test",
+        time_created: now - 5, time_updated: now + 1_000,
+      },
+    ]).run().pipe(Effect.orDie)
+
+    const seen: string[] = []
+    let cursor: string | undefined
+    let firstCursor: string | undefined
+    for (let n = 0; n < 10; n++) {
+      const page = yield* sessions.execute({
+        action: "children", sessionID: approvedID, limit: 2,
+        order: "created", ...(cursor ? { cursor } : {}),
+      })
+      const result = page.structured as {
+        sessions: Array<{ id: string }>; nextCursor?: string; truncated: boolean
+        temporal: { order: string }
+      }
+      expect(result.temporal.order).toBe("session_created_desc")
+      expect(page.output).not.toContain(String(hiddenChild))
+      expect(page.output).not.toContain("HIDDEN-OXP-CHILD")
+      seen.push(...result.sessions.map((row) => row.id))
+      if (!result.nextCursor) {
+        expect(result.truncated).toBe(false)
+        break
+      }
+      if (n === 0) {
+        firstCursor = result.nextCursor
+        // A not-yet-seen worker updates between pages.
+        yield* db.update(SessionTable).set({ time_updated: now + 10_000 })
+          .where(eq(SessionTable.id, older[5]!)).run().pipe(Effect.orDie)
+      }
+      cursor = result.nextCursor
+    }
+    expect(new Set(seen).size).toBe(7)
+    expect(seen.slice().sort()).toEqual([String(childID), ...older.map(String)].sort())
+    const wrongOrder = yield* sessions.execute({
+      action: "children", sessionID: approvedID, limit: 2, order: "recent", cursor: firstCursor,
+    }).pipe(Effect.flip)
+    expect(wrongOrder._tag).toBe("OXP_INVALID_ARGUMENT")
+    expect(JSON.stringify(wrongOrder)).not.toContain(String(hiddenChild))
+    const wrongRoot = yield* sessions.execute({
+      action: "children", sessionID: approvedID, limit: 2,
+      order: "created", rootID: root.id, cursor: firstCursor,
+    }).pipe(Effect.flip)
+    expect(wrongRoot._tag).toBe("OXP_INVALID_ARGUMENT")
+    const invalidOrdering = yield* sessions.execute({
+      action: "list", order: "created", limit: 2,
+    }).pipe(Effect.flip)
+    expect(invalidOrdering._tag).toBe("OXP_INVALID_ARGUMENT")
+
     const selected = yield* sessions.execute({ action: "selection", sessionID: approvedID })
     expect(selected.structured).toMatchObject({
       sessionID: approvedID,
@@ -692,6 +1198,7 @@ describe("OxpSession", () => {
         time_created: Date.now(),
         data: { role: "assistant", time: { created: Date.now() } } as never,
       })
+      .onConflictDoNothing()
       .run()
       .pipe(Effect.orDie)
     const toolPart = SessionV1.ToolPart.make({
@@ -721,6 +1228,7 @@ describe("OxpSession", () => {
         data: toolData as never,
         search_text: partSearchText(toolPart),
       })
+      .onConflictDoNothing()
       .run()
       .pipe(Effect.orDie)
     // This fixture writes PartTable directly, bypassing SessionProjector.
@@ -735,6 +1243,7 @@ describe("OxpSession", () => {
         time_created: Date.now() + 1_000,
         data: { role: "user", time: { created: Date.now() + 1_000 } } as never,
       })
+      .onConflictDoNothing()
       .run()
       .pipe(Effect.orDie)
     yield* db
@@ -751,6 +1260,7 @@ describe("OxpSession", () => {
         } as never,
         search_text: "supervised supervised supervised supervised supervised session",
       })
+      .onConflictDoNothing()
       .run()
       .pipe(Effect.orDie)
 
@@ -788,6 +1298,60 @@ describe("OxpSession", () => {
       tool: "read",
       hits: { tools: [{ partId: "prt_oxp_search_tool", tool: "read" }] },
     })
+
+    // Real OXP dispatcher, not just Exchange: a large authorized search must
+    // preserve useful ranked hits, enforce one bounded structured/text result,
+    // and continue to exclude a stronger matching row from an ungranted root.
+    yield* db.insert(SessionTable).values([
+      ...Array.from({ length: 100 }, (_, i) => ({
+        id: SessionSchema.ID.make(`ses_oxp_overflow_${i.toString().padStart(3, "0")}`),
+        project_id: Project.ID.global,
+        slug: `overflow-${i}`,
+        directory: approvedDir,
+        title: `overflowmarker ${"a forensic title ".repeat(60)} ${i}`,
+        version: "test",
+        time_created: 100 + i,
+        time_updated: 100 + i,
+      })),
+      {
+        id: SessionSchema.ID.make("ses_oxp_overflow_forbidden"),
+        project_id: Project.ID.global,
+        slug: "overflow-forbidden",
+        directory: outsideDir,
+        title: `overflowmarker ${"forbidden ".repeat(100)}`,
+        version: "test",
+        time_created: 100_000,
+        time_updated: 100_000,
+      },
+    ]).run().pipe(Effect.orDie)
+    const large = yield* sessions.execute({
+      action: "search",
+      rootID: root.id,
+      search: "overflowmarker",
+      limit: 100,
+    })
+    expect(large.metadata).toMatchObject({ byteCapped: true, truncated: true, authorizedRoots: 1 })
+    expect(Buffer.byteLength(large.output, "utf8")).toBeLessThanOrEqual(RecoveryBudget.INVOCATION_LIMIT_BYTES)
+    expect(Buffer.byteLength(JSON.stringify({ output: large.output, structured: large.structured }), "utf8") +
+      RecoveryBudget.DISCOVERY_TRANSPORT_RESERVE_BYTES).toBeLessThanOrEqual(RecoveryBudget.INVOCATION_LIMIT_BYTES)
+    expect(Buffer.byteLength(JSON.stringify(large), "utf8")).toBeLessThanOrEqual(RecoveryBudget.INVOCATION_LIMIT_BYTES)
+    expect(JSON.parse(large.output)).toEqual(large.structured)
+    const largeBody = large.structured as {
+      sessions: Array<{ sessionId: string; directory: string }>
+      projection: { status: string; available: { titles: number }; delivered: { titles: number } }
+    }
+    expect(largeBody.sessions.length).toBeGreaterThan(0)
+    expect(largeBody.sessions.length).toBeLessThan(100)
+    expect(largeBody.projection).toMatchObject({
+      status: "byte-capped",
+      available: { titles: 100 },
+    })
+    expect(largeBody.projection.delivered.titles).toBeLessThan(100)
+    expect(largeBody.sessions[0]?.directory).toBe("/" + root.alias)
+    expect(large.output).not.toContain("ses_oxp_overflow_forbidden")
+    expect(large.output).not.toContain(approvedDir)
+    expect(large.output).not.toContain(outsideDir)
+    expect(controlCalls).toEqual([])
   }))
 
   it.live("keeps set_selection account identity first-class and attributes control to the OXP connector principal", Effect.gen(function* () {
@@ -1115,5 +1679,201 @@ describe("OxpSession", () => {
     const error = yield* sessions.execute({ action: "list" }, controller.signal).pipe(Effect.flip)
     expect(error._tag).toBe("OXP_CANCELLED")
     expect(controlCalls).toEqual([])
+  }))
+
+  it.live("uses bounded external invocation egress without treating the inspected Session as its caller", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const { db } = yield* Database.Service
+    const approvedDir = path.join(suite, "approved")
+    yield* Effect.promise(() => fs.mkdir(approvedDir, { recursive: true }))
+    yield* seed(approvedDir, path.join(suite, "outside"))
+    const root = yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+
+    // OXP's own bounded invocation can admit a 32 KiB page. It has no native
+    // caller Session and therefore cannot debit the inspected target's epoch.
+    const bigMessage = SessionV1.MessageID.make("msg_oxp_budget_big")
+    yield* db
+      .insert(MessageTable)
+      .values({
+        id: bigMessage,
+        session_id: approvedID,
+        time_created: Date.now(),
+        data: { role: "user", time: { created: Date.now() } } as never,
+      })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+    const bigPart = SessionV1.PartID.make("prt_oxp_budget_big")
+    yield* db
+      .insert(PartTable)
+      .values({
+        id: bigPart,
+        message_id: bigMessage,
+        session_id: approvedID,
+        time_created: Date.now(),
+        data: { type: "text", text: "O".repeat(40_000), time: { start: Date.now() } } as never,
+        search_text: "",
+      })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+
+    const read = yield* sessions.execute({ action: "read", sessionID: approvedID, messageID: bigMessage, partID: bigPart, maxBytes: 32 * 1024 })
+    const envelope = JSON.parse(read.output) as {
+      sessionID: string
+      text?: string
+      fidelity?: string
+    }
+    expect(read.structured).toEqual(envelope)
+    expect(envelope.fidelity).toBe("original")
+    expect(envelope.text).toContain("O".repeat(512))
+    expect(Buffer.byteLength(read.output, "utf8")).toBeLessThanOrEqual(RecoveryBudget.INVOCATION_LIMIT_BYTES)
+
+    // MCP decode path: both representations expose the SAME authorized page.
+    const mcp = toolResult(read)
+    expect(mcp.content[0]).toEqual({ type: "text", text: read.output })
+    expect(mcp.structuredContent).toMatchObject({ output: read.output, data: envelope })
+    // OXP Code selects `structured ?? output`; both must be the governed page.
+    expect(read.structured ?? read.output).toEqual(envelope)
+
+    // Independent external invocations remain bounded individually, but must
+    // NOT share the inspected Session's native recovery ledger.
+    for (let i = 0; i < 16; i++) {
+      const page = yield* sessions.execute({ action: "read", sessionID: approvedID, messageID: bigMessage, partID: bigPart, maxBytes: 2048 })
+      const parsed = JSON.parse(page.output) as typeof envelope
+      expect(parsed.fidelity).toBe("original")
+      expect(page.structured).toEqual(parsed)
+    }
+  }))
+
+  it.live("external OXP reads cannot debit the inspected Session's native ledger across checkpoints", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const sessions = yield* OxpSession.Service
+    const { db } = yield* Database.Service
+    const approvedDir = path.join(suite, "approved")
+    yield* Effect.promise(() => fs.mkdir(approvedDir, { recursive: true }))
+    yield* seed(approvedDir, path.join(suite, "outside"))
+    yield* roots.approve(approvedDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ sessionSupervision: "approved-roots" })
+
+    const small = SessionV1.MessageID.make("msg_oxp_epoch_small")
+    yield* db
+      .insert(MessageTable)
+      .values({
+        id: small,
+        session_id: approvedID,
+        time_created: Date.now(),
+        data: { role: "user", time: { created: Date.now() } } as never,
+      })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+    const smallPart = SessionV1.PartID.make("prt_oxp_epoch_small")
+    yield* db
+      .insert(PartTable)
+      .values({
+        id: smallPart,
+        message_id: small,
+        session_id: approvedID,
+        time_created: Date.now(),
+        data: { type: "text", text: "small evidence", time: { start: Date.now() } } as never,
+        search_text: "small evidence",
+      })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+
+    const budgetRows = () =>
+      db
+        .select()
+        .from(SessionRecoveryBudgetTable)
+        .where(eq(SessionRecoveryBudgetTable.session_id, approvedID))
+        .all()
+        .pipe(Effect.orDie)
+
+    yield* db.insert(SessionRecoveryBudgetTable).values({
+      id: `${approvedID}\u0000none`,
+      session_id: approvedID,
+      boundary: "none",
+      limit_bytes: RecoveryBudget.DEFAULT_LIMIT_BYTES,
+      used_bytes: RecoveryBudget.DEFAULT_LIMIT_BYTES,
+      updated_at: Date.now(),
+    }).run().pipe(Effect.orDie)
+
+    yield* sessions.execute({ action: "read", sessionID: approvedID, messageID: small, partID: smallPart, maxBytes: 2048 })
+    const first = yield* budgetRows()
+    expect(first).toHaveLength(1)
+    const usedOne = first[0]!.used_bytes
+    expect(usedOne).toBe(RecoveryBudget.DEFAULT_LIMIT_BYTES)
+
+    yield* sessions.execute({ action: "read", sessionID: approvedID, messageID: small, partID: smallPart, maxBytes: 2048 })
+    const second = yield* budgetRows()
+    expect(second).toHaveLength(1)
+    expect(second[0]!.used_bytes).toBe(usedOne)
+
+    // Admit a new checkpoint for this Session: the next read must start a NEW
+    // durable epoch rather than inheriting the consumed allowance.
+    const marker = SessionV1.MessageID.make("msg_oxp_epoch_marker")
+    yield* db
+      .insert(MessageTable)
+      .values({
+        id: marker,
+        session_id: approvedID,
+        time_created: Date.now() + 1000,
+        data: { role: "user", time: { created: Date.now() + 1000 } } as never,
+      })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+    yield* db
+      .insert(PartTable)
+      .values({
+        id: "prt_oxp_epoch_marker" as never,
+        message_id: marker,
+        session_id: approvedID,
+        time_created: Date.now() + 1000,
+        context_compaction: true,
+        data: { type: "compaction", pending: false, checkpoint_message_id: "msg_oxp_epoch_summary" } as never,
+        search_text: "",
+      })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+    const summary = SessionV1.MessageID.make("msg_oxp_epoch_summary")
+    yield* db
+      .insert(MessageTable)
+      .values({
+        id: summary,
+        session_id: approvedID,
+        time_created: Date.now() + 1001,
+        data: { role: "assistant", parentID: marker, summary: true, finish: "stop", time: { created: Date.now() + 1001 } } as never,
+      })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+    yield* db
+      .insert(PartTable)
+      .values({
+        id: "prt_oxp_epoch_summary" as never,
+        message_id: summary,
+        session_id: approvedID,
+        time_created: Date.now() + 1001,
+        data: { type: "text", text: "checkpoint summary", time: { start: Date.now() + 1001 } } as never,
+        search_text: "",
+      })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+
+    yield* sessions.execute({ action: "read", sessionID: approvedID, messageID: small, partID: smallPart, maxBytes: 2048 })
+    const afterReset = yield* budgetRows()
+    expect(afterReset).toHaveLength(1)
+    expect(afterReset[0]!.used_bytes).toBe(usedOne)
   }))
 })

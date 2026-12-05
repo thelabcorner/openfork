@@ -191,6 +191,8 @@ export function TabPreviewPopover(props: {
             data={data()}
             relationships={relationships}
             currentSessionID={sessionID()}
+            groupID={groupID()}
+            group={selectedGroup}
             previewKey={previewKey()}
             server={server()}
             serverCtx={serverCtx}

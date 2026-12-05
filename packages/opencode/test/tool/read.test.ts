@@ -5,6 +5,7 @@ import { Cause, Effect, Exit, Layer, Stream } from "effect"
 import path from "path"
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
+import { brotliCompressSync } from "node:zlib"
 import { Agent } from "../../src/agent/agent"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -18,6 +19,7 @@ import { SessionID, MessageID } from "../../src/session/schema"
 import { Instruction } from "../../src/session/instruction"
 import { InstanceState } from "@/effect/instance-state"
 import { ReadTool } from "../../src/tool/read"
+import { globalReadCache } from "../../src/tool/edit/prior-read"
 import { Truncate } from "@/tool/truncate"
 import { Tool } from "@/tool/tool"
 import { Filesystem } from "@/util/filesystem"
@@ -487,6 +489,12 @@ describe("tool.read truncation", () => {
       const result = yield* exec(dir, { filePath: path.join(dir, "long-line.txt") })
       expect(result.output).toContain("(line truncated to 2000 chars)")
       expect(result.output.length).toBeLessThan(3000)
+      expect(result.metadata.truncated).toBe(true)
+      expect(result.metadata.continuation).toMatchObject({ offset: 1, columnOffset: 2001, limit: 1 })
+      const continuation = result.metadata.continuation as { offset: number; columnOffset: number; limit: number; expectedFingerprint: string }
+      const next = yield* exec(dir, { filePath: path.join(dir, "long-line.txt"), ...continuation })
+      expect(next.metadata.display).toMatchObject({ text: "x".repeat(1000), lineStart: 1, lineEnd: 1 })
+      expect(next.metadata.truncated).toBe(false)
     }),
   )
 
@@ -1036,6 +1044,46 @@ describe("tool.read subtools", () => {
       expect(result.output).toContain("pairing.ts")
       expect(result.output).toContain("may be the wrong one")
       expect(result.metadata.healed).toBe(true)
+    }),
+  )
+
+  it.live("tails the same decompressed representation as read and bounds retained bytes", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const filename = path.join(dir, "trace.br")
+      const content = Array.from({ length: 60 }, (_, i) => "line" + (i + 1) + "x".repeat(1500)).join("\n")
+      yield* Effect.promise(() => Bun.write(filename, brotliCompressSync(content)))
+      const direct = yield* exec(dir, { filePath: filename, offset: 60, limit: 1 })
+      const tail = yield* exec(dir, { filePath: filename, action: "tail", limit: 1 })
+      expect(tail.metadata.display).toMatchObject({ text: "line60" + "x".repeat(1500), lineStart: 60, lineEnd: 60 })
+      expect(tail.metadata.display).toEqual(direct.metadata.display)
+      const capped = yield* exec(dir, { filePath: filename, action: "tail", limit: 60 })
+      expect(capped.metadata.tailBudgetClipped).toBe(true)
+      expect(capped.metadata.truncated).toBe(true)
+      expect(capped.metadata).not.toHaveProperty("nextOffset")
+      expect(capped.output).toContain("Tail byte budget")
+      expect(capped.output).toContain("60: line60")
+    }),
+  )
+
+  it.live("records only complete line windows surviving native provider projection", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const file = path.join(dir, "coverage.txt")
+      yield* put(file, Array.from({ length: 140 }, (_, i) => `line ${i+1}`).join("\n"))
+      yield* exec(dir, { filePath: file, offset: 100, limit: 5 })
+      expect(globalReadCache.get(ctx.sessionID, file)?.ranges).toEqual([{ start: 100, end: 104 }])
+      yield* exec(dir, { filePath: file, offset: 105, limit: 2 })
+      expect(globalReadCache.get(ctx.sessionID, file)?.ranges).toEqual([{ start: 100, end: 106 }])
+      const clipped = path.join(dir, "clipped.txt")
+      const clipped2 = path.join(dir, "clipped2.txt")
+      const large = Array.from({ length: 250 }, (_, i) => `line ${i+1} ` + "x".repeat(1000)).join("\n")
+      yield* put(clipped, large)
+      yield* put(clipped2, large)
+      const result = yield* exec(dir, { filePaths: [clipped, clipped2] })
+      expect(Reflect.get(result.metadata, "providerTruncated")).toBe(true)
+      expect(globalReadCache.get(ctx.sessionID, clipped)?.ranges).toEqual([])
+      expect(globalReadCache.get(ctx.sessionID, clipped2)?.ranges).toEqual([])
     }),
   )
 

@@ -54,6 +54,10 @@ export function OxpTimeline(props: {
   const language = useLanguage()
   const [filter, setFilter] = createSignal<OxpFilter>("all")
   const [query, setQuery] = createSignal("")
+  // Item windowing: render at most WINDOW rows initially, "Show more" grows the
+  // window client-side. Server paging (onLoadOlder) is independent.
+  const WINDOW = 200
+  const [windowSize, setWindowSize] = createSignal(WINDOW)
 
   const ordered = createMemo(() => ascending(props.source.items))
   const visible = createMemo(() => {
@@ -80,6 +84,17 @@ export function OxpTimeline(props: {
     priorEntries = next
     return result
   })
+
+  // Windowing applies over the chronological entry list, newest-first slice.
+  // Entries are ascending (oldest first); the "most recent N" window keeps the tail.
+  const windowedentries = () => {
+    const all = entries()
+    const size = windowSize()
+    if (all.length <= size) return all
+    return all.slice(all.length - size)
+  }
+  const remainingHidden = () => Math.max(0, entries().length - windowedentries().length)
+  const showMore = () => setWindowSize((current) => current + WINDOW)
 
   const counts = createMemo(() => {
     const result: Record<OxpFilter, number> = { all: 0, tools: 0, workers: 0, changes: 0, errors: 0 }
@@ -246,7 +261,7 @@ export function OxpTimeline(props: {
             </Show>
 
             <Show
-              when={entries().length > 0}
+              when={windowedentries().length > 0}
               fallback={
                 <div data-slot="oxp-state">
                   <span data-slot="oxp-state-title">
@@ -257,7 +272,16 @@ export function OxpTimeline(props: {
                 </div>
               }
             >
-              <For each={entries()}>
+              <Show when={remainingHidden() > 0}>
+                <button
+                  type="button"
+                  data-slot="oxp-show-more"
+                  onClick={showMore}
+                >
+                  {language.t("oxpActivity.timeline.showMore", { remaining: remainingHidden() })}
+                </button>
+              </Show>
+              <For each={windowedentries()}>
                 {(entry) => (
                   <Show
                     when={entry.kind === "invocation" && entry}

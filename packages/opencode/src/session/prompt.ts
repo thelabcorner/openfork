@@ -8,6 +8,7 @@ import { SessionTurnProvenance as SharedTurnProvenance } from "@opencode-ai/sche
 import { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
 import os from "os"
 import { SessionID, MessageID, PartID } from "./schema"
+import { titleBaseModel } from "./title-base-model"
 import {
   ModelRef,
   PromptInput,
@@ -50,12 +51,20 @@ import * as Stream from "effect/Stream"
 import { Command } from "../command"
 import { pathToFileURL, fileURLToPath } from "url"
 import { Config } from "@/config/config"
+import { ConfigExperimental } from "@opencode-ai/core/config/experimental"
 import { ConfigMarkdown } from "@/config/markdown"
 import { SessionSummary } from "./summary"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { SessionProcessor } from "./processor"
+import type { WorkerSupervisionContext } from "@/supervision/runtime-graph"
+import * as SupervisionRepository from "@opencode-ai/core/supervision/repository"
+import { makeSupervisionDispatchFence, type SupervisionDispatchRefused } from "@/supervision/dispatch-fence"
+import { ProjectID } from "@opencode-ai/schema/project-id"
+import { WorkspaceID } from "@opencode-ai/schema/workspace-id"
+import { SessionMessage } from "@opencode-ai/schema/session-message"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
+import * as TaskAvailability from "./task-availability"
 import { BackgroundJob } from "@/background/job"
 import { SessionStatus } from "./status"
 import { SessionTelemetry } from "@opencode-ai/core/session/telemetry"
@@ -118,12 +127,15 @@ import { SessionSchema as CoreSessionSchema } from "@opencode-ai/core/session/sc
 import { SessionTitle } from "@opencode-ai/core/session/title"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
+import { TaskForegroundGroup } from "./task-foreground-group"
 import { LLMEvent, LLMResponse, type ToolResultValue } from "@opencode-ai/llm"
 import { SpadSupervisor } from "./spad/supervisor"
 import { makeTurnPolicy } from "./spad/intent"
 import { GoalContext } from "@opencode-ai/core/goal/context"
 import { Goal } from "@opencode-ai/core/goal"
 import { GoalProjection } from "@opencode-ai/core/goal/projection"
+import { SessionTodoProjection } from "@opencode-ai/core/session/todo-projection"
+import { SessionTodoRepository } from "@opencode-ai/core/session/todo-repository"
 import { GoalAutomation } from "@opencode-ai/core/goal/automation"
 import { GoalAuditor } from "@opencode-ai/core/goal/auditor"
 import { makeRuntime as makeGoalAuditorRuntime } from "@/goal/auditor-runtime"
@@ -377,11 +389,13 @@ export interface Interface {
    * explicit user verification, this MUST NOT reset its reservation/lineage.
    */
   readonly recoverGoalAudit: (sessionID: SessionID) => Effect.Effect<void>
-  readonly prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError>
+  readonly prompt: (
+    input: PromptInput,
+  ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError | Session.BusyError>
   /** Alias of canonical prompt ingress; delegated workers retain their protected selection. */
   readonly interactivePrompt: (
     input: PromptInput,
-  ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError>
+  ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError | Session.BusyError>
   /**
    * Trusted first-party user action. Public clients cannot choose provenance;
    * domain handlers use this seam for durable user-owned actions whose semantic
@@ -390,7 +404,7 @@ export interface Interface {
   readonly userActionPrompt: (
     input: PromptInput,
     provenance: UserActionPromptProvenance,
-  ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError>
+  ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError | Session.BusyError>
   /**
    * Host-origin prompt used by host-driven runners (Goal continuation, scheduled
    * tasks). It is not a synthetic user keystroke: it must not supersede
@@ -399,7 +413,19 @@ export interface Interface {
   readonly hostPrompt: (
     input: PromptInput,
     provenance?: HostPromptProvenance,
-  ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError>
+  ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError | Session.BusyError>
+  /**
+   * Admit an agent-sent Goal instruction into a target Session as a trusted
+   * `agent.goal-instruction` host turn. The sender is durable correlation
+   * `ref` and `actor`; the recipient's worker sees it as a delegated agent
+   * authority, never as a human turn.
+   */
+  readonly agentGoalInstruction: (input: {
+    readonly sessionInputID: string
+    readonly targetSessionID: SessionID
+    readonly senderSessionID: SessionID
+    readonly instruction: string
+  }) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError | Session.BusyError>
   /**
    * Trusted current-model Synthetic ingress for first-party host producers.
    * This is deliberately not exposed through the public prompt payload: typed
@@ -437,10 +463,12 @@ export interface Interface {
     requestSentAt: number
     model: { providerID: string; modelID: string; accountID?: string; variant?: string }
   }) => Effect.Effect<boolean>
-  readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts>
+  readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
   readonly retireLimitRecoveryContinuations: (sessionID: SessionID) => Effect.Effect<void>
   readonly shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError | HostOwnedSessionError>
-  readonly command: (input: CommandInput) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError>
+  readonly command: (
+    input: CommandInput,
+  ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError | Session.BusyError>
   readonly resolvePromptParts: (template: string) => Effect.Effect<PromptInput["parts"]>
   /** Generates a fresh title from the session's conversation; returns the title or undefined when nothing usable is produced. */
   readonly regenerateTitle: (input: {
@@ -464,6 +492,11 @@ export class HostOwnedSessionError extends Schema.TaggedErrorClass<HostOwnedSess
     ]),
   },
 ) {}
+
+type DrainHistory = Effect.Success<ReturnType<typeof MessageV2.makeDrainHistory>>
+type DrainHistoryError =
+  ReturnType<DrainHistory["history"]> extends Effect.Effect<any, infer E, any> ? E : never
+type RunLoopError = DrainHistoryError | SupervisionRepository.RepositoryError | SupervisionDispatchRefused
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionPrompt") {}
 
@@ -503,6 +536,7 @@ const layer = Layer.effect(
     const instruction = yield* Instruction.Service
     const state = yield* SessionRunState.Service
     const executionOwner = yield* SessionExecutionOwner.Service
+    const supervisionRepository = yield* SupervisionRepository.Service
     const operatorRecovery = yield* SessionOperatorRecovery.Service
     const revert = yield* SessionRevert.Service
     const turnCheckpoint = yield* TurnCheckpoint.Service
@@ -621,6 +655,7 @@ const layer = Layer.effect(
       providerID: ProviderV2.ID
       modelID: ModelV2.ID
       accountID?: string
+      routeIntent?: ProviderRouteIntent.Info
       explicitAccount?: boolean
       /**
        * Explicitly configured maintenance models may own a distinct provider
@@ -634,6 +669,7 @@ const layer = Layer.effect(
         providerID: input.providerID,
         modelID: input.modelID,
         ...(input.accountID ? { accountID: input.accountID } : {}),
+        ...(input.routeIntent ? { routeIntent: input.routeIntent } : {}),
         ...(input.explicitAccount ? { explicitAccount: true } : {}),
         ...(input.explicitOverride ? { explicitOverride: true } : {}),
         ...(input.route ? { route: input.route } : {}),
@@ -661,19 +697,20 @@ const layer = Layer.effect(
     }
     let dispatchFn: SessionPromptOps["dispatch"] | undefined
     let steerFn: SessionPromptOps["steer"] | undefined
-    const ops = Effect.fn("SessionPrompt.ops")(function* () {
+    const ops: () => Effect.Effect<SessionPromptOps> = Effect.fn("SessionPrompt.ops")(function* () {
       return {
         cancel: (sessionID: SessionID) => cancel(sessionID),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
         // Task/subagent dispatch is a trusted host capability. It may drive an
         // ordinary child Session, but the dedicated Goal Auditor runtime remains
         // the sole execution owner of goal_auditor children.
-        prompt: ((input: PromptInput, provenance?: HostPromptProvenance) =>
-          hostPrompt(input, provenance).pipe(Effect.catch(Effect.die))) as unknown as SessionPromptOps["prompt"],
+        // Errors are part of the contract: image normalization, host admission,
+        // and execution-ownership contention are recoverable domain outcomes.
+        prompt: hostPrompt,
         dispatch: ((input: PromptInput, options?: { wait?: boolean; provenance?: HostPromptProvenance }) =>
           dispatchFn
             ? dispatchFn(input, options)
-            : Effect.die(new Error("dispatch not initialized"))) as SessionPromptOps["dispatch"],
+            : Effect.die(new Error("dispatch not initialized"))),
         // Safe-boundary supervisory steering. Unlike dispatch's `prompt` lane,
         // this admits into the durable trusted host+steer SessionInput lane so a
         // running child promotes it at its next provider-cycle boundary instead
@@ -690,12 +727,14 @@ const layer = Layer.effect(
         ) =>
           steerFn
             ? steerFn(input, provenance)
-            : Effect.die(new Error("steer not initialized"))) as SessionPromptOps["steer"],
+            : Effect.die(new Error("steer not initialized"))),
+        agentGoalInstruction,
       } satisfies SessionPromptOps
     })
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
+      yield* compaction.cancelBackground({ sessionID })
       yield* state.cancel(sessionID)
       yield* goalAutomation.cancel(sessionID)
       yield* clearCurrentLimitRecovery(sessionID)
@@ -703,6 +742,7 @@ const layer = Layer.effect(
 
     const pause = Effect.fn("SessionPrompt.pause")(function* (sessionID: SessionID) {
       yield* Effect.logInfo("pause", { "session.id": sessionID })
+      yield* compaction.cancelBackground({ sessionID })
       yield* state.cancel(sessionID)
       yield* goalAutomation.requeueClaim(sessionID)
       // Pause disarms autonomous and already-requested manual recovery without
@@ -824,12 +864,14 @@ const layer = Layer.effect(
         accountID?: string,
         explicitAccount = false,
         explicitOverride = false,
+        routeIntent?: ProviderRouteIntent.Info,
       ) =>
         resolveMaintenanceModel({
           sessionID: input.sessionID,
           providerID,
           modelID,
           ...(accountID ? { accountID } : {}),
+          ...(routeIntent ? { routeIntent } : {}),
           ...(explicitAccount ? { explicitAccount: true } : {}),
           ...(explicitOverride ? { explicitOverride: true } : {}),
           ...(input.route ? { route: input.route } : {}),
@@ -856,6 +898,7 @@ const layer = Layer.effect(
             input.model.accountID,
             input.model.accountID !== undefined,
             true,
+            input.model.routeIntent,
           )
         : ag.model
           ? yield* resolve(
@@ -1677,30 +1720,34 @@ const layer = Layer.effect(
       if (firstIdx === -1) return
       const firstUser = history[firstIdx]
       if (!firstUser || firstUser.info.role !== "user") return
-      // Prefer the opening message model, then the session row, then the
-      // configured/default model. Legacy V1 sessions can be missing either
-      // message or session model metadata; manual retitle should still work.
-       // Explicit retitle must not depend on a different/default chat model
-       // existing. Resolve that preference only when we actually need it.
-       const fallbackModel =
-         input.model === undefined ? yield* provider.defaultModel().pipe(Effect.option) : Option.none()
-       const baseModel =
-         firstUser.info.model ??
-         (session.model
+      // Prefer the opening message model, then the session row. Only legacy
+      // sessions with neither (and no explicit retitle choice) need the
+      // provider-wide default. Resolving defaultModel eagerly initializes
+      // unrelated provider catalogs: a rejected Genspark catalog credential
+      // previously surfaced as a bogus "title model authentication" failure
+      // even when the title model and the session's model were already known.
+      const baseModel = yield* titleBaseModel<{
+        providerID: ProviderV2.ID
+        modelID: ModelV2.ID
+        accountID?: string
+      }, never, never>({
+        opening: firstUser.info.model,
+        session: session.model
           ? {
               providerID: session.model.providerID,
               modelID: session.model.id,
               ...(session.model.accountID ? { accountID: session.model.accountID } : {}),
             }
-           : undefined) ??
-         Option.getOrUndefined(fallbackModel) ??
-         (input.model
-           ? {
-               providerID: input.model.providerID,
-               modelID: input.model.id,
-               ...(input.model.accountID ? { accountID: input.model.accountID } : {}),
-             }
-           : undefined)
+          : undefined,
+        explicit: input.model
+          ? {
+              providerID: input.model.providerID,
+              modelID: input.model.id,
+              ...(input.model.accountID ? { accountID: input.model.accountID } : {}),
+            }
+          : undefined,
+        fallback: () => provider.defaultModel().pipe(Effect.option, Effect.map(Option.getOrUndefined)),
+      })
       if (!baseModel) {
         yield* Effect.logWarning("regenerate title has no model fallback", {
           sessionID: input.sessionID,
@@ -1749,6 +1796,25 @@ const layer = Layer.effect(
       })
     })
 
+    const updateExecutionStart = Effect.fn("SessionPrompt.updateExecutionStart")(function* (
+      info: SessionV1.Assistant,
+    ) {
+      const token = yield* executionOwner.localActivation(CoreSessionSchema.ID.make(info.sessionID))
+      if (!token) {
+        // This can occur in older integration paths or an independent host.
+        // Do not invent a generation from the wall clock; such turns retain
+        // conservative V1 recovery semantics instead of false certification.
+        yield* Effect.logWarning("V1 assistant start lacks exact local execution token", {
+          sessionID: info.sessionID,
+          messageID: info.id,
+        })
+        return yield* sessions.updateMessage(info)
+      }
+      return yield* sessions.updateMessage(info, {
+        execution: { ownerID: token.ownerID, generation: token.generation },
+      })
+    })
+
     const handleSubtask = Effect.fn("SessionPrompt.handleSubtask")(function* (input: {
       task: SessionV1.SubtaskPart
       model: Provider.Model
@@ -1761,7 +1827,7 @@ const layer = Layer.effect(
       const ctx = yield* InstanceState.context
       const promptOps = yield* ops()
       const taskModel = task.model ? yield* getModel(task.model.providerID, task.model.modelID, sessionID) : model
-      const assistantMessage: SessionV1.Assistant = yield* sessions.updateMessage({
+      const assistantMessage: SessionV1.Assistant = yield* updateExecutionStart({
         id: MessageID.ascending(),
         role: "assistant",
         parentID: lastUser.id,
@@ -1969,6 +2035,9 @@ const layer = Layer.effect(
             if (session.revert) {
               yield* revert.cleanup(session)
             }
+            // A shell turn is a new semantic user turn; a speculative summary
+            // from the previous prefix is no longer reusable.
+            yield* compaction.cancelBackground({ sessionID: input.sessionID })
             const agent = yield* agents.get(input.agent)
             if (!agent) {
               const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
@@ -2018,7 +2087,7 @@ const layer = Layer.effect(
               modelID: model.modelID,
               providerID: model.providerID,
             }
-            yield* sessions.updateMessage(msg)
+            yield* updateExecutionStart(msg)
             const started = Date.now()
             const part: SessionV1.ToolPart = {
               type: "tool",
@@ -2297,6 +2366,47 @@ const layer = Layer.effect(
           subProvider: input.subProvider,
         } satisfies PromptInput,
       }
+    })
+
+    /**
+     * Bind a human follow-up to an ordinary Task child to the immutable
+     * capability the Task runtime stamped at creation. The human may change the
+     * model for one turn (same as a delegated worker), but cannot change the
+     * child's agent, tools/permissions, parent, or producer identity. Pure: no
+     * effectful re-validation is needed because requirePromptable already
+     * checked the capability and rejected mixed/malformed envelopes.
+     */
+    const bindTaskChildUserPrompt = Effect.fn("SessionPrompt.bindTaskChildUserPrompt")(function* (
+      session: Session.Info,
+      input: PromptInput,
+    ) {
+      const capability = SessionMetadataOwnership.taskChildCapability(session.metadata ?? undefined)
+      if (!capability) return yield* delegatedWorkerError(session)
+      // Permission/tool mutation is a separately protected operation. Refuse it
+      // explicitly instead of silently stripping it, matching the delegated
+      // worker seam and making escalation attempts observable.
+      if (Object.keys(input.tools ?? {}).length > 0) {
+        return yield* new HostOwnedSessionError({
+          sessionID: session.id,
+          parentID: capability.parentSessionID as SessionID,
+          kind: "child",
+        })
+      }
+      const protectedVariant =
+        capability.model.variant && capability.model.variant !== "default" ? capability.model.variant : undefined
+      return {
+        ...input,
+        agent: capability.agent,
+        model: input.model ?? {
+          providerID: ProviderV2.ID.make(capability.model.providerID),
+          modelID: ModelV2.ID.make(capability.model.modelID),
+          ...(capability.model.accountID ? { accountID: capability.model.accountID } : {}),
+          ...(capability.model.routeIntent ? { routeIntent: capability.model.routeIntent } : {}),
+        },
+        variant: input.model ? input.variant : (input.variant ?? protectedVariant),
+        tools: undefined,
+        subProvider: input.subProvider,
+      } satisfies PromptInput
     })
 
     const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
@@ -2781,8 +2891,18 @@ const layer = Layer.effect(
         }
 
         if (part.type === "agent") {
-          const perm = Permission.evaluate("task", part.name, ag.permission)
-          const hint = perm.action === "deny" ? " . Invoked by user; guaranteed to exist." : ""
+          const ruleset = Permission.merge(ag.permission, current.permission ?? [])
+          const reason = yield* TaskAvailability.restriction({
+            ruleset,
+            turnTools: input.tools,
+            session: current,
+            sessions,
+            maxDepth: (yield* config.get()).subagent_depth ?? 1,
+          }).pipe(Effect.catch(() => Effect.succeed("Task lineage could not be verified.")))
+          const target = yield* agents.get(part.name)
+          const targetReason = !target ? "The requested agent is not registered."
+            : target.mode === "primary" ? "The requested agent is primary-only."
+            : undefined
           return [
             { ...part, messageID: info.id, sessionID: input.sessionID },
             {
@@ -2790,10 +2910,7 @@ const layer = Layer.effect(
               sessionID: input.sessionID,
               type: "text",
               synthetic: true,
-              text:
-                " Use the above message and context to generate a prompt and call the task tool with subagent: " +
-                part.name +
-                hint,
+              text: TaskAvailability.mentionInstruction(part.name, reason ?? targetReason),
             },
           ]
         }
@@ -2984,6 +3101,18 @@ const layer = Layer.effect(
         SessionMetadataOwnership.isHumanControllableWorker(session.metadata ?? undefined)
       )
         return session
+      // First-class human prompting of an ordinary Task child. The capability is
+      // attached by the Task runtime only to eligible new children; it is absent
+      // on special-agent transcripts and never weakens the producer fences above.
+      if (
+        options?.allowDelegatedWorkerUser &&
+        SessionMetadataOwnership.isHumanControllableTaskChildSession({
+          parentID: session.parentID,
+          agent: session.agent,
+          metadata: session.metadata ?? undefined,
+        })
+      )
+        return session
       return yield* new HostOwnedSessionError({
         sessionID,
         parentID: session.parentID,
@@ -3108,7 +3237,15 @@ const layer = Layer.effect(
       yield* sessions.setPaused({ sessionID, pausedAt: undefined })
     })
 
-    const promptInternal = Effect.fn("SessionPrompt.promptInternal")(function* (
+    const promptInternal: (
+      input: PromptInput,
+      origin: "user" | "host",
+      provenance: SessionV1.UserTurnProvenance,
+      hostPrincipalRef?: string,
+      options?: { allowDelegatedWorkerUser?: boolean },
+    ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError | Session.BusyError> = Effect.fn(
+      "SessionPrompt.promptInternal",
+    )(function* (
       input: PromptInput,
       origin: "user" | "host",
       provenance: SessionV1.UserTurnProvenance,
@@ -3126,6 +3263,14 @@ const layer = Layer.effect(
         const bound = yield* bindDelegatedWorkerUserPrompt(session, input)
         effectiveInput = bound.input
         protectedDelegation = bound.delegation
+      }
+      if (
+        origin === "user" &&
+        options?.allowDelegatedWorkerUser &&
+        SessionMetadataOwnership.hasTaskChildCapability(session.metadata ?? undefined) &&
+        !SessionMetadataOwnership.hasWorkerDelegationOrigin(session.metadata ?? undefined)
+      ) {
+        effectiveInput = yield* bindTaskChildUserPrompt(session, input)
       }
       if (origin === "host" && SessionMetadataOwnership.hasScheduledTaskOrigin(session.metadata ?? undefined)) {
         const scheduled = ScheduledTaskProvenance.parseSessionMetadata(session.metadata)
@@ -3165,6 +3310,10 @@ const layer = Layer.effect(
       // settlement observes the missing reservation and cannot resurrect it.
       if (origin === "user") yield* goalAutomation.cancel(input.sessionID)
       yield* revert.cleanup(session)
+      // Any newly admitted conversational turn invalidates a summary prepared
+      // from an older prefix. Revalidation remains authoritative; this only
+      // releases the speculative fiber and its retained memory promptly.
+      yield* compaction.cancelBackground({ sessionID: input.sessionID })
       const message = yield* createUserMessage(effectiveInput, provenance, protectedDelegation)
       if (origin === "user") {
         // The user has taken control after any prior provider-limit stop. Clear
@@ -3247,7 +3396,12 @@ const layer = Layer.effect(
         allowDelegatedWorkerUser: true,
       })
     })
-    const hostPrompt = Effect.fn("SessionPrompt.hostPrompt")(function* (
+    const hostPrompt: (
+      input: PromptInput,
+      provenance?: HostPromptProvenance,
+    ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError | Session.BusyError> = Effect.fn(
+      "SessionPrompt.hostPrompt",
+    )(function* (
       input: PromptInput,
       provenance?: HostPromptProvenance,
     ) {
@@ -3285,6 +3439,31 @@ const layer = Layer.effect(
       )
     })
 
+    const agentGoalInstruction: Interface["agentGoalInstruction"] = Effect.fn("SessionPrompt.agentGoalInstruction")(function* (input) {
+      if (!input.instruction.trim()) {
+        return yield* Effect.die(new Error("agentGoalInstruction requires a non-empty instruction"))
+      }
+      // Cross-session validation: sender and target must both exist and live in
+      // the same directory. The producer stamps `agent.goal-instruction` with
+      // the sender Session as correlation ref/actor — the only place this
+      // source is minted — so a recipient can never fabricate it from text.
+      const sender = yield* sessions.get(input.senderSessionID).pipe(Effect.orDie)
+      const target = yield* sessions.get(input.targetSessionID).pipe(Effect.orDie)
+      if (sender.directory !== target.directory) {
+        return yield* Effect.die(
+          new Error(`agentGoalInstruction sender ${input.senderSessionID} and target ${input.targetSessionID} are in different directories`),
+        )
+      }
+      return yield* hostPrompt(
+        {
+          sessionID: input.targetSessionID,
+          messageID: MessageID.make(input.sessionInputID),
+          parts: [{ type: "text", text: input.instruction.trim() }],
+        },
+        { source: SessionTurnProvenance.Source.AgentGoalInstruction, ref: String(input.senderSessionID) },
+      )
+    })
+
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
       const match = yield* sessions.findMessage(sessionID, (m) => m.info.role !== "user").pipe(Effect.orDie)
       if (Option.isSome(match)) return match.value
@@ -3300,7 +3479,8 @@ const layer = Layer.effect(
       const newer: SessionV1.WithParts[] = []
       let before: string | undefined
       while (true) {
-        const page = yield* MessageV2.page({ sessionID, limit: 50, before }).pipe(
+        // Goal audit's full-part history must not occupy the foreground writer.
+        const page = yield* MessageV2.historyPage({ sessionID, limit: 50, before }).pipe(
           Effect.provideService(Database.Service, database),
           Effect.orDie,
         )
@@ -3342,6 +3522,12 @@ const layer = Layer.effect(
             inspectionRoot: ctx.directory,
             latestWork: input.latestWork,
             ...(input.reservationID ? { reservationID: input.reservationID } : {}),
+            handoff: {
+              origin: input.origin,
+              sourceMessageID: input.sourceMessageID,
+              ...(input.expectedLatestUserSeq === undefined
+                ? {} : { expectedLatestUserSeq: input.expectedLatestUserSeq }),
+            },
           },
           makeGoalAuditorRuntime(
             provider,
@@ -3354,6 +3540,31 @@ const layer = Layer.effect(
         lease = { auditorSessionID: audit.auditorSessionID, auditStartedAt: audit.auditStartedAt }
       }
 
+      // The terminal tool's success is not a durable Goal decision. Persist
+      // the validated artifact under its exact lease BEFORE reconciliation so
+      // a crash/interrupt cannot force another expensive model audit.
+      let auditAttemptID: string | undefined
+      if (audit.ok && audit.auditorSessionID && audit.auditStartedAt !== undefined) {
+        auditAttemptID = `${audit.auditorSessionID}:${audit.auditStartedAt}`
+        const staged = yield* goalAutomation.stageAudit({
+          sessionID: input.sessionID,
+          auditorSessionID: audit.auditorSessionID,
+          auditStartedAt: audit.auditStartedAt,
+          staged: {
+            attemptID: auditAttemptID,
+            auditorSessionID: audit.auditorSessionID,
+            goalRevision: audit.goalRevision,
+            verdict: audit.verdict,
+            model: audit.model,
+            origin: input.origin,
+            ...(input.reservationID ? { reservationID: input.reservationID } : {}),
+            sourceMessageID: input.sourceMessageID,
+            ...(input.expectedLatestUserSeq === undefined ? {} : { expectedLatestUserSeq: input.expectedLatestUserSeq }),
+          },
+        })
+        if (!staged) return { continue: false, reason: "audit_superseded" } as const
+      }
+
       const supersededByUser = (yield* SessionInput.latestUserSeq(db, input.sessionID)) !== input.expectedLatestUserSeq
 
       return yield* goalAutomation.afterTurn({
@@ -3363,12 +3574,15 @@ const layer = Layer.effect(
         sourceMessageID: input.sourceMessageID,
         expectedLatestUserSeq: input.expectedLatestUserSeq,
         ...(supersededByUser ? { supersededByUser: true } : {}),
-        audit,
+        audit: audit.ok && auditAttemptID ? { ...audit, auditAttemptID } : audit,
         requireAuditCursor: audit.auditorSessionID !== undefined,
       })
       }).pipe(Effect.onExit((exit) =>
         Exit.isFailure(exit) && lease
-          ? goalAutomation.deferAudit(input.sessionID, lease).pipe(Effect.asVoid)
+          ? goalAutomation.deferAudit(input.sessionID, {
+              ...lease,
+              failure: `Goal audit handoff interrupted: ${Cause.pretty(exit.cause)}`,
+            }).pipe(Effect.asVoid)
           : Effect.void,
       ))
     })
@@ -3513,6 +3727,127 @@ const layer = Layer.effect(
         published++
       }
       return published
+    })
+
+    const reconcileTodoState = Effect.fn("SessionPrompt.reconcileTodoState")(function* (
+      sessionID: SessionID,
+      messages: SessionV1.WithParts[],
+    ) {
+      const compaction = MessageV2.latestCompletedCompaction(messages)
+      const current = new Map<string, SessionV1.WithParts>()
+      for (const message of messages) {
+        if (!SessionTurnProvenance.isStateProjectionTurn(message)) continue
+        if (message.info.role !== "user" || message.info.provenance?.owner !== "host") continue
+        if (message.info.provenance.source !== SessionTodoProjection.SOURCE) continue
+        if (compaction && !isAfterV1(message.info, compaction.info)) continue
+        const previous = current.get(SessionTodoProjection.SOURCE)
+        if (!previous || isAfterV1(message.info, previous.info)) current.set(SessionTodoProjection.SOURCE, message)
+      }
+
+      const loaded = yield* SessionTodoRepository.readBounded(
+        database.readDb,
+        sessionID as never,
+        SessionTodoProjection.MAX_ITEMS,
+      ).pipe(
+        Effect.map((value) => ({ status: "available" as const, ...value })),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterrupts(cause),
+          () => Effect.succeed({ status: "unavailable" as const }),
+        ),
+      )
+      const previous = current.get(SessionTodoProjection.SOURCE)
+      // After compaction the effective projection is reset, but compacted tool
+      // history may still summarize an older plan. Publish explicit current
+      // truth (none/unavailable) so stale summary text is visibly superseded.
+      const mustSupersede = previous !== undefined || compaction !== undefined
+      const value =
+        loaded.status === "unavailable"
+          ? mustSupersede
+            ? SessionTodoProjection.unavailableSection()
+            : undefined
+          : loaded.total === 0
+            ? mustSupersede
+              ? SessionTodoProjection.noneSection()
+              : undefined
+            : SessionTodoProjection.section(loaded)
+      if (!value) return 0
+
+      const anchor = MessageV2.latest(messages).user
+      if (!anchor) return 0
+
+      if (previous) {
+        const previousProvenance =
+          previous.info.role === "user" && previous.info.provenance?.owner === "host"
+            ? previous.info.provenance
+            : undefined
+        if (!previousProvenance)
+          return yield* Effect.die(`Malformed ${SessionTodoProjection.SOURCE} projection: ${previous.info.id}`)
+        if (previousProvenance.ref === value.ref) {
+          const exact =
+            previous.parts.length === 1 &&
+            previous.parts[0]?.type === "text" &&
+            previous.parts[0].synthetic === true &&
+            previous.parts[0].text === value.text
+          if (exact) return 0
+          if (previous.parts.length > 0)
+            return yield* Effect.die(
+              `Todo projection ${previous.info.id} claims the current semantic digest with different bytes`,
+            )
+        }
+      }
+
+      const messageID = MessageID.make(
+        SessionTodoProjection.publicationMessageID({
+          sessionID: sessionID as never,
+          section: value,
+          ...(compaction ? { resetBoundary: compaction.info.id as never } : {}),
+          ...(previous ? { predecessor: previous.info.id as never } : {}),
+        }),
+      )
+      const partID = PartID.make(`prt_todo_projection_${messageID.slice("msg_todo_projection_".length)}`)
+      const provenance = SessionTurnProvenance.host(value.source, { ref: value.ref })
+      const existing = yield* MessageV2.get({ sessionID, messageID }).pipe(Effect.option)
+      if (Option.isSome(existing)) {
+        const stored = existing.value
+        if (stored.info.role !== "user" || !SessionTurnProvenance.hasHostCorrelation(stored, value.source, value.ref))
+          return yield* Effect.die(`Todo projection message ${messageID} conflicts with its deterministic identity`)
+        const exact =
+          stored.parts.length === 1 &&
+          stored.parts[0]?.type === "text" &&
+          stored.parts[0].synthetic === true &&
+          stored.parts[0].text === value.text
+        if (exact) return 0
+        if (stored.parts.length > 0)
+          return yield* Effect.die(`Todo projection message ${messageID} has conflicting durable parts`)
+        yield* sessions.updatePart({
+          id: partID,
+          messageID,
+          sessionID,
+          type: "text",
+          text: value.text,
+          synthetic: true,
+        } satisfies SessionV1.TextPart)
+        return 1
+      }
+
+      yield* sessions.updateMessage({
+        id: messageID,
+        role: "user",
+        provenance,
+        sessionID,
+        time: { created: Date.now() },
+        agent: anchor.agent,
+        model: anchor.model,
+      } satisfies SessionV1.User)
+      yield* sessions.updatePart({
+        id: partID,
+        messageID,
+        sessionID,
+        type: "text",
+        text: value.text,
+        synthetic: true,
+      } satisfies SessionV1.TextPart)
+      return 1
     })
 
     const materializeGoalContinuation = Effect.fn("SessionPrompt.materializeGoalContinuation")(function* (
@@ -3699,12 +4034,12 @@ const layer = Layer.effect(
       return repaired
     })
 
-    const runLoopBody = Effect.fn("SessionPrompt.runBody")(function* (
+    const runLoopBody: (
       sessionID: SessionID,
-      historyProjection: ReturnType<typeof MessageV2.makeDrainHistory> extends Effect.Effect<infer A, any, any>
-        ? A
-        : never,
-    ) {
+      historyProjection: DrainHistory,
+    ) => Effect.Effect<SessionV1.WithParts, RunLoopError, Database.Service> = Effect.fn(
+      "SessionPrompt.runBody",
+    )(function* (sessionID: SessionID, historyProjection: DrainHistory) {
       const ctx = yield* InstanceState.context
       let structured: unknown
       let step = 0
@@ -3718,6 +4053,12 @@ const layer = Layer.effect(
       let goalCycleUserFence: number | undefined
       let goalCycleUserFenceCaptured = false
       let recoveryGenerationPending: number | undefined
+      // The exact model/route resolved for the provider step that produced the
+      // latest assistant turn. Background compaction may only schedule from a
+      // completed text-only turn using this already-resolved identity; it must
+      // never pay a second provider/route resolution in the quiescence path.
+      let primaryTurnModel: Provider.Model | undefined
+      let primaryTurnRoute: ProviderRouteResolution.RouteAttribution | undefined
       const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
       // Hard pause gate (V1): a paused session must not start any provider
       // work. Prompt admission already gates, but direct loop callers (resume,
@@ -3928,7 +4269,7 @@ const layer = Layer.effect(
           const lane = yield* SessionInput.nextPendingLane(db, sessionID)
           if (!lane) break
           const cutoff = yield* EventV2.latestSequence(db, sessionID)
-          const result = yield* SessionInput.promoteLane(db, events, sessionID, lane, cutoff)
+          const result = yield* SessionInput.promoteLane(db, events, sessionID, lane, cutoff, "v1")
           if (result.promoted > 0) {
             promotedClass = lane.admissionClass
             // Promotion is the first producer-owned proof that this queued lane
@@ -3976,7 +4317,13 @@ const layer = Layer.effect(
         if ((yield* reconcileGoalState(sessionID, msgs)) > 0) {
           msgs = yield* historyProjection.history()
         }
+        if ((yield* reconcileTodoState(sessionID, msgs)) > 0) {
+          msgs = yield* historyProjection.history()
+        }
         if (goalReservation && materializedGoalReservationID !== goalReservation.id && !recoveryWasMaterialized) {
+          // A Goal continuation is a new semantic turn. Any speculative summary
+          // prepared from the pre-continuation prefix is no longer reusable.
+          yield* compaction.cancelBackground({ sessionID })
           const changed = yield* materializeGoalContinuation(goalReservation, msgs).pipe(
             Effect.onError(() => goalAutomation.release({ sessionID, reservationID: goalReservation!.id })),
           )
@@ -3994,7 +4341,7 @@ const layer = Layer.effect(
         {
           const maybeCompiled = yield* Effect.gen(function* () {
             const { EffectiveContextCompiler } = yield* Effect.promise(() => import("./context/compiler"))
-            const compiled = yield* (EffectiveContextCompiler.compileForSession as any)({
+            const compiled = yield* EffectiveContextCompiler.compileForSession({
               messages: msgs,
               sessionID,
             }).pipe(Effect.provideService(Database.Service, database))
@@ -4032,12 +4379,12 @@ const layer = Layer.effect(
               }).pipe(Effect.as(undefined)),
             ),
           )
-          if (maybeCompiled) msgs = (maybeCompiled as any).effective as any
+          if (maybeCompiled) msgs = maybeCompiled.effective
         }
 
-        const { user: lastUser, assistant: previousAssistant, finished: lastFinished, tasks } = MessageV2.latest(msgs)
-
-        if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
+        const { user: activeUser, assistant: previousAssistant, finished: lastFinished, tasks } = MessageV2.latest(msgs)
+        if (!activeUser) throw new Error("No user message found in stream. This should never happen.")
+        let lastUser = activeUser
 
         const lastUserMsg = msgs.findLast((msg) => msg.info.role === "user" && msg.info.id === lastUser.id)
         const causalRootID = SessionTurnProvenance.causalRootMessageID(lastUserMsg)
@@ -4147,6 +4494,29 @@ const layer = Layer.effect(
                 callID: orphan.callID,
               })
             }
+            // Quiescence is the only safe scheduling point: the turn is
+            // terminal, no newer input is pending, and the effective history
+            // and measured tokens are already loaded. Scheduling from the
+            // next loop iteration is unreachable because this branch breaks.
+            if (
+              lastFinished &&
+              lastFinished.summary !== true &&
+              lastFinished.finish === "stop" &&
+              lastFinished.parentID === lastUser.id &&
+              !hasToolCalls &&
+              primaryTurnModel &&
+              primaryTurnModel.providerID === lastFinished.providerID &&
+              primaryTurnModel.id === lastFinished.modelID
+            ) {
+              yield* compaction.startBackground({
+                parentID: lastUser.id,
+                messages: msgs,
+                sessionID,
+                tokens: lastFinished.tokens,
+                primaryModel: primaryTurnModel,
+                ...(primaryTurnRoute ? { route: primaryTurnRoute } : {}),
+              })
+            }
             yield* Effect.logInfo("exiting loop", { "session.id": sessionID })
             break
           }
@@ -4178,6 +4548,24 @@ const layer = Layer.effect(
         const routeInput = workerRootMsg
           ? yield* SessionInput.findEntry(db, CurrentSessionMessage.ID.make(workerRootMsg.info.id))
           : undefined
+        const frozenExecution = routeInput?.item.type === "user" ? routeInput.item.execution : undefined
+        if (frozenExecution) {
+          // The canonical admission, not the mutable Session selector or a
+          // host-derived continuation's compatibility defaults, owns this
+          // task's execution. Reject a modified root before provider routing.
+          if (routeInput?.sessionID !== sessionID || routeInput.promotedSeq === undefined ||
+            routeInput.revokedSeq !== undefined || workerRootMsg?.info.role !== "user" ||
+            !SessionInput.sameUserExecution(frozenExecution,
+              SessionInput.userExecutionFromV1(workerRootMsg.info.agent, workerRootMsg.info.model)))
+            return yield* Effect.die(new Error("Confirmed task execution selection no longer matches its durable root"))
+          const selected = frozenExecution.model
+          lastUser = { ...lastUser, agent: frozenExecution.agent, model: {
+            providerID: selected.providerID, modelID: selected.id,
+            ...(selected.accountID === undefined ? {} : { accountID: selected.accountID }),
+            ...(selected.variant === undefined ? {} : { variant: selected.variant }),
+            ...(selected.routeIntent === undefined ? {} : { routeIntent: selected.routeIntent }),
+          } }
+        }
         const matchesSelectedModel = (model: { providerID: string; modelID: string; accountID?: string } | undefined) =>
           !!model &&
           model.providerID === String(lastUser.model.providerID) &&
@@ -4212,7 +4600,7 @@ const layer = Layer.effect(
           ? delegationModel?.routeIntent
           : undefined
         const userOwnedTurn = SessionTurnProvenance.resolveInfo(lastUser)?.owner === "user"
-        const routeIntent = userOwnedTurn
+        const routeIntent = frozenExecution ? frozenExecution.model.routeIntent : userOwnedTurn
           ? lastUser.model.routeIntent
           : rootRouteIntent ?? workerRouteIntent ?? lastUser.model.routeIntent
         const routed = yield* provider
@@ -4252,10 +4640,21 @@ const layer = Layer.effect(
                 .pipe(Effect.andThen(Effect.die(err))),
             ),
           )
+        const providerRouteAttribution = routed?.route.attribution
+        // A hard pin must have a committed matching account at the actual
+        // worker dispatch boundary. Never turn an unavailable pin into a
+        // direct-provider lookup with ambient credentials.
+        const explicitPin = frozenExecution?.model.routeIntent?.kind === "account"
+          ? frozenExecution.model.routeIntent.accountID : frozenExecution?.model.accountID
+        if (explicitPin && (providerRouteAttribution?.routeKind !== "account" ||
+          providerRouteAttribution.accountID !== explicitPin ||
+          providerRouteAttribution.providerID !== frozenExecution?.model.providerID))
+          return yield* Effect.die(new Error("Confirmed task account route unavailable"))
         const model =
           routed?.model ??
           (yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID, lastUser.model.accountID))
-        const providerRouteAttribution = routed?.route.attribution
+        primaryTurnModel = model
+        primaryTurnRoute = providerRouteAttribution
         const routeAttribution = usageRoute(providerRouteAttribution)
 
         // Title is same-Session maintenance. Do not start it until the primary
@@ -4302,6 +4701,7 @@ const layer = Layer.effect(
           // another full transcript query while ensuring current Goal state is
           // durable even when compaction stops rather than auto-continues.
           yield* reconcileGoalState(sessionID, MessageV2.filterCompacted(afterCompaction))
+          yield* reconcileTodoState(sessionID, MessageV2.filterCompacted(afterCompaction))
           // Compaction is also an execution-context reset for an in-flight Goal
           // cycle. The reservation itself remains the same durable decision, but
           // its host continuation may now sit behind the compacted boundary.
@@ -4386,7 +4786,7 @@ const layer = Layer.effect(
           time: { created: Date.now() },
           sessionID,
         }
-        yield* sessions.updateMessage(msg)
+        yield* updateExecutionStart(msg)
 
         const finalizeInterruptedAssistant = Effect.gen(function* () {
           if (msg.time.completed) return
@@ -4397,6 +4797,36 @@ const layer = Layer.effect(
           msg.time.completed = Date.now()
           yield* sessions.updateMessage(msg)
         })
+
+        // A real CSM pair is discovered by the attempt owner, not by an
+        // EventV2 history poll or an ordinary model tool. Only the canonical
+        // worker root may supply objective/steering provenance; Goal automation,
+        // nested children, and special-agent Sessions keep their own owners.
+        const csmEnabled = ConfigExperimental.continuousSupervisionAvailable((yield* config.get()).experimental)
+        const csmRootMessageID = workerRootMsg?.info.id
+        const csmSource: WorkerSupervisionContext | undefined =
+          csmEnabled && csmRootMessageID && workerRootMsg && !session.parentID && !goalReservation &&
+          !(yield* goals.focused(sessionID))
+            ? {
+                workerRootMessageID: SessionMessage.ID.make(csmRootMessageID),
+                objective: visibleWorkerPromptText(workerRootMsg),
+                ...(providerRouteAttribution ? { route: providerRouteAttribution } : {}),
+                admit: (decision) => {
+                  if (decision.kind !== "steer" || !decision.guidance || !steerFn)
+                    return Effect.fail(new Error("Continuous supervisor steer unavailable"))
+                  return steerFn({
+                    sessionID,
+                    parts: [{ type: "text", text: decision.guidance }],
+                  }, {
+                    // The reviewer is a host-owned special agent, never a
+                    // user-authored or root-authorizing HostPrompt turn.
+                    source: SessionTurnProvenance.Source.SupervisionAuditor,
+                    sourceMessageID: MessageID.make(csmRootMessageID),
+                    ref: `csm:${decision.id}`,
+                  }).pipe(Effect.map((admitted) => ({ sessionID: admitted.info.sessionID })))
+                },
+              }
+            : undefined
 
         const handle = yield* Effect.gen(function* () {
           // TurnCheckpoint started this capture before any provider/tool work.
@@ -4409,6 +4839,7 @@ const layer = Layer.effect(
             model,
             projectID: session.projectID,
             durableHistory: msgs,
+            ...(csmSource ? { supervision: csmSource } : {}),
             ...(routeAttribution ? { routeAttribution } : {}),
             ...(routed?.route.lease ? { routeLease: routed.route.lease } : {}),
             spad,
@@ -4425,11 +4856,30 @@ const layer = Layer.effect(
             ? SessionInput.authorizedAgentNames(canonicalWorkerInput.item)
             : new Set((workerRootMsg?.parts ?? []).flatMap((part) => (part.type === "agent" ? [part.name] : [])))
           const promptOps = yield* ops()
+          const taskRestriction = yield* TaskAvailability.restriction({
+            ruleset: Permission.merge(agent.permission, session.permission ?? []),
+            turnTools: lastUser.tools,
+            session,
+            sessions,
+            maxDepth: (yield* config.get()).subagent_depth ?? 1,
+          }).pipe(Effect.catch(() => Effect.succeed("Task lineage could not be verified.")))
 
-          const tools = yield* SessionTools.resolve({
-            agent,
+           const dispatchFence = makeSupervisionDispatchFence({
+             scope: {
+               workerSessionID: session.id,
+               projectID: ProjectID.make(session.projectID),
+               workspaceID: session.workspaceID ? WorkspaceID.make(session.workspaceID) : null,
+               directory: session.directory,
+             },
+             repository: supervisionRepository,
+           })
+           const tools = yield* SessionTools.resolve({
+             dispatchFence,
+             agent,
             session,
             model,
+            turnTools: lastUser.tools,
+            taskRestriction: taskRestriction ?? null,
             processor: handle,
             authorizedAgentNames,
             workerRootMessageID: workerRootMsg?.info.id,
@@ -4487,32 +4937,46 @@ const layer = Layer.effect(
 
           const [skills, env, instructions, mcpInstructions, goalSystem, modelMsgs] = yield* Effect.all([
             sys.skills(agent),
-            sys.environment(model),
+            sys.environment(model, {
+              sessionID: session.id,
+              ...(session.parentID === undefined ? {} : { parentSessionID: session.parentID }),
+            }),
             instruction.system().pipe(Effect.orDie),
             sys.mcp(agent, session.permission),
             goalContext.render(sessionID),
             MessageV2.toModelMessagesEffect(providerHistory, model),
           ])
 
-          const explicitToolContext = yield* SessionTools.explicitToolMentionContext({
-            agent,
-            text: visibleWorkerPromptText(workerRootMsg),
-            permission: session.permission,
-            providerTools: tools,
-            excludedMentions: (workerRootMsg?.parts ?? []).flatMap((part) => {
-              if (part.type === "agent" && part.source) return [part.source]
-              if (part.type === "file" && part.source?.text) return [part.source.text]
-              return []
-            }),
-          }).pipe(
-            Effect.provideService(ToolRegistry.Service, registry),
-            Effect.catch((error) =>
-              Effect.logWarning("explicit tool mention context failed", {
-                sessionID,
-                error: String(error),
-              }).pipe(Effect.as(undefined)),
-            ),
-          )
+          // The mention hint is turn-scoped harness metadata, not a standing
+          // user request. Inject it only on the first provider step of the
+          // current cycle, and only for mentions the model has not already
+          // invoked since the worker root: re-appending this user-role block
+          // on later steps makes models re-address it as a fresh request
+          // ("already done") instead of continuing the actual task.
+          const explicitToolContext =
+            step === 1
+              ? yield* SessionTools.explicitToolMentionContext({
+                  agent,
+                  text: visibleWorkerPromptText(workerRootMsg),
+                  permission: session.permission,
+                  providerTools: tools,
+                  turnTools: lastUser.tools,
+                  invoked: SessionTools.invokedToolIds(msgs, workerRootMsg?.info.id),
+                  excludedMentions: (workerRootMsg?.parts ?? []).flatMap((part) => {
+                    if (part.type === "agent" && part.source) return [part.source]
+                    if (part.type === "file" && part.source?.text) return [part.source.text]
+                    return []
+                  }),
+                }).pipe(
+                  Effect.provideService(ToolRegistry.Service, registry),
+                  Effect.catch((error) =>
+                    Effect.logWarning("explicit tool mention context failed", {
+                      sessionID,
+                      error: String(error),
+                    }).pipe(Effect.as(undefined)),
+                  ),
+                )
+              : undefined
 
           const system = [
             ...env,
@@ -4525,6 +4989,7 @@ const layer = Layer.effect(
           const format = lastUser.format ?? { type: "text" as const }
           if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
 
+          const foregroundTaskGroup = Option.getOrUndefined(yield* Effect.serviceOption(TaskForegroundGroup.Service))
           const result = yield* handle
             .process({
               user: lastUser,
@@ -4543,6 +5008,13 @@ const layer = Layer.effect(
               toolChoice: format.type === "json_schema" ? "required" : undefined,
             })
             .pipe(
+              // Provider tool-call group has settled: retire its Task-only
+              // cooperative-yield state. Never leak a yield into a later
+              // assistant message, including failed/aborted provider steps.
+              Effect.ensuring(foregroundTaskGroup ? foregroundTaskGroup.close({
+                parentSessionID: sessionID,
+                assistantMessageID: handle.message.id,
+              }) : Effect.void),
               Effect.onError(() =>
                 goalReservation
                   ? goalAutomation.release({ sessionID, reservationID: goalReservation.id })
@@ -4742,6 +5214,66 @@ const layer = Layer.effect(
             (yield* goalAutomation.shouldAudit(sessionID))
           )
             return "goal-audit" as const
+          // Private opt-in CSM terminal review. The processor exposes only a
+          // physically settled successful attempt, with consent frozen before
+          // the first provider pull. Run under the current execution owner,
+          // after the Goal handoff and before ordinary drain/owner release.
+          // An objection is an inspectable receipt unless separate, explicit
+          // per-root correction authority wins the canonical admission transaction.
+          if (result === "continue" && finished && !handle.message.error &&
+              !handle.hasNonProviderToolCalls && !goalSystem && !goalReservation &&
+              workerRootMsg && handle.completionAttempt) {
+            const reviewed = yield* handle.completionAttempt.finalize({
+              parentMessageID: handle.message.parentID,
+              workerRootMessageID: SessionMessage.ID.make(workerRootMsg.info.id),
+            })
+            yield* Effect.logInfo("continuous supervisor terminal review", {
+              sessionID, assistantMessageID: handle.message.id, outcome: reviewed.kind,
+              ...("reason" in reviewed ? { reason: reviewed.reason } : {}),
+            })
+            const authority = handle.completionAttempt
+            if (reviewed.kind === "reviewed" && reviewed.objection && authority.consent.allowOneCorrection === true) {
+              // The auditor may suggest a correction but cannot select the
+              // worker route, fabricate a user turn, or bypass the input arbiter.
+              const admitted = yield* Effect.gen(function* () {
+                const receipt = yield* supervisionRepository.receipt(authority.scope, reviewed.decisionID)
+                if (receipt?.decision.kind !== "object_completion") return false
+                const root = authority.consent.rootMessageID
+                const entry = yield* SessionInput.admitSynthetic(db, events, {
+                  id: SupervisionRepository.completionCorrectionID(sessionID, root),
+                  sessionID: CoreSessionSchema.ID.make(sessionID),
+                  content: { text: SupervisionRepository.completionCorrectionText(receipt.decision) },
+                  origin: SessionInput.SyntheticOrigin.make({
+                    producer: SharedTurnProvenance.Source.SupervisionCompletionCorrection,
+                    actor: { type: "host" }, ref: reviewed.decisionID,
+                    cause: { sessionID: CoreSessionSchema.ID.make(sessionID), messageID: root },
+                  }),
+                  admissionClass: "automatic", delivery: "queue", userPreemptible: true,
+                  expectedLatestUserSeq: authority.consent.humanAdmittedSeq,
+                  rejectExisting: true,
+                  execution: {
+                    agent: lastUser.agent,
+                    model: {
+                      providerID: ProviderV2.ID.make(lastUser.model.providerID),
+                      id: ModelV2.ID.make(lastUser.model.modelID),
+                      ...(lastUser.model.accountID ? { accountID: lastUser.model.accountID } : {}),
+                      ...(lastUser.model.variant ? { variant: ModelV2.VariantID.make(lastUser.model.variant) } : {}),
+                    },
+                    ...(lastUser.model.routeIntent ? { routeIntent: lastUser.model.routeIntent } : {}),
+                  },
+                })
+                return entry.revokedSeq === undefined
+              }).pipe(Effect.catchCause(cause => Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.succeed(false)))
+              // A failed or uncertain admission is not retried; the ordinary
+              // durable inbox is the only wake owner. No second worker starts.
+              if (admitted) {
+                step = 0
+                return "continue" as const
+              }
+            }
+          }
           if (
             recoverySettledWithoutPending &&
             !goalSystem &&
@@ -4796,6 +5328,7 @@ const layer = Layer.effect(
           // state. Publish that complete state only after the worker/auditor
           // cycle has settled and before any new automatic continuation.
           yield* reconcileGoalState(sessionID, msgs)
+          yield* reconcileTodoState(sessionID, msgs)
           goalReservation = undefined
           if (decision.reservation) {
             goalReservation = yield* goalAutomation.claim(sessionID)
@@ -4854,14 +5387,26 @@ const layer = Layer.effect(
       return yield* lastAssistant(sessionID)
     })
 
-    const runLoop = Effect.fn("SessionPrompt.run")(function* (sessionID: SessionID) {
+    const runLoop: (
+      sessionID: SessionID,
+    ) => Effect.Effect<SessionV1.WithParts, RunLoopError> = Effect.fn("SessionPrompt.run")(
+      function* (sessionID: SessionID) {
       const historyProjection = yield* MessageV2.makeDrainHistory({
         sessionID,
         db: database.readDb,
         events,
       })
-      return yield* runLoopBody(sessionID, historyProjection).pipe(Effect.ensuring(historyProjection.close))
+      return yield* runLoopBody(sessionID, historyProjection).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.ensuring(historyProjection.close),
+      )
     })
+
+    // Canonical drain-history storage failures are infrastructure failures, not
+    // recoverable conversational outcomes. Every other prompt Session read is
+    // already fatal in this module; keep that boundary explicit instead of
+    // leaking a low-level storage error through the public prompt contracts.
+    const runLoopStrict = (sessionID: SessionID) => runLoop(sessionID).pipe(Effect.catch(Effect.die))
 
     // SessionRunState owns process-local activation; SessionInput owns durable
     // work. Register the raw drain (not `loop`, which would reacquire ownership)
@@ -4871,43 +5416,40 @@ const layer = Layer.effect(
       (sessionID) =>
         requirePromptable(sessionID, "host").pipe(
           Effect.catch(Effect.die),
-          Effect.andThen(runLoop(sessionID)),
-        ) as unknown as Effect.Effect<SessionV1.WithParts>,
+          Effect.andThen(runLoopStrict(sessionID)),
+        ),
     )
 
-    const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts, never, any> = Effect.fn("SessionPrompt.loop")(
-      function* (input: LoopInput) {
-        // Defense in depth: host-owned Goal Auditor children are never worker
-        // Sessions. Public prompt entry points already reject them, but direct
-        // internal loop callers must not be able to bypass that ownership
-        // boundary and accidentally run coding/tool orchestration as the auditor.
-        yield* requirePromptable(input.sessionID, "host").pipe(Effect.catch(Effect.die))
-        yield* preemptSupersededUnprovenAttempt(input.sessionID)
-        return yield* (
-          state.ensureRunning as unknown as (
-            a: SessionID,
-            b: Effect.Effect<SessionV1.WithParts, never, any>,
-            c: Effect.Effect<SessionV1.WithParts, never, any>,
-          ) => Effect.Effect<SessionV1.WithParts, never, any>
-        )(
-          input.sessionID,
-          lastAssistant(input.sessionID) as unknown as Effect.Effect<SessionV1.WithParts, never, any>,
-          runLoop(input.sessionID).pipe(
-            Effect.onExit((exit) =>
-              Exit.isFailure(exit)
-                ? turnCheckpoint.finishAborted(input.sessionID).pipe(
-                    // A claimed Goal continuation is a durable cursor, not a
-                    // property of this Effect fiber. Any abnormal loop exit must
-                    // return the claim to pending so restart/resume/recovery can
-                    // make forward progress instead of leaving a false owner.
-                    Effect.ensuring(goalAutomation.requeueClaim(input.sessionID)),
-                  )
-                : Effect.void,
-            ),
-          ) as unknown as Effect.Effect<SessionV1.WithParts, never, any>,
-        )
-      },
-    )
+    const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError> = Effect.fn(
+      "SessionPrompt.loop",
+    )(function* (input: LoopInput) {
+      // Defense in depth: host-owned Goal Auditor children are never worker
+      // Sessions. Public prompt entry points already reject them, but direct
+      // internal loop callers must not be able to bypass that ownership
+      // boundary and accidentally run coding/tool orchestration as the auditor.
+      yield* requirePromptable(input.sessionID, "host").pipe(Effect.catch(Effect.die))
+      yield* preemptSupersededUnprovenAttempt(input.sessionID)
+      // A losing runner-ownership race is a recoverable domain outcome. Keep the
+      // owner's `Session.BusyError` in the error channel instead of erasing it
+      // with an `any` environment cast; public callers coalesce or map it.
+      return yield* state.ensureRunning(
+        input.sessionID,
+        lastAssistant(input.sessionID),
+        runLoopStrict(input.sessionID).pipe(
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit)
+              ? turnCheckpoint.finishAborted(input.sessionID).pipe(
+                  // A claimed Goal continuation is a durable cursor, not a
+                  // property of this Effect fiber. Any abnormal loop exit must
+                  // return the claim to pending so restart/resume/recovery can
+                  // make forward progress instead of leaving a false owner.
+                  Effect.ensuring(goalAutomation.requeueClaim(input.sessionID)),
+                )
+              : Effect.void,
+          ),
+        ),
+      )
+    })
 
     const switchModel = Effect.fn("SessionPrompt.switchModel")(function* (input: {
       sessionID: SessionID
@@ -5127,6 +5669,63 @@ const layer = Layer.effect(
       // before auditor lease acquisition without erasing pending audit work.
       yield* Effect.gen(function* () {
 
+      const staged = isRecovery ? yield* goalAutomation.stagedAudit(sessionID) : undefined
+      if (staged) {
+        // A completed model verdict survived a failed/aborted handoff. Reclaim
+        // the same completed worker's reservation, but DO NOT call the model.
+        // The fresh lease guards this settlement; attemptID deduplicates a
+        // reconciliation that may already have committed before interruption.
+        const auditorSessionID = CoreSessionSchema.ID.make(staged.auditorSessionID)
+        const lease = yield* goalAutomation.beginAudit({
+          sessionID,
+          auditorSessionID,
+          ...(staged.reservationID ? { reservationID: staged.reservationID } : {}),
+        })
+        if (!lease || lease.phase !== "auditing") return
+        const auditStartedAt = DateTime.toEpochMillis(lease.since)
+        const supersededByUser = (yield* SessionInput.latestUserSeq(db, sessionID)) !== staged.expectedLatestUserSeq
+        const decision = yield* goalAutomation.afterTurn({
+          sessionID,
+          origin: staged.origin,
+          ...(staged.reservationID ? { reservationID: staged.reservationID } : {}),
+          sourceMessageID: staged.sourceMessageID,
+          expectedLatestUserSeq: staged.expectedLatestUserSeq,
+          ...(supersededByUser ? { supersededByUser: true } : {}),
+          requireAuditCursor: true,
+          audit: {
+            ok: true,
+            verdict: staged.verdict,
+            model: staged.model,
+            goalRevision: staged.goalRevision,
+            auditorSessionID,
+            auditStartedAt,
+            auditAttemptID: staged.attemptID,
+          },
+        }).pipe(Effect.onExit((exit) => Exit.isFailure(exit)
+          ? goalAutomation.deferAudit(sessionID, {
+              auditorSessionID,
+              auditStartedAt,
+              failure: `Staged Goal audit settlement failed: ${Cause.pretty(exit.cause)}`,
+            }).pipe(Effect.asVoid)
+          : Effect.void))
+        const effective = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+          Effect.provideService(Database.Service, database),
+        )
+        yield* reconcileGoalState(sessionID, effective)
+        yield* reconcileTodoState(sessionID, effective)
+        if (decision.reservation) {
+          yield* loop({ sessionID }).pipe(
+            Effect.asVoid,
+            Effect.catchCause((cause) => Effect.logWarning("Staged Goal continuation wake failed; durable reservation retained", {
+              sessionID, cause: Cause.pretty(cause),
+            })),
+            Effect.forkIn(scope, { startImmediately: true }),
+            Effect.asVoid,
+          )
+        }
+        return
+      }
+
       const lastUserMatch = yield* sessions
         .findMessage(sessionID, SessionTurnProvenance.isWorkerPromptTurn)
         .pipe(Effect.orDie)
@@ -5228,6 +5827,7 @@ const layer = Layer.effect(
         Effect.provideService(Database.Service, database),
       )
       yield* reconcileGoalState(sessionID, effective)
+      yield* reconcileTodoState(sessionID, effective)
 
        // Only the persisted reservation authorizes the next worker cycle.
        // Never await an unbounded Goal continuation from the audit control
@@ -5364,7 +5964,7 @@ const layer = Layer.effect(
         return { admitted, paused: false, result: exit.value }
       }
       return { admitted, paused: false }
-    }) as unknown as SessionPromptOps["dispatch"]
+    })
 
     // ── Safe-boundary supervisory steering ────────────────────────────────────
     //
@@ -5527,7 +6127,7 @@ const layer = Layer.effect(
         agent: agentName,
         model: executionModel,
       })
-    }) as unknown as SessionPromptOps["steer"]
+    })
 
     const shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError | HostOwnedSessionError> =
       Effect.fn("SessionPrompt.shell")(function* (input: ShellInput) {
@@ -5536,7 +6136,11 @@ const layer = Layer.effect(
         return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, ready), ready)
       })
 
-    const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
+    const command: (
+      input: CommandInput,
+    ) => Effect.Effect<SessionV1.WithParts, Image.Error | HostOwnedSessionError | Session.BusyError> = Effect.fn(
+      "SessionPrompt.command",
+    )(function* (input: CommandInput) {
       // Commands may expand and execute !`shell` substitutions before they
       // become a prompt, so reject host-owned children before any side effect.
       yield* requirePromptable(input.sessionID, "user")
@@ -5597,6 +6201,7 @@ const layer = Layer.effect(
               // contributes whatever stdout was produced (often empty). Host
               // transport validation above is deliberately NOT swallowed.
               Effect.flatMap((child) => spawner.string(child).pipe(Effect.catch(() => Effect.succeed("")))),
+              Effect.catch(() => Effect.succeed("")),
             ),
           { concurrency: 4 },
         )
@@ -5720,21 +6325,22 @@ const layer = Layer.effect(
         assertInteractiveUserPromptable as unknown as Interface["assertInteractiveUserPromptable"],
       requestGoalAudit: requestGoalAudit as unknown as Interface["requestGoalAudit"],
       recoverGoalAudit: recoverGoalAudit as unknown as Interface["recoverGoalAudit"],
-      prompt: prompt as unknown as Interface["prompt"],
-      interactivePrompt: interactivePrompt as unknown as Interface["interactivePrompt"],
-      userActionPrompt: userActionPrompt as unknown as Interface["userActionPrompt"],
-      hostPrompt: hostPrompt as unknown as Interface["hostPrompt"],
+      prompt,
+      interactivePrompt,
+      userActionPrompt,
+      hostPrompt,
+      agentGoalInstruction,
       switchModel: switchModel as unknown as Interface["switchModel"],
       admitSynthetic: admitSynthetic as unknown as Interface["admitSynthetic"],
-      steer: steerFn as unknown as Interface["steer"],
-      loop: loop as unknown as Interface["loop"],
+      steer: steerFn,
+      loop,
       retireLimitRecoveryContinuations:
         retireCurrentLimitRecoveryContinuations as unknown as Interface["retireLimitRecoveryContinuations"],
       shell: shell as unknown as Interface["shell"],
-      command: command as unknown as Interface["command"],
+      command,
       resolvePromptParts: resolvePromptParts as unknown as Interface["resolvePromptParts"],
       regenerateTitle: regenerateTitle as unknown as Interface["regenerateTitle"],
-    } as unknown as Interface)
+    })
   }),
 )
 
@@ -5828,6 +6434,7 @@ export const node = LayerNode.make({
     SessionStatus.node,
     SessionTelemetry.node,
     SessionExecutionOwner.node,
+    SupervisionRepository.node,
     Session.node,
     SwarmV2.node,
     BackgroundJob.node,

@@ -876,3 +876,66 @@ describe("OpenAI Chat route", () => {
     }),
   )
 })
+
+describe("OpenAI Chat Console economics witness", () => {
+  it.effect("captures final usage.opencode without polluting provider metadata", () =>
+    Effect.gen(function* () {
+      const body = sseEvents(
+        deltaChunk({ role: "assistant", content: "Hello" }),
+        deltaChunk({}, "stop"),
+        usageChunk({
+          prompt_tokens: 5,
+          completion_tokens: 2,
+          total_tokens: 7,
+          cost: 0,
+          opencode: {
+            allowance: 1.5,
+            list_cost: 0.25,
+            billing_source: "go",
+            estimated: false,
+          },
+        }),
+      )
+      const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(body)))
+
+      expect(response.usage?.economics).toMatchObject({
+        allowance: 1.5,
+        listCost: 0.25,
+        cost: 0,
+        billingSource: "go",
+        estimated: false,
+      })
+      // Source attribution stays exact: the shared Console envelope is not
+      // folded into the OpenAI-native usage object.
+      expect(response.usage?.providerMetadata?.openai).not.toHaveProperty("cost")
+      expect(response.usage?.providerMetadata?.openai).not.toHaveProperty("opencode")
+    }),
+  )
+
+  it.effect("omits invalid witness fields while preserving an explicit zero", () =>
+    Effect.gen(function* () {
+      const body = sseEvents(
+        deltaChunk({}, "stop"),
+        usageChunk({
+          prompt_tokens: 1,
+          completion_tokens: 1,
+          total_tokens: 2,
+          cost: 0,
+          opencode: {
+            allowance: -1,
+            list_cost: "0.25",
+            billing_source: "",
+            estimated: "yes",
+          },
+        }),
+      )
+      const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(body)))
+
+      expect(response.usage?.economics).toMatchObject({ cost: 0 })
+      expect(response.usage?.economics).not.toHaveProperty("allowance")
+      expect(response.usage?.economics).not.toHaveProperty("listCost")
+      expect(response.usage?.economics).not.toHaveProperty("billingSource")
+      expect(response.usage?.economics).not.toHaveProperty("estimated")
+    }),
+  )
+})

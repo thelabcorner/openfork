@@ -23,6 +23,12 @@ export const sessionReadHandlers = HttpApiBuilder.group(SessionReadApi, "session
     const currentParts = yield* CurrentParts.Service
     const database = yield* Database.Service
     const readDatabase = Database.Service.of({ ...database, db: database.readDb, readDb: database.readDb })
+    const onHistoryReader = <A, E, R>(read: (reader: Database.DatabaseShape) => Effect.Effect<A, E, R>) =>
+      database.withScanDb
+        ? database.withScanDb(read, { admissionTimeoutMs: 30_000, workload: "context-recovery" })
+        : read(database.readDb)
+    const historyView = (reader: Database.DatabaseShape) =>
+      Database.Service.of({ ...database, db: reader, readDb: reader })
 
     const requireSession = Effect.fn("SessionReadHttpApi.requireSession")(function* (sessionID: SessionID) {
       return yield* SessionError.mapStorageNotFound(session.get(sessionID))
@@ -79,33 +85,57 @@ export const sessionReadHandlers = HttpApiBuilder.group(SessionReadApi, "session
       }
       const current = yield* requireSession(ctx.params.sessionID)
       const specialAgent = SessionMetadataOwnership.isSpecialAgent(current.metadata)
-      const execution = specialAgent ? specialAgentExecution(current) : undefined
-      if (ctx.query.limit === undefined || ctx.query.limit === 0) {
-        const items = yield* SessionError.mapStorageNotFound(
-          specialAgent
-            ? MessageV2.currentAll({ sessionID: ctx.params.sessionID, execution }).pipe(
-                Effect.provideService(Database.Service, readDatabase),
-              )
-            : session.messages({ sessionID: ctx.params.sessionID }),
-        )
+       const execution = specialAgent ? specialAgentExecution(current) : undefined
+       if (ctx.query.limit === undefined || ctx.query.limit === 0) {
+         // Legacy clients may explicitly request the entire special-agent
+         // transcript. A Goal Auditor can contain thousands of projected
+         // messages; that unbounded compatibility read needs the same scan
+         // isolation as its paginated counterpart.
+         const readWhole = (reader: Database.DatabaseShape) =>
+           MessageV2.currentAll({ sessionID: ctx.params.sessionID, execution }).pipe(
+             Effect.provideService(
+               Database.Service,
+               Database.Service.of({ ...database, db: reader, readDb: reader }),
+             ),
+           )
+         const items = yield* SessionError.mapStorageNotFound(
+           specialAgent
+             ? database.withScanDb
+               ? database.withScanDb(readWhole, { admissionTimeoutMs: 30_000, workload: "session-history" })
+               : readWhole(database.readDb)
+             : session.messages({ sessionID: ctx.params.sessionID }),
+         )
         return overlayCurrentParts(items)
       }
 
       const pageLimit = Math.min(ctx.query.limit, MessageV2.TIMELINE_MESSAGE_PAGE_LIMIT)
-      const page = yield* SessionError.mapStorageNotFound(
-        specialAgent
-          ? MessageV2.currentPage({
-            sessionID: ctx.params.sessionID,
-            limit: pageLimit,
-            before: ctx.query.before,
-            execution,
-          }).pipe(Effect.provideService(Database.Service, readDatabase))
-          : MessageV2.timelinePage({
-            sessionID: ctx.params.sessionID,
-            limit: pageLimit,
-            before: ctx.query.before,
-          }).pipe(Effect.provideService(Database.Service, readDatabase)),
-      )
+       // Large legacy and special-agent pages must never share the interactive
+       // reader's single SQLite permit with lightweight Session/agent queries.
+       // The leased scan pool also gives the projection's multi-statement
+       // decode (message, part, lifecycle and tool sidecars) one owner.
+       const readPage = (reader: Database.DatabaseShape) => {
+         const view = Database.Service.of({ ...database, db: reader, readDb: reader })
+         return (specialAgent
+           ? MessageV2.currentPage({
+               sessionID: ctx.params.sessionID,
+               limit: pageLimit,
+               before: ctx.query.before,
+               execution,
+             })
+           : MessageV2.timelinePage({
+               sessionID: ctx.params.sessionID,
+               limit: pageLimit,
+               before: ctx.query.before,
+             })).pipe(Effect.provideService(Database.Service, view))
+       }
+       const page = yield* SessionError.mapStorageNotFound(
+         database.withScanDb
+           ? database.withScanDb(readPage, {
+               admissionTimeoutMs: 30_000,
+               workload: ctx.query.before ? "session-history" : "interactive-timeline",
+             })
+           : readPage(database.readDb),
+       )
       const items = overlayCurrentParts(page.items)
       const request = yield* HttpServerRequest.HttpServerRequest
       const url = Option.getOrElse(HttpServerRequest.toURL(request), () => new URL(request.url, "http://localhost"))
@@ -126,16 +156,20 @@ export const sessionReadHandlers = HttpApiBuilder.group(SessionReadApi, "session
       params: { sessionID: SessionID; messageID: MessageID }
     }) {
       const current = yield* requireSession(ctx.params.sessionID)
-      const item = yield* SessionError.mapStorageNotFound(
-        (SessionMetadataOwnership.isSpecialAgent(current.metadata)
-          ? MessageV2.currentGet({
-              sessionID: ctx.params.sessionID,
-              messageID: ctx.params.messageID,
-              execution: specialAgentExecution(current),
-            })
-          : MessageV2.get({ sessionID: ctx.params.sessionID, messageID: ctx.params.messageID })
-        ).pipe(Effect.provideService(Database.Service, readDatabase)),
-      )
+       const readMessage = (reader: Database.DatabaseShape) =>
+         (SessionMetadataOwnership.isSpecialAgent(current.metadata)
+           ? MessageV2.currentGet({
+               sessionID: ctx.params.sessionID,
+               messageID: ctx.params.messageID,
+               execution: specialAgentExecution(current),
+             })
+           : MessageV2.get({ sessionID: ctx.params.sessionID, messageID: ctx.params.messageID })
+         ).pipe(Effect.provideService(Database.Service, Database.Service.of({ ...database, db: reader, readDb: reader })))
+       const item = yield* SessionError.mapStorageNotFound(
+         database.withScanDb
+           ? database.withScanDb(readMessage, { admissionTimeoutMs: 30_000, workload: "session-history" })
+           : readMessage(database.readDb),
+       )
       return overlayCurrentParts([item])[0] ?? item
     })
 
@@ -150,13 +184,15 @@ export const sessionReadHandlers = HttpApiBuilder.group(SessionReadApi, "session
             catch: () => new HttpApiError.BadRequest({}),
           })
         : undefined
-      return yield* SessionError.mapStorageNotFound(
-        MessageV2.inspectionPartsPage({
-          sessionID: ctx.params.sessionID,
-          messageID: ctx.params.messageID,
-          cursor,
-        }).pipe(Effect.provideService(Database.Service, readDatabase)),
-      )
+       return yield* SessionError.mapStorageNotFound(
+         onHistoryReader((reader) =>
+           MessageV2.inspectionPartsPage({
+             sessionID: ctx.params.sessionID,
+             messageID: ctx.params.messageID,
+             cursor,
+           }).pipe(Effect.provideService(Database.Service, historyView(reader))),
+         ),
+       )
     })
 
     const timelineParts = Effect.fn("SessionReadHttpApi.timelineParts")(function* (ctx: {
@@ -164,13 +200,15 @@ export const sessionReadHandlers = HttpApiBuilder.group(SessionReadApi, "session
       query: { cursor?: PartID }
     }) {
       yield* requireSession(ctx.params.sessionID)
-      const page = yield* SessionError.mapStorageNotFound(
-        MessageV2.timelinePartsPage({
-          sessionID: ctx.params.sessionID,
-          messageID: ctx.params.messageID,
-          cursor: ctx.query.cursor,
-        }).pipe(Effect.provideService(Database.Service, readDatabase)),
-      )
+       const page = yield* SessionError.mapStorageNotFound(
+         onHistoryReader((reader) =>
+           MessageV2.timelinePartsPage({
+             sessionID: ctx.params.sessionID,
+             messageID: ctx.params.messageID,
+             cursor: ctx.query.cursor,
+           }).pipe(Effect.provideService(Database.Service, historyView(reader))),
+         ),
+       )
       const active = new Map(currentParts.snapshot(ctx.params.sessionID, [ctx.params.messageID]).map((part) => [part.id, part]))
       return {
         ...page,
@@ -192,11 +230,15 @@ export const sessionReadHandlers = HttpApiBuilder.group(SessionReadApi, "session
             catch: () => new HttpApiError.BadRequest({}),
           })
         : undefined
-      const page = yield* SessionError.mapStorageNotFound(
-        MessageV2.timelinePartsBatchPage({ sessionID: ctx.params.sessionID, messageIDs, cursor }).pipe(
-          Effect.provideService(Database.Service, readDatabase),
-        ),
-      )
+       // Recovering omitted content from giant histories should not monopolize
+       // the same interactive SQLite permit used by tab and session controls.
+       const page = yield* SessionError.mapStorageNotFound(
+         onHistoryReader((reader) =>
+           MessageV2.timelinePartsBatchPage({ sessionID: ctx.params.sessionID, messageIDs, cursor }).pipe(
+             Effect.provideService(Database.Service, historyView(reader)),
+           ),
+         ),
+       )
       const active = new Map(
         currentParts.snapshot(ctx.params.sessionID, messageIDs).map((part) => [part.id, part]),
       )
@@ -213,12 +255,14 @@ export const sessionReadHandlers = HttpApiBuilder.group(SessionReadApi, "session
       params: { sessionID: SessionID; messageID: MessageID; partID: import("@/session/schema").PartID }
       query: { offset?: number }
     }) {
-      yield* requireSession(ctx.params.sessionID)
-      const item = yield* SessionError.mapStorageNotFound(
-        MessageV2.get({ sessionID: ctx.params.sessionID, messageID: ctx.params.messageID }).pipe(
-          Effect.provideService(Database.Service, readDatabase),
-        ),
-      )
+       yield* requireSession(ctx.params.sessionID)
+       const item = yield* SessionError.mapStorageNotFound(
+         onHistoryReader((reader) =>
+           MessageV2.get({ sessionID: ctx.params.sessionID, messageID: ctx.params.messageID }).pipe(
+             Effect.provideService(Database.Service, historyView(reader)),
+           ),
+         ),
+       )
       const part = item.parts.find((value) => value.id === ctx.params.partID)
       if (
         !part ||
@@ -229,12 +273,14 @@ export const sessionReadHandlers = HttpApiBuilder.group(SessionReadApi, "session
       ) {
         return yield* ApiError.notFound("Durable tool output is unavailable for this tool part")
       }
-      const page = yield* SessionToolOutput.page({
-        sessionID: ctx.params.sessionID,
-        messageID: ctx.params.messageID,
-        toolCallID: part.callID,
-        offset: ctx.query.offset ?? 0,
-      }).pipe(Effect.provideService(Database.Service, readDatabase))
+       const page = yield* onHistoryReader((reader) =>
+         SessionToolOutput.page({
+           sessionID: ctx.params.sessionID,
+           messageID: ctx.params.messageID,
+           toolCallID: part.callID,
+           offset: ctx.query.offset ?? 0,
+         }).pipe(Effect.provideService(Database.Service, historyView(reader))),
+       )
       if (!page) return yield* ApiError.notFound("Durable tool output is unavailable for this tool part")
       return page
     })

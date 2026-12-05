@@ -1,6 +1,7 @@
 import type { OxpInvocationDetailInfo, OxpInvocationInfo } from "@opencode-ai/sdk/v2/client"
 import { createMemo, For, Match, Show, Switch, createSignal } from "solid-js"
 import { Dynamic } from "solid-js/web"
+import { BasicTool } from "@opencode-ai/session-ui/basic-tool"
 import { useFileComponent } from "@opencode-ai/ui/context/file"
 import { Icon } from "@opencode-ai/ui/icon"
 import { IconButton } from "@opencode-ai/ui/icon-button"
@@ -32,9 +33,9 @@ import {
 } from "@opencode-ai/session-ui/tool-parts"
 import { ToolErrorPanel } from "@opencode-ai/session-ui/tool-error-panel"
 import { useLanguage } from "@/context/language"
-import { buildDetail, type DetailSection, type Field } from "./oxp-detail-model"
+import { batchChildTrigger, batchStatusPhrase, buildBatchChildSections, buildDetail, type BatchChild, type DetailSection, type Field } from "./oxp-detail-model"
 import { isOpenableLink, linkIcon, linkKindKey, t, type Phrase } from "./oxp-presentation"
-import { say } from "./oxp-phrase"
+import { say, sayOptional } from "./oxp-phrase"
 import { OxpPayloadInspector } from "./oxp-payload-inspector"
 
 export type DetailState = {
@@ -62,6 +63,14 @@ export function OxpInvocationDetail(props: {
 }) {
   const language = useLanguage()
   const model = createMemo(() => buildDetail(props.item, props.state?.data))
+  // A settlement refresh must not discard the child's disclosure state.
+  const [openChildren, setOpenChildren] = createSignal<ReadonlySet<string>>(new Set())
+  const setChildOpen = (key: string, open: boolean) => setOpenChildren((previous) => {
+    const next = new Set(previous)
+    if (open) next.add(key)
+    else next.delete(key)
+    return next
+  })
   const diagnostics = createMemo<Field[]>(() => {
     const items = [...model().diagnostics]
     items.splice(1, 0, { label: t("oxpActivity.field.duration"), value: props.duration })
@@ -70,8 +79,23 @@ export function OxpInvocationDetail(props: {
 
   const pending = () => props.state?.loading || (!props.state?.loaded && !props.state?.error)
 
-  return (
-    <div data-component="oxp-detail">
+  const errorText = () => props.state?.error ?? ""
+  const isCorruptError = () =>
+    errorText().includes("CORRUPT") || errorText().includes("corrupt") || errorText().includes("CdbRehydrateError")
+  const isMissingOrCorruptEmpty = () => {
+    const data = props.state?.data as unknown as
+      | { request?: unknown; outcome?: unknown }
+      | undefined
+    const requestMissing = data?.request === undefined
+    const outcomePayloadMissing = data?.outcome === undefined
+    return requestMissing && outcomePayloadMissing && model().empty
+  }
+
+  const isBatch = () => props.item.tool === "openfork_batch"
+  const visibleBatchSection = (section: DetailSection) =>
+    section.kind === "batch" || section.kind === "error" || section.kind === "notice"
+  const availability = () => (
+    <>
       <Show when={pending()}>
         <div data-component="oxp-skeleton" role="status" aria-label={language.t("oxpActivity.detail.loading")}>
           <span />
@@ -80,22 +104,43 @@ export function OxpInvocationDetail(props: {
         </div>
       </Show>
 
-      <Show when={props.state?.error}>
-        {(message) => <ToolNotice tone="danger" message={language.t("oxpActivity.detail.error")} hints={[message()]} />}
-      </Show>
-
-      <Show when={!pending() && !props.state?.error && model().empty}>
+      <Show when={props.state?.error && isCorruptError()}>
         <ToolNotice
+          tone="danger"
           message={language.t("oxpActivity.detail.unavailable")}
-          hints={[language.t("oxpActivity.detail.unavailableDescription")]}
+          hints={["Payload corrupt — history is permanent, so this record was not deleted by retention. Payload missing or corrupt — history is permanent, no retention deletion occurred.", errorText()]}
         />
       </Show>
 
-      <For each={model().sections}>{(section) => <Section section={section} {...props} />}</For>
+      <Show when={props.state?.error && !isCorruptError()}>
+        <ToolNotice tone="danger" message={language.t("oxpActivity.detail.error")} hints={[errorText()]} />
+      </Show>
 
+      <Show when={props.state?.loaded && !props.state?.error && !pending() && isMissingOrCorruptEmpty()}>
+        <ToolNotice
+          tone="warning"
+          message={language.t("oxpActivity.detail.unavailable")}
+          hints={[language.t("oxpActivity.detail.unavailableDescription"), "Payload missing or corrupt — history is permanent, so this record was not deleted by retention." ]}
+        />
+      </Show>
+    </>
+  )
+
+  const sectionBody = (section: DetailSection) => (
+        <Section section={section} {...props} childOpen={(key) => openChildren().has(key)} setChildOpen={setChildOpen} />
+  )
+
+  const captureNotice = () => (
       <Show when={model().truncated}>
         <ToolNotice tone="warning" message={language.t("oxpActivity.detail.captureTruncated")} />
       </Show>
+  )
+
+  const details = () => (
+    <div data-component="oxp-detail">
+      <Show when={!isBatch()}>{availability()}</Show>
+      <For each={model().sections.filter((section) => !isBatch() || !visibleBatchSection(section))}>{sectionBody}</For>
+      <Show when={!isBatch()}>{captureNotice()}</Show>
 
       <Show when={props.item.links.length > 0}>
         <ToolBlock label={language.t("oxpActivity.detail.section.links")}>
@@ -142,6 +187,28 @@ export function OxpInvocationDetail(props: {
       </ToolBlock>
     </div>
   )
+
+  return (
+    <Show when={isBatch()} fallback={details()}>
+      <div data-component="oxp-batch-detail">
+        {availability()}
+        <For each={model().sections.filter(visibleBatchSection)}>{sectionBody}</For>
+        {captureNotice()}
+        <div data-slot="oxp-batch-diagnostics">
+          <BasicTool
+            icon="status"
+            status="completed"
+            trigger={{ title: language.t("oxpActivity.batch.details") }}
+            defer
+            animated
+            contentVariant="card"
+          >
+            {details()}
+          </BasicTool>
+        </div>
+      </div>
+    </Show>
+  )
 }
 
 function FieldGrid(props: { items: Field[] }) {
@@ -162,6 +229,8 @@ function Section(props: {
   item: OxpInvocationInfo
   onOpenSession: (sessionID: string) => void
   linkBusy?: string
+  childOpen?: (key: string) => boolean
+  setChildOpen?: (key: string, open: boolean) => void
 }) {
   const language = useLanguage()
   const label = (phrase: Phrase | undefined) => (phrase ? say(language, phrase) : undefined)
@@ -342,16 +411,31 @@ function Section(props: {
         )}
       </Match>
 
+      <Match when={props.section.kind === "batch" && props.section}>
+        {(section) => (
+            <div data-component="context-tool-group-list" aria-label={say(language, section().label)}>
+              <For each={section().children}>
+                {(child) => (
+                  <BatchChildRow
+                    child={child}
+                    item={props.item}
+                    open={props.childOpen?.(child.key) ?? false}
+                    onOpenChange={(open) => props.setChildOpen?.(child.key, open)}
+                    onOpenSession={props.onOpenSession}
+                  />
+                )}
+              </For>
+            </div>
+        )}
+      </Match>
+
       <Match when={props.section.kind === "payload" && props.section}>
         {(section) => (
           <OxpPayloadInspector
             label={say(language, section().label)}
             value={section().value}
             summaryOnly={section().summaryOnly}
-            hint={(() => {
-              const note = section().note
-              return note ? say(language, note) : undefined
-            })()}
+            hint={sayOptional(language, section().note)}
           />
         )}
       </Match>
@@ -367,6 +451,64 @@ function Section(props: {
       </Match>
     </Switch>
   )
+}
+
+function BatchChildRow(props: {
+  child: BatchChild
+  item: OxpInvocationInfo
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onOpenSession: (sessionID: string) => void
+}) {
+  const language = useLanguage()
+  const child = () => props.child
+  const trigger = createMemo(() => batchChildTrigger(child()))
+  const failed = () => child().status === "error" || child().status === "failed"
+  const warning = () => child().truncated || ["cancelled", "skipped", "missing"].includes(child().status)
+  const title = () => {
+    switch (trigger().label) {
+      case "findText": return language.t("oxpActivity.batch.findText")
+      case "findFiles": return language.t("oxpActivity.tool.findFiles")
+      case "find": return language.t("oxpActivity.batch.find")
+      case "list": return language.t("oxpActivity.tool.list")
+      case "read": return language.t("oxpActivity.tool.read")
+      default: return child().tool
+    }
+  }
+  return (
+    <div data-slot="context-tool-group-item" data-oxp-batch-child="" title={child().target}>
+      <BasicTool
+        icon={trigger().icon}
+        status={failed() ? "error" : "completed"}
+        open={props.open}
+        onOpenChange={props.onOpenChange}
+        clickable
+        defer
+        animated
+        contentVariant="card"
+        trigger={{
+          title: title(),
+          subtitle: trigger().subtitle,
+          subtitleTruncate: "start",
+          args: [
+            ...trigger().args,
+            ...(child().truncated ? [language.t("oxpActivity.result.truncated")] : []),
+          ],
+          result: [say(language, batchStatusPhrase(child().status)), child().duration].filter(Boolean).join(" · "),
+          resultTone: failed() ? "danger" : warning() ? "warning" : "neutral",
+        }}
+      >
+        <BatchChildBody child={child()} item={props.item} onOpenSession={props.onOpenSession} />
+      </BasicTool>
+    </div>
+  )
+}
+
+function BatchChildBody(props: { child: BatchChild; item: OxpInvocationInfo; onOpenSession: (sessionID: string) => void }) {
+  const sections = createMemo(() => buildBatchChildSections(props.item, props.child))
+  return <div data-component="oxp-detail"><For each={sections()}>{(section) =>
+    <Section section={section} item={props.item} onOpenSession={props.onOpenSession} />
+  }</For></div>
 }
 
 function ToolStatsBlock(props: { items: { label: Phrase; value: string; tone?: string }[] }) {

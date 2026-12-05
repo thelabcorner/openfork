@@ -40,7 +40,9 @@ for (const build of builds) {
     minify: false,
     sourcemap: "none",
     naming: "[dir]/[name].[ext]",
-    outdir: resolve(root, ".build-tmp"),
+    // Bun.build returns in-memory BuildArtifact bytes. Do not create or
+    // recursively delete a shared .build-tmp directory: it may contain
+    // unrelated live work from another builder or agent.
     plugins: [workspaceAlias],
   })
   if (!result.success) {
@@ -79,7 +81,6 @@ if (checkOnly) {
   await Bun.write(extensionNotices, noticeBytes)
 }
 
-await Bun.$`rm -rf ${resolve(root, ".build-tmp")}`
 if (stale) process.exit(1)
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {

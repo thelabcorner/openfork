@@ -192,6 +192,161 @@ afterAll(async () => {
 })
 
 describe("usage session context projection", () => {
+  it.live("projects only committed account routes onto model and latest-request context", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const usage = yield* Usage.Service
+      const sessionID = "ctx-account-routes"
+      yield* db.run(sql`
+        INSERT INTO session (id, project_id, directory, slug, title, version, time_created, time_updated)
+        VALUES (${sessionID}, 'pctx', '/ctx', 'ctx-account-routes', 'Account routes', '1', ${BASE}, ${BASE})
+      `)
+
+      for (const row of [
+        { messageID: "ctx-account-a", routeKind: "account", accountID: "account-a", completedAt: BASE + 1_000 },
+        { messageID: "ctx-account-b", routeKind: "account", accountID: "account-b", completedAt: BASE + 2_000 },
+        // Legacy observed identity is not proof of the committed route.
+        { messageID: "ctx-account-legacy", routeKind: "unknown", accountID: "legacy-account", completedAt: BASE + 3_000 },
+        { messageID: "ctx-account-public", routeKind: "public", accountID: null, completedAt: BASE + 4_000 },
+      ] as const) {
+        yield* db.run(sql`
+          INSERT INTO usage_record (
+            message_id, session_id, provider_id, model_id, variant, agent, mode,
+            created_at, completed_at, route_kind, account_id, cost_usd,
+            input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens
+          ) VALUES (
+            ${row.messageID}, ${sessionID}, 'opencode-go', 'deepseek-v4.1-flash', NULL, 'build', 'primary',
+            ${row.completedAt - 500}, ${row.completedAt}, ${row.routeKind}, ${row.accountID}, 0.1,
+            100, 0, 0, 20, 0
+          )
+        `)
+      }
+
+      const context = yield* usage.sessionContext(sessionID)
+      expect(context?.models).toHaveLength(1)
+      expect(context?.models[0]?.accountIDs).toEqual(["account-a", "account-b"])
+      expect(context?.models[0]?.accountDetails?.map((detail) => detail.accountID)).toEqual([
+        "account-a",
+        "account-b",
+      ])
+      expect(context?.models[0]?.accountDetails?.map((detail) => detail.messages)).toEqual([1, 1])
+      expect(context?.models[0]?.accountDetails?.map((detail) => detail.tokens.input)).toEqual([100, 100])
+      expect(context?.models[0]?.accountDetails?.map((detail) => detail.tokens.output)).toEqual([20, 20])
+      expect(context?.latest?.accountID).toBeUndefined()
+    }).pipe(Effect.provide(Database.layerFromPath(dbPath))),
+  )
+
+  it.live("resolves a decorated model id to its bare catalog rate card", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const usage = yield* Usage.Service
+      const sessionID = "ctx-decorated-rate"
+      const messageID = "ctx-decorated-a1"
+      // The usage row carries a context-alias + account-qualified transport id;
+      // the models.dev catalog only publishes the bare `gpt-test` rate card.
+      const decoratedID = "gpt-test#ctx-600000@wb-5d3b"
+      yield* db.run(sql`
+        INSERT INTO session (id, project_id, directory, slug, title, version, time_created, time_updated)
+        VALUES (${sessionID}, 'pctx', '/ctx', 'ctx-decorated-rate', 'Decorated rate', '1',
+          ${BASE + 20_000}, ${BASE + 20_000})
+      `)
+      yield* db.run(sql`
+        INSERT INTO message (id, session_id, time_created, time_updated, data)
+        VALUES (
+          ${messageID}, ${sessionID}, ${BASE + 20_000}, ${BASE + 20_000},
+          ${JSON.stringify({
+            id: messageID,
+            role: "assistant",
+            time: { created: BASE + 20_000, completed: BASE + 21_000 },
+            parentID: "ctx-decorated-u1",
+            modelID: decoratedID,
+            providerID: "openai",
+            cost: 0,
+            tokens: { input: 100, output: 20, reasoning: 5, cache: { read: 40, write: 10 } },
+            mode: "primary",
+            agent: "build",
+            path: { cwd: "/ctx", root: "/ctx" },
+          })}
+        )
+      `)
+      yield* db.run(sql`
+        INSERT INTO usage_record (
+          message_id, session_id, provider_id, model_id, variant, agent, mode,
+          created_at, completed_at, cost_usd,
+          input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens
+        ) VALUES (
+          ${messageID}, ${sessionID}, 'openai', ${decoratedID}, NULL, 'build', 'primary',
+          ${BASE + 20_000}, ${BASE + 21_000}, 0,
+          100, 40, 10, 20, 5
+        )
+      `)
+
+      const context = yield* usage.sessionContext(sessionID)
+      expect(context?.models).toHaveLength(1)
+      expect(context?.models[0]?.modelID).toBe(decoratedID)
+      // Bare-id fallback resolves the published rate card despite both decorations.
+      expect(context?.models[0]?.costRate).toEqual({ input: 1, output: 2, cache: { read: 0.1, write: 1 } })
+    }).pipe(Effect.provide(Database.layerFromPath(dbPath))),
+  )
+
+  it.live("counts certified and legacy tool parts without sacrificing exact durations", () =>
+    Effect.gen(function* () {
+      const usage = yield* Usage.Service
+      const sessionID = "ctx-kind-mixed"
+      const messageID = "ctx-kind-assistant"
+      const assistant = message({ id: messageID, role: "assistant", created: BASE + 12_000 })
+      yield* Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      yield* db.run(sql`
+        INSERT INTO session (id, project_id, directory, slug, title, version, time_created, time_updated)
+        VALUES (${sessionID}, 'pctx', '/ctx', 'ctx-kind-mixed', 'Mixed tool kind fixture', '1',
+          ${BASE + 12_000}, ${BASE + 12_000})
+      `)
+      yield* db.run(sql`
+        INSERT INTO message (id, session_id, time_created, time_updated, data)
+        VALUES (${messageID}, ${sessionID}, ${BASE + 12_000}, ${BASE + 12_000}, ${JSON.stringify(assistant)})
+      `)
+      const tool = (name: string, start: number, end: number) => ({
+        type: "tool", tool: name,
+        state: { status: "completed", input: { command: name }, output: "done", time: { start, end } },
+      })
+      yield* db.run(sql`
+        INSERT INTO part (id, message_id, session_id, time_created, time_updated, data,
+          context_projection_version, context_kind)
+        VALUES ('ctx-kind-tool-certified', ${messageID}, ${sessionID}, ${BASE + 12_100},
+          ${BASE + 12_100}, ${JSON.stringify(tool("certified", 10, 130))}, 1, 'tool')
+      `)
+      yield* db.run(sql`
+        INSERT INTO part (id, message_id, session_id, time_created, time_updated, data,
+          context_projection_version)
+        VALUES ('ctx-kind-tool-legacy', ${messageID}, ${sessionID}, ${BASE + 12_200},
+          ${BASE + 12_200}, ${JSON.stringify(tool("legacy", 20, 100))}, 0)
+      `)
+      yield* db.run(sql`
+        INSERT INTO part (id, message_id, session_id, time_created, time_updated, data,
+          context_projection_version, context_kind)
+        VALUES ('ctx-kind-text-certified', ${messageID}, ${sessionID}, ${BASE + 12_300},
+          ${BASE + 12_300}, ${JSON.stringify({ type: "text", text: "not a tool" })}, 1, 'text')
+      `)
+      yield* db.run(sql`
+        INSERT INTO usage_record (
+          message_id, session_id, provider_id, model_id, variant, agent, mode,
+          created_at, request_sent_at, first_token_at, streamed_at, completed_at,
+          cost_usd, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens
+        ) VALUES (
+          ${messageID}, ${sessionID}, 'openai', 'gpt-test', NULL, 'build', 'primary',
+          ${BASE + 12_000}, ${BASE + 12_010}, ${BASE + 12_020}, ${BASE + 12_030},
+          ${BASE + 12_050}, 0.5, 100, 0, 0, 20, 0
+        )
+      `)
+      }).pipe(Effect.provide(Database.layerFromPath(dbPath)))
+      const context = yield* usage.sessionContext(sessionID)
+      expect(context?.totals.toolCalls).toBe(2)
+      expect(context?.totals.toolMs).toBe(200)
+      expect(context?.models[0]?.toolCalls).toBe(2)
+    }),
+  )
+
   it.live("projects the whole durable session without hydrating transcript rows into JS", () =>
     Effect.gen(function* () {
       const { db } = yield* Database.Service
@@ -535,6 +690,65 @@ describe("usage session context projection", () => {
     }).pipe(Effect.provide(Database.layerFromPath(dbPath))),
   )
 
+  it.live("projects committed accounts for settled special-agent model usage", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const usage = yield* Usage.Service
+      const sessionID = "ctx-special-account"
+      const messageID = "msg-special-account"
+      yield* db.run(sql`
+        INSERT INTO session (
+          id, project_id, directory, slug, title, version, metadata,
+          cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
+          time_created, time_updated
+        ) VALUES (
+          ${sessionID}, 'pctx', '/ctx', 'ctx-special-account', 'Special account', '1',
+          ${JSON.stringify({ specialAgent: "goal_auditor" })},
+          0.1, 10, 5, 0, 0, 0, ${BASE + 25_000}, ${BASE + 26_000}
+        )
+      `)
+      yield* db.run(sql`INSERT INTO event_sequence (aggregate_id, seq) VALUES (${sessionID}, 1)`)
+      yield* db.run(sql`
+        INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data, search_text)
+        VALUES (
+          ${messageID}, ${sessionID}, 'assistant', 1, ${BASE + 25_000}, ${BASE + 26_000},
+          ${JSON.stringify({
+            time: { created: BASE + 25_000, requestSentAt: BASE + 25_010, firstTokenAt: BASE + 25_020 },
+            model: { providerID: "openai", id: "gpt-test" },
+            content: [],
+          })}, ''
+        )
+      `)
+      yield* db.run(sql`
+        INSERT INTO session_message_lifecycle (message_id, streamed_at, settlement)
+        VALUES (
+          ${messageID}, ${BASE + 25_050},
+          ${JSON.stringify({
+            type: "ended",
+            completed: BASE + 25_060,
+            cost: 0.1,
+            tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+          })}
+        )
+      `)
+      yield* db.run(sql`
+        INSERT INTO usage_record (
+          message_id, session_id, provider_id, model_id, variant, agent, mode,
+          created_at, completed_at, route_kind, account_id, cost_usd,
+          input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens
+        ) VALUES (
+          ${messageID}, ${sessionID}, 'openai', 'gpt-test', NULL, 'goal_auditor', 'primary',
+          ${BASE + 25_000}, ${BASE + 25_060}, 'account', 'account-special', 0.1,
+          10, 0, 0, 5, 0
+        )
+      `)
+
+      const context = yield* usage.sessionContext(sessionID)
+      expect(context?.models[0]?.accountIDs).toEqual(["account-special"])
+      expect(context?.latest?.accountID).toBe("account-special")
+    }).pipe(Effect.provide(Database.layerFromPath(dbPath))),
+  )
+
   it.live("keeps special-agent metrics populated when OPCL externalizes assistant payload JSON", () =>
     Effect.gen(function* () {
       const { db } = yield* Database.Service
@@ -639,12 +853,12 @@ describe("usage session context projection", () => {
       yield* db.run(sql`INSERT INTO event_sequence (aggregate_id, seq) VALUES (${sessionID}, 1)`)
       yield* db.run(sql`
         INSERT INTO maintenance_usage (
-          agent, provider_id, model_id, variant, session_id, project_id,
+          agent, provider_id, model_id, route_kind, account_id, variant, session_id, project_id,
           requests, cost_usd, cost_estimated,
           input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, total_tokens,
           time_started, time_completed
         ) VALUES (
-          'goal_auditor', 'openai', 'gpt-test', 'high', ${sessionID}, 'pctx',
+          'goal_auditor', 'openai', 'gpt-test', 'account', 'account-maintenance', 'high', ${sessionID}, 'pctx',
           2, 0.5, 0,
           100, 60, 10, 20, 5, 195,
           ${BASE + 40_100}, ${BASE + 40_900}
@@ -675,6 +889,16 @@ describe("usage session context projection", () => {
         modelID: "gpt-test",
         messages: 2,
         cost: 0.5,
+        accountIDs: ["account-maintenance"],
+        accountDetails: [
+          {
+            accountID: "account-maintenance",
+            providerID: "openai",
+            modelID: "gpt-test",
+            messages: 2,
+            cost: 0.5,
+          },
+        ],
       })
     }).pipe(Effect.provide(Database.layerFromPath(dbPath))),
   )

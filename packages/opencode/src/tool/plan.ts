@@ -1,17 +1,33 @@
 import path from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { SessionTurnProvenance } from "@opencode-ai/core/v1/session-turn-provenance"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import * as Tool from "./tool"
 import { Question } from "../question"
 import { Session } from "@/session/session"
 import { MessageV2 } from "../session/message-v2"
 import { Provider } from "@/provider/provider"
 import { InstanceState } from "@/effect/instance-state"
-import { MessageID, PartID } from "../session/schema"
+import { MessageID, PartID, type SessionID } from "../session/schema"
 import EXIT_DESCRIPTION from "./plan-exit.txt"
 
 export const Parameters = Schema.Struct({})
+
+/**
+ * Latest worker prompt that can authoritatively carry a provider model.
+ *
+ * The owner searches newest-first in bounded history pages instead of hydrating
+ * the whole Session timeline; the predicate is identical to the historical
+ * full-history findLast selection.
+ */
+export const latestModeledWorkerPrompt = (
+  session: Pick<Session.Interface, "findMessage">,
+  sessionID: SessionID,
+) =>
+  session.findMessage(
+    sessionID,
+    (item) => SessionTurnProvenance.isWorkerPromptTurn(item) && item.info.role === "user" && !!item.info.model,
+  )
 
 export const PlanExitTool = Tool.define(
   "plan_exit",
@@ -46,12 +62,10 @@ export const PlanExitTool = Tool.define(
 
           if (answers[0]?.[0] === "No") yield* new Question.RejectedError()
 
-          const messages = yield* session.messages({ sessionID: ctx.sessionID }).pipe(Effect.orDie)
-          const lastUser = messages.findLast(
-            (item) => SessionTurnProvenance.isWorkerPromptTurn(item) && item.info.role === "user" && !!item.info.model,
-          )
-          const model =
-            lastUser?.info.role === "user" && lastUser.info.model ? lastUser.info.model : yield* provider.defaultModel()
+          const lastUser = yield* latestModeledWorkerPrompt(session, ctx.sessionID).pipe(Effect.orDie)
+          const lastUserModel =
+            Option.isSome(lastUser) && lastUser.value.info.role === "user" ? lastUser.value.info.model : undefined
+          const model = lastUserModel ?? (yield* provider.defaultModel())
 
           const msg: SessionV1.User = {
             id: MessageID.ascending(),

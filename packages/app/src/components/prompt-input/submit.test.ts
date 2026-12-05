@@ -352,6 +352,36 @@ beforeEach(() => {
 })
 
 describe("prompt submit worktree selection", () => {
+  test("coalesces two Send actions on the same draft while session creation is pending", async () => {
+    let release = () => {}
+    createSessionGate = new Promise<void>((resolve) => { release = resolve })
+    const input = {
+      prompt,
+      info: () => undefined,
+      commentCount: () => 0,
+      autoAccept: () => false,
+      mode: () => "normal" as const,
+      working: () => false,
+      editor: () => undefined,
+      queueScroll: () => undefined,
+      promptLength: () => 2,
+      addToHistory: () => undefined,
+      resetHistoryNavigation: () => undefined,
+      setMode: () => undefined,
+      setPopover: () => undefined,
+      newSessionWorktree: () => "main",
+    }
+    const first = createPromptSubmit(input)
+    const remounted = createPromptSubmit(input)
+    const event = { preventDefault: () => undefined } as unknown as Event
+    const a = first.handleSubmit(event)
+    const b = remounted.handleSubmit(event)
+    release()
+    expect(await Promise.all([a, b])).toEqual([true, false])
+    expect(sessionCreateInputs).toHaveLength(1)
+    expect(promptInputs).toHaveLength(1)
+  })
+
   test("resolves an explicitly addressed session cache miss before sending without creating a replacement", async () => {
     params = { id: "session-from-oxp" }
     resolvedSessionInfo = { id: "session-from-oxp", title: "OXP session", directory: "/repo/main" }

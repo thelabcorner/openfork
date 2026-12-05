@@ -20,6 +20,7 @@ import {
 import { partSearchText, searchText, snippet } from "./search-text"
 import { SessionToolRecall } from "./tool-recall"
 import { SessionLegacyToolIndex } from "./legacy-tool-index"
+import { SessionV1RecoveryProjection } from "./v1-recovery-projection"
 import { legacyPartKind, legacyPartOpaque } from "./legacy-part-query"
 
 export const DefaultSearchLimit = 50
@@ -47,6 +48,12 @@ export interface SearchScopeInput {
   readonly roots?: boolean
   /** Existing API callers leave this undefined to preserve historical behavior. */
   readonly includeArchived?: boolean
+  /**
+   * Exact-Session prefilter, applied inside the SQL scope clause BEFORE ranking
+   * (never a top-N postfilter). All scope predicates AND together, so a
+   * sessionID plus a mismatched directory/workspace yields zero rows.
+   */
+  readonly sessionID?: SessionSchema.ID
 }
 
 export interface SearchInput extends SearchScopeInput {
@@ -54,11 +61,22 @@ export interface SearchInput extends SearchScopeInput {
   readonly limit?: number
   /** relevance preserves BM25 ordering; recent orders matching durable evidence newest-first. */
   readonly ranking?: SearchRanking
+  /**
+   * Optional message-granularity upper bound (strictly before this message
+   * tuple), applied in SQL before ranking. Used for compaction-boundary
+   * scoping; it is a filter, never an authorization token.
+   */
+  readonly before?: {
+    readonly createdAt: number
+    readonly messageID: string
+  }
 }
 
 export interface SearchMessageMatch {
   readonly sessionID: SessionSchema.ID
   readonly messageID: SessionMessage.ID
+  /** Origin store of the matched row: current-host message projection or V1 part projection. */
+  readonly source?: "current-message" | "v1-part"
   readonly sessionTitle: string
   readonly directory: string
   readonly projectID: ProjectV2.ID
@@ -73,6 +91,8 @@ export interface SearchPartMatch {
   readonly messageID: string
   readonly partID: string
   readonly partType: string
+  /** Exact tool identity when the matched part is a tool call. */
+  readonly tool?: string
   readonly sessionTitle: string
   readonly directory: string
   readonly projectID: ProjectV2.ID
@@ -113,6 +133,7 @@ type MessageRow = {
 type PartRow = {
   readonly part_id: string
   readonly part_type: string | null
+  readonly tool_name: string | null
   readonly message_id: string
   readonly session_id: string
   readonly role: string | null
@@ -134,6 +155,7 @@ function normalizePrefix(directory: string) {
 
 export function scopeConditions(input: SearchScopeInput): SQL[] {
   const scope: SQL[] = []
+  if (input.sessionID) scope.push(sql`s.id = ${input.sessionID}`)
   if (input.directory) scope.push(sql`s.directory = ${normalizeDirectory(input.directory)}`)
   if (input.directoryPrefixes !== undefined) {
     const prefixes = [...new Set(input.directoryPrefixes.map(normalizePrefix))]
@@ -202,7 +224,18 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
       : DefaultSearchLimit
     const ranking = input.ranking ?? "relevance"
     const scope = scopeConditions(input)
+    if (input.before && scope.length === 0) {
+      return yield* new SearchError({ message: "before-bound filtering requires a scoped search" })
+    }
     const scopeClause = scope.length > 0 ? sql` AND ${sql.join(scope, sql` AND `)}` : sql``
+    // Message-granularity upper bound (compaction boundary / pagination): kept
+    // in SQL before ranking so out-of-bound rows are never ranked or returned.
+    const beforeMessage = input.before
+      ? sql`(m.time_created < ${input.before.createdAt} OR (m.time_created = ${input.before.createdAt} AND m.id < ${input.before.messageID}))`
+      : undefined
+    const beforePart = input.before
+      ? sql`(p.time_created < ${input.before.createdAt} OR (p.time_created = ${input.before.createdAt} AND p.message_id < ${input.before.messageID}))`
+      : undefined
     // A user searches for literal title text. Unescaped LIKE '%' and '_'
     // previously matched arbitrary titles, inflating recall with false hits.
     // ESCAPE '!' preserves SQLite's case-insensitive LIKE semantics while
@@ -241,6 +274,7 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
             JOIN session s ON s.id = m.session_id
             WHERE session_message_fts MATCH ${match}
               AND ${sql.join(scope, sql` AND `)}
+              ${beforeMessage ? sql`AND ${beforeMessage}` : sql``}
             ORDER BY m.time_created DESC, m.id DESC
             LIMIT ${limit}`
         : sql`
@@ -248,6 +282,7 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
             FROM session_message_fts
             JOIN session_message m ON m.rowid = session_message_fts.rowid
             WHERE session_message_fts MATCH ${match}
+              ${beforeMessage ? sql`AND ${beforeMessage}` : sql``}
             ORDER BY m.time_created DESC, m.id DESC
             LIMIT ${limit}`
       : scope.length > 0
@@ -259,6 +294,7 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
               FROM session s
               JOIN session_message m ON m.session_id = s.id
               WHERE ${sql.join(scope, sql` AND `)}
+                ${beforeMessage ? sql`AND ${beforeMessage}` : sql``}
             ) scoped ON scoped.rowid = session_message_fts.rowid
             WHERE session_message_fts MATCH ${match}
             ORDER BY rank
@@ -307,8 +343,9 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
     // For selective scopes, drive from the scoped part rowids and probe FTS by
     // rowid. Prefix scopes can contain several roots; only use this plan for a
     // small root set so broad authorization scopes keep the global FTS plan.
+    // An exact sessionID is highly selective: always take the scoped route.
     const selectivePartScope = Boolean(
-      input.directory || input.workspaceID || input.project || input.parentID,
+      input.directory || input.workspaceID || input.project || input.parentID || input.sessionID,
     ) || (input.directoryPrefixes !== undefined && input.directoryPrefixes.length > 0 && input.directoryPrefixes.length <= 8)
     const rankedParts = ranking === "recent"
       ? sql`
@@ -319,28 +356,31 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
           JOIN session s ON s.id = p.session_id
           WHERE part_fts MATCH ${match}
             ${scope.length > 0 ? sql`AND ${sql.join(scope, sql` AND `)}` : sql``}
+            ${beforePart ? sql`AND ${beforePart}` : sql``}
           ORDER BY m.time_created DESC, p.id DESC
           LIMIT ${limit}`
       : selectivePartScope
         ? sql`
-            SELECT part_fts.rowid, rank AS score
-            FROM part_fts
-            CROSS JOIN part p ON p.rowid = part_fts.rowid
-            JOIN session s ON s.id = p.session_id
-            WHERE part_fts MATCH ${match}
-              AND ${sql.join(scope, sql` AND `)}
-            ORDER BY rank
-            LIMIT ${limit}`
+          SELECT part_fts.rowid, rank AS score
+          FROM part_fts
+          CROSS JOIN part p ON p.rowid = part_fts.rowid
+          JOIN session s ON s.id = p.session_id
+          WHERE part_fts MATCH ${match}
+            AND ${sql.join(scope, sql` AND `)}
+            ${beforePart ? sql`AND ${beforePart}` : sql``}
+          ORDER BY rank
+          LIMIT ${limit}`
         : scope.length > 0
         ? sql`
             SELECT part_fts.rowid, rank AS score
             FROM part_fts
             JOIN (
-              SELECT p.rowid
-              FROM session s
-              JOIN part p ON p.session_id = s.id
-              WHERE ${sql.join(scope, sql` AND `)}
-            ) scoped ON scoped.rowid = part_fts.rowid
+            SELECT p.rowid
+            FROM session s
+            JOIN part p ON p.session_id = s.id
+            WHERE ${sql.join(scope, sql` AND `)}
+              ${beforePart ? sql`AND ${beforePart}` : sql``}
+          ) scoped ON scoped.rowid = part_fts.rowid
             WHERE part_fts MATCH ${match}
             ORDER BY rank
             LIMIT ${limit}`
@@ -360,6 +400,7 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
             SELECT
               p.id AS part_id,
               json_extract(p.data, '$.type') AS part_type,
+              json_extract(p.data, '$.tool') AS tool_name,
               p.message_id,
               p.session_id,
               m.time_created,
@@ -389,6 +430,7 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
         messageID: row.message_id,
         partID: row.part_id,
         partType: row.part_type ?? "unknown",
+        ...(row.tool_name ? { tool: row.tool_name } : {}),
         sessionTitle: row.session_title,
         directory: row.directory,
         projectID: ProjectV2.ID.make(row.project_id),
@@ -401,6 +443,7 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
         messageRows.map((row) => ({
           sessionID: SessionSchema.ID.make(row.session_id),
           messageID: SessionMessage.ID.make(row.id),
+          source: "current-message" as const,
           sessionTitle: row.session_title,
           directory: row.directory,
           projectID: ProjectV2.ID.make(row.project_id),
@@ -412,6 +455,7 @@ export function search(db: Database, input: SearchInput): Effect.Effect<SearchRe
         partRows.map((row) => ({
           sessionID: SessionSchema.ID.make(row.session_id),
           messageID: SessionMessage.ID.make(row.message_id),
+          source: "v1-part" as const,
           sessionTitle: row.session_title,
           directory: row.directory,
           projectID: ProjectV2.ID.make(row.project_id),
@@ -1072,7 +1116,8 @@ function backfillCurrentProjection(db: Database): Effect.Effect<void> {
       const toolV1 = yield* repairToolRecallV1Chunk(db, BackfillChunk)
       const toolV2 = yield* repairToolRecallV2Chunk(db, BackfillChunk)
       const identity = yield* SessionLegacyToolIndex.repairChunk(db)
-      if (message.done && toolV1.done && toolV2.done && identity.done) return
+      const recovery = yield* SessionV1RecoveryProjection.repairChunk(db)
+      if (message.done && toolV1.done && toolV2.done && identity.done && recovery.done) return
       yield* Effect.yieldNow
     }
   }).pipe(

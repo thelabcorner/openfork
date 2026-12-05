@@ -150,6 +150,29 @@ describe("OXP tunnel supervisor", () => {
     await run.handle.stop()
   }, 8_000)
 
+  test("does not discard discovery failures as routine tools/call feedback", async () => {
+    const run = await launch("mcp-discovery-upstream-error")
+    const failure = await waitFor(() =>
+      run.logs.find((entry) => entry.message === "tunnel-client reported a warning"),
+    )
+    expect(failure.level).toBe("warn")
+    expect(failure.extra?.detail).toContain("server/discover")
+    expect(failure.extra?.detail).toContain("502")
+    expect(failure.extra?.detail).not.toContain("diagnostic-request-id")
+    expect(failure.extra?.detail).not.toContain("internal.example.test")
+    expect(run.reports.some((report) => report.state === "auth-failed")).toBe(false)
+    await run.handle.stop()
+  }, 8_000)
+
+  for (const mode of ["mcp-probe-unauthorized", "mcp-upstream-forbidden"]) {
+    test(`does not invalidate the OpenAI tunnel for ${mode} on the MCP side`, async () => {
+      const run = await launch(mode)
+      await waitFor(() => run.reports.find((report) => report.state === "connected"))
+      expect(run.reports.some((report) => report.state === "auth-failed")).toBe(false)
+      await run.handle.stop()
+    }, 8_000)
+  }
+
   test("stop racing a scheduled reconnect wins and prevents a replacement tree", async () => {
     const run = await launch("exit")
     await waitFor(() => run.reports.find((report) => report.detail?.includes("Reconnecting in 2s")))

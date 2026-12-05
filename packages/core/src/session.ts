@@ -15,6 +15,7 @@ import { Prompt } from "./session/prompt"
 import { PromptInput } from "@opencode-ai/schema/prompt-input"
 import { EventV2 } from "./event"
 import { Database } from "./database/database"
+import type { ScanReadOptions } from "./database/scan-read-pool"
 import { SessionProjector } from "./session/projector"
 import { SessionMessageTable, SessionTable } from "./session/sql"
 import { SessionSchema } from "./session/schema"
@@ -320,6 +321,51 @@ const layer = Layer.effect(
       )
     })
 
+    const readMessages = Effect.fn("V2Session.readMessages")(function* (
+      input: Parameters<Interface["messages"]>[0],
+      workload: NonNullable<ScanReadOptions["workload"]>,
+    ) {
+      yield* requireSession(input.sessionID)
+      const direction = input.cursor?.direction ?? "next"
+      const requestedOrder = input.order ?? "desc"
+      const order = direction === "previous" ? (requestedOrder === "asc" ? "desc" : "asc") : requestedOrder
+      // Cursor selection and projection sidecar reads share one leased reader.
+      // Presentation and canonical history use identical decoding semantics.
+      const readPage = (reader: Database.DatabaseShape) => Effect.gen(function* () {
+        const anchor = input.cursor
+          ? yield* reader
+              .select({ seq: SessionMessageTable.seq })
+              .from(SessionMessageTable)
+              .where(
+                and(eq(SessionMessageTable.session_id, input.sessionID), eq(SessionMessageTable.id, input.cursor.id)),
+              )
+              .get()
+              .pipe(Effect.orDie)
+          : undefined
+        if (input.cursor && !anchor) return []
+        const boundary = anchor
+          ? order === "asc"
+            ? gt(SessionMessageTable.seq, anchor.seq)
+            : lt(SessionMessageTable.seq, anchor.seq)
+          : undefined
+        const where = boundary
+          ? and(eq(SessionMessageTable.session_id, input.sessionID), boundary)
+          : eq(SessionMessageTable.session_id, input.sessionID)
+        const query = reader
+          .select()
+          .from(SessionMessageTable)
+          .where(where)
+          .orderBy(order === "asc" ? asc(SessionMessageTable.seq) : desc(SessionMessageTable.seq))
+        const rows = yield* (input.limit === undefined ? query.all() : query.limit(input.limit).all()).pipe(
+          Effect.orDie,
+        )
+        return yield* SessionMessageProjection.decodeRows(reader, direction === "previous" ? rows.toReversed() : rows)
+      })
+      return yield* (database.withScanDb
+        ? database.withScanDb(readPage, { admissionTimeoutMs: 30_000, workload })
+        : readPage(readDb))
+    })
+
     const result = Service.of({
       create: Effect.fn("V2Session.create")(function* (input) {
         const sessionID = input.id ?? SessionSchema.ID.create()
@@ -439,41 +485,15 @@ const layer = Layer.effect(
       }),
       search: (input) => SessionSearch.search(readDb, input),
       messages: Effect.fn("V2Session.messages")(function* (input) {
-        yield* result.get(input.sessionID)
-        const direction = input.cursor?.direction ?? "next"
-        const requestedOrder = input.order ?? "desc"
-        const order = direction === "previous" ? (requestedOrder === "asc" ? "desc" : "asc") : requestedOrder
-        const anchor = input.cursor
-          ? yield* readDb
-              .select({ seq: SessionMessageTable.seq })
-              .from(SessionMessageTable)
-              .where(
-                and(eq(SessionMessageTable.session_id, input.sessionID), eq(SessionMessageTable.id, input.cursor.id)),
-              )
-              .get()
-              .pipe(Effect.orDie)
-          : undefined
-        if (input.cursor && !anchor) return []
-        const boundary = anchor
-          ? order === "asc"
-            ? gt(SessionMessageTable.seq, anchor.seq)
-            : lt(SessionMessageTable.seq, anchor.seq)
-          : undefined
-        const where = boundary
-          ? and(eq(SessionMessageTable.session_id, input.sessionID), boundary)
-          : eq(SessionMessageTable.session_id, input.sessionID)
-        const query = readDb
-          .select()
-          .from(SessionMessageTable)
-          .where(where)
-          .orderBy(order === "asc" ? asc(SessionMessageTable.seq) : desc(SessionMessageTable.seq))
-        const rows = yield* (input.limit === undefined ? query.all() : query.limit(input.limit).all()).pipe(
-          Effect.orDie,
-        )
-        return yield* SessionMessageProjection.decodeRows(readDb, direction === "previous" ? rows.toReversed() : rows)
+        return yield* readMessages(input, "session-history")
       }),
       timelineMessages: Effect.fn("V2Session.timelineMessages")(function* (input) {
-        const messages = yield* result.messages(input)
+        // The public protocol caps presentation pages at 200 messages. Only a
+        // newest-first initial page within that envelope may use the reserve;
+        // canonical history, cursor continuation and unbounded reads may not.
+        const navigation = !input.cursor && input.order !== "asc" && input.limit !== undefined &&
+          Number.isSafeInteger(input.limit) && input.limit > 0 && input.limit <= 200
+        const messages = yield* readMessages(input, navigation ? "interactive-timeline" : "session-history")
         return projectTimelineMessagePage(messages)
       }),
       message: Effect.fn("V2Session.message")(function* (input) {

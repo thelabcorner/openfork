@@ -189,6 +189,13 @@ const createPlatform = (windowState: DesktopWindowState): Platform => {
     os,
     version: pkg.version,
     windowID: windowState.id,
+    ...(typeof window.api.supervisionConfirmCompletion === "function" &&
+      typeof window.api.supervisionCompletionLocalAvailable === "function" ? {
+        completionControl: {
+          available: window.api.supervisionCompletionLocalAvailable,
+          confirm: window.api.supervisionConfirmCompletion,
+        },
+      } : {}),
 
     async openDirectoryPickerDialog(opts) {
       return window.api.openDirectoryPicker({

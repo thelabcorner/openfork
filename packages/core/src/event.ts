@@ -43,14 +43,18 @@ import { estimateEventBytes } from "./event-replay"
 import { indexSemanticEvent } from "./database/chunk-semantic"
 import { isCompactedSequence, loadCompaction, recordCompactedSequences } from "./database/chunk-compaction"
 import {
+  claimEventPayloadRef,
   decrementEventPayloadRefs,
   EVENT_PAYLOAD_REF,
   EventPayloadRehydrateError,
+  eventPayloadContractEnabled,
   incrementEventPayloadRef,
   type EventPayloadRef,
   isEventPayloadRef,
   reclaimOrphanedEventPayloads,
   rehydrateStagedEventPayloads,
+  stageEventPayloadV3,
+  type StagedEventPayload,
 } from "./event-payload"
 
 export { EventPayloadRehydrateError } from "./event-payload"
@@ -811,6 +815,14 @@ export interface PublishOptions {
   readonly commit?: (seq: number) => Effect.Effect<void>
 }
 
+/** The outer Core domain transaction owns the final COMMIT acknowledgement.
+ * Deliver exactly once only AFTER that transaction succeeds. Never expose
+ * this receipt outside trusted Core producers or a real SQL owner. */
+export interface DeferredDurablePublication<D extends Definition> {
+  readonly event: Payload<D>
+  readonly deliverAfterCommit: Effect.Effect<void>
+}
+
 export interface PublishWithAdmissionOptions {
   /** Stable event identity. A retry must reuse this exact id. */
   readonly id: ID
@@ -831,6 +843,18 @@ export interface Interface {
     data: Data<D>,
     options?: PublishOptions,
   ) => Effect.Effect<Payload<D>>
+  /**
+   * Trusted nested-domain admission only. Persist the original durable
+   * event and projector rows inside the caller's outer SQLite transaction,
+   * but defer PubSub and observer delivery until its COMMIT is acknowledged.
+   * Must be called within an outer transaction using the SAME Database db.
+   * Discard the receipt on rollback or unknown commit outcome.
+   */
+  readonly publishDeferred: <D extends Definition>(
+    definition: D,
+    data: Data<D>,
+    options?: PublishOptions,
+  ) => Effect.Effect<DeferredDurablePublication<D>>
   /**
    * Internal durable-history outbox writer. Only the cached Database.historyDb
    * connection is accepted, and every projector for the event type must be
@@ -1269,6 +1293,7 @@ export const layerWith = (options?: LayerOptions) =>
           readonly duplicate?: "compare"
           readonly rejectStaged?: boolean
         },
+        deferDelivery = false,
       ) {
         return Effect.gen(function* () {
           const txDb = writer ?? db
@@ -1298,20 +1323,46 @@ export const layerWith = (options?: LayerOptions) =>
               // semaphore needlessly stalls every unrelated session. Prepare the
               // canonical row before entering the immediate transaction; keep
               // projectors + sequence advancement + inserts atomic below.
+              // Measure synchronous encoding separately from SQLite admission:
+              // worker SQL timing cannot attribute event-loop stalls here.
+              // The trace is opt-in and stores only durations and byte-free
+              // size buckets, never event contents or aggregate identities.
+              const tracing = EventTrace.active()
+              const schemaStarted = tracing ? performance.now() : 0
               const encoded = Schema.encodeUnknownSync(definition.data)(event.data) as Record<string, unknown>
+              if (tracing) EventTrace.timing("durable.payload.schemaEncode", performance.now() - schemaStarted)
+              const stringifyStarted = tracing ? performance.now() : 0
               const encodedText = JSON.stringify(encoded)
               if (encodedText === undefined) return yield* Effect.die("Durable event data could not be JSON encoded")
+              if (tracing) {
+                EventTrace.timing("durable.payload.stringify", performance.now() - stringifyStarted)
+                EventTrace.sum("durable.payload.encodedChars", encodedText.length)
+                EventTrace.histogram("durable.payload.size", encodedText.length >= 1024 * 1024
+                  ? "1MiB+ chars" : encodedText.length >= 64 * 1024
+                    ? "64KiB-1MiB chars" : encodedText.length >= 4 * 1024
+                      ? "4KiB-64KiB chars" : "under 4KiB chars")
+              }
               // Jumbo canonical bodies are staged as independently committed,
               // content-addressed chunks with scheduler yields between writes.
               // The semantic transaction below then inserts only a tiny ref.
               // Small events stay inline, but their JSON is still pre-encoded so
               // Drizzle does not stringify under the global writer permit.
-              // Preserve the legacy staged-reference owner until V3's
-              // generation-fenced contract is approved and enabled.
-              const staged = admission?.rejectStaged
+              // The admission path never stages: it must compare an existing
+              // jumbo identity inside the immediate transaction before deciding
+              // whether a new jumbo is unsupported. The generation-fenced path is
+              // opt-in through the S1 contract gate; gate 0 keeps the historical
+              // normal-publish bytes and staging path unchanged.
+              const useV3 =
+                !admission?.rejectStaged
+                && encodedText.length > EVENT_PAYLOAD_CHUNK_CHARS
+                && (yield* eventPayloadContractEnabled(txDb))
+              const staged: EventPayloadRef | StagedEventPayload | undefined = admission?.rejectStaged
                 ? undefined
-                : yield* stageEventPayload(txDb, encodedText)
-              const storedData = staged ? preencodeJson(staged) : preencodedJsonText(encodedText)
+                : useV3
+                  ? yield* stageEventPayloadV3(txDb, encodedText)
+                  : yield* stageEventPayload(txDb, encodedText)
+              const stagedRef = staged && "ref" in staged ? staged.ref : staged
+              const storedData = stagedRef ? preencodeJson(stagedRef) : preencodedJsonText(encodedText)
                const sparseCheckpoint = definition.type === Event.Compacted.type
                const storedType = versionedType(definition.type, durable.version)
                let transactionStarted = 0
@@ -1320,7 +1371,6 @@ export const layerWith = (options?: LayerOptions) =>
                // therefore cannot identify the writer-wait stalls seen under
                // competing Sessions. Capture the boundary separately without
                // recording aggregate or Session identity.
-               const tracing = EventTrace.active()
                 let beginWaitMs = 0
                let writerStarted = 0
                return yield* Effect.uninterruptible(
@@ -1539,7 +1589,11 @@ export const layerWith = (options?: LayerOptions) =>
                             .run()
                             .pipe(Effect.orDie)
                           if (staged) {
-                            yield* incrementEventPayloadRef(txDb, staged[EVENT_PAYLOAD_REF].id)
+                            if ("claim" in staged) {
+                              yield* claimEventPayloadRef(txDb, staged.claim)
+                            } else {
+                              yield* incrementEventPayloadRef(txDb, staged[EVENT_PAYLOAD_REF].id)
+                            }
                           }
                           if (Flag.OPENCODE_SEAL_PRUNE) {
                             yield* indexSemanticEvent(txDb, {
@@ -1561,9 +1615,9 @@ export const layerWith = (options?: LayerOptions) =>
                      EventTrace.timing("durable.transaction", elapsed)
                      EventTrace.timing(`durable.transaction.${definition.type}`, elapsed)
                   }
-                  if (committed) {
-                    yield* Effect.forEach(
-                      pubsub.durable.get(committed.aggregateID) ?? [],
+                   if (committed && !deferDelivery) {
+                     yield* Effect.forEach(
+                       pubsub.durable.get(committed.aggregateID) ?? [],
                       (wake) => PubSub.publish(wake, undefined),
                       { discard: true },
                     )
@@ -1579,6 +1633,7 @@ export const layerWith = (options?: LayerOptions) =>
       function publishEvent<D extends Definition>(
         definition: D, event: Payload<D>,
         commit?: PublishOptions["commit"], admit?: PublishOptions["admit"], writer?: DatabaseShape,
+        deferDelivery = false,
       ) {
         return Effect.gen(function* () {
           if (!definition?.durable && (commit || admit))
@@ -1589,7 +1644,9 @@ export const layerWith = (options?: LayerOptions) =>
               }),
             )
           if (definition?.durable) {
-            const committed = yield* commitDurableEvent(definition, event as Payload, undefined, commit, admit, writer)
+             const committed = yield* commitDurableEvent(
+               definition, event as Payload, undefined, commit, admit, writer, undefined, deferDelivery,
+             )
             if (committed) {
               event = {
                 ...event,
@@ -1599,11 +1656,11 @@ export const layerWith = (options?: LayerOptions) =>
                   version: definition.durable.version,
                 },
               }
-              yield* notify(event as Payload, true)
+               if (!deferDelivery) yield* notify(event as Payload, true)
               return event
             }
           }
-          yield* notify(event as Payload, false)
+           if (!deferDelivery) yield* notify(event as Payload, false)
           return event
         })
       }
@@ -1805,6 +1862,61 @@ export const layerWith = (options?: LayerOptions) =>
             options?.admit,
             undefined,
           )
+        })
+      }
+
+      /**
+       * Opt-in Core-domain publication inside a caller-owned outer
+       * transaction. No notification or durable-stream wake escapes the
+       * uncommitted savepoint; the outer owner explicitly flushes AFTER its
+       * own acknowledged COMMIT. Default publish semantics remain unchanged.
+       */
+      function publishDeferred<D extends Definition>(
+        definition: D,
+        data: Data<D>,
+        options?: PublishOptions,
+      ): Effect.Effect<DeferredDurablePublication<D>> {
+        return Effect.gen(function* () {
+          if (!definition.durable) {
+            return yield* Effect.die(new InvalidDurableEventError({
+              type: definition.type,
+              message: "Deferred publication requires a durable event definition",
+            }))
+          }
+          const event = yield* publishEvent(
+            definition,
+            {
+              id: options?.id ?? ID.create(),
+              ...(options?.metadata ? { metadata: options.metadata } : {}),
+              type: definition.type,
+              ...(options?.location ? { location: options.location } : {}),
+              data,
+            } as Payload<D>,
+            options?.commit,
+            options?.admit,
+            undefined,
+            true,
+          )
+          if (!event.durable) {
+            return yield* Effect.die(new InvalidDurableEventError({
+              type: definition.type,
+              message: "Deferred admission did not commit a durable event",
+            }))
+          }
+          let delivered = false
+          const deliverAfterCommit: Effect.Effect<void> = Effect.suspend(() => {
+            if (delivered) return Effect.void
+            delivered = true
+            return Effect.gen(function* () {
+              yield* Effect.forEach(
+                pubsub.durable.get(event.durable!.aggregateID) ?? [],
+                (wake) => PubSub.publish(wake, undefined),
+                { discard: true },
+              )
+              yield* notify(event as Payload, true)
+            })
+          })
+          return { event, deliverAfterCommit }
         })
       }
 
@@ -2368,6 +2480,7 @@ export const layerWith = (options?: LayerOptions) =>
 
       return Service.of({
         publish,
+        publishDeferred,
         publishOutbox,
         publishWithAdmission,
         subscribe,

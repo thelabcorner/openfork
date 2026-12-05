@@ -519,7 +519,7 @@ export class AccountRegistry {
     const source = path ?? candidateFiles(this.explicitFiles)[0]
     if (!source) throw new Error("No current WorkBuddy desktop .info login found")
     const credential = parseCredentialFile(source)
-    if (!credential) throw new Error("Current WorkBuddy desktop credential is invalid")
+    if (!credential) throw new Error("Current WorkBuddy desktop credential is unreadable or uses a protected token format. Authorize this account directly using Add WorkBuddy account (OAuth) instead of importing the desktop file.")
     if (!credential.uid) throw new Error("Current WorkBuddy desktop credential has no Tencent UID")
     const saved = this.vault.importCredential(credential, source)
     const account = this.accountFrom(saved, "desktop-import", Date.now())
@@ -627,13 +627,41 @@ export class AccountRegistry {
       realm: account.realm,
       authPath: account.authPath,
       source: account.source,
-      catalog: account.catalog ? [...account.catalog.ids] : [],
-      governor: account.governor.metrics(),
     }))
   }
 }
 
+/** Bootstrap-free check for whether any WorkBuddy accounts are enrolled in the vault or desktop. */
+export function hasWorkBuddyAccounts(): boolean {
+  try {
+    return new AccountRegistry().all().length > 0
+  } catch {
+    return false
+  }
+}
+
 type RouterOptions = { registry: AccountRegistry }
+
+/** Bare-model WorkBuddy account-routing policies. Explicit pins are not policies. */
+export type AccountRoutingStrategy = "adaptive" | "round-robin"
+
+export const DEFAULT_ACCOUNT_ROUTING_STRATEGY: AccountRoutingStrategy = "adaptive"
+
+export function normalizeAccountRoutingStrategy(value: unknown): AccountRoutingStrategy | undefined {
+  return value === "adaptive" || value === "round-robin" ? value : undefined
+}
+
+/**
+ * Read the strategy from a persisted route intent. Legacy `auto` records are
+ * decoded to `strategy` by Schema, but accept the old discriminator here as a
+ * defensive boundary for already-hydrated SDK messages.
+ */
+export function strategyFromRouteIntent(
+  intent: { kind: string; strategy?: string } | undefined,
+): AccountRoutingStrategy | undefined {
+  if (intent?.kind !== "strategy" && intent?.kind !== "auto") return undefined
+  return normalizeAccountRoutingStrategy(intent.strategy) ?? DEFAULT_ACCOUNT_ROUTING_STRATEGY
+}
 
 export type AccountSelection = {
   account: WorkBuddyAccount
@@ -647,6 +675,7 @@ export type AccountRouteGenerationOptions = {
   requestedModel: string
   session: string
   explicitAccountId?: string
+  strategy?: AccountRoutingStrategy
   signal?: AbortSignal
   isExpired: (account: WorkBuddyAccount) => boolean
   refresh: (account: WorkBuddyAccount) => Promise<RefreshResult>
@@ -673,6 +702,81 @@ export type AccountRouteGenerationResult =
       attemptedAccountIds: string[]
     }
 
+const HEALTH_RANK: Record<EntitlementState, number> = {
+  READY: 0,
+  UPSTREAM_DEGRADED: 1,
+  TRANSIENT_COOLDOWN: 2,
+  WINDOW_LIMITED: 3,
+  AUTH_INVALID: 4,
+  QUOTA_EXHAUSTED: 5,
+  ACCOUNT_FORBIDDEN: 6,
+}
+
+type RankedAccount = {
+  account: WorkBuddyAccount
+  health: number
+  /** 0 = known funded, 1 = unknown balance, 2 = known zero. */
+  creditClass: number
+  credits: number
+  load: number
+}
+
+function rankAccount(account: WorkBuddyAccount): RankedAccount {
+  const metrics = account.governor.metrics()
+  const remaining = metrics.packageCreditsRemaining
+  const creditClass = remaining === null || remaining === undefined ? 1 : remaining > 0 ? 0 : 2
+  return {
+    account,
+    health: HEALTH_RANK[metrics.state] ?? HEALTH_RANK.AUTH_INVALID,
+    creditClass,
+    credits: typeof remaining === "number" && remaining > 0 ? remaining : 0,
+    // Non-READY accounts carry an effective penalty so a healthy peer wins the
+    // ranking before raw in-flight load is considered.
+    load: metrics.active + metrics.queued + (metrics.state === "READY" ? 0 : 1000),
+  }
+}
+
+/**
+ * Adaptive chooses the healthiest eligible account, then the most credit
+ * headroom, then the least live load. Governor health always outranks credit
+ * state; within the same health class, known-funded accounts beat unknown
+ * balances, which beat known-zero accounts (a known-zero account is still
+ * usable when it is the only candidate because the cached balance can be
+ * stale). The final account-id tiebreak keeps selection deterministic across
+ * discovery order changes.
+ */
+function rankAdaptive(accounts: WorkBuddyAccount[]): WorkBuddyAccount | undefined {
+  // Rank the complete eligible pool. Restricting to known-funded accounts
+  // first would let a busy funded account outrank an idle healthier account,
+  // inverting the documented health-first priority.
+  const ranked = accounts.map(rankAccount)
+  ranked.sort(
+    (left, right) =>
+      left.health - right.health ||
+      left.creditClass - right.creditClass ||
+      right.credits - left.credits ||
+      left.load - right.load ||
+      left.account.id.localeCompare(right.account.id),
+  )
+  return ranked[0]?.account
+}
+
+/**
+ * Round Robin advances to the account after the durable cursor in stable
+ * account-id order. A cursor that is no longer eligible starts the rotation
+ * from the first eligible account, and healthy bindings are handled by the
+ * affinity path before this runs.
+ */
+function rotateEligible(
+  accounts: WorkBuddyAccount[],
+  cursor: string | undefined,
+): WorkBuddyAccount | undefined {
+  if (accounts.length === 0) return undefined
+  const ordered = [...accounts].sort((left, right) => left.id.localeCompare(right.id))
+  const current = cursor === undefined ? -1 : ordered.findIndex((account) => account.id === cursor)
+  return ordered[(current + 1) % ordered.length] ?? ordered[0]
+}
+
 /**
  * Session-level account router.
  *
@@ -681,10 +785,26 @@ export type AccountRouteGenerationResult =
  * to another eligible account. An explicit account choice (an account-qualified
  * model id, or `X-WorkBuddy-Account`) rebinds it — that is deliberate user
  * intent and is never silently substituted.
+ *
+ * Bare-model requests may carry an `Adaptive` or `Round Robin` strategy from
+ * the model picker. The strategy only changes how a fresh automatic binding is
+ * chosen; a healthy existing binding stays sticky, and an explicit pin always
+ * wins. Choosing a strategy releases a previous manual pin so the selected
+ * policy can take effect.
  */
 export class AccountRouter {
   private readonly registry: AccountRegistry
   private bindings = new Map<string, string>()
+  /** Sessions whose current binding came from an explicit account pin. */
+  private explicitPins = new Set<string>()
+  /** Last explicitly selected strategy per session (absent means Adaptive). */
+  private strategies = new Map<string, AccountRoutingStrategy>()
+  /**
+   * Process-durable Round Robin cursor. It names the last account the router
+   * assigned, so the next fresh affinity starts at the following eligible
+   * account. Healthy Session bindings still win over cursor rotation.
+   */
+  private roundRobinCursor: string | undefined
 
   constructor(options: RouterOptions) { this.registry = options.registry }
 
@@ -703,18 +823,35 @@ export class AccountRouter {
    */
   unbind(session: string, expectedAccountId?: string): boolean {
     if (expectedAccountId !== undefined && this.bindings.get(session) !== expectedAccountId) return false
+    this.explicitPins.delete(session)
     return this.bindings.delete(session)
   }
   binding(session: string): string | undefined { return this.bindings.get(session) }
+
+  /**
+   * A newly selected strategy releases a previous manual pin so the strategy
+   * actually takes effect. An unchanged strategy keeps a healthy automatic
+   * binding sticky. Omitting the strategy (maintenance turns, older clients)
+   * never releases affinity.
+   */
+  private applyStrategy(session: string, strategy: AccountRoutingStrategy | undefined) {
+    if (strategy === undefined) return
+    const previous = this.strategies.get(session)
+    this.strategies.set(session, strategy)
+    if (this.explicitPins.has(session) || (previous !== undefined && previous !== strategy)) {
+      this.unbind(session)
+    }
+  }
 
   select(
     session: string,
     requestedModel: string,
     explicitAccountId?: string,
     excludedAccountIds?: ReadonlySet<string>,
+    strategy?: AccountRoutingStrategy,
   ): AccountSelection | undefined {
     const accounts = this.registry.all()
-    return this.selectFrom(accounts, session, requestedModel, explicitAccountId, excludedAccountIds)
+    return this.selectFrom(accounts, session, requestedModel, explicitAccountId, excludedAccountIds, strategy)
   }
 
   private selectFrom(
@@ -723,7 +860,13 @@ export class AccountRouter {
     requestedModel: string,
     explicitAccountId?: string,
     excludedAccountIds?: ReadonlySet<string>,
+    strategy?: AccountRoutingStrategy,
   ): AccountSelection | undefined {
+
+    this.applyStrategy(session, strategy)
+    // Omitted intent means the session keeps its selected policy; a new
+    // session follows Adaptive, which is also the provider-default semantics.
+    const effectiveStrategy = strategy ?? this.strategies.get(session) ?? DEFAULT_ACCOUNT_ROUTING_STRATEGY
 
     // Explicit user intent is checked FIRST and rebinds the session.
     //
@@ -737,6 +880,8 @@ export class AccountRouter {
       const account = accounts.find((item) => item.id === explicitAccountId)
       if (!account) return undefined
       this.bindings.set(session, account.id)
+      this.explicitPins.add(session)
+      this.roundRobinCursor = account.id
       return { account, bound: true, reason: "explicit" }
     }
 
@@ -802,29 +947,20 @@ export class AccountRouter {
     // eligible account" instead of a refresh-and-retry that could heal them.
     const healthy = eligible.filter((account) => account.governor.metrics().state !== "AUTH_INVALID")
     const authFallback = healthy.length > 0 ? healthy : eligible
-    // Prefer accounts we KNOW have package credit left; a 0-credit account is
-    // deprioritized rather than excluded outright, because the cached balance
-    // (pushed opportunistically by the quota adapter, see
-    // `WorkBuddyEntitlementGovernor.setPackageCredits`) can be stale — trying
-    // it is still better than a hard "no eligible account" failure when it's
-    // the only option.
-    const funded = authFallback.filter((account) => account.governor.hasKnownCredits())
-    const pool = funded.length > 0 ? funded : authFallback
-    // One linear pass is enough; sorting the entire pool only to consume its
-    // first element adds O(n log n) work and repeatedly calls metrics().
-    let account = pool[0]!
-    let metrics = account.governor.metrics()
-    let load = metrics.active + metrics.queued + (metrics.state === "READY" ? 0 : 1000)
-    for (let i = 1; i < pool.length; i++) {
-      const candidate = pool[i]!
-      metrics = candidate.governor.metrics()
-      const candidateLoad = metrics.active + metrics.queued + (metrics.state === "READY" ? 0 : 1000)
-      if (candidateLoad < load || (candidateLoad === load && candidate.id.localeCompare(account.id) < 0)) {
-        account = candidate
-        load = candidateLoad
-      }
-    }
+
+    // Round Robin rotates across every healthy/model-eligible account so fresh
+    // session affinities spread instead of concentrating on the best-ranked
+    // account. Adaptive ranks the complete eligible pool by governor health,
+    // then credit headroom/class, then live load. Both use account id as the
+    // final deterministic tiebreak.
+    const account = effectiveStrategy === "round-robin"
+      ? rotateEligible(authFallback, this.roundRobinCursor)
+      : rankAdaptive(authFallback)
+    if (!account) return undefined
+
+    this.roundRobinCursor = account.id
     this.bindings.set(session, account.id)
+    this.explicitPins.delete(session)
     return { account, bound: true, reason: "automatic" }
   }
 
@@ -843,7 +979,14 @@ export class AccountRouter {
     // account objects so failover is event-driven rather than I/O-driven.
     const accounts = this.registry.all()
     const attempted = new Set<string>()
-    let selection = this.selectFrom(accounts, options.session, options.requestedModel, options.explicitAccountId, attempted)
+    let selection = this.selectFrom(
+      accounts,
+      options.session,
+      options.requestedModel,
+      options.explicitAccountId,
+      attempted,
+      options.strategy,
+    )
     if (!selection) return { kind: "unavailable", attemptedAccountIds: [] }
 
     for (;;) {
@@ -910,7 +1053,14 @@ export class AccountRouter {
           }
         }
 
-        const next = this.selectFrom(accounts, options.session, options.requestedModel, undefined, attempted)
+        const next = this.selectFrom(
+          accounts,
+          options.session,
+          options.requestedModel,
+          undefined,
+          attempted,
+          options.strategy,
+        )
         if (!next) {
           generation.lease.release()
           await generation.res.body?.cancel().catch(() => undefined)
@@ -941,7 +1091,14 @@ export class AccountRouter {
         }
 
         this.unbind(options.session, account.id)
-        const next = this.selectFrom(accounts, options.session, options.requestedModel, undefined, attempted)
+        const next = this.selectFrom(
+          accounts,
+          options.session,
+          options.requestedModel,
+          undefined,
+          attempted,
+          options.strategy,
+        )
         if (!next) {
           return {
             kind: "unavailable",

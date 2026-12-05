@@ -28,9 +28,31 @@ describe("syncSessionModel", () => {
       message({ model: { providerID: "anthropic", modelID: "claude-sonnet-4", variant: "high" } }),
     )
 
-    expect(calls).toEqual([
-      message({ model: { providerID: "anthropic", modelID: "claude-sonnet-4", variant: "high" } }),
-    ])
+    expect(calls).toEqual([{
+      sessionID: "session",
+      agent: "build",
+      model: { providerID: "anthropic", modelID: "claude-sonnet-4", variant: "high" },
+    }])
+  })
+
+  test("restores obsolete saved auto route intent as canonical account strategy", () => {
+    const calls: unknown[] = []
+    syncSessionModel({
+      session: { reset() {}, restore(value) { calls.push(value) } },
+    }, message({ model: {
+      providerID: "opencode-go", modelID: "go-model",
+      // Obsolete persisted discriminator that the runtime decoder still accepts.
+      routeIntent: { kind: "auto", strategy: "round-robin" } as unknown as UserMessage["model"]["routeIntent"],
+    } }))
+    expect(calls).toEqual([{
+      sessionID: "session",
+      agent: "build",
+      model: {
+        providerID: "opencode-go",
+        modelID: "go-model",
+        routeIntent: { kind: "strategy", strategy: "round-robin" },
+      },
+    }])
   })
 })
 
@@ -162,6 +184,50 @@ describe("hosted account strategy synchronization", () => {
     })
     expect(restored).toBe(true)
     expect(calls).toHaveLength(0)
+  })
+
+  test("WorkBuddy Provider default and an explicit Adaptive strategy compare as the same effective intent", () => {
+    const calls: unknown[] = []
+    syncPromptModel({
+      model: {
+        current: () => ({ id: "hy4-preview", provider: { id: "workbuddy" } }),
+        routeIntent: { current: () => undefined },
+        set() {},
+        variant: { current: () => undefined, set() {} },
+      },
+    }, {
+      model: {
+        current: () => ({
+          providerID: "workbuddy",
+          modelID: "hy4-preview",
+          routeIntent: { kind: "strategy", strategy: "adaptive" },
+        }),
+        set: (model) => calls.push(model),
+      },
+    })
+    expect(calls).toHaveLength(0)
+  })
+
+  test("WorkBuddy Round Robin remains distinct from the Provider default", () => {
+    const calls: unknown[] = []
+    syncPromptModel({
+      model: {
+        current: () => ({ id: "hy4-preview", provider: { id: "workbuddy" } }),
+        routeIntent: { current: () => ({ kind: "strategy" as const, strategy: "round-robin" as const }) },
+        set() {},
+        variant: { current: () => undefined, set() {} },
+      },
+    }, {
+      model: {
+        current: () => ({
+          providerID: "workbuddy",
+          modelID: "hy4-preview",
+        }),
+        set: (model) => calls.push(model),
+      },
+    })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ routeIntent: { kind: "strategy", strategy: "round-robin" } })
   })
 
   test("missing intent must not erase an explicit Round Robin or Public selection", () => {

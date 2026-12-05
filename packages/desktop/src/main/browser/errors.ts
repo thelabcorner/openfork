@@ -8,13 +8,19 @@ export class BrowserError extends Error {
   readonly tag: BrowserErrorTag
   readonly retryable: boolean
   readonly details?: Record<string, unknown>
+  readonly certainty?: "not_dispatched" | "dispatched_unconfirmed"
 
-  constructor(tag: BrowserErrorTag, message: string, retryable: boolean, details?: Record<string, unknown>) {
+  constructor(
+    tag: BrowserErrorTag, message: string, retryable: boolean,
+    details?: Record<string, unknown>,
+    certainty?: "not_dispatched" | "dispatched_unconfirmed",
+  ) {
     super(message)
     this.name = tag
     this.tag = tag
     this.retryable = retryable
     this.details = details
+    this.certainty = certainty
   }
 }
 
@@ -125,7 +131,9 @@ export class BrowserUnsupportedOperationError extends BrowserError {
 // generic retryable operation failure so the host never crashes the request.
 export function toBrokerErrorBody(error: unknown): BrokerResponseErrorBody {
   if (error instanceof BrowserError) {
-    return { tag: error.tag, message: error.message, retryable: error.retryable, details: error.details }
+    return { tag: error.tag, message: error.message, retryable: error.retryable, details: error.details,
+      ...(error.certainty ? { certainty: error.certainty } : {}),
+    }
   }
   if (error instanceof Error) {
     return {

@@ -307,6 +307,46 @@ describe("session.llm-native.request", () => {
     ])
   })
 
+  test("preserves structured media tool results as content, not flattened json", () => {
+    // A browser screenshot lowers to an AI-SDK `content` tool result whose value
+    // is [text, media(data URL)]. The native adapter MUST keep resultType:
+    // "content" so OpenAI/Anthropic/Bedrock encoders emit a native image block.
+    const messages: ModelMessage[] = [
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-shot",
+            toolName: "browser_screenshot",
+            output: {
+              type: "content",
+              value: [
+                { type: "text", text: "captured image/png screenshot" },
+                { type: "media", mediaType: "image/png", data: "aGVsbG8=" },
+              ],
+            },
+          },
+        ],
+      },
+    ]
+    const request = LLMNative.request({ model: baseModel, messages })
+    const content = request.messages[0]?.content
+    expect(content).toHaveLength(1)
+    const result = content?.[0]
+    expect(result?.type).toBe("tool-result")
+    if (result?.type !== "tool-result") return
+    expect(result.result.type).toBe("content")
+    // The AI SDK `media` part is translated to the native `file` tool-content
+    // shape (uri = bare base64), which provider encoders turn into an image block.
+    expect(result.result.value).toEqual([
+      { type: "text", text: "captured image/png screenshot" },
+      { type: "file", uri: "aGVsbG8=", mime: "image/png" },
+    ])
+    // The pixels must not be flattened into a json string result.
+    expect(JSON.stringify(result.result)).not.toContain('\\"type\\":\\"json\\"')
+  })
+
   test("maps stored provider metadata to native content metadata", () => {
     const reasoning = Object.assign(
       { type: "reasoning" as const, text: "thinking" },
@@ -689,6 +729,104 @@ describe("session.llm-native.request", () => {
         store: false,
         stream: true,
       },
+    }),
+  )
+
+  it.effect("lowers screenshot tool-result media through OpenAI, Anthropic, and Bedrock native routes", () =>
+    Effect.gen(function* () {
+      const history: ModelMessage[] = [
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "call-shot", toolName: "browser_screenshot", input: {} }],
+        },
+        {
+          role: "tool",
+          content: [{
+            type: "tool-result",
+            toolCallId: "call-shot",
+            toolName: "browser_screenshot",
+            output: {
+              type: "content",
+              value: [
+                { type: "text", text: "captured image/png screenshot" },
+                { type: "media", mediaType: "image/png", data: "AAECAw==" },
+              ],
+            },
+          }],
+        },
+      ]
+      const openai = yield* prepareNativeRequest({ model: baseModel, apiKey: "test-openai-key", messages: history })
+      expect(openai.body).toMatchObject({
+        input: [
+          { type: "function_call", call_id: "call-shot", name: "browser_screenshot", arguments: "{}" },
+          {
+            type: "function_call_output",
+            call_id: "call-shot",
+            output: [
+              { type: "input_text", text: "captured image/png screenshot" },
+              { type: "input_image", image_url: "data:image/png;base64,AAECAw==" },
+            ],
+          },
+        ],
+      })
+
+      const anthropic = yield* prepareNativeRequest({
+        model: {
+          ...baseModel,
+          providerID: ProviderV2.ID.make("anthropic"),
+          api: { ...baseModel.api, id: "claude-sonnet-4-5", url: "https://api.anthropic.com/v1", npm: "@ai-sdk/anthropic" },
+        },
+        apiKey: "test-anthropic-key",
+        messages: history,
+      })
+      expect(anthropic.body).toMatchObject({
+        messages: [
+          { role: "assistant", content: [{ type: "tool_use", id: "call-shot", name: "browser_screenshot", input: {} }] },
+          {
+            role: "user",
+            content: [{
+              type: "tool_result",
+              tool_use_id: "call-shot",
+              content: [
+                { type: "text", text: "captured image/png screenshot" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: "AAECAw==" } },
+              ],
+            }],
+          },
+        ],
+      })
+
+      const bedrock = yield* prepareNativeRequest({
+        model: {
+          ...baseModel,
+          providerID: ProviderV2.ID.make("amazon-bedrock"),
+          api: {
+            ...baseModel.api,
+            id: "anthropic.claude-3-5-sonnet-20240620-v1:0",
+            url: "https://bedrock-runtime.us-east-1.amazonaws.com",
+            npm: "@ai-sdk/amazon-bedrock",
+          },
+        },
+        apiKey: "test-bedrock-key",
+        messages: history,
+      })
+      expect(bedrock.body).toMatchObject({
+        messages: [
+          { role: "assistant", content: [{ toolUse: { toolUseId: "call-shot", name: "browser_screenshot", input: {} } }] },
+          {
+            role: "user",
+            content: [{
+              toolResult: {
+                toolUseId: "call-shot",
+                content: [
+                  { text: "captured image/png screenshot" },
+                  { image: { format: "png", source: { bytes: "AAECAw==" } } },
+                ],
+              },
+            }],
+          },
+        ],
+      })
     }),
   )
 

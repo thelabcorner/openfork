@@ -242,4 +242,16 @@ describe("quota reset agenda projection", () => {
     expect(result.occurrences.length).toBeGreaterThan(0)
     expect(result.failures).toEqual([{ providerId: "deepseek", providerName: "DeepSeek", error: "rate limited" }])
   })
+
+  test("keeps last-known reset windows visible alongside a provider failure", () => {
+    const result = buildResetAgenda({
+      from,
+      to,
+      generatedAt: from,
+      providerResults: [provider({ ok: false, error: "Rate limited (429)" })],
+    })
+    expect(result.occurrences).toHaveLength(1)
+    expect(result.occurrences[0]?.windows.map((item) => item.key)).toEqual(["5h", "weekly"])
+    expect(result.failures).toEqual([{ providerId: "claude", providerName: "Claude", error: "Rate limited (429)" }])
+  })
 })

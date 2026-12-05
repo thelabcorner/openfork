@@ -50,6 +50,8 @@ describe("Truncate", () => {
         expect(result.truncated).toBe(true)
         expect(result.content).toContain("output truncated")
         expect(result.content).toContain("brotli compressed")
+        expect(result.content).toContain('tool({action:"describe",tool:"archive"})')
+        expect(result.content).toContain('tool({action:"call",tool:"archive",contract:<returned contract>')
         if (result.truncated) expect(result.outputPath).toBeDefined()
       }),
     )
@@ -208,6 +210,12 @@ describe("Truncate", () => {
       expect("providerOutputPath" in metadata).toBe(false)
       expect("timelineOutput" in metadata).toBe(false)
       expect(metadata.outputProjection?.omittedBytes).toBe(9_992)
+      const cursor = { offset: 4, columnOffset: 2001, limit: 1 }
+      const paged = Truncate.mergeMetadata({ truncated: true, continuationRequiresCompletePage: true, continuation: cursor }, projected)
+      expect(paged).not.toHaveProperty("continuation")
+      expect(paged).toHaveProperty("afterRecovery.continuation", cursor)
+      expect(paged).toHaveProperty("recoveryRequired")
+      expect(Truncate.mergeMetadata({ continuationRequiresCompletePage: true, nextOffset: 10 }, { content: "complete", truncated: false })).toHaveProperty("nextOffset", 10)
     })
 
     test("metadata composition propagates a verified durable timeline marker", () => {
@@ -308,7 +316,7 @@ describe("Truncate", () => {
 
         expect(result.truncated).toBe(true)
         expect(result.content).toContain("output truncated")
-        expect(result.content).toContain("archive({action:")
+        expect(result.content).toContain('tool({action:"describe",tool:"archive"})')
         if (!result.truncated) throw new Error("expected truncated")
         expect(result.outputPath).toBeDefined()
         const outputPath = result.outputPath
@@ -343,7 +351,7 @@ describe("Truncate", () => {
         const result = yield* svc.output(lines, { maxLines: 10 }, agent as any)
 
         expect(result.truncated).toBe(true)
-        expect(result.content).toContain("archive({action:")
+        expect(result.content).toContain('tool({action:"describe",tool:"archive"})')
         expect(result.content).not.toContain("Task tool")
       }),
     )

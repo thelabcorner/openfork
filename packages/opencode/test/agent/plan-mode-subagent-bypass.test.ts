@@ -214,6 +214,26 @@ it.effect("YOLO child autonomy preserves parent-session deny ceilings", () =>
   }),
 )
 
+it.instance("explicit nesting depth makes new general workers approval-gated, not globally allowed", () =>
+  Effect.gen(function* () {
+    const general = (yield* Agent.use.get("general"))!
+    const explore = (yield* Agent.use.get("explore"))!
+    const rules = Permission.merge(general.permission, deriveSubagentSessionPermission({
+      parentSessionPermission: [], subagent: general,
+    }))
+    expect(Permission.evaluate("task", "general", rules).action).toBe("ask")
+    const ceiling = Permission.merge(general.permission, deriveSubagentSessionPermission({
+      parentSessionPermission: Permission.fromConfig({ task: "deny" }), subagent: general,
+    }))
+    expect(Permission.evaluate("task", "general", ceiling).action).toBe("deny")
+    const readonly = Permission.merge(explore.permission, deriveSubagentSessionPermission({
+      parentSessionPermission: [], subagent: explore,
+    }))
+    expect(Permission.evaluate("task", "general", readonly).action).toBe("deny")
+    expect(Permission.evaluate("edit", "src/index.ts", readonly).action).toBe("deny")
+  }), { config: { subagent_depth: 2 } },
+)
+
 it.instance("YOLO keeps explore read-only while removing its ask walls", () =>
   Effect.gen(function* () {
     const explore = yield* Agent.use.get("explore")

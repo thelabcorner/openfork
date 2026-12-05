@@ -368,7 +368,7 @@ export async function pollRevisionProgress(input: {
       continue
     }
     if (input.signal.aborted || !input.isCurrent()) return
-    if (next) input.onUpdate(next)
+    if (next?.operationID === input.operationID) input.onUpdate(next)
   }
 }
 
@@ -393,14 +393,17 @@ export async function pollRevisionRun(input: {
   recover: (signal: AbortSignal) => Promise<boolean>
   onRunning: (status: RevisionRunningStatus) => void
   onProgress?: (progress: CompatibleRevisionProgress) => void
-  onFailed: (status: RevisionFailedStatus) => void
+  onFailed: (status: RevisionFailedStatus) => unknown
   isCurrent: () => boolean
   signal: AbortSignal
+  /** A returning observer may already know the local submission existed. */
+  knownRunning?: boolean
   intervalMs?: number
   wait?: (ms: number, signal: AbortSignal) => Promise<void>
 }): Promise<void> {
   const wait = input.wait ?? waitForProgressPoll
-  let operationID: string | undefined
+  let knownRunning = input.knownRunning ?? false
+  let initialFailures = 0
   while (!input.signal.aborted && input.isCurrent()) {
     let status: CompatibleRevisionRunStatus | null = null
     let readFailed = false
@@ -410,18 +413,24 @@ export async function pollRevisionRun(input: {
       readFailed = true
     }
     if (input.signal.aborted || !input.isCurrent()) return
+    // Do not turn an idle composer connected to an older or unreachable
+    // sidecar into a permanent polling loop. Known work remains observed.
+    if (readFailed && !knownRunning && ++initialFailures >= 3) return
     if (!readFailed) {
+      initialFailures = 0
       if (status?.state === "failed") {
-        input.onFailed(status)
+        await input.onFailed(status)
         return
       }
       if (status?.state === "running") {
-        if (status.operationID !== undefined) operationID = status.operationID
+        knownRunning = true
+        const operationID = status.operationID
         input.onRunning(status)
         if (operationID !== undefined && input.readProgress) {
           try {
             const progress = await input.readProgress(operationID, input.signal)
-            if (!input.signal.aborted && input.isCurrent() && progress) input.onProgress?.(progress)
+            if (!input.signal.aborted && input.isCurrent() && progress?.operationID === operationID)
+              input.onProgress?.(progress)
           } catch {
             // Advisory only; the next bounded tick retries.
           }
@@ -430,8 +439,14 @@ export async function pollRevisionRun(input: {
         // Untracked: the run settled, was consumed elsewhere, was explicitly
         // cancelled, or never existed. A committed artifact is the only
         // authoritative completion signal left.
-        if (await input.recover(input.signal)) return
-        return
+        try {
+          await input.recover(input.signal)
+          return
+        } catch {
+          // A failed recovery transport is not an empty mailbox. Retry known
+          // work while visible; an idle/legacy mount has no work to supervise.
+          if (!knownRunning) return
+        }
       }
     }
     await wait(input.intervalMs ?? REVISION_PROGRESS_POLL_MS, input.signal)

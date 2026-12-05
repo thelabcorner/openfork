@@ -1,11 +1,8 @@
 import type { AccountModelProvider } from "../model-account-identity"
 
-export type AutoPolicy = "sticky" | "headroom" | "spread"
-
 export type MultiAccountProvider = AccountModelProvider & {
   accountsField: "workbuddyAccounts" | "zenAccounts"
   aliasMarkers: readonly string[]
-  policies: readonly AutoPolicy[]
   headroomKind: "credits" | "window"
 }
 
@@ -15,7 +12,6 @@ export const MULTI_ACCOUNT_PROVIDERS = {
     accountPrefix: "wb-",
     accountsField: "workbuddyAccounts",
     aliasMarkers: ["#ctx-"],
-    policies: ["sticky"],
     headroomKind: "credits",
   },
   opencode: {
@@ -23,7 +19,6 @@ export const MULTI_ACCOUNT_PROVIDERS = {
     accountPrefix: "zen-",
     accountsField: "zenAccounts",
     aliasMarkers: [],
-    policies: ["sticky"],
     headroomKind: "window",
   },
   "opencode-go": {
@@ -31,7 +26,6 @@ export const MULTI_ACCOUNT_PROVIDERS = {
     accountPrefix: "zen-",
     accountsField: "zenAccounts",
     aliasMarkers: [],
-    policies: ["sticky"],
     headroomKind: "window",
   },
 } as const satisfies Record<string, MultiAccountProvider>

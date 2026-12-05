@@ -55,17 +55,20 @@ export const Info = StoredInfo.pipe(
   }),
 ).annotate({ identifier: "ProviderRouteIntent" })
 export type Info = typeof Info.Type
+export type Canonical = typeof CanonicalInfo.Type
 
-/**
- * Generated wire clients do not execute Effect's Schema.decodeTo transform.
- * Canonicalize legacy persisted session/model records at UI admission points,
- * without allowing old "auto" intents to propagate to new requests.
- */
-export function canonicalize(
-  input: Info | { readonly kind: "auto"; readonly strategy?: Strategy } | undefined,
-): Info | undefined {
-  if (input?.kind !== "auto") return input
-  return { kind: "strategy", ...(input.strategy === undefined ? {} : { strategy: input.strategy }) }
+// Canonicalize persisted/API legacy input before producing new requests.
+// The generated SDK accepts historical "auto", but runtime output always
+// contains the canonical strategy/public/account intent. A missing route
+// remains optional; populated invalid inputs fail the decoder.
+const decodeCanonical = Schema.decodeUnknownSync(Info)
+export function canonicalize(input: Info): Canonical
+export function canonicalize(input: undefined): undefined
+export function canonicalize(input: Info | undefined): Canonical | undefined
+export function canonicalize(input: unknown): Canonical | undefined
+export function canonicalize(input: unknown): Canonical | undefined {
+  if (input === undefined) return undefined
+  return decodeCanonical(input) as Canonical
 }
 
 /**

@@ -64,6 +64,12 @@ describe("resolveCapacityRange", () => {
     })
   })
 
+  test("a changed economics anchor withholds the range but preserves a valid point", () => {
+    expect(resolveCapacityRange({ status: "unavailable", reason: "economics-prior-changed", effectiveSamples: 20 }, 540)).toEqual({
+      state: "ready", point: 540, samples: 20,
+    })
+  })
+
   test("a bare point count is its own state, and nothing is never a number", () => {
     expect(resolveCapacityRange(undefined, 540)).toEqual({ state: "ready", point: 540 })
     expect(resolveCapacityRange(undefined, undefined)).toEqual({ state: "unavailable" })
@@ -79,6 +85,19 @@ const band = (overrides: Partial<CapacityBandInput> & { window: string }): Capac
 })
 
 describe("resolveCapacitySection", () => {
+  test("official catalog points do not acquire bands or remainder from a conflicting pricing source", () => {
+    const view = resolveCapacitySection({
+      authoritativePoints: true,
+      windows: [
+        { id: "5h", pointRequests: 20_000, remaining: { remainingPercent: 42, remainingRequests: 412 } },
+        { id: "week", pointRequests: 50_000 },
+      ],
+      bands: [band({ window: "5h", remaining: 990 }), band({ window: "week", remaining: 1000 })],
+    })
+    expect(view.windows[0]).toMatchObject({ kind: "5h", totalPoint: 20_000, remaining: { state: "ready", point: 412 } })
+    expect(view.windows[0]!.total).toBeUndefined()
+    expect(view.windows[1]).toEqual({ kind: "week", totalPoint: 50_000 })
+  })
   test("draws a 5h and Week headline row from the band, in that order", () => {
     const view = resolveCapacitySection({
       windows: [{ id: "week", pointRequests: 74_000 }, { id: "5h", pointRequests: 20_000 }],

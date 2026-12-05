@@ -11,7 +11,7 @@ export const BrowserScreenshotTool = Tool.define(
     const broker = yield* BrokerClient.Service
     return {
       description:
-        "Capture a screenshot of the visible Desktop browser page. Use this when visual layout, screenshots, canvas output, or pixel state matters beyond browser_snapshot's DOM/text data. Returns base64 image data in metadata plus viewport dimensions.",
+        "Capture a screenshot of the visible Desktop browser page. Use this when visual layout, screenshots, canvas output, or pixel state matters beyond browser_snapshot's DOM/text data. Returns the screenshot as a vision-readable image attachment, with dimensions in the text result; the image is not a separate user message.",
       parameters: Parameters,
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -40,11 +40,21 @@ export const BrowserScreenshotTool = Tool.define(
               requestId,
               elapsedMs,
               mime: screenshot.mime,
-              data: screenshot.data,
               width: screenshot.width,
               height: screenshot.height,
               capturedAt: screenshot.capturedAt,
             },
+            // Provider adapters read image parts from attachments, not metadata.
+            // Keeping pixels in metadata alone makes a successful capture
+            // invisible to the model; duplicating them here wastes memory.
+            attachments: [
+              {
+                type: "file" as const,
+                mime: screenshot.mime,
+                url: `data:${screenshot.mime};base64,${screenshot.data}`,
+                filename: `browser-screenshot.${screenshot.mime === "image/jpeg" ? "jpg" : "png"}`,
+              },
+            ],
           }
         }).pipe(Effect.orDie),
     }

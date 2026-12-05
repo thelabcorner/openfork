@@ -2,11 +2,21 @@ import { Context, Effect, Schema } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Node } from "@opencode-ai/core/effect/app-node"
 import type { GoalAgent } from "@opencode-ai/core/goal/agent"
+import type { Goal } from "@opencode-ai/core/goal"
 import type { OxpRuntimeV1 } from "./runtime-v1"
 import type { SessionTodo } from "@opencode-ai/schema/session-todo"
+import type { SessionTodoRepository } from "@opencode-ai/core/session/todo-repository"
 import type { Parameters as CheckpointParameters } from "@/tool/checkpoint"
 
-export type Target = OxpRuntimeV1.SessionTarget
+/** Exact native owner fences for authenticated Session-control writers.
+ * These snapshots are derived from the real supervised Session row, NEVER
+ * from model-authored args or a caller's claimed root grant. Native Todo/Goal
+ * SQL revalidates the immutable owner inside its own BEGIN IMMEDIATE writer.
+ * General Session runtime targets and unrelated transports are unchanged. */
+export type Target = OxpRuntimeV1.SessionTarget & {
+  readonly todoExpectedOwner?: SessionTodoRepository.ExpectedOwner
+  readonly goalExpectedOwner?: Goal.TransitionOwner
+}
 
 export interface ModelSelection {
   readonly providerID: string

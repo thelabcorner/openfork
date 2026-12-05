@@ -571,6 +571,7 @@ PeerGrant {
 
   messaging
   sessionSupervision
+  sessionControl
   requestSupervision
 
   delegation
@@ -891,6 +892,9 @@ message.send
 session.list
 session.get
 session.messages
+session.steer
+session.send
+session.select
 session.turn
 session.pause
 session.resume
@@ -1455,11 +1459,43 @@ Gate:
 
 ### T7 -- messaging, supervision, delegation
 
-Implement:
+**Implementation status (2026-10-26):** `session.list`, `session.get`,
+`session.messages`, `session.children`, and bounded historical `session.search`
+are executable OFXP `supervision`-plane capabilities. The authenticated peer
+dispatcher uses the native Session inspection owner and root-filtered Exchange
+search adapter; the OXP gateway preserves its connector principal and routes
+`session.*` calls using external provenance. Bounded `request.list`, Permission
+reply, and Question answer/reject are now executable too. They require separate
+request and Session grants and route into the native Permission/Question owners
+for a Session under the selected approved root. Native pause/resume/abort/
+archive/unarchive controls also route through the target Session control owner
+with receipts and grant-fenced commit guards. Prompt operations `session.steer`,
+`session.send`, `session.turn`, `session.select`, `session.todo.set`, and
+`session.delete` and `session.background_subagents` additionally require the separate default-off `sessionControl`
+grant. Remote todo and checkpoint reads, Goal status, bounded Session checkpoint
+reads, and recursively root-validated deletion now route through the native
+owners; checkpoint restore is excluded because it remains worktree-scoped. A
+cancelled `turn` waiter after admission is reported as ambiguous while the
+durable prompt continues. Messaging and durable worker delegation remain
+unavailable: OFXP hello advertises both features as false and the peer dispatcher
+has no `message.*` or `worker.*` action. Settings do not offer messaging or
+collaboration grant presets while the dispatchers are absent. Messaging still
+needs a durable peer-message identity/delivery owner, deduplication, truthful
+conversational Session provenance, and an explicit queue-versus-wake policy.
+Worker delegation still needs a distinct peer/root-owned worker identity and
+grant revalidation at durable start, continuation, cancellation, and result
+boundaries; an OXP connector-owned worker cannot satisfy that contract. A grant
+field alone is not executable. This is the current T7 slice, not completion of
+T7.
 
-- message.send with OFXP peer provenance;
-- Session list/get/messages/turn/control;
-- request supervision where granted;
+Remaining implementation:
+
+- message.send with OFXP peer provenance, after the durable message owner and
+  queue/wake lifecycle are implemented;
+- bounded Session inventory/read operations with approved-root filtering and peer-grant revalidation (implemented);
+- Goal status is readable; Goal mutation remains unavailable until event attribution can preserve the OFXP actor and verifier ownership;
+- todo read/update, bounded Session checkpoint reads, and bounded root-validated recursive deletion are implemented; restore remains outside the root-safe contract;
+- request supervision where granted (bounded list/reply/answer/reject implemented);
 - durable worker start/status/result/continue/cancel;
 - trace/hop metadata;
 - default nested delegation deny.

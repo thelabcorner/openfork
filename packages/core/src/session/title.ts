@@ -36,6 +36,7 @@ import { SessionSchema } from "./schema"
 import { SessionTable } from "./sql"
 import { SessionStore } from "./store"
 import { DEFAULT_PROMPT, GENERATED_TITLE_TOOL, PROTOCOL_PROMPT } from "./title-prompt"
+import { isTerminalTitleProviderFailure } from "./title-provider-failure"
 
 /** Back-compatible export used by settings and V1 title generation. */
 export const DEFAULT_TITLE_PROMPT = DEFAULT_PROMPT
@@ -516,7 +517,7 @@ const layer = Layer.effect(
       const generate = (current: typeof request, preferred: "required" | "auto") =>
         Effect.gen(function* () {
           yield* rejectPendingTranscriptTurns("Session title protocol rejected this provider turn.")
-          const generated = yield* generateAdaptive({
+          const providerTurn = () => generateAdaptive({
             identity: capability,
             requested: preferred,
             generate: (toolChoice) =>
@@ -556,7 +557,29 @@ const layer = Layer.effect(
                 }
                 return { response, publisher, tokens, startedAt, completedAt: Date.now() }
               }),
-          }).pipe(
+          })
+          // Protocol repair below handles a completed but malformed response.
+          // A rejected provider/transport turn never reaches that state machine,
+          // so give it one independent retry with a fresh publisher/assistant
+          // turn. The original request, resolved route and title transaction
+          // stay unchanged; no extra synthetic user prompt is published.
+          const generated = yield* providerTurn().pipe(
+            Effect.catch((firstError) =>
+              Effect.gen(function* () {
+                // A rejected account or retired model does not become healthy
+                // after 250ms. Do not duplicate the invalid request, charge
+                // another provider turn, or conceal the actionable first error.
+                if (isTerminalTitleProviderFailure(firstError)) return yield* Effect.fail(firstError)
+                yield* Effect.sleep("250 millis")
+                // A manual rename or newer generation can supersede us while
+                // waiting. Do not spend another provider request on stale work.
+                if ((yield* Ref.get(pending)).get(session.id)?.requestID !== input.requestID)
+                  return yield* Effect.fail(firstError)
+                if ((yield* store.get(session.id))?.title !== input.baselineTitle)
+                  return yield* Effect.fail(firstError)
+                return yield* providerTurn()
+              }),
+            ),
             Effect.mapError(
               (error) =>
                 new UnavailableError({

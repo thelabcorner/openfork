@@ -384,7 +384,7 @@ function ResolvedTargetSessionRoute(props: { variant?: SessionPageVariant; suppr
     if (!session) return
     tabs.addSessionTab({
       server: serverKey(),
-      sessionId: session.root.id,
+      sessionId: session.session.id,
     })
   })
 
@@ -619,7 +619,12 @@ export default function Page(props: { variant?: SessionPageVariant; suppressMobi
     },
   })
 
-  const composer = createSessionComposerController()
+  const retainTodoPlan = createMemo(() => {
+    const id = params.id
+    const status = id ? goals.focused(id)?.detail.goal.status : undefined
+    return status === "draft" || status === "active" || status === "paused" || status === "blocked" || status === "verifying"
+  })
+  const composer = createSessionComposerController({ retainTodoPlan })
   const inputController = createPromptInputController({
     sessionKey,
     sessionID: () => params.id,
@@ -1379,15 +1384,16 @@ export default function Page(props: { variant?: SessionPageVariant; suppressMobi
           id,
           id ? (sync().data.session_status[id]?.type ?? "idle") : "idle",
           id ? composer.blocked() : false,
+          retainTodoPlan(),
         ] as const
       },
-      ([dir, id, status, blocked]) => {
+      ([dir, id, status, blocked, retainPlan]) => {
         if (todoFrame !== undefined) cancelAnimationFrame(todoFrame)
         if (todoTimer !== undefined) window.clearTimeout(todoTimer)
         todoFrame = undefined
         todoTimer = undefined
         if (!id) return
-        if (!sessionStatusIsWorking(status) && !blocked) return
+        if (!sessionStatusIsWorking(status) && !blocked && !retainPlan) return
         todoFrame = requestAnimationFrame(() => {
           todoFrame = undefined
           todoTimer = window.setTimeout(() => {
@@ -1397,13 +1403,14 @@ export default function Page(props: { variant?: SessionPageVariant; suppressMobi
               // The Todo owner emits the complete `todo.updated` snapshot.
               // Hydrate only when this session has no projection yet; forcing a
               // read on every running/idle transition added one DB request per
-              // model turn without improving the event-updated state.
+              // model turn without improving the event-updated state. A focused
+              // nonterminal Goal also needs cold hydration while its worker is
+              // idle, paused, blocked or independently auditing.
               void sync().session.todo(id)
             })
           }, 0)
         })
       },
-      { defer: true },
     ),
   )
 

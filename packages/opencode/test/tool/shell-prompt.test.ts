@@ -4,6 +4,17 @@ import { ShellPrompt } from "@/tool/shell/prompt"
 const limits = { maxLines: 2_000, maxBytes: 64_000 }
 
 describe("ShellPrompt", () => {
+  test("leads with typed Git and lazy GitHub discovery rather than raw CLI commands", () => {
+    for (const shell of ["/bin/bash", "/bin/zsh", "C:\\Windows\\System32\\cmd.exe", "C:\\Program Files\\PowerShell\\7\\pwsh.exe"]) {
+      const result = ShellPrompt.render(shell, shell.startsWith("C:") ? "win32" : "linux", limits, 120_000)
+      expect(result.description).toContain("Prefer the native `git` tool")
+      expect(result.description).toContain('tool({action:"describe",tool:"github"})')
+      expect(result.description).toContain("forceShell:true")
+      expect(result.description).toContain("not a permission override")
+      expect(result.description).not.toContain("Use `gh` for GitHub tasks")
+    }
+  })
+
   test("advertises the resolved interpreter and script-string contract", () => {
     const result = ShellPrompt.render("/bin/bash", "linux", limits, 120_000)
     expect(result.description).toContain("Actual interpreter: bash (/bin/bash)")

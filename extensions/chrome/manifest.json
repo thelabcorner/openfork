@@ -38,6 +38,10 @@
   "side_panel": {
     "default_path": "src/sidepanel/sidepanel.html"
   },
+  "options_ui": {
+    "page": "src/options/options.html",
+    "open_in_tab": true
+  },
   "action": {
     "default_title": "opencode",
     "default_icon": {

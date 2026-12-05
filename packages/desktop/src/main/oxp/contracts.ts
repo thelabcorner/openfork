@@ -1,18 +1,24 @@
 import type { SidecarOxpGrant, SidecarOxpWorkerPolicy } from "../sidecar-protocol"
 import type { OxpLifecycle } from "./config"
+import type { OxpAttachmentSaveInput, OxpAttachmentView, OxpConnectionState } from "./attachments"
+
+export type {
+  OxpAttachmentConfig,
+  OxpAttachmentCreate,
+  OxpAttachmentSaveInput,
+  OxpAttachmentUpdate,
+  OxpAttachmentView,
+  OxpCloudflareAttachmentConfig,
+  OxpCloudflareAttachmentView,
+  OxpConnectionState,
+  OxpOpenAIAttachmentConfig,
+  OxpOpenAIAttachmentView,
+} from "./attachments"
 
 export type OxpDesktopGrant = Omit<SidecarOxpGrant, "code"> & { code: boolean }
 
-export type OxpConnectionState =
-  | "disconnected"
-  | "starting"
-  | "connected"
-  | "offline"
-  | "auth-failed"
-  | "unavailable"
-
 export type OxpDesktopState = {
-  version: 1
+  version: 2
   /** Monotonic Electron-main projection revision used to reject stale async UI responses. */
   stateRevision: number
   enabled: boolean
@@ -21,6 +27,7 @@ export type OxpDesktopState = {
   roots: Array<{ id: string; alias: string; path: string; available: boolean; managedByProject: boolean }>
   grant: OxpDesktopGrant
   workerPolicy: SidecarOxpWorkerPolicy
+  attachments: OxpAttachmentView[]
   endpoint: {
     state: "stopped" | "starting" | "ready" | "error"
     generation?: number
@@ -78,6 +85,7 @@ export const EMPTY_GRANT: OxpDesktopGrant = Object.freeze({
   write: false,
   process: false,
   code: false,
+  ofxpManagement: false,
   git: false,
   integrations: false,
   browser: false,

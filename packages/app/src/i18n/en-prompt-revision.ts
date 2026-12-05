@@ -58,6 +58,8 @@ export const promptRevisionDict = {
   "prompt.revision.success.description": "Review the revision before sending.",
   "prompt.revision.error.title": "Prompt revision failed",
   "prompt.revision.cancelled.title": "Prompt revision cancelled",
+  "prompt.revision.cancel.unconfirmed": "Revision cancellation not confirmed",
+  "prompt.revision.cancel.unconfirmed.description": "The revision may still be running. Reconnecting to its status.",
   "prompt.revision.cancelled.description": "The revision was stopped. Your draft was left unchanged.",
   "prompt.revision.changedDuringRequest":
     "The draft or workspace changed while revision was running, so it was left untouched.",

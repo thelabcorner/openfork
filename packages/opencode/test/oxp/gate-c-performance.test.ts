@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test"
 import { paginateToolList } from "@/oxp/server"
 import { DIRECT_TOOL_DESCRIPTIONS } from "@/oxp/prose"
 import { OxpSurface } from "@/oxp/surface"
-import { OXP_STATIC_TRANSPORT } from "@/oxp/transport-manifest"
 
 const median = (values: readonly number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? 0
 const p95 = (values: readonly number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length * 0.95)] ?? 0
@@ -22,7 +21,7 @@ describe("OXP Gate C surface/performance proof", () => {
     }
     console.log("OXP_GATE_C_SURFACE", JSON.stringify(report))
 
-    expect(OxpSurface.TOOLS.length).toBeLessThanOrEqual(15)
+    expect(OxpSurface.TOOLS.length).toBeLessThanOrEqual(14)
     // Titles, outputSchema, security metadata, invocation UX, native file
     // parameters, and Swarm are intentional permanent-contract bytes. Guard
     // against accidental growth while reporting the older pre-contract baseline.
@@ -30,10 +29,7 @@ describe("OXP Gate C surface/performance proof", () => {
     // richer Session supervision metadata. Retain an explicit budget with
     // headroom rather than claiming the obsolete 2025-era 40 KiB envelope.
     // Any future expansion must justify its recurring model/context cost.
-    // The prior 14-tool serialized contract measured 47,296 B (already above
-    // the obsolete 47k limit). The typed read/find batch gets at most 4,500
-    // additional bytes; each later expansion must re-justify its context cost.
-    expect(bytes).toBeLessThanOrEqual(47_296 + 4_500)
+    expect(bytes).toBeLessThanOrEqual(47_000)
   })
 
   test("keeps every permanent OXP tool description canonical, concise, and decision-useful", () => {
@@ -78,7 +74,7 @@ describe("OXP Gate C surface/performance proof", () => {
     const samples: number[] = []
     for (let index = 0; index < 2_000; index++) {
       const start = performance.now()
-      const page = paginateToolList(OXP_STATIC_TRANSPORT.tools)
+      const page = paginateToolList(OxpSurface.TOOLS)
       samples.push(performance.now() - start)
       expect(page.nextCursor).toBeUndefined()
     }

@@ -4,11 +4,32 @@ import { Effect } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ForkCredentials } from "../../src/fork/credentials"
+import { stableZenIdentity } from "../../src/plugin/zen-accounts"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(LayerNode.compile(LayerNode.group([ForkCredentials.node, Database.node])))
 
 describe("ForkCredentials", () => {
+  it.effect("persists isolated plan overrides without changing credentials or defaults", () =>
+    Effect.gen(function* () {
+      const credentials = yield* ForkCredentials.Service
+      const first = yield* credentials.add({ key: "sk-plan-first", label: "Personal" })
+      yield* credentials.add({ key: "sk-plan-second", label: "Work" })
+      const a = stableZenIdentity("sk-plan-first")
+      const b = stableZenIdentity("sk-plan-second")
+      expect(yield* credentials.setGoPlan({ accountID: a, plan: "go-plus" })).toBe(true)
+      expect(yield* credentials.setGoPlan({ accountID: b, plan: "go-teams" })).toBe(true)
+      expect(yield* credentials.setGoPlan({ accountID: "not-an-account-id", plan: "go" })).toBe(false)
+      const plans = yield* credentials.goPlans()
+      expect(plans.get(a)).toBe("go-plus")
+      expect(plans.get(b)).toBe("go-teams")
+      expect(yield* credentials.setGoPlan({ accountID: a, plan: null })).toBe(true)
+      expect((yield* credentials.goPlans()).has(a)).toBe(false)
+      expect((yield* credentials.goPlans()).get(b)).toBe("go-teams")
+      expect((yield* credentials.active())?.id).toBe(first.id)
+    }),
+  )
+
   it.effect("adding a key marks it active; a second key does not steal activity automatically", () =>
     Effect.gen(function* () {
       const credentials = yield* ForkCredentials.Service

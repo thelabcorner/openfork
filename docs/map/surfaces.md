@@ -9,7 +9,7 @@
 | Mobile PWA                           | `packages/mobile` + `packages/app/src/pwa-*.tsx`                                                     | Fork product surface                            | Independently hosted PWA shell around the authoritative shared application runtime, with pairing/OFXP identity pinning and verified sidecar transport at the host boundary.                                                                                                                         |
 | TUI                                  | `packages/tui` + embedded CLI references in `packages/opencode`                                      | **Not an OpenFork product**                     | Retained coupling dependency required by inherited embedded CLI code.                                                                                                                                                                                                                               |
 | Local server/sidecar                 | `packages/opencode`, `packages/server`, `packages/core`                                              | Internal client runtime                         | Sessions, tools, providers, persistence, local APIs, workspace execution.                                                                                                                                                                                                                           |
-| OXP / ChatGPT external-agent surface | `packages/opencode/src/oxp` + `packages/desktop/src/main/oxp`                                        | First-party OpenFork integration surface        | Secure-MCP augmentation, Session supervision, durable worker delegation, file exchange, independent OpenAI/Cloudflare tunnel transports, and parent-tool-epoch continuity guidance.                                                                                                                 |
+| OXP / ChatGPT external-agent surface | `packages/opencode/src/oxp` + `packages/desktop/src/main/oxp`                                        | First-party OpenFork integration surface        | Secure-MCP augmentation, Session supervision, durable worker delegation, file exchange, lazy OXP-only ofxp_setup for the locally installed host, independent OpenAI/Cloudflare tunnel transports, and parent-tool-epoch continuity guidance.                                                                                                                 |
 | OFXP / OpenFork peer exchange        | `packages/opencode/src/ofxp` + `packages/core/src/ofxp-*`                                            | First-party peer integration                    | Peer-authenticated tool execution, supervision and delegation where supported; actual dispatcher defines availability.                                                                                                                                                                              |
 | ACP editor/agent bridge              | `packages/opencode/src/acp`                                                                          | Agent protocol adapter                          | Native Session-backed tool execution through ACP; no independent leaf implementation.                                                                                                                                                                                                               |
 | Embedded ACP runtime / host          | `packages/electron-runtime` + `packages/embedded-runtime-artifact` + `packages/desktop/src/main/acp` | Isolated candidate (packaging opt-in)           | Bounded stdio ACP host seam, generation fencing, checksummed cross-host artifact; no second tool/session owner. A real Electron host/installed artifact acceptance is still required.                                                                                                               |
@@ -64,6 +64,13 @@ A V2/new-layout component therefore does not imply current/V2 execution or a
 current Protocol endpoint. Prefer the newer presentation while keeping domain/API
 ownership where it actually belongs.
 
+The V2 model picker (`packages/app/src/components/dialog-select-model.tsx`) enriches
+rows with a bootstrap-free Tier-0 Artificial Analysis Intelligence Index projection
+(`GET /experimental/artificial-analysis-models`). This read-only, versioned external
+benchmark must not replace the independent OpenFork provider/pricing/routing
+contracts. The key is kept in the local sidecar; unknown benchmark scores never
+become fabricated zeros, and chooser sorting must not start a workspace Instance.
+
 ## Desktop
 
 The Electron package wraps the GUI and provides native authority.
@@ -90,10 +97,25 @@ work does not execute inside the sandboxed renderer.
 OXP is not another browser/client API for the GUI. It is the first-party
 ChatGPT/OpenAI external-agent adapter. Electron main owns the native tunnel,
 Cloudflare relay, secure-credential, tray/autostart, and replacement lifecycle.
-OpenAI and Cloudflare are independent connectors; ChatGPT selects between them
-and OpenFork does not perform client-side automatic failover. The sidecar owns the
-dedicated OXP MCP endpoint and projects OpenFork-owned capabilities rather than
-duplicating their implementations.
+Multiple named OpenAI and Cloudflare attachments can coexist while ChatGPT
+selects the connector and OpenFork does not perform client-side automatic
+failover. The sidecar owns one dedicated OXP MCP endpoint and one shared grant
+domain for every attachment. Electron owns one OpenAI tunnel-client per distinct
+tunnel ID and one Cloudflare process/relay route per hostname; duplicate OpenAI
+IDs are unsafe because the upstream service has one queue per ID and no replica
+affinity. This transport constraint does not assert a ChatGPT duplicate-
+registration policy. See [multi-tunnel attachments](../architecture/oxp-multi-tunnel-attachments.md).
+
+The lazy OXP `ofxp_setup` capability can enable OFXP on the current installed
+host, discover other already-running OFXP hosts, and initiate an identity
+ceremony. It cannot install OpenFork or enable OFXP remotely; each other host
+must enable itself. Trust confirmation, root approval, and peer capability
+grants remain local operator actions on the participating hosts. Once paired,
+the OXP `ofxp` tool can route remote augmentation, approved-root Session
+inspection/control, Permission/Question requests, todo/checkpoint reads, and
+bounded recursive Session deletion through the main host. Checkpoint restore,
+Goal mutations, peer messaging, and remote worker delegation remain outside the
+current executable contract for their documented scope/ownership reasons.
 
 The GUI presents each ChatGPT **parent activity** as an independent, durable
 titlebar tab. Tab identity is the OXP activity ID (the internal route

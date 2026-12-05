@@ -219,6 +219,17 @@ describe("OFXP process-global runtime", () => {
     }),
   )
 
+  it.effect("refuses to initiate pairing for a peer outside current discovery", () =>
+    Effect.gen(function* () {
+      const runtime = yield* OfxpRuntime.Service
+      yield* runtime.start({ host: "127.0.0.1", discovery: false, identityStore: new MemoryStore() })
+      const result = yield* Effect.exit(runtime.initiatePairing(Ofxp.PeerID.make(`ofxp_${"z".repeat(43)}`)))
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) expect(result.cause.toString()).toContain("not currently discoverable")
+      yield* runtime.stop()
+    }),
+  )
+
   it.effect("retains sanitized ServerConnection seeds across disabled state and serves them without mDNS", () =>
     Effect.gen(function* () {
       const runtime = yield* OfxpRuntime.Service

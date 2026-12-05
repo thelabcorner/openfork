@@ -18,7 +18,7 @@ import type { SessionV1 } from "@opencode-ai/core/v1/session"
 export const CODE_TOOL = "code"
 
 export const DESCRIPTION =
-  "Programmable OpenFork orchestration. Workflow: code.search finds refs (target=callable by default; use target=saved for reusable tools and target=runs for replayable history); code.describe returns the exact callable contract or safe replay descriptor for one exact ref; code.run executes confined JavaScript/TypeScript where external work happens only through await call(ref, input); code.save promotes a successful run into a reusable versioned tool; code.call invokes a saved tool. Prefer direct tools for one simple known operation. For unfamiliar capabilities, search then describe instead of guessing arguments. Use code.run for predictable branching, loops, filtering, aggregation, or fan-out; start independent calls together and await them with Promise.all. Keep intermediate data inside code when the model does not need to inspect it. If an action returns ok:false, read and follow error.recovery before retrying or changing strategy. The runtime has no ambient filesystem, process, network, imports, credentials, or warm state; all authority comes from host capabilities and their normal permissions."
+  "Programmable OpenFork orchestration. Workflow: code.search finds refs (target=callable by default; use target=saved for reusable tools and target=runs for replayable history); code.describe returns the exact callable contract or safe replay descriptor for one exact ref, or explains a restriction; code.run executes confined JavaScript/TypeScript where external work happens only through await call(ref, input); code.save promotes a successful run into a reusable versioned tool; code.call invokes a saved tool. Prefer direct tools for one simple known operation. For unfamiliar capabilities, search then describe instead of guessing arguments. Discovery distinguishes registered from eligible: callable=false means do not invoke through Code; a restricted capability is not a reason to try another route. Eligible is not a grant; exact arguments can still require approval or be denied. Use code.run for predictable branching, loops, filtering, aggregation, or fan-out; start independent calls together and await them with Promise.all. Keep intermediate data inside code when the model does not need to inspect it. If an action returns ok:false, read and follow error.recovery before retrying or changing strategy. The runtime has no ambient filesystem, process, network, imports, credentials, or warm state; all authority comes from host capabilities and their normal permissions."
 
 type Metadata = {
   readonly action: CodeSchema.Action
@@ -112,7 +112,14 @@ function detail(cause: unknown, operation: "save" | "call"): CodeError.Detail {
     return {
       kind: "CapabilityDenied",
       message: "The Code operation was denied by the active permission policy.",
-      recovery: "Use an allowed saved tool/scope or change the relevant code permission policy.",
+      recovery: "Use an eligible capability or request an authorized policy change; do not retry through another invocation route.",
+    }
+  }
+  if (cause instanceof CapabilityInvocationGateway.CapabilityRestrictedError) {
+    return {
+      kind: "CapabilityDenied",
+      message: cause.message,
+      recovery: "Continue with eligible capabilities or report the restriction; do not retry through another route.",
     }
   }
   return {

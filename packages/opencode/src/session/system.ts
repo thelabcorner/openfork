@@ -25,6 +25,7 @@ import { LocationServiceMap, locationServiceMapLayer } from "@opencode-ai/core/l
 import { Reference } from "@opencode-ai/core/reference"
 import { MCP } from "@/mcp"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { SessionIdentityContext } from "@opencode-ai/core/session/identity-context"
 
 export function provider(model: Provider.Model) {
   if (model.api.id.includes("muse")) {
@@ -52,7 +53,7 @@ export function provider(model: Provider.Model) {
 }
 
 export interface Interface {
-  readonly environment: (model: Provider.Model) => Effect.Effect<string[]>
+  readonly environment: (model: Provider.Model, identity: SessionIdentityContext.Identity) => Effect.Effect<string[]>
   readonly skills: (agent: Agent.Info) => Effect.Effect<string | undefined>
   readonly mcp: (agent: Agent.Info, permission?: PermissionV1.Ruleset) => Effect.Effect<string | undefined>
 }
@@ -75,7 +76,10 @@ const layer = Layer.effect(
     const locations = yield* LocationServiceMap.Service
 
     return Service.of({
-      environment: Effect.fn("SystemPrompt.environment")(function* (model: Provider.Model) {
+      environment: Effect.fn("SystemPrompt.environment")(function* (
+        model: Provider.Model,
+        identity: SessionIdentityContext.Identity,
+      ) {
         const ctx = yield* InstanceState.context
         const cfg = yield* config.get()
         const references = hasConfiguredReferences(cfg)
@@ -95,6 +99,7 @@ const layer = Layer.effect(
             `  Today's date: ${new Date().toDateString()}`,
             `</env>`,
           ].join("\n"),
+          SessionIdentityContext.render(identity),
           references.length === 0
             ? undefined
             : [

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { OxpInvocationDetailInfo, OxpInvocationInfo } from "@opencode-ai/sdk/v2/client"
 import { dict } from "@/i18n/en"
-import { buildDetail, countDiff, detailHints, splitUnifiedDiff, type DetailSection } from "./oxp-detail-model"
+import { batchChildTrigger, buildBatchChildSections, buildDetail, countDiff, detailHints, splitUnifiedDiff, type DetailSection } from "./oxp-detail-model"
 import type { Phrase } from "./oxp-presentation"
 
 function invocation(over: Partial<OxpInvocationInfo> = {}): OxpInvocationInfo {
@@ -31,6 +31,152 @@ const detail = (request?: unknown, outcome?: unknown): OxpInvocationDetailInfo =
 const kinds = (sections: DetailSection[]) => sections.map((section) => section.kind)
 const find = <K extends DetailSection["kind"]>(sections: DetailSection[], kind: K) =>
   sections.find((section): section is Extract<DetailSection, { kind: K }> => section.kind === kind)
+
+describe("brokered capability details", () => {
+  test("enriches legacy browser headers from retained requests without eager payload projection", () => {
+    const item = invocation({ tool: "capability", action: "call", safeSummary: { namespace: "openfork", capability: "browser" } })
+    const request = { action: "call", capability: "browser", args: { operation: "navigate", args: { url: "https://example.test/private" } } }
+    expect(detailHints(item, undefined)).toBeUndefined()
+    expect(detailHints(item, detail(request))?.capability).toMatchObject({ id: "browser", operation: "navigate" })
+    const model = buildDetail(item, detail(request))
+    expect(model.sections.find((s) => s.id === "recorded-input")).toMatchObject({ kind: "payload", value: request })
+    expect(model.sections.find((s) => s.id === "req-fields")).toBeDefined()
+  })
+
+  test("does not infer an external MCP identity from an unverified request selector", () => {
+    const item = invocation({ tool: "capability", action: "call" })
+    const request = { action: "call", namespace: "mcp", capability: "browser", args: { operation: "screenshot" } }
+    const hints = detailHints(item, detail(request))
+    expect(hints?.capability?.namespace).toBe("mcp")
+    expect(hints?.capability?.id).toBeUndefined()
+    expect(hints?.capability?.operation).toBeUndefined()
+  })
+})
+
+describe("first-class Batch children", () => {
+  const item = invocation({ tool: "openfork_batch", rootAlias: "openfork" })
+  const calls = [
+    { id: "source", tool: "read", args: { path: "src/main.ts", offset: 10, limit: 20 } },
+    { id: "search", tool: "find", args: { grep: "invoke", glob: "*.ts", offset: 0 } },
+    { id: "missing", tool: "read", args: { path: "missing.ts" } },
+    { id: "queued", tool: "find", args: { glob: "*.md" } },
+  ]
+  const request = { rootID: "root_1", calls, maxConcurrency: 2, failurePolicy: "fail_fast" }
+  const receipt = {
+    projection: "captured-mcp-result/v1",
+    structured: {
+      status: "partial", batchID: "oxp_batch_1",
+      summary: { requested: 4, started: 3, succeeded: 2, failed: 1, cancelled: 0, skipped: 1 },
+      results: [
+        { id: "search", tool: "find", status: "success", output: "Found 1 match", durationMs: 0, metadata: { count: 1 } },
+        { id: "source", tool: "read", status: "success", output: "10: source witness", durationMs: 17, truncated: true, retry: { tool: "read", args: { path: "src/main.ts", offset: 10, limit: 10 } } },
+        { id: "missing", tool: "read", status: "error", error: { code: "OXP_NOT_FOUND", message: "Not found" } },
+        { id: "queued", tool: "find", status: "skipped" },
+      ],
+    },
+  }
+
+  test("raw canonical history and wrapped history produce identical ordered children with ID-correlated output", () => {
+    const raw = buildDetail(item, detail(request, receipt))
+    const wrapped = buildDetail(item, detail({ projection: "captured-request/v1", args: request }, receipt))
+    const children = find(raw.sections, "batch")!.children
+    expect(children).toEqual(find(wrapped.sections, "batch")!.children)
+    expect(children.map((c) => c.id)).toEqual(calls.map((c) => c.id))
+    expect(children[0]).toMatchObject({ target: "src/main.ts", duration: "17ms", inputCaptured: true, outputCaptured: true, truncated: true })
+    expect(children[1]).toMatchObject({ target: "invoke", duration: "0ms" })
+    const first = buildBatchChildSections(item, children[0]!)
+    expect(find(first, "readWindow")?.output).toBe("10: source witness")
+    expect(first.find((s) => s.id === "child-input")).toMatchObject({ value: calls[0]!.args, summaryOnly: false })
+    expect(first.find((s) => s.id === "child-receipt")).toMatchObject({ value: receipt.structured.results[1] })
+    expect(first.some((s) => s.id === "child-retry")).toBe(true)
+    expect(first.some((s) => s.id === "child-truncated")).toBe(true)
+    expect(find(buildBatchChildSections(item, children[1]!), "grep")).toMatchObject({ pattern: "invoke", output: "Found 1 match" })
+    expect(find(buildBatchChildSections(item, children[2]!), "error")?.body).toBe("Not found")
+    expect(buildBatchChildSections(item, children[3]!).some((s) => s.id === "child-output-missing")).toBe(false)
+    expect(detailHints(item, detail(request, receipt))?.batch).toMatchObject({ requested: 4, succeeded: 2, failed: 1, skipped: 1, status: "partial" })
+    expect(raw.sections.some((s) => s.kind === "rows" && s.id === "res-results")).toBe(false)
+  })
+
+  test("request-only live, settled-missing, receipt-only and legacy fallback are honest", () => {
+    const running = invocation({ tool: "openfork_batch", status: "running" })
+    const live = find(buildDetail(running, detail(request)).sections, "batch")!.children
+    expect(live.every((c) => c.status === "awaiting")).toBe(true)
+    const settled = find(buildDetail(item, detail(request)).sections, "batch")!.children
+    expect(settled.every((c) => c.status === "missing")).toBe(true)
+    expect(buildBatchChildSections(item, settled[0]!).some((s) => s.id === "child-receipt-missing")).toBe(true)
+    const historical = find(buildDetail(item, detail(undefined, receipt)).sections, "batch")!.children
+    expect(historical[0]?.id).toBe("search")
+    expect(historical[0]?.args).toBeUndefined()
+    expect(buildBatchChildSections(item, historical[0]!).some((s) => s.id === "child-input-missing")).toBe(true)
+    const compact = find(buildDetail(item, detail(
+      { projection: "safe-request/v1", args: { calls: [{ id: "source", tool: "read" }] } },
+      { projection: "safe-receipt/v1", structured: { results: [{ id: "source", tool: "read", status: "success", durationMs: 0 }] } },
+    )).sections, "batch")!.children
+    const sections = buildBatchChildSections(item, compact[0]!)
+    expect(sections.some((s) => s.id === "child-output-missing")).toBe(true)
+    expect(sections.find((s) => s.id === "child-receipt")).toMatchObject({ summaryOnly: true })
+  })
+
+  test("does not cross-associate duplicate or mismatched receipts", () => {
+    const model = buildDetail(item, detail({ calls: [calls[0], calls[0], calls[1]] }, {
+      structured: { results: [
+        { id: "source", tool: "read", status: "success", output: "witness" },
+        { id: "search", tool: "read", status: "success", output: "different tool" },
+        { id: "orphan", tool: "find", status: "cancelled" },
+      ] },
+    }))
+    const children = find(model.sections, "batch")!.children
+    expect(children).toHaveLength(6)
+    expect(children.slice(0, 3).every((c) => !c.receipt)).toBe(true)
+    expect(children.slice(3).every((c) => !c.args)).toBe(true)
+    expect(new Set(children.map((c) => c.key)).size).toBe(6)
+    expect(model.sections.some((s) => s.id === "batch-correlation")).toBe(true)
+  })
+
+  test("empty output and glob outputs remain distinct from missing capture", () => {
+    const model = buildDetail(item, detail({ calls: [calls[0], calls[3]] }, {
+      projection: "captured-mcp-result/v1",
+      structured: { results: [
+        { id: "source", tool: "read", status: "success", output: "" },
+        { id: "queued", tool: "find", status: "success", output: "No files found" },
+      ] },
+    }))
+    const children = find(model.sections, "batch")!.children
+    const empty = buildBatchChildSections(item, children[0]!)
+    expect(empty.some((s) => s.id === "child-output-missing")).toBe(false)
+    expect(empty.find((s) => s.id === "child-receipt")).toMatchObject({ value: { output: "" } })
+    expect(find(buildBatchChildSections(item, children[1]!), "glob")?.output).toBe("No files found")
+  })
+
+  test("native group trigger shows basenames and actual request argument windows", () => {
+    const children = find(buildDetail(item, detail(request, receipt)).sections, "batch")!.children
+    expect(batchChildTrigger(children[0]!)).toMatchObject({
+      icon: "glasses", label: "read", subtitle: "main.ts", args: ["offset=10", "limit=20"],
+    })
+    expect(batchChildTrigger(children[1]!)).toMatchObject({
+      icon: "magnifying-glass-menu", label: "findText", args: ["grep=invoke", "glob=*.ts", "offset=0"],
+    })
+    expect(batchChildTrigger(children[3]!)).toMatchObject({
+      label: "findFiles", args: ["glob=*.md"],
+    })
+    expect(batchChildTrigger({ ...children[0]!, args: { path: "C:\\project\\src\\main.ts" } }).subtitle).toBe("main.ts")
+    expect(batchChildTrigger({ ...children[1]!, args: undefined, receipt: undefined, target: undefined }).label).toBe("find")
+    expect(detailHints(item, detail(request, receipt))?.composition).toEqual({ read: 2, search: 2 })
+  })
+
+  test("compact requested children remain visible during lazy loading without inventing outcomes", () => {
+    const pending = invocation({
+      tool: "openfork_batch", status: "running",
+      safeSummary: {
+        batchRequested: 2,
+        batchChildren: [{ id: "r", tool: "read" }, { id: "f", tool: "find" }],
+      },
+    })
+    const children = find(buildDetail(pending, undefined).sections, "batch")!.children
+    expect(children.map((child) => [child.id, child.status])).toEqual([["r", "awaiting"], ["f", "awaiting"]])
+    expect(children.every((child) => child.args === undefined && child.receipt === undefined)).toBe(true)
+  })
+})
 
 function collectKeys(sections: DetailSection[]): string[] {
   const keys: string[] = []
@@ -481,6 +627,126 @@ describe("generic families", () => {
   })
 })
 
+describe("opt-in OXP model-facing transcript", () => {
+  test("human-readable process logs and commands use Session tool viewers and preserve input/output payloads", () => {
+    const model = buildDetail(
+      invocation({ tool: "process", status: "success" }),
+      detail(
+        { projection: "captured-request/v1", args: { action: "start", command: "bun test", argv: ["bun", "test"] },
+          capture: { redacted: false, truncated: false, capturedAt: 1000 } },
+        { projection: "captured-mcp-result/v1", output: "18 pass\n0 fail",
+          metadata: { exitCode: 0, outputBytes: 14 },
+          capture: { redacted: false, truncated: false, capturedAt: 1100 } },
+      ),
+    )
+    expect(find(model.sections, "command")?.command).toBe("bun test")
+    expect(find(model.sections, "log")?.body).toBe("18 pass\n0 fail")
+    const payloads = model.sections.filter((section) => section.kind === "payload")
+    expect(payloads).toHaveLength(2)
+    expect(payloads.every((section) => !section.summaryOnly)).toBe(true)
+    expect(payloads[0]?.label).toEqual({ kind: "t", key: "oxpActivity.detail.section.recordedInput" })
+    expect(model.truncated).toBe(false)
+  })
+
+  test("additional MCP text blocks and embedded text resources are visible without opening raw JSON", () => {
+    const model = buildDetail(
+      invocation({ tool: "process" }),
+      detail(
+        { projection: "captured-request/v1", args: { command: "run" } },
+        {
+          projection: "captured-mcp-result/v1",
+          output: "first response",
+          content: [
+            { type: "text", text: "first response" },
+            { type: "text", text: "second response and continuation notice" },
+            { type: "resource_link", uri: "file:///docs" },
+            { type: "resource", resource: { uri: "file:///docs/report.txt", text: "visible report" } },
+          ],
+        },
+      ),
+    )
+    expect(model.sections.find((section) => section.id === "mcp-text-1")).toMatchObject({
+      kind: "prose", body: "second response and continuation notice",
+    })
+    expect(model.sections.find((section) => section.id === "mcp-resource-3")).toMatchObject({
+      kind: "code", filename: "file:///docs/report.txt", body: "visible report",
+    })
+    expect(model.sections.some((section) => section.id === "mcp-text-0")).toBe(false)
+    expect(find(model.sections, "log")?.body).toBe("first response")
+    expect(model.sections.find((section) => section.id === "recorded-output")).toMatchObject({ summaryOnly: false })
+  })
+
+  test("MCP isError without a structured error renders the actual response in an error panel", () => {
+    const model = buildDetail(
+      invocation({ tool: "process", status: "failed" }),
+      detail(
+        { projection: "captured-request/v1", args: { action: "start" } },
+        {
+          projection: "captured-mcp-result/v1",
+          isError: true,
+          output: "OXP_DEPENDENCY_UNAVAILABLE: runtime did not start",
+          content: [{ type: "text", text: "OXP_DEPENDENCY_UNAVAILABLE: runtime did not start" }],
+        },
+      ),
+    )
+    expect(model.sections.find((section) => section.id === "mcp-error-body")).toMatchObject({
+      kind: "error", body: "OXP_DEPENDENCY_UNAVAILABLE: runtime did not start",
+    })
+    expect(model.sections.some((section) => section.kind === "log")).toBe(false)
+  })
+
+  test("legacy compact receipts remain labelled partial, never invented raw output", () => {
+    const model = buildDetail(
+      invocation({ tool: "process" }),
+      detail(
+        { projection: "safe-request/v1", args: { action: "start" } },
+        { projection: "safe-receipt/v1", metadata: { exitCode: 0, outputBytes: 2000 } },
+      ),
+    )
+    expect(find(model.sections, "log")).toBeUndefined()
+    const payloads = model.sections.filter((section) => section.kind === "payload")
+    expect(payloads.every((section) => section.summaryOnly)).toBe(true)
+  })
+
+  test("binary media omission is explicit without hiding the human-readable output", () => {
+    const model = buildDetail(
+      invocation({ tool: "process" }),
+      detail(
+        { projection: "captured-request/v1", args: { command: "run" }, capture: { truncated: false, redacted: false } },
+        {
+          projection: "captured-mcp-result/v1",
+          output: "text response",
+          content: [{ type: "text", text: "text response" }, { type: "image", mimeType: "image/png", omitted: "Binary or embedded media not retained" }],
+          capture: { truncated: false, redacted: false, mediaOmitted: 1 },
+        },
+      ),
+    )
+    expect(model.sections.some((section) =>
+      section.kind === "notice" && section.message.kind === "t" &&
+      section.message.key === "oxpActivity.detail.captureMediaOmitted")).toBe(true)
+    expect(model.sections.find((section) => section.id === "recorded-output")).toMatchObject({ summaryOnly: false })
+    expect(find(model.sections, "log")?.body).toBe("text response")
+  })
+
+  test("partial and redacted capture is marked as such without suppressing useful output", () => {
+    const model = buildDetail(
+      invocation({ tool: "read" }),
+      detail(
+        { projection: "captured-request/v1", args: { path: "/a" },
+          capture: { redacted: false, truncated: false } },
+        { projection: "captured-mcp-result/v1", output: "1: visible content\n[capture truncated]",
+          capture: { redacted: true, truncated: true } },
+      ),
+    )
+    expect(model.truncated).toBe(true)
+    expect(find(model.sections, "readWindow")).toBeDefined()
+    expect(model.sections.some((section) =>
+      section.kind === "notice" &&
+      section.message.kind === "t" &&
+      section.message.key === "oxpActivity.detail.captureRedacted")).toBe(true)
+  })
+})
+
 describe("capture limits", () => {
   test("a truncated capture is reported once, at the model level", () => {
     const model = buildDetail(
@@ -494,6 +760,65 @@ describe("capture limits", () => {
 describe("diff counting", () => {
   test("file headers are not counted as changes", () => {
     expect(countDiff("--- a\n+++ b\n+x\n-y\n z")).toEqual({ additions: 1, deletions: 1 })
+  })
+})
+
+describe("docker plan details", () => {
+  const plan = {
+    version: 1,
+    operation: "restart",
+    disposition: "change",
+    fingerprint: "a".repeat(64),
+    target: { project: "app", service: "web", container: "app-web-1", id: "b".repeat(64) },
+    observed: { state: "running", running: true, exitCode: 0 },
+    desiredRunning: true,
+    approvalGranted: false,
+    executionAvailable: false,
+  }
+
+  test("renders source-owned preview metadata without an applied status", () => {
+    const model = buildDetail(
+      invocation({ tool: "docker", action: "plan" }),
+      detail(
+        { args: { action: "plan", project: "app" } },
+        {
+          projection: "captured-mcp-result/v1",
+          output: "docker-plan operation=restart disposition=change approvalGranted=false executionAvailable=false",
+          metadata: { action: "plan", plan: { ...plan, applied: true } },
+          structured: { action: "plan" },
+        },
+      ),
+    )
+    const section = model.sections.find((candidate) => candidate.id === "docker-plan")
+    expect(section).toMatchObject({
+      kind: "fields",
+      label: { kind: "t", key: "oxpActivity.docker.preview" },
+    })
+    expect(JSON.stringify(section).toLowerCase()).not.toContain("applied")
+    expect(model.sections.find((candidate) => candidate.id === "docker-plan-note")).toMatchObject({
+      kind: "notice",
+      message: { kind: "t", key: "oxpActivity.docker.note" },
+    })
+  })
+
+  test("unknown plan versions and missing metadata produce no Docker plan summary", () => {
+    const unknown = buildDetail(
+      invocation({ tool: "docker", action: "plan" }),
+      detail(
+        { args: { action: "plan" } },
+        { projection: "captured-mcp-result/v1", metadata: { plan: { ...plan, version: 2 } } },
+      ),
+    )
+    expect(unknown.sections.some((section) => section.id === "docker-plan")).toBe(false)
+
+    const missing = buildDetail(
+      invocation({ tool: "docker", action: "plan" }),
+      detail(
+        { args: { action: "plan" } },
+        { projection: "captured-mcp-result/v1", output: "Preview text only" },
+      ),
+    )
+    expect(missing.sections.some((section) => section.id === "docker-plan")).toBe(false)
   })
 })
 

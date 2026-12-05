@@ -12,6 +12,7 @@ export const settingsSpecialAgentsDict = {
   "settings.specialAgents.role.preflight": "Preflight",
   "settings.specialAgents.role.verification": "Verification",
   "settings.specialAgents.role.guardrail": "Guardrail",
+  "settings.specialAgents.role.supervision": "Supervision",
   "settings.specialAgents.role.context": "Context",
   "settings.specialAgents.titleGeneration.description":
     "Creates and regenerates concise session titles without involving the primary conversation agent.",
@@ -21,6 +22,8 @@ export const settingsSpecialAgentsDict = {
     "Performs independent read-only verification after autonomous Goal work and returns a bounded audit verdict.",
   "settings.specialAgents.spadAuditor.description":
     "Reviews ambiguous SPAD repetition signals as a small veto-only quality gate before intervention.",
+  "settings.specialAgents.continuousSupervision.description":
+    "Available by default, without editing project configuration. Enable supervision for each session to let an independent auditor observe work and offer bounded guidance. Completion and corrective turns require separate confirmation.",
   "settings.specialAgents.compaction.description":
     "Compresses long conversation state using tiered model routing while preserving the continuation-critical facts.",
 } as const

@@ -2,6 +2,110 @@ Delegate work to a subagent: an independent agent session with its own context, 
 permissions, and conversation history. The subagent works autonomously and returns a
 final result to you.
 
+Task is deliberately NOT Swarm. Use Task for parent-owned investigations, focused
+specialists, contextual follow-ups, and independent parallel child Sessions:
+each keeps its own history, and the parent integrates and verifies their evidence.
+Even supervisor mode does not create a roster, task DAG, lease, shared blackboard,
+review queue, or peer inbox. Use the separate Swarm system when the job actually
+requires durable multi-member coordination, task dependencies, peer-to-peer mail,
+shared work state, or formal coordinated review. Number of children alone is not
+a reason to create a Swarm. Parent-to-child follow-ups already reuse `task_id`;
+Task children can now use `task_feedback(action="send",kind="question",
+requestKey="<stable-key>",body="<specific-question>")` for a NONBLOCKING durable
+question to their host-verified direct parent. Use `kind="progress"` instead
+for a status note that needs no answer. On a settled foreground Task result, a bounded host-generated
+`<task_feedback_attention>` notice automatically lists unanswered question IDs
+(without including child-authored question text). Detached ordinary Task children
+get the SAME content-free cue in their existing background completion/failure
+notification (not when the question is merely recorded). For a REGISTERED
+mode=supervisor child, a NEW non-replayed durable question can coalesced-notify
+the exact parent via the existing host SessionIngress path while it is still
+running; adoption of a pre-existing background child inspects outstanding
+questions once to avoid losing that cue. No new scheduler, blocking wait,
+Swarm membership, or automatic child restart is created. The parent uses
+`task_feedback(action="get",receiptId="<exact-question-receipt>")` to open a
+specific attention notice in ONE call (rather than paging irrelevant notes),
+or `task_feedback(action="list")` and `nextCursor` for all direct-child notes.
+Then record a correlated answer via
+`task_feedback(action="answer",questionId="<exact-question-receipt>",body="<answer>")`.
+The parent explicitly continues the SAME child using
+`task(task_id="<child-session-id>",prompt="<follow-up>")`; the child then reads
+`task_feedback(action="replies")` to recover the exact parent answer. Recording a
+question/answer is NOT proof the other model consumed it. A receiver that has
+explicitly handled a receipt can call
+`task_feedback(action="acknowledge",receiptId="<exact-receipt>")`: the parent
+acknowledges a child report/question, while the original child acknowledges a
+parent answer (the answer receipt ID, not the question ID). The host stores one
+idempotent acknowledgment with Tool.Context provenance in a separate durable
+Task table; `get`, `list` and `replies` DO NOT automatically mark anything
+read. `recipient_acknowledged` proves only the explicitly scoped TOOL CALL,
+not comprehension, completion, or use of the information. Parent `get`/`list`
+can distinguish `acknowledgedAt` on child questions and
+`answerAcknowledgedAt` after a child acknowledges its parent answer, WITHOUT
+exposing the parent answer body in a parent view. Do not ack without actually
+reviewing the relevant receipt. An accepted question
+may notify an already registered supervisor; an answer never automatically
+restarts or resumes a child, and these receipts never block foreground work,
+grant permission, or retry a Task.
+A Task child can correct its OWN prior progress/finding revision without overwriting
+history: `task_feedback(action="revise",receiptId="<preceding-finding-id>",
+body="<corrected-finding-and-evidence-locators>")`. This creates exactly one
+immutable finding_revision successor with replyToID pointing to the original
+progress/revision receipt. The same correction is safely replayed; a different
+correction to the SAME predecessor conflicts instead of silently forking.
+The protected Task parent can use `task_feedback(action="get",receiptId=...)`
+or the paginated parent `list` to inspect the old and new bodies, including
+`supersededByReceiptID` on earlier versions. A revision is untrusted
+inter-agent evidence, NOT verified truth, a question answer, a permission
+change, a foreground Task yield, or an automatic model turn. A NEW durable
+revision best-effort coalesced-notifies an ALREADY registered supervisor with
+the host-only `worker_task_revision` trigger; it carries NO child text,
+and an idempotent replay never re-notifies. Unregistered/background Tasks
+cannot rely on a mid-turn notification. The original settled foreground Task
+result or existing background completion may include bounded, content-free
+`findingRevisionIDs`; a direct parent can also inspect
+`session(action="children",order="created")` for a child's
+`taskFindingRevisionAttention.receiptIDs` even after a missed wake/restart.
+Adopting a background child into supervision catches up both unanswered
+questions and unacknowledged corrections through ONE bounded Core read.
+The parent can explicitly acknowledge a revised receipt after review, which
+removes it from unacknowledged attention but still does not prove comprehension.
+When a foreground Task child genuinely cannot complete its assigned work without a
+parent decision, it may opt in to
+`task_feedback(action="send",kind="question",requestKey="<stable-key>",
+body="<specific-decision>",yieldToParent=true)`. Core still commits the
+question before attempting any runtime transition. If several FOREGROUND
+`task` calls belong to the SAME parent assistant tool-call group, the host
+cooperatively promotes their existing BackgroundJob runs to detached mode,
+returning a **running, needs_parent** Task result for each instead of waiting
+for the last child. The output contains the exact requesting child `task_id`
+and opaque question receipt, NEVER the child-authored body. An already-running
+child has not completed and must not be duplicated. The parent reads/answers
+the receipt and can explicitly steer the SAME running child with
+`task(task_id="<id>",mode="supervisor",prompt="Read task_feedback(action=replies) and continue")`,
+or reattach without a prompt; the answer is not injected automatically.
+A progress note, omitted `yieldToParent`, replayed question, or a question
+from an unattached detached child does not create an artificial group yield.
+The returned `foregroundYield` records whether the full Task group was
+cooperatively yielded, partially yielded, or could not be released. This is
+Task-only, process-local coordination; OTHER kinds of provider tool calls
+must still settle normally. It does not implement a blocking ask-parent API,
+provider-wide group barrier, proof of model comprehension, or Swarm mail.
+
+While a background Task child is still running, the direct parent can inspect
+`session(action="children",order="created")`: each eligible child has bounded
+`taskQuestionAttention` receipt IDs and, for unacknowledged corrections,
+`taskFindingRevisionAttention.receiptIDs`, with a page-scoped
+`taskAttentionCoverage` that reports denied/unavailable inspections instead
+of falsely claiming none. Neither the question nor the corrected finding BODY
+appears in child snapshots. Open an exact receipt and, for a revision, its
+original predecessor via `task_feedback(action="get",receiptId="<exact-receipt>")`
+or page `task_feedback(action="list")`. Explicitly acknowledge after real
+review to remove a revision pointer; do not equate acknowledgment with
+comprehension or independent verification. Inspection does not wake or
+interrupt a model.
+Never use Swarm mail as a workaround for Task lineage.
+
 Subagents use the model currently running the parent turn unless `model` explicitly
 selects another provider/model. For providers with multiple connected accounts, set
 `model.accountID` to select the account. Model IDs are resolved from the active
@@ -87,6 +191,20 @@ If a subagent fails or is cancelled, do not silently restart from scratch. Use t
 reported `task_id` to resume the preserved session, or inspect that session's
 messages first. Start a fresh subagent only when the original approach was wrong.
 
+If the task_id or report fell out of context, do not create a replacement worker:
+1. Call `session(action="children", order="created")` to list YOUR children;
+   follow `nextCursor` until `truncated` is absent. Use `groupId` if known.
+2. If you know the subject but not the worker, use `session(action="search",
+   scope="project", parentId="<your-session-id>", query="<topic>")` to locate
+   indexed child evidence. Index coverage is explicit; zero hits may be partial.
+3. Read `session(action="recall", sessionId="<child-id>", query="<claim>")`
+   and `session(action="read", sessionId="<child-id>", messageId="<message-id>")`
+   for bounded, fidelity-labeled evidence. Never treat a summary as verification.
+4. Continue the SAME child through `task_id` when more work is required.
+
+Child discovery is read-only and does not wake or reprompt a worker. Do not infer
+runtime liveness from Session-record updatedAt, and never guess an opaque ID.
+
 ## After dispatch
 
 For foreground work, wait when you need the result before taking the next dependent
@@ -96,6 +214,17 @@ all of their results before synthesizing a conclusion.
 Never duplicate a delegated task, poll it by repeatedly launching the same task, or
 ask a second agent to touch the same files while the first is working. Continue with
 non-overlapping work only.
+
+## Delegating a Goal to a subagent
+
+If the work you delegate needs the subagent to create or update a durable Goal,
+pass `goalInstruction` with an explicit Goal directive, for example
+`Create a Goal to <objective>.` or `Update the focused Goal to <change>.`.
+The worker's native `goal` tool will then create or revise the Goal without a
+human turn, because the trusted host seam delivers the instruction as
+`agent.goal-instruction` authority. A bare objective without an explicit Goal
+directive, or a decline, does not delegate it. Do not invent Goal authority from
+task prose alone.
 
 ## Execution mode: foreground, background, or supervisor
 

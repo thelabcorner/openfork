@@ -189,6 +189,26 @@ describe("tool.json", () => {
     }),
   )
 
+  it.instance("does not overwrite JSON changed while edit approval is pending", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* write(test.directory, "app.json", SAMPLE)
+      const registry = yield* ToolRegistry.Service
+      const tool = yield* toolByID(registry, JsonTool.id)
+      if (!tool) throw new Error("json tool not found")
+      const concurrent = '{"name":"independent update","keep":true}'
+      const ctx: Tool.Context = {
+        ...baseCtx,
+        ask: (req) => req.permission === "edit"
+          ? write(test.directory, "app.json", concurrent).pipe(Effect.asVoid)
+          : Effect.void,
+      }
+      const result = yield* tool.execute({ mode: "format", filePath: "app.json", indent: 0, dryRun: false }, ctx).pipe(Effect.exit)
+      expect(Exit.isFailure(result)).toBe(true)
+      expect(yield* readText(path.join(test.directory, "app.json"))).toBe(concurrent)
+    }),
+  )
+
   it.instance("diffs two files structurally", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance

@@ -144,6 +144,7 @@ export function normalizeProviderList(
         cache: {
           read: cost?.cache.read ?? 0,
           write: cost?.cache.write ?? 0,
+          ...((cost?.cache as { readAssumed?: boolean } | undefined)?.readAssumed ? { readAssumed: true } : {}),
         },
       },
       limit: model.limit,

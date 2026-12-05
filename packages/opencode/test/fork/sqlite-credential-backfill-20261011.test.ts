@@ -169,6 +169,73 @@ const withDatabaseFile = async (body: (file: string) => Promise<void>) => {
   }
 }
 
+test("session attribution lookup remains read-only and fast under a held WAL writer", async () => {
+  await withDatabaseFile(async (file) => {
+    await runScoped(file, Effect.gen(function* () {
+      const credentials = yield* ForkCredentials.Service
+      const database = yield* Database.Service
+      const created = yield* credentials.add({ key: "sk-settle", label: "Settlement" })
+      yield* seedProjectAndSession(database.db)
+      yield* seedHistory(database.db, "ses_lane_a", 800)
+      const lock = holdExternalWriter(file)
+      try {
+        const started = performance.now()
+        const listed = yield* credentials.listForAttribution()
+        expect(listed.map((row) => row.id)).toEqual([created.id])
+        expect(performance.now() - started).toBeLessThan(1_000)
+        expect(yield* attributedCount(database.db)).toBe(0)
+        expect(yield* backfillStateRows(database.db)).toBe(0)
+      } finally {
+        lock.release()
+      }
+    }))
+  })
+}, 30_000)
+
+test("credential recording retries transient external WAL contention and persists once", async () => {
+  await withDatabaseFile(async (file) => {
+    await runScoped(file, Effect.gen(function* () {
+      const credentials = yield* ForkCredentials.Service
+      const database = yield* Database.Service
+      const created = yield* credentials.add({ key: "sk-retry", label: "Retry" })
+      const lock = holdExternalWriter(file)
+      const releaseTimer = setTimeout(() => lock.release(), 275)
+      try {
+        yield* credentials.recordUsage({ messageID: "msg_retry", credentialID: created.id })
+      } finally {
+        clearTimeout(releaseTimer)
+        lock.release()
+      }
+      const row = yield* database.db.get<{ count: number; credential_id: string }>(
+        sql`SELECT count(*) AS count, credential_id FROM fork_message_credential WHERE message_id = ${"msg_retry"}`,
+      ).pipe(Effect.orDie)
+      expect(row?.count).toBe(1)
+      expect(row?.credential_id).toBe(created.id)
+    }))
+  })
+}, 30_000)
+
+test("sustained WAL lock bounds credential recording and permits later retry", async () => {
+  await withDatabaseFile(async (file) => {
+    await runScoped(file, Effect.gen(function* () {
+      const credentials = yield* ForkCredentials.Service
+      const database = yield* Database.Service
+      const created = yield* credentials.add({ key: "sk-contended", label: "Contended" })
+      const lock = holdExternalWriter(file)
+      const start = performance.now()
+      try {
+        const exit = yield* Effect.exit(credentials.recordUsage({ messageID: "msg_contended", credentialID: created.id }))
+        expect(performance.now() - start).toBeLessThan(5_000)
+        expect(Exit.isFailure(exit)).toBe(true)
+      } finally {
+        lock.release()
+      }
+      yield* credentials.recordUsage({ messageID: "msg_contended", credentialID: created.id })
+      expect(yield* attributedCount(database.db, created.id)).toBe(1)
+    }))
+  })
+}, 30_000)
+
 test(
   "list() survives a competing writer and attribution completes after release (no process-local poisoning)",
   async () => {

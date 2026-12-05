@@ -2,6 +2,10 @@ export * as BrowserShared from "./shared"
 
 import { BrowserError, type BrowserErrorCertainty, type BrowserErrorClass } from "@opencode-ai/core/browser/host-broker"
 import { Schema } from "effect"
+import { ObserveInput, ObserveOutput } from "@opencode-ai/protocol/groups/browser"
+export { ObserveInput, ObserveOutput }
+import { ReleaseInput, ReleaseOutput } from "@opencode-ai/protocol/groups/browser"
+export { ReleaseInput, ReleaseOutput }
 import {
   A11yNode,
   AnnotateInput,
@@ -25,6 +29,10 @@ import {
   ElementTarget,
   EvaluateInput,
   EvaluateOutput,
+  WebMcpListInput,
+  WebMcpListOutput,
+  WebMcpCallInput,
+  WebMcpCallOutput,
   ExtensionsListInput,
   ExtensionsListOutput,
   ExtensionInfo,
@@ -143,6 +151,10 @@ export {
   ElementTarget,
   EvaluateInput,
   EvaluateOutput,
+  WebMcpListInput,
+  WebMcpListOutput,
+  WebMcpCallInput,
+  WebMcpCallOutput,
   ExtensionsListInput,
   ExtensionsListOutput,
   ExtensionInfo,
@@ -235,6 +247,7 @@ export const OperationInput = {
   status: StatusInput,
   open: OpenInput,
   claim: ClaimInput,
+  release: ReleaseInput,
   navigate: NavigateInput,
   resize: ResizeInput,
   set_appearance: SetAppearanceInput,
@@ -250,7 +263,10 @@ export const OperationInput = {
   press: PressInput,
   scroll: ScrollInput,
   evaluate: EvaluateInput,
+  webmcp_list: WebMcpListInput,
+  webmcp_call: WebMcpCallInput,
   wait_for: WaitForInput,
+  observe: ObserveInput,
   recording_start: RecordingStartInput,
   recording_stop: RecordingStopInput,
   close: CloseInput,
@@ -269,6 +285,7 @@ export const OperationOutput = {
   status: StatusOutput,
   open: OpenOutput,
   claim: ClaimOutput,
+  release: ReleaseOutput,
   navigate: NavigateOutput,
   resize: ResizeOutput,
   set_appearance: SetAppearanceOutput,
@@ -284,7 +301,10 @@ export const OperationOutput = {
   press: PressOutput,
   scroll: ScrollOutput,
   evaluate: EvaluateOutput,
+  webmcp_list: WebMcpListOutput,
+  webmcp_call: WebMcpCallOutput,
   wait_for: WaitForOutput,
+  observe: ObserveOutput,
   recording_start: RecordingStartOutput,
   recording_stop: RecordingStopOutput,
   close: CloseOutput,
@@ -315,6 +335,7 @@ export const DEFAULT_TIMEOUT_MS: Record<OperationName, number> = {
   visual_artifact: 10_000,
   open: 30_000,
   claim: 10_000,
+  release: 10_000,
   navigate: 30_000,
   resize: 10_000,
   set_appearance: 10_000,
@@ -323,9 +344,14 @@ export const DEFAULT_TIMEOUT_MS: Record<OperationName, number> = {
   press: 15_000,
   scroll: 15_000,
   evaluate: 15_000,
+  webmcp_list: 15_000,
+  webmcp_call: 20_000,
   wait_for: 30_000,
+  observe: 15_000,
   recording_start: 15_000,
-  recording_stop: 15_000,
+  // Optional locally provisioned VP8/FFmpeg encoding may take up to 45s.
+  // Leave bounded transport/teardown slack without any unbounded wait.
+  recording_stop: 65_000,
   close: 10_000,
   query: 15_000,
   highlight: 15_000,
@@ -356,6 +382,7 @@ export const FAMILY: Record<OperationName, BrowserFamily> = {
   extensions_list: "browser.read",
   open: "browser.navigate",
   claim: "browser.navigate",
+  release: "browser.navigate",
   navigate: "browser.navigate",
   close: "browser.navigate",
   resize: "browser.interact",
@@ -365,9 +392,12 @@ export const FAMILY: Record<OperationName, BrowserFamily> = {
   press: "browser.interact",
   scroll: "browser.interact",
   wait_for: "browser.interact",
+  observe: "browser.record",
   highlight: "browser.interact",
   annotate: "browser.interact",
   evaluate: "browser.evaluate",
+  webmcp_list: "browser.read",
+  webmcp_call: "browser.evaluate",
   open_devtools: "browser.evaluate",
   recording_start: "browser.record",
   recording_stop: "browser.record",
@@ -376,7 +406,7 @@ export const FAMILY: Record<OperationName, BrowserFamily> = {
 /** Model-facing prose for each broker error tag (tool `output` on failure). */
 export const ERROR_MESSAGE: Record<Schema.Schema.Type<typeof BrowserErrorTag>, string> = {
   BrowserHostUnavailable:
-    "No live Desktop browser host is registered. Call browser_open to re-establish the browser.",
+    "No live Desktop browser host is registered with this OpenFork sidecar. Start or reconnect the Desktop browser host; browser_open cannot repair a missing host registration.",
   BrowserProtocolMismatch:
     "The Desktop host speaks a different broker protocol version. The host must re-register; ask the user to restart the browser panel.",
   BrowserTabNotFound:

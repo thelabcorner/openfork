@@ -137,6 +137,7 @@ function fixture(label: string, historyMode: "healthy" | "held" | "rejected" = "
     return Database.Service.of({
       ...original,
       activityDb: () => original.activityDb!().pipe(Effect.map(observe)),
+      activityAdmissionDb: () => original.activityAdmissionDb!().pipe(Effect.map(observe)),
     })
   })).pipe(Layer.provide(Database.layerFromPath(filename)))
 

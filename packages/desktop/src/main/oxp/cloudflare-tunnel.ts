@@ -69,12 +69,12 @@ export async function startCloudflareTunnel(input: {
       const value = response.ok ? await response.json() as { resource?: unknown } : undefined
       const resource = typeof value?.resource === "string" ? value.resource : ""
       if (response.ok && new URL(resource).toString() === endpoint.toString()) {
-        input.report({ state: "connected", detail: "Cloudflare Tunnel and the public OXP backup URL are reachable. Install this URL as a separate connector in ChatGPT." })
+        input.report({ state: "connected", detail: "Cloudflare Tunnel and the public OXP URL are reachable. Install this URL as a separate connector in ChatGPT." })
       } else {
         input.report({ state: "offline", detail: "Cloudflare connected, but the public hostname route is not serving this OXP endpoint yet. Check the tunnel route points to http://127.0.0.1:42991." })
       }
     } catch {
-      if (!stopped) input.report({ state: "starting", detail: "Cloudflare is registered; checking the public OXP backup URL…" })
+      if (!stopped) input.report({ state: "starting", detail: "Cloudflare is registered; checking the public OXP URL…" })
     } finally {
       probing = false
     }
@@ -99,7 +99,7 @@ export async function startCloudflareTunnel(input: {
         if (/Registered tunnel connection/i.test(line)) {
           attempts = 0
           if (input.endpointUrl) void probePublicRoute()
-          else input.report({ state: "starting", detail: "Cloudflare Tunnel is connected. Add the public hostname route to finish the backup URL setup." })
+          else input.report({ state: "starting", detail: "Cloudflare Tunnel is connected. Add the public hostname route to finish the URL setup." })
         } else if (/connection .* (?:failed|terminated)|failed to connect to edge|retrying connection/i.test(line)) {
           input.report({ state: "offline", detail: "Cloudflare Tunnel is reconnecting to Cloudflare." })
         }

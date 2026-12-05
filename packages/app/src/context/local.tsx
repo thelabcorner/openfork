@@ -1,14 +1,14 @@
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { base64Encode } from "@opencode-ai/core/util/encode"
 import { useParams } from "@solidjs/router"
-import { batch, createEffect, createMemo, startTransition } from "solid-js"
+import { batch, createEffect, createMemo, onCleanup, startTransition } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useModels } from "@/context/models"
 import { useSettings } from "@/context/settings"
 import { useProviders } from "@/hooks/use-providers"
 import { resolveDefaultModel } from "@/hooks/provider-catalog"
 import { Persist, persisted } from "@/utils/persist"
-import { hasCustomAgent, isPrimarySelectableAgent, resolveAgent } from "./local-agent"
+import { isPrimarySelectableAgent, resolveAgent, shouldShowAgentSelector } from "./local-agent"
 import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "./model-variant"
 import { useSDK } from "./sdk"
 import { useSync } from "./sync"
@@ -34,6 +34,47 @@ const WORKSPACE_KEY = "__workspace__"
 const handoff = new Map<string, State>()
 
 const handoffKey = (scope: ServerScope, dir: string, id: string) => ScopedKey.from(scope, dir, id)
+
+type ComposerModelWriteOptions = {
+  recent?: boolean
+  clearRouteIntent?: boolean
+  variant?: string | null
+}
+type ComposerModelWriter = (
+  sessionID: string,
+  model: ModelKey | undefined,
+  options?: ComposerModelWriteOptions,
+) => void
+
+const composerModelWriters = new Map<string, ComposerModelWriter>()
+const composerWriterKey = (scope: ServerScope, dir: string) => ScopedKey.from(scope, dir)
+
+/**
+ * Commit a model selection to another session's composer without owning a
+ * `useLocal` context for that session. Bulk group model actions use this so
+ * every member gets the same recent / route-intent / variant handling as the
+ * composer picker in `dialog-select-model.tsx`, not just a prompt-draft write.
+ */
+export function commitSessionComposerModel(input: {
+  scope: ServerScope
+  directory: string
+  sessionID: string
+  model: ModelKey | undefined
+  variant?: string | null
+  recent?: boolean
+}) {
+  const writer = composerModelWriters.get(composerWriterKey(input.scope, input.directory))
+  if (writer) {
+    writer(input.sessionID, input.model, { recent: input.recent, variant: input.variant })
+    return
+  }
+  // No mounted composer for this workspace: the target session adopts the
+  // selection through the cross-session handoff when it next opens there.
+  handoff.set(handoffKey(input.scope, input.directory, input.sessionID), {
+    model: input.model ? { ...input.model } : undefined,
+    variant: input.variant ?? null,
+  })
+}
 
 const migrate = (value: unknown) => {
   if (!value || typeof value !== "object") return { session: {} }
@@ -79,7 +120,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
     const id = createMemo(() => params.id || undefined)
     const list = createMemo(() => sync().data.agent.filter(isPrimarySelectableAgent))
-    const agentsVisible = createMemo(() => settings.visibility.customAgents() || hasCustomAgent(list()))
+    const agentsVisible = createMemo(() => shouldShowAgentSelector(list(), settings.visibility.customAgents()))
     const connected = createMemo(() => new Set(providers.connected().map((item) => item.id)))
 
     const [saved, setSaved, , savedReady] = persisted(
@@ -317,6 +358,69 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       setStore("draft", state)
     }
 
+    // Writes the same composer state as `write`, but to an explicit session
+    // id in this workspace rather than the route's current session. This is
+    // backing storage for `commitSessionComposerModel`.
+    const writeFor = (target: string, next: Partial<State>) => {
+      setSaved("session", target, {
+        ...(saved.session[target] ?? { agent: agent.current()?.name }),
+        ...next,
+      } satisfies State)
+    }
+
+    const commitModel = (
+      item: ModelKey | undefined,
+      options: { recent?: boolean; clearRouteIntent?: boolean } | undefined,
+      target: string | undefined,
+    ) => {
+      batch(() => {
+        const previous = target ? saved.session[target]?.model : currentKey()
+        const next = options?.clearRouteIntent ? item : inheritRouteIntent(item, previous)
+        // `last` feeds this composer's undo/telemetry; only the route's own
+        // selection should update it, never a bulk write to a sibling session.
+        if (!target || target === id()) {
+          setStore("last", {
+            type: "model",
+            agent: agent.current()?.name,
+            model: item ?? null,
+            variant: selected(),
+          })
+        }
+        if (target) writeFor(target, { model: next })
+        else write({ model: next })
+        if (!next) return
+        models.setVisibility(next, true)
+        if (!options?.recent) return
+        models.recent.push(next)
+      })
+    }
+
+    const commitVariantFor = (value: string | undefined, target: string | undefined) => {
+      startTransition(() =>
+        batch(() => {
+          const modelForVariant = target ? saved.session[target]?.model : currentKey()
+          if (!target || target === id()) {
+            setStore("last", {
+              type: "variant",
+              agent: agent.current()?.name,
+              model: modelForVariant
+                ? { providerID: modelForVariant.providerID, modelID: modelForVariant.modelID }
+                : null,
+              variant: value ?? null,
+            })
+          }
+          if (target) writeFor(target, { variant: value ?? null })
+          else write({ variant: value ?? null })
+          if (modelForVariant) {
+            models.variant.set(
+              { providerID: modelForVariant.providerID, modelID: modelForVariant.modelID },
+              value ?? undefined,
+            )
+          }
+        }),
+      )
+    }
+
     const recent = createMemo(() => models.recent.list().map(models.find).filter(Boolean))
 
     const model = {
@@ -343,24 +447,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         if (!entry) return
         model.set({ providerID: entry.provider.id, modelID: entry.id })
       },
-      set(item: ModelKey | undefined, options?: { recent?: boolean }) {
+      set(item: ModelKey | undefined, options?: { recent?: boolean; clearRouteIntent?: boolean }) {
         // Model selection is execution input, not merely presentation state.
         // Commit it synchronously so an immediate composer submit snapshots the
         // model the picker just selected instead of the previous session model.
-        batch(() => {
-          item = inheritRouteIntent(item, currentKey())
-          setStore("last", {
-            type: "model",
-            agent: agent.current()?.name,
-            model: item ?? null,
-            variant: selected(),
-          })
-          write({ model: item })
-          if (!item) return
-          models.setVisibility(item, true)
-          if (!options?.recent) return
-          models.recent.push(item)
-        })
+        commitModel(item, options, undefined)
       },
       visible(item: ModelKey) {
         return models.visible(item)
@@ -421,21 +512,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           return Object.keys(item.variants)
         },
         set(value: string | undefined) {
-          startTransition(() =>
-            batch(() => {
-              const model = current()
-              setStore("last", {
-                type: "variant",
-                agent: agent.current()?.name,
-                model: model ? { providerID: model.provider.id, modelID: model.id } : null,
-                variant: value ?? null,
-              })
-              write({ variant: value ?? null })
-              if (model) {
-                models.variant.set({ providerID: model.provider.id, modelID: model.id }, value ?? undefined)
-              }
-            }),
-          )
+          commitVariantFor(value, undefined)
         },
         cycle() {
           const items = this.list()
@@ -488,6 +565,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         },
       },
     }
+
+    const writerKey = composerWriterKey(serverSDK().scope, sdk().directory)
+    const writer: ComposerModelWriter = (sessionID, model, options) => {
+      commitModel(model, { recent: options?.recent, clearRouteIntent: options?.clearRouteIntent }, sessionID)
+      if (options && "variant" in options) commitVariantFor(options.variant ?? undefined, sessionID)
+    }
+    composerModelWriters.set(writerKey, writer)
+    onCleanup(() => {
+      if (composerModelWriters.get(writerKey) === writer) composerModelWriters.delete(writerKey)
+    })
+
     return result
   },
 })

@@ -28,10 +28,11 @@ test("HTTP runtime demands an explicit directory and returns a typed WorkBuddy r
   expect(typeof body.status).toBe("string")
   expect(["unavailable", "fresh", "cached", "failed", "retry-after"]).toContain(body.status as string)
   expect(typeof body.modelCount).toBe("number")
-  // This bounded V1 backport exposes the provider owner's refresh state,
-  // not WorkBuddy's ongoing account-rate or enterprise diagnostic extension.
-  expect(body.diagnostics).toBeUndefined()
-  expect(body.rates).toBeUndefined()
+  const diagnostics = body.diagnostics as Record<string, unknown>
+  expect(typeof diagnostics.checkedAccounts).toBe("number")
+  expect(typeof diagnostics.cachedEnterpriseAccounts).toBe("number")
+  expect(diagnostics.global).toBeDefined()
+  expect(diagnostics.enterprise).toBeDefined()
   // No source credentials or remote payload are part of the public envelope.
   expect(JSON.stringify(body)).not.toContain("accessToken")
   expect(JSON.stringify(body)).not.toContain("refreshToken")

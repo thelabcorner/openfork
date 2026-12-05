@@ -47,11 +47,23 @@ export const usageHandlers = HttpApiBuilder.group(RootHttpApi, "usage", (handler
       }
     })
 
+    const sessionUsage = Effect.fn("UsageHttpApi.sessionUsage")(function* ({
+      params,
+    }: {
+      params: { sessionID: string }
+    }) {
+      const usage = yield* Usage.Service
+      const projection = yield* usage.sessionUsage(params.sessionID)
+      if (!projection) return yield* Effect.fail(notFound(`Session not found: ${params.sessionID}`))
+      return projection
+    })
+
     return handlers
       .handle("summary", summary)
       .handle("workload", workload)
       .handle("modelProfile", () => Effect.flatMap(Usage.Service, (usage) => usage.modelProfile()))
       .handle("pricingCatalog", () => Effect.flatMap(Usage.Service, (usage) => usage.pricingCatalog()))
       .handle("sessionContext", sessionContext)
+      .handle("sessionUsage", sessionUsage)
   }),
 )

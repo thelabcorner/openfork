@@ -65,6 +65,7 @@ export type CapacityView = {
   remainingPercent?: number
   personalized: boolean
   predictiveRange?: ForkCapacityPredictiveRange
+  economicsBasis?: "official-catalog"
   /**
    * Normalized per-window projection, O(1) off the indexed snapshot. Only
    * present when the owner published at least one window; consumers fall back to
@@ -338,6 +339,12 @@ const INCOMPLETE_ACCOUNTING_REASON =
 export function goCapacityView(estimate: ForkCapacityEstimate): CapacityView {
   const windows = normalizeGoCapacityWindows(estimate.windowCapacity)
   const projection = windows.length > 0 ? { capacityWindows: windows } : {}
+  const economics = estimate.economicsBasis ? { economicsBasis: estimate.economicsBasis } : {}
+  const economicsNote = [
+    estimate.entitlementBasis === "configured-plan" ? "Subscription plan explicitly configured; not verified by the provider." : undefined,
+    estimate.entitlementBasis === "minimum-published-plan" ? "Subscription plan unverified; smallest published model allowance used." : undefined,
+    estimate.economicsStatus === "stale" ? "Using last-known-good OpenCode Go economics." : undefined,
+  ].filter(Boolean).join(" ")
   if (estimate.projectionStatus === "incomplete-local-accounting") {
     // The remaining REQUEST COUNT is what fails closed, so there is deliberately
     // no `estimatedRequests` here. The upstream percentage is real telemetry and
@@ -347,8 +354,9 @@ export function goCapacityView(estimate: ForkCapacityEstimate): CapacityView {
       remainingPercent: estimate.remainingPercent,
       personalized: estimate.personalized,
       ...projection,
+      ...economics,
       ...(estimate.accountID ? { accountID: estimate.accountID } : {}),
-      reason: INCOMPLETE_ACCOUNTING_REASON,
+      reason: [INCOMPLETE_ACCOUNTING_REASON, economicsNote].filter(Boolean).join(" "),
     }
   }
   return {
@@ -358,7 +366,9 @@ export function goCapacityView(estimate: ForkCapacityEstimate): CapacityView {
     personalized: estimate.personalized,
     predictiveRange: estimate.predictiveRange,
     ...projection,
+    ...economics,
     ...(estimate.accountID ? { accountID: estimate.accountID } : {}),
+    ...(economicsNote ? { reason: economicsNote } : {}),
   }
 }
 
@@ -616,6 +626,14 @@ export const { use: useForkUsage, provider: ForkUsageProvider } = createSimpleCo
       return materialized.views.get(`${providerID}:${id}`) ?? materialized.fallback
     }
 
+    // The one request mix every model is priced on, so models can be compared.
+    // Per-model provenance is deliberately not used here: pricing each model on a
+    // different workload would make the order depend on what was sent to it.
+    const commonGeneralUsage = (): GeneralUsageView | undefined => generalUsageViews().fallback
+    // True once any general-usage answer exists (including a fallback or an error),
+    // so ranking never waits on a request that cannot complete.
+    const generalUsageReady = () => generalSnapshot() !== undefined || generalUsageLoadedAt() > 0
+
     // SSE: refetch local usage shortly after a step finishes (session.status
     // flips to idle at step-finish). A normal reconnect is only transport
     // recovery; refresh both resources only when the server marks the reconnect
@@ -683,6 +701,8 @@ export const { use: useForkUsage, provider: ForkUsageProvider } = createSimpleCo
       ensureGeneralUsage,
       capacityFor,
       generalFor,
+      commonGeneralUsage,
+      generalUsageReady,
       refreshUsage: () => void refetchUsage(),
       refreshAll: () => {
         void refetchCredentials()

@@ -541,6 +541,8 @@ function ProviderConnection(props: {
 
   const method = createMemo(() => (store.methodIndex !== undefined ? methods().at(store.methodIndex!) : undefined))
 
+  const claudeSignInMethod = () => methods().findIndex((item) => item.type === "oauth")
+
   const methodLabel = (value?: { type?: string; label?: string }) => {
     if (!value) return ""
     if (value.type === "key") return language.t("provider.connect.method.apiKey")
@@ -778,6 +780,7 @@ function ProviderConnection(props: {
   let auto = false
   createEffect(() => {
     if (auto) return
+    if (props.provider === "claude") return
     if (loading()) return
     if (methods().length === 1) {
       auto = true
@@ -785,32 +788,20 @@ function ProviderConnection(props: {
     }
   })
 
-  let claudeAuto = false
-  createEffect(() => {
-    if (claudeAuto || props.provider !== "claude" || loading()) return
-    if (!directory()) return
-    claudeAuto = true
-    void (async () => {
-      await serverSync().refreshProviders().catch(() => undefined)
-      dialog.close()
-      showToast({
-        variant: "success",
-        icon: "circle-check",
-        title: language.t("provider.connect.toast.claudeSubscription.title"),
-        description: language.t("provider.connect.toast.claudeSubscription.description"),
-      })
-    })()
-  })
-
   async function complete() {
     if (directory()) await serverSync().refreshProviders().catch(() => undefined)
     else await providerSettings.refresh().catch(() => undefined)
     dialog.close()
+    const claude = props.provider === "claude"
     showToast({
       variant: "success",
       icon: "circle-check",
-      title: language.t("provider.connect.toast.connected.title", { provider: provider().name }),
-      description: language.t("provider.connect.toast.connected.description", { provider: provider().name }),
+      title: claude
+        ? language.t("provider.connect.toast.claudeSubscription.title")
+        : language.t("provider.connect.toast.connected.title", { provider: provider().name }),
+      description: claude
+        ? language.t("provider.connect.toast.claudeSubscription.description")
+        : language.t("provider.connect.toast.connected.description", { provider: provider().name }),
     })
   }
 
@@ -1241,7 +1232,7 @@ function ProviderConnection(props: {
           autofocus={!newLayout() && store.methodIndex === undefined ? true : undefined}
         >
           <Switch>
-            <Match when={props.provider === "claude"}>
+            <Match when={props.provider === "claude" && !loading() && store.methodIndex === undefined}>
               <div
                 class={
                   newLayout()
@@ -1254,6 +1245,17 @@ function ProviderConnection(props: {
                   <code class="rounded bg-input-base px-1.5 py-1">claude auth login --claudeai</code>
                 </div>
                 <div>{language.t("provider.connect.claudeSubscription.return")}</div>
+                <ButtonV2
+                  type="button"
+                  variant="contrast"
+                  disabled={claudeSignInMethod() < 0}
+                  onClick={() => {
+                    const index = claudeSignInMethod()
+                    if (index >= 0) void selectMethod(index)
+                  }}
+                >
+                  {language.t("common.continue")}
+                </ButtonV2>
               </div>
             </Match>
             <Match when={loading()}>

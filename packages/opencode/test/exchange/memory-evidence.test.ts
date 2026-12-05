@@ -11,6 +11,7 @@ import { SessionMessage } from "@opencode-ai/core/session/message"
 import { SessionSchema } from "@opencode-ai/core/session/schema"
 import { MessageTable, PartTable, SessionMessageTable, SessionMessageToolOverlayTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { MemoryEvidence } from "../../src/exchange/memory-evidence"
+import { resolveCurrentEvidence } from "../../src/tool/memory-evidence-context"
 import { testEffect } from "../lib/effect"
 
 const layer = AppNodeBuilder.build(
@@ -89,6 +90,32 @@ describe("Dreamer memory evidence boundary", () => {
       yield* MemoryEvidence.verify(db, scope, [{
         source_type: "tool_output", session_id: session, message_id: toolMessage, part_id: toolPart,
       }])
+      // The native adapter may locate IDs without model-authored identifiers,
+      // but admission must still validate the actual mixed V1/current DB rows.
+      const inferred = resolveCurrentEvidence([
+        { source_type: "user_message" },
+        { source_type: "tool_output" },
+      ], {
+        sessionID: session as any,
+        messageID: toolMessage as any,
+        messages: [
+          {
+            info: { id: messageID, sessionID: session, role: "user",
+              provenance: { owner: "user", source: "prompt" } },
+            parts: [{ type: "text", text: "Remember the original decision." }],
+          },
+          {
+            info: { id: toolMessage, sessionID: session, role: "assistant" },
+            parts: [{ id: toolPart, type: "tool", tool: "process",
+              state: { status: "completed", output: "The test passed." } }],
+          },
+        ] as any,
+      })
+      expect(inferred).toEqual([
+        { source_type: "user_message", session_id: session, message_id: messageID },
+        { source_type: "tool_output", session_id: session, message_id: toolMessage, part_id: toolPart },
+      ])
+      yield* MemoryEvidence.verify(db, scope, inferred!)
       const currentAssistant = SessionMessage.ID.make("msg_current_tool_evidence")
       yield* db.insert(SessionMessageTable).values({
         id: currentAssistant, session_id: session, type: "assistant", seq: 3,

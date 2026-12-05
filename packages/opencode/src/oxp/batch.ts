@@ -9,6 +9,7 @@ import { OxpRead } from "./read"
 import { OxpReadFanout } from "./read-fanout"
 import { OxpResult } from "./result"
 import { OxpSchema } from "./schema"
+import { windowRecovery } from "./window-recovery"
 
 /**
  * OXP-only, statically read-only orchestration. This is not the delegated-worker
@@ -129,22 +130,36 @@ export function plan(input: Input): readonly Planned[] {
   })
 }
 
-function retryWindow(item: Planned): Receipt["retry"] {
-  const limit = typeof item.args.limit === "number" ? item.args.limit : 160
+function retryWindow(item: Planned, metadata: Readonly<Record<string, unknown>> | undefined, outerTruncated: boolean): Receipt["retry"] {
+  const recovery = windowRecovery(item.tool, item.args, metadata, outerTruncated, 40)
+  if (!recovery || recovery.stalled) return undefined
   return {
     tool: item.tool,
-    args: { ...item.args, limit: Math.max(1, Math.min(40, Math.floor(limit / 2))) },
-    reason: "Batch projection truncated this item. Re-run the same offset with a narrower limit; do not skip ahead.",
+    args: { ...item.args, offset: recovery.offset, limit: recovery.limit },
+    reason: "Preview incomplete. Retry this window using the direct tool (not the batch); do not skip ahead.",
   }
 }
 
-function projectedMetadata(value: Readonly<Record<string, unknown>> | undefined, truncated: boolean) {
-  if (!value) return undefined
+function projectedMetadata(value: Readonly<Record<string, unknown>> | undefined, truncated: boolean, retry: Receipt["retry"]) {
   const result: Record<string, unknown> = {}
-  for (const key of ["path", "offset", "lines", "entries", "count", "total", "directory", "truncated"]) {
-    if (hasOwn(value, key)) result[key] = value[key]
+  for (const key of ["action", "path", "offset", "lines", "entries", "count", "total", "directory", "truncated", "projectionTruncated", "coverage", "coverageIncomplete", "complete", "hasMore"]) {
+    if (value && hasOwn(value, key)) result[key] = value[key]
   }
-  if (!truncated && hasOwn(value, "nextOffset")) result.nextOffset = value.nextOffset
+  const incomplete = truncated || value?.projectionTruncated === true
+  if (!incomplete && value && hasOwn(value, "nextOffset")) result.nextOffset = value.nextOffset
+  if (!incomplete && value && hasOwn(value, "continuation")) result.continuation = value.continuation
+  if (value && hasOwn(value, "lineCountComplete")) result.lineCountComplete = value.lineCountComplete
+  if (incomplete) {
+    result.truncated = true
+    if (typeof result.complete === "boolean") result.complete = false
+    if (truncated) result.batchProjectionTruncated = true
+    if (retry) {
+      result.retryOffset = retry.args.offset
+      result.recommendedLimit = retry.args.limit
+    } else {
+      result.recoveryUnavailable = "Direct leaf already truncated a one-entry window; use another authorized evidence route."
+    }
+  }
   return Object.keys(result).length ? result : undefined
 }
 
@@ -208,6 +223,10 @@ export function execute(
     const receipts = yield* Effect.forEach(
       items,
       (item): Effect.Effect<Receipt, never> => {
+        let leafStartedAt: number | undefined
+        // A fail-fast abort can win the outer cancellation race before its
+        // originating leaf returns. Retain the observed terminal receipt first.
+        let terminalReceipt: Receipt | undefined
         const run = OxpReadFanout.withPermit(
           Effect.gen(function* () {
             if (stop || controller.signal.aborted) {
@@ -222,29 +241,28 @@ export function execute(
             active++
             highWater = Math.max(highWater, active)
             const at = performance.now()
+            leafStartedAt = at
             const outcome = yield* leaf(item.tool, item.args, controller.signal).pipe(
               Effect.raceFirst(cancelled(controller.signal)),
               Effect.match({
                 onFailure: (error): Receipt => {
-                  if (failFast && !stop && !parentSignal.aborted) {
-                    stop = true
-                    controller.abort()
-                  }
-                  return {
+                  const receipt: Receipt = {
                     id: item.id,
                     tool: item.tool,
                     status: error._tag === "OXP_CANCELLED" ? "cancelled" : "error",
                     error: OxpResult.projectError(error),
                     durationMs: Math.round(performance.now() - at),
                   }
+                  terminalReceipt = receipt
+                  if (failFast && !stop && !parentSignal.aborted) {
+                    stop = true
+                    controller.abort()
+                  }
+                  return receipt
                 },
                 onSuccess: (result): Receipt => {
                   if (result.mediaContent?.length || result.attachments?.length || result.afterResponse) {
-                    if (failFast && !stop) {
-                      stop = true
-                      controller.abort()
-                    }
-                    return {
+                    const receipt: Receipt = {
                       id: item.id,
                       tool: item.tool,
                       status: "error",
@@ -255,24 +273,30 @@ export function execute(
                       },
                       durationMs: Math.round(performance.now() - at),
                     }
+                    terminalReceipt = receipt
+                    if (failFast && !stop) {
+                      stop = true
+                      controller.abort()
+                    }
+                    return receipt
                   }
                   const output = ToolOutputProjection.project(result.output, {
                     maxBytes: childBudget,
                     maxLines: childLineBudget,
                     strategy: "head",
-                    marker: "<note>Batch item truncated: re-run with a narrower window</note>",
+                    marker: "<note>Batch item truncated: follow its direct-tool retry receipt, not nextOffset. If no retry is available, use another authorized evidence route.</note>",
                   })
-                  const truncated = output.truncated || result.metadata?.truncated === true
-                  return {
+                  const truncated = output.truncated || result.metadata?.truncated === true || result.metadata?.projectionTruncated === true
+                  const retry = retryWindow(item, result.metadata, output.truncated)
+                  const metadata = projectedMetadata(result.metadata, output.truncated, retry)
+                  return terminalReceipt = {
                     id: item.id,
                     tool: item.tool,
                     status: "success",
                     output: output.content,
-                    ...(projectedMetadata(result.metadata, output.truncated)
-                      ? { metadata: projectedMetadata(result.metadata, output.truncated) }
-                      : {}),
+                    ...(metadata ? { metadata } : {}),
                     ...(truncated ? { truncated: true } : {}),
-                    ...(output.truncated ? { retry: retryWindow(item) } : {}),
+                    ...(retry ? { retry } : {}),
                     durationMs: Math.round(performance.now() - at),
                   }
                 },
@@ -289,10 +313,11 @@ export function execute(
         return run.pipe(
           Effect.raceFirst(cancelled(controller.signal)),
           Effect.catch((error) =>
-            Effect.succeed({
+            Effect.succeed(terminalReceipt ?? {
               id: item.id,
               tool: item.tool,
-              status: parentSignal.aborted ? "cancelled" : stop ? "skipped" : "cancelled",
+              status: parentSignal.aborted || leafStartedAt !== undefined ? "cancelled" : stop ? "skipped" : "cancelled",
+              ...(leafStartedAt === undefined ? {} : { durationMs: Math.round(performance.now() - leafStartedAt) }),
               ...(error._tag === "OXP_CANCELLED" ? {} : { error: OxpResult.projectError(error) }),
             } as Receipt),
           ),
@@ -338,10 +363,10 @@ export function execute(
     if (Buffer.byteLength(JSON.stringify(data), "utf8") > PARENT_ENVELOPE_BYTES) {
       for (const [index, receipt] of receipts.entries()) {
         if (receipt.status !== "success" || receipt.output === undefined) continue
-        receipt.output = "<note>Batch parent envelope limit; re-read this window directly</note>"
+        receipt.output = "<note>Batch parent envelope limit; follow the direct-tool retry receipt, if available.</note>"
         receipt.truncated = true
-        receipt.retry = retryWindow(items[index]!)
-        if (receipt.metadata) delete receipt.metadata.nextOffset
+        receipt.retry = retryWindow(items[index]!, receipt.metadata, true)
+        receipt.metadata = projectedMetadata(receipt.metadata, true, receipt.retry)
       }
     }
     const response: OxpResult.CapabilityResult = {

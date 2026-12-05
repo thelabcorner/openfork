@@ -123,7 +123,7 @@ async function mockGoals(page: Page) {
   await page.route(`**/goal/${goalID}`, (route) => json(route, detail))
 }
 
-test("renders Goal Mode as a stable premium shelf above PromptInputV2", async ({ page }, testInfo: TestInfo) => {
+test("renders the independent Goal shelf without a duplicate execution plan", async ({ page }, testInfo: TestInfo) => {
   await mockOpenCodeServer(page, {
     directory,
     project: {
@@ -160,8 +160,8 @@ test("renders Goal Mode as a stable premium shelf above PromptInputV2", async ({
   const shelf = page.locator('[data-component="goal-composer-shelf"]')
   await expectAppVisible(composer)
   await expect(shelf).toBeVisible()
-  await expect(shelf).toContainText("Ship Goal Mode")
-  await expect(shelf).toContainText("3/5")
+  await expect(shelf).toContainText(detail.goal.objective)
+  await expect(shelf).not.toContainText("3/5")
 
   // The Goal card is a dock sibling, not a floating pill: it shares the dock
   // column's width with the todo list and the composer it sits above.
@@ -181,24 +181,25 @@ test("renders Goal Mode as a stable premium shelf above PromptInputV2", async ({
       display: style.display,
     }
   })
-  expect(shelfStyle.borderRadius).toBe("10px")
+  expect(parseFloat(shelfStyle.borderRadius)).toBeGreaterThan(0)
   expect(shelfStyle.display).toBe("block")
   expect(shelfStyle.background).not.toBe("rgba(0, 0, 0, 0)")
 
   await page.screenshot({ path: testInfo.outputPath("goal-shelf-dark.png") })
 
-  await shelf.getByRole("button", { name: /Ship Goal Mode/ }).click()
+  await shelf.getByRole("button", { name: "Expand Goal" }).click()
   const panel = shelf.locator('[data-slot="goal-panel"]')
-  await expect(panel).toContainText("Acceptance criteria")
-  await expect(panel).toContainText("Autonomous turns survive process recovery")
-  await expect(panel).toContainText("Verify premium shelf UX")
-  await expect(panel).toContainText("Auto")
+  await expect(panel).toBeVisible()
+  await expect(panel.getByRole("button", { name: "Steps", exact: true })).toHaveCount(0)
+  await expect(panel).not.toContainText("Verify premium shelf UX")
+  await expect(panel).not.toContainText("Harden continuation runner")
+  await expect(panel).toContainText("Brief")
   await expect(panel).toContainText("Auditor")
   await expect(panel).toContainText("Inherit worker model")
   await expect(panel).toContainText("One acceptance criterion remains pending.")
   await expect(panel).toContainText("Next cycle")
   await expect(panel).toContainText("Finish the remaining shelf stability criterion and capture verification evidence.")
-  await expect(panel.getByRole("button", { name: "Manual" })).not.toBeFocused()
+  await expect(panel.getByRole("button", { name: "Manual" })).toHaveCount(0)
 
   await page.screenshot({ path: testInfo.outputPath("goal-panel-open-dark.png") })
 
@@ -207,16 +208,99 @@ test("renders Goal Mode as a stable premium shelf above PromptInputV2", async ({
   await panel.getByRole("button", { name: "Activity" }).click()
   await expect(panel).toContainText("ses_goal_worker")
 
-  const [expandedBox, panelBox] = await Promise.all([shelf.boundingBox(), panel.boundingBox()])
-  if (!expandedBox || !panelBox) throw new Error("Goal panel bounds unavailable")
+  const [expandedBox, panelBox, expandedComposerBox] = await Promise.all([shelf.boundingBox(), panel.boundingBox(), composer.boundingBox()])
+  if (!expandedBox || !panelBox || !expandedComposerBox) throw new Error("Goal panel bounds unavailable")
   expect(expandedBox.height).toBeGreaterThan(44)
   expect(Math.round(panelBox.width)).toBe(Math.round(shelfBox.width) - 2)
-  expect(expandedBox.y + expandedBox.height).toBeLessThanOrEqual(composerBox.y)
+  expect(expandedBox.y + expandedBox.height).toBeLessThanOrEqual(expandedComposerBox.y)
   await page.screenshot({ path: testInfo.outputPath("goal-panel-dark.png") })
 
   // Collapsing returns the card to the single dense summary row.
   await shelf.getByRole("button", { name: "Collapse Goal" }).click()
   await expect.poll(async () => Math.round((await shelf.boundingBox())?.height ?? 0)).toBe(44)
+  await expect(shelf.locator('[data-action="goal-toggle"]')).toHaveAttribute("aria-expanded", "false")
+})
+
+test("hydrates and retains the native plan when a focused Goal is paused or auditing", async ({ page }) => {
+  test.setTimeout(90_000)
+  let status = "paused"
+  let todos = [
+    { content: "Native plan: inspect the actual outcome", status: "in_progress", priority: "high" },
+    { content: "Native plan: capture evidence", status: "pending", priority: "medium" },
+  ]
+  let todoReads = 0
+  await mockOpenCodeServer(page, {
+    directory,
+    project: {
+      id: projectID,
+      worktree: directory,
+      vcs: "git",
+      name: "goal-todo-continuity",
+      time: { created: now - 3_000_000, updated: now },
+      sandboxes: [],
+    },
+    provider: { all: [], connected: [], default: {} },
+    sessions: [{
+      id: sessionID,
+      slug: "goal-todo-continuity",
+      projectID,
+      directory,
+      title: "Goal Todo continuity",
+      version: "dev",
+      time: { created: now - 3_000_000, updated: now },
+    }],
+    pageMessages: () => ({ items: [] }),
+    sessionStatus: { [sessionID]: { type: "idle" } },
+    todos: (id) => {
+      if (id !== sessionID) return []
+      todoReads++
+      return todos
+    },
+  })
+  await mockGoals(page)
+  await page.route(`**/session/${sessionID}/goal`, (route) =>
+    json(route, {
+      focus,
+      detail: { ...detail, goal: { ...detail.goal, status } },
+      ...(status === "verifying" ? { automation: { phase: "auditing", auditorSessionID: "ses_goal_auditor" } } : {}),
+    }),
+  )
+  await page.addInitScript(() => {
+    localStorage.setItem("settings.v3", JSON.stringify({ general: { newLayoutDesigns: true } }))
+    localStorage.setItem("opencode-theme-id", "oc-2")
+    localStorage.setItem("opencode-color-scheme", "dark")
+  })
+  const composer = page.locator('[data-component="prompt-input-v2"]')
+  const shelf = page.locator('[data-component="goal-composer-shelf"]')
+  const dock = page.locator('[data-component="session-todo-dock"]')
+  await page.goto(`/${base64Encode(directory)}/session/${sessionID}`)
+  await expectAppVisible(composer)
+  await expect(shelf).toHaveAttribute("data-goal-status", "paused")
+  await expect(dock).toHaveCount(1)
+  await expect(dock).toBeVisible()
+  await expect(dock).toContainText(todos[0]!.content)
+  expect(todoReads).toBe(1)
+  await shelf.getByRole("button", { name: "Expand Goal" }).click()
+  await expect(shelf.locator('[data-action="goal-toggle"]')).toHaveAttribute("aria-expanded", "true")
+  await expect(dock).toHaveCount(1)
+  await expect(shelf).not.toContainText(todos[0]!.content)
+  const toggle = dock.locator('[data-action="session-todo-toggle-button"]')
+  const collapsed = await toggle.getAttribute("data-collapsed")
+  await toggle.click()
+  await expect(toggle).toHaveAttribute("data-collapsed", collapsed === "true" ? "false" : "true")
+  await expect(shelf.locator('[data-action="goal-toggle"]')).toHaveAttribute("aria-expanded", "true")
+  expect(todoReads).toBe(1)
+
+  // A settled worker with a fully checked-off plan can still be independently
+  // auditing. Cold recovery must retain that plan without completing the Goal.
+  status = "verifying"
+  todos = todos.map((todo) => ({ ...todo, status: "completed" }))
+  await page.reload()
+  await expectAppVisible(composer)
+  await expect(shelf).toHaveAttribute("data-goal-status", "verifying")
+  await expect(dock).toHaveCount(1)
+  await expect(dock).toContainText(todos[0]!.content)
+  expect(todoReads).toBe(2)
 })
 
 test("places the inactive Goal entrypoint between add and agent as an icon-only control", async ({ page }) => {

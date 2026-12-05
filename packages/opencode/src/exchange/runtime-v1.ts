@@ -17,6 +17,10 @@ export interface Target {
 
 export interface SessionTarget extends Target {
   readonly sessionID: string
+  /** External turn provenance chosen by the authenticated transport adapter. */
+  readonly actorSource?: "oxp.supervisor" | "ofxp.supervisor"
+  /** Stable authenticated external principal reference for durable audit. */
+  readonly actorRef?: string
 }
 
 async function baseModules() {

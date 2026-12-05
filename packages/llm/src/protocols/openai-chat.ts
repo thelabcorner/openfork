@@ -7,6 +7,7 @@ import { Protocol } from "../route/protocol"
 import {
   LLMEvent,
   Usage,
+  UsageEconomics,
   type FinishReason,
   type JsonSchema,
   type LLMRequest,
@@ -148,6 +149,7 @@ const OpenAIChatUsage = Schema.Struct({
   prompt_tokens: Schema.optional(Schema.Number),
   completion_tokens: Schema.optional(Schema.Number),
   total_tokens: Schema.optional(Schema.Number),
+  opencode: Schema.optional(Schema.Unknown),
   prompt_tokens_details: optionalNull(
     Schema.Struct({
       cached_tokens: Schema.optional(Schema.Number),
@@ -493,6 +495,7 @@ const mapUsage = (usage: OpenAIChatEvent["usage"]): Usage | undefined => {
   const written = usage.prompt_tokens_details?.cache_write_tokens
   const reasoning = usage.completion_tokens_details?.reasoning_tokens
   const nonCached = ProviderShared.subtractTokens(usage.prompt_tokens, ProviderShared.sumTokens(cached, written))
+  const economics = UsageEconomics.from(usage)
   return new Usage({
     ...ProviderShared.reportedBilling(usage),
     inputTokens: usage.prompt_tokens,
@@ -502,7 +505,8 @@ const mapUsage = (usage: OpenAIChatEvent["usage"]): Usage | undefined => {
     cacheWriteInputTokens: written,
     reasoningTokens: reasoning,
     totalTokens: ProviderShared.totalTokens(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens),
-    providerMetadata: { openai: usage },
+    providerMetadata: { openai: ProviderShared.providerUsage(usage) },
+    ...(economics ? { economics } : {}),
   })
 }
 

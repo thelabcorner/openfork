@@ -54,6 +54,7 @@ const calls: Call[] = []
 const resolutionInputs: unknown[] = []
 let beforeGuard: (() => Promise<void>) | undefined
 let afterCommit: (() => void) | undefined
+let afterRead: (() => Promise<void>) | undefined
 let batchStartError: Error | undefined
 let resolveSelectionError: Error | undefined
 let blockResolveSelectionUntilAbort = false
@@ -147,11 +148,13 @@ const controlLayer = Layer.succeed(
       Effect.gen(function* () {
         calls.push({ action: "wait", target, input })
         if (blockWaitUntilAbort) return yield* waitForAbort(target)
+        if (afterRead) yield* Effect.promise(afterRead)
         return snapshot(input.workerID)
       }),
     result: (target, input) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         calls.push({ action: "result", target, input })
+        if (afterRead) yield* Effect.promise(afterRead)
         return snapshot(input.workerID)
       }),
     cancel: (target, input) =>
@@ -272,6 +275,7 @@ beforeEach(async () => {
   resolutionInputs.length = 0
   beforeGuard = undefined
   afterCommit = undefined
+  afterRead = undefined
   batchStartError = undefined
   resolveSelectionError = undefined
   blockResolveSelectionUntilAbort = false
@@ -421,6 +425,37 @@ const seedBatch = Effect.fnUntraced(function* (input: {
 
 describe("OxpWorker", () => {
   it.live(
+    "refuses absent and synthetic model titles without admitting any workers or batch handles",
+    Effect.gen(function* () {
+      const { root } = yield* prepare()
+      const workers = yield* OxpWorker.Service
+      const invalid = [
+        { action: "start", rootID: root.id, prompt: "single task without a title" },
+        { action: "start", rootID: root.id, title: "OXP delegated worker", prompt: "single task with synthetic title" },
+        { action: "batch_start", rootID: root.id, workers: [{ title: "First research task", prompt: "research" }] },
+        {
+          action: "batch_start",
+          rootID: root.id,
+          title: "OXP delegated batch",
+          workers: [{ title: "First research task", prompt: "research" }],
+        },
+        {
+          action: "batch_start",
+          rootID: root.id,
+          title: "Research coordination",
+          workers: [{ title: "First research task", prompt: "research" }, { prompt: "untitled" }],
+        },
+      ] as const
+      for (const input of invalid) {
+        const error = yield* workers.execute(input).pipe(Effect.flip)
+        expect(error._tag).toBe("OXP_INVALID_ARGUMENT")
+        expect(error.detail).toContain("title")
+        expect(calls).toHaveLength(0)
+      }
+    }),
+  )
+
+  it.live(
     "discovers the authoritative provider model and variant catalog without a separate bridge",
     Effect.gen(function* () {
       const { root } = yield* prepare()
@@ -530,6 +565,7 @@ describe("OxpWorker", () => {
 
       const result = yield* workers.execute({
         action: "start",
+        title: "Delegated task verification",
         rootID: root.id,
         prompt: "Do the delegated work",
         model: MODEL,
@@ -570,6 +606,7 @@ describe("OxpWorker", () => {
 
       const started = yield* workers.execute({
         action: "start",
+        title: "Delegated task verification",
         rootID: root.id,
         workdir: "nested/repo",
         prompt: "Work in the nested repository",
@@ -585,9 +622,10 @@ describe("OxpWorker", () => {
 
       const batch = yield* workers.execute({
         action: "batch_start",
+        title: "Coordinated worker verification batch",
         rootID: root.id,
         workdir: "nested/repo",
-        workers: [{ prompt: "first" }, { prompt: "second" }],
+        workers: [{ title: "First verification task", prompt: "first" }, { title: "Second verification task", prompt: "second" }],
       })
       expect(batch.structured).toMatchObject({
         batchID: "grp_oxp_worker_batch",
@@ -604,6 +642,7 @@ describe("OxpWorker", () => {
       const notDirectory = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           workdir: "not-a-directory.txt",
           prompt: "must not start",
@@ -615,6 +654,7 @@ describe("OxpWorker", () => {
       const traversal = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           workdir: "../outside",
           prompt: "must not escape",
@@ -636,6 +676,7 @@ describe("OxpWorker", () => {
       const linkedEscape = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           workdir: "escape-link",
           prompt: "must not follow an escaping link",
@@ -650,6 +691,7 @@ describe("OxpWorker", () => {
       const disappeared = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           workdir: "volatile",
           prompt: "must revalidate the directory at commit",
@@ -670,6 +712,7 @@ describe("OxpWorker", () => {
 
       yield* workers.execute({
         action: "start",
+        title: "Delegated task verification",
         rootID: root.id,
         prompt: "Use configured OXP defaults",
       })
@@ -688,6 +731,7 @@ describe("OxpWorker", () => {
 
       yield* workers.execute({
         action: "start",
+        title: "Delegated task verification",
         rootID: root.id,
         prompt: "Honor explicit preferences",
         model: MODEL_2,
@@ -711,6 +755,7 @@ describe("OxpWorker", () => {
       const second = yield* roots.approve(secondDir)
       yield* workers.execute({
         action: "start",
+        title: "Delegated task verification",
         rootID: second.id,
         prompt: "Explicit selection needs no OXP allowlist or default on a new root",
         model: MODEL_2,
@@ -737,6 +782,7 @@ describe("OxpWorker", () => {
 
       yield* workers.execute({
         action: "start",
+        title: "Delegated task verification",
         rootID: root.id,
         prompt: "Stay on the explicit Public route",
         model: publicModel,
@@ -772,6 +818,7 @@ describe("OxpWorker", () => {
       const noModel = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           prompt: "Do not consult Provider.defaultModel",
         })
@@ -785,6 +832,7 @@ describe("OxpWorker", () => {
       const noAgent = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           prompt: "Do not consult Agent.defaultInfo",
         })
@@ -807,6 +855,7 @@ describe("OxpWorker", () => {
       const error = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           prompt: "exercise native dependency projection",
         })
@@ -830,10 +879,11 @@ describe("OxpWorker", () => {
 
       yield* workers.execute({
         action: "batch_start",
+        title: "Coordinated worker verification batch",
         rootID: root.id,
         workers: [
-          { prompt: "use configured defaults" },
-          { prompt: "use explicit selection", model: MODEL_2, agent: "review" },
+          { title: "Configured defaults verification", prompt: "use configured defaults" },
+          { title: "Explicit worker selection verification", prompt: "use explicit selection", model: MODEL_2, agent: "review" },
         ],
       })
       expect(calls.at(-1)).toMatchObject({
@@ -860,6 +910,7 @@ describe("OxpWorker", () => {
           Array.from({ length: count }, (_, index) =>
             workers.execute({
               action: "start",
+              title: "Delegated task verification",
               rootID: root.id,
               prompt: `Concurrent worker ${index + 1}`,
             }),
@@ -889,6 +940,7 @@ describe("OxpWorker", () => {
       const denied = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           prompt: "Nested-capable worker",
           nestedDelegation: true,
@@ -900,6 +952,7 @@ describe("OxpWorker", () => {
 
       const allowed = yield* workers.execute({
         action: "start",
+        title: "Delegated task verification",
         rootID: root.id,
         prompt: "Ordinary worker",
       })
@@ -924,6 +977,7 @@ describe("OxpWorker", () => {
       const error = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           prompt: "Must not commit",
         })
@@ -944,6 +998,7 @@ describe("OxpWorker", () => {
       const error = yield* workers
         .execute({
           action: "start",
+          title: "Delegated task verification",
           rootID: root.id,
           prompt: "Must not commit after root removal",
         })
@@ -967,6 +1022,7 @@ describe("OxpWorker", () => {
         .execute(
           {
             action: "start",
+            title: "Delegated task verification",
             rootID: root.id,
             prompt: "Commit then cancel transport wait",
           },
@@ -1000,8 +1056,9 @@ describe("OxpWorker", () => {
       const error = yield* workers
         .execute({
           action: "batch_start",
+          title: "Coordinated worker verification batch",
           rootID: root.id,
-          workers: [{ prompt: "first" }, { prompt: "second" }],
+          workers: [{ title: "First verification task", prompt: "first" }, { title: "Second verification task", prompt: "second" }],
         })
         .pipe(Effect.flip)
 
@@ -1067,6 +1124,28 @@ describe("OxpWorker", () => {
       expect(JSON.stringify(listed)).not.toContain(directory)
       expect(JSON.stringify(got)).not.toContain(directory)
       expect(calls).toEqual([])
+    }),
+  )
+
+  it.live(
+    "rechecks native delegated-worker result and wait grants after the control returns, before result egress",
+    Effect.gen(function* () {
+      const { config, root, directory } = yield* prepare()
+      const workers = yield* OxpWorker.Service
+      const principalRef = "oxp:" + (yield* config.get()).connector.id
+      const workerID = yield* seedWorker({ directory, rootID: root.id, principalRef })
+      for (const action of ["result", "wait"] as const) {
+        afterRead = async () => { await Effect.runPromise(config.setEnabled(false)) }
+        const refused = yield* Effect.exit(workers.execute({
+          action, workerID, ...(action === "wait" ? { timeoutMs: 0 } : {}),
+        }))
+        expect(refused._tag).toBe("Failure")
+        expect(calls.at(-1)?.action).toBe(action)
+        yield* config.setEnabled(true)
+      }
+      afterRead = undefined
+      const ok = yield* workers.execute({ action: "result", workerID })
+      expect(ok.structured).toMatchObject({ workerID, state: "completed" })
     }),
   )
 
@@ -1272,6 +1351,7 @@ describe("OxpWorker", () => {
         .execute(
           {
             action: "start",
+            title: "Delegated task verification",
             rootID: root.id,
             prompt: "must not commit after transport cancellation",
           },

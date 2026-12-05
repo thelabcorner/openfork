@@ -137,6 +137,29 @@ export function overloadedResultText(event: {
     : `Anthropic returned ${status} and Claude Code gave up after its own retries. Try again shortly.`
 }
 
+/**
+ * Rate-limit metadata comes from Claude SDK events; do not poll or read the
+ * CLI's OAuth credential file to display it. A warning on a successful turn
+ * must never become an error. Call only for a terminal quota failure.
+ */
+export function claudeQuotaResetHint(input: {
+  readonly status?: string
+  readonly rateLimitType?: string
+  readonly resetsAt?: number
+} | undefined): string {
+  if (!input || input.status !== "rejected") return ""
+  const type = input.rateLimitType && /^[a-z0-9_-]{1,64}$/i.test(input.rateLimitType)
+    ? input.rateLimitType.replaceAll("_", " ")
+    : undefined
+  const reset = input.resetsAt
+  const resetTime = typeof reset === "number" && Number.isFinite(reset) &&
+    reset >= 946684800 && reset <= 4102444800
+    ? new Date(reset * 1000).toISOString()
+    : undefined
+  return (type ? ` Subscription window: ${type}.` : "") +
+    (resetTime ? ` Resets at ${resetTime}.` : "")
+}
+
 export function failureHintFor(kind: ClaudeFailureKind): string {
   switch (kind) {
     case "auth":

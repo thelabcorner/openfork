@@ -157,6 +157,21 @@ const scenarios: Scenario[] = [
     .status(400, undefined, "status"),
   http.protected.get("/command", "command.list").json(200, array, "status"),
   http.protected.get("/agent", "app.agents").json(200, array, "status"),
+  http.protected.get("/agent/summary", "app.agentSummaries").json(
+    200,
+    (body) => {
+      check(Array.isArray(body), "agent summary should be an array")
+      for (const item of body as unknown[]) {
+        check(isRecord(item), "agent summary entry should be an object")
+        check(typeof item.name === "string", "agent summary entry should keep agent identity")
+        check(typeof item.mode === "string", "agent summary entry should keep agent mode")
+        check(!("prompt" in item), "picker projection must not carry system prompts")
+        check(!("permission" in item), "picker projection must not carry permission rulesets")
+        check(!("options" in item), "picker projection must not carry request options")
+      }
+    },
+    "status",
+  ),
   http.protected.get("/skill", "app.skills").json(200, array, "status"),
   http.protected.get("/lsp", "lsp.status").json(200, array),
   http.protected.get("/formatter", "formatter.status").json(200, array),

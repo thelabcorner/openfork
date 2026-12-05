@@ -125,6 +125,57 @@ describe("bootstrapDirectory", () => {
     await new Promise((resolve) => setTimeout(resolve, 40))
   })
 
+  test("agent catalog appears even when another directory's auxiliary bootstrap is blocked", async () => {
+    const [store, setStore] = directoryState()
+    let releaseBackground!: () => void
+    const backgroundBarrier = new Promise<void>((resolve) => (releaseBackground = resolve))
+    const catalogCalls: string[] = []
+    const catalogApi = {
+      ...api,
+      agent: {
+        list: async () => {
+          catalogCalls.push("agent")
+          return { location: {}, data: [{ name: "build", mode: "primary" }, { name: "plan", mode: "primary" }] }
+        },
+      },
+    } as unknown as ServerApi
+
+    await bootstrapDirectory({
+      directory: "/project",
+      scope: ServerScope.local,
+      mcp: false,
+      global: {
+        config: {} satisfies Config,
+        path: { state: "", config: "", worktree: "/project", directory: "/project", home: "/home" },
+        project: [{ id: "project", worktree: "/project" } as Project],
+        provider,
+      },
+      sdk: {} as OpencodeClient,
+      serverSDK: {} as OpencodeClient,
+      api: catalogApi,
+      store,
+      setStore,
+      vcsCache: { setStore() {} } as unknown as VcsCache,
+      loadSessions() {},
+      translate: (key) => key,
+      queryClient: new QueryClient(),
+      protocol: Promise.resolve("v2"),
+      runBackgroundBootstrap: async (work) => {
+        await backgroundBarrier
+        return work()
+      },
+    })
+
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 75))
+      expect(catalogCalls).toEqual(["agent"])
+      expect(store.agent.map((agent) => agent.name)).toEqual(["build", "plan"])
+      expect(store.status).toBe("complete")
+    } finally {
+      releaseBackground()
+    }
+  })
+
   test("uses legacy MCP endpoints while refreshing a v1 directory", async () => {
     const legacyConfigReads: string[] = []
     const mcpReads: string[] = []

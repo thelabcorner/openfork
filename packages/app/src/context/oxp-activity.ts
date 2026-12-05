@@ -303,6 +303,25 @@ export const { use: useOxpActivity, provider: OxpActivityProvider } = createSimp
      *   pass leaves `loading` alone and only reports failure while there is
      *   still nothing to show.
      */
+    // An expanded tool can be read while it is running. On the running ->
+    // terminal transition, its previously cached request-only detail is stale:
+    // invalidate precisely that call, never the 2,000-row timeline or other
+    // expanded entries. Wait for an in-flight detail read before invalidating.
+    const invalidateSettledDetail = (invocationID: string) => {
+      if (!state.invocationDetails[invocationID]) return
+      const pending = invocationDetailRefreshes.get(invocationID)
+      if (pending) {
+        void pending.finally(() => invalidateSettledDetail(invocationID))
+        return
+      }
+      setState("invocationDetails", invocationID, {
+        data: undefined,
+        loaded: false,
+        loading: false,
+        error: undefined,
+      })
+    }
+
     const refreshInvocations = (
       activityID: string,
       options?: { background?: boolean },
@@ -329,6 +348,11 @@ export const { use: useOxpActivity, provider: OxpActivityProvider } = createSimp
           const page = response.data
           if (!page) return
           const previous = state.details[activityID] ?? emptyDetail()
+          const earlier = new Map(previous.items.map((item) => [item.id, item] as const))
+          for (const item of page.items) {
+            if (earlier.get(item.id)?.status === "running" && item.status !== "running")
+              invalidateSettledDetail(item.id)
+          }
           const fresh = new Map(page.items.map((item) => [item.id, item] as const))
           for (const item of previous.items)
             if (!fresh.has(item.id)) fresh.set(item.id, item)

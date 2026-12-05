@@ -30,4 +30,14 @@ export class Experimental extends Schema.Class<Experimental>("ConfigV2.Experimen
   // has no destructive authority.
   spad_auditor: Schema.optional(Schema.Boolean),
   spad_auditor_model: Schema.optional(Schema.String),
+  // Continuous supervision is available by default. Per-session activation
+  // and any completion/correction action still require separate operator
+  // consent. An explicit false remains an administrative kill switch.
+  continuous_supervision: Schema.optional(Schema.Boolean),
+  continuous_supervision_model: Schema.optional(Schema.String),
 }) {}
+
+/** Feature availability, not authorization for any session or model call. */
+export const continuousSupervisionAvailable = (
+  experimental?: { readonly continuous_supervision?: boolean },
+) => experimental?.continuous_supervision !== false

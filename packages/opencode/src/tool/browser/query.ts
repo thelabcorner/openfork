@@ -11,7 +11,7 @@ export const BrowserQueryTool = Tool.define(
     const broker = yield* BrokerClient.Service
     return {
       description:
-        "Run a CSS/XPath/role query against the live page and return bounded matches (default up to 20; maxResults caps it) with their rect, center, visibility, display, computed position, and a text snippet. Use this for targeted exploration and ASSERTION — e.g. \"is the error banner visible?\", \"how many rows does this table have?\" — instead of a full snapshot. Distinct from browser_snapshot: query answers a specific question; snapshot maps the whole page.",
+        "Run a bounded typed CSS/XPath/role/text/testid query against the live owned tab (default 20, max 100 results). Explicit scope.frame and scope.shadowHosts restrict the same-origin iframe/open shadow-root search; results preserve the scope required for later interactions. Return rect/center in top-level viewport coordinates. Use for targeted assertions rather than a full snapshot. Missing or inaccessible scopes fail closed.",
       parameters: Parameters,
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
@@ -38,7 +38,8 @@ export const BrowserQueryTool = Tool.define(
             const name = match.name ? ` "${match.name}"` : ""
             const text = match.text ? ` text="${match.text.slice(0, 80)}"` : ""
             const state = `${match.visibility} (display:${match.display}, position:${match.position})`
-            lines.push(`  ${ref} ${role}${name} rect(${Math.round(match.rect.x)},${Math.round(match.rect.y)} ${Math.round(match.rect.width)}x${Math.round(match.rect.height)}) center(${match.center.x},${match.center.y}) ${state}${text}`)
+            const scope = match.scope ? ` scope=${JSON.stringify(match.scope)}` : ""
+            lines.push(`  ${ref} ${role}${name} rect(${Math.round(match.rect.x)},${Math.round(match.rect.y)} ${Math.round(match.rect.width)}x${Math.round(match.rect.height)}) center(${match.center.x},${match.center.y}) ${state}${text}${scope}`)
           }
           return {
             title: `Query matched ${queried.count} element(s)`,

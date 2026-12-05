@@ -353,6 +353,7 @@ describe("buildArcModel", () => {
     expect(model.status).toBe("ready")
     expect(model.stale).toBe(true)
     expect(model.worst).toBe(90)
+    expect(model.error).toBe("429 rate limited")
   })
 
   test("a provider that failed with no cached usage draws nothing rather than a full ring", () => {

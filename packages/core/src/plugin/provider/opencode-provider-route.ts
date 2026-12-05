@@ -93,23 +93,32 @@ export interface Options<HealthError = never> extends OpencodeRouteCandidates.Op
  */
 export const affinityDomain = (providerID: string) => `opencode-provider/${providerID}`
 
+/**
+ * Providers whose bare-model selections own a real account-routing strategy.
+ * WorkBuddy keeps its own provider-owned execution router; this predicate only
+ * prevents the shared route layer from discarding or mis-normalizing its
+ * strategy intent before the provider transport sees it.
+ */
+const accountRoutingProvider = (providerID: string) =>
+  providerID === "opencode" || providerID === "opencode-go" || providerID === "workbuddy"
+
 /** Shared mode mapping for both V1 and current Session route resolution. */
 export function routingMode(providerID: string, intent: ProviderRouteIntent.Info): ProviderRoute.RoutingMode {
-  // Hosted account strategies must never change an unrelated provider's
+  // Account strategies must never change an unrelated provider's
   // account-routing semantics just because a stale/forged intent carried a
   // strategy field across a provider switch.
-  if (intent.kind !== "strategy" || (providerID !== "opencode" && providerID !== "opencode-go"))
+  if (intent.kind !== "strategy" || !accountRoutingProvider(providerID))
     return "concentrate"
   if (ProviderRouteIntent.effectiveStrategy(intent) === "round-robin") return "round-robin"
   return "concentrate"
 }
 
-/** Unpinned hosted strategies prefer subscription accounts, then consider eligible Public. */
+/** Unpinned account strategies prefer subscription accounts, then consider eligible Public. */
 export function freeRoutePreference(
   providerID: string,
   intent: ProviderRouteIntent.Info,
 ): ProviderRouteResolution.FreeRoutePreference {
-  return intent.kind === "strategy" && (providerID === "opencode" || providerID === "opencode-go")
+  return intent.kind === "strategy" && accountRoutingProvider(providerID)
     ? "account-first"
     : "public-first-for-free"
 }
@@ -265,30 +274,54 @@ export function compose<CredentialError = unknown>(
    */
   const resolveIfApplicable = (input: ResolveInput) =>
     Effect.gen(function* () {
-      if (input.routeIntent.kind !== "strategy") return yield* resolve(input)
+      // Public is an explicit OpenCode transport choice; only account
+      // ownership is in question for strategy and explicit account pins.
+      if (input.routeIntent.kind === "public") return yield* resolve(input)
 
-      const current = yield* options.routes.get(input.sessionID, input.affinityDomain)
-      if (current !== undefined) return yield* resolve(input)
+      if (input.routeIntent.kind === "strategy") {
+        const current = yield* options.routes.get(input.sessionID, input.affinityDomain)
+        if (current !== undefined) return yield* resolve(input)
 
-      if (
-        input.freeRoutePreference === "public-first-for-free" &&
-        input.allowPublic &&
-        input.publicEligible
-      ) {
-        return yield* resolve(input)
+        if (
+          input.freeRoutePreference === "public-first-for-free" &&
+          input.allowPublic &&
+          input.publicEligible
+        ) {
+          return yield* resolve(input)
+        }
       }
 
       const prepared = yield* prepare(input)
       const ownsModel = prepared.candidates.some(
         (entry) =>
-          entry.candidate.admissible ||
-          entry.candidate.ineligibleReason !== "model-unsupported",
+          entry.candidate.providerID === input.providerID &&
+          (entry.candidate.admissible ||
+            entry.candidate.ineligibleReason !== "model-unsupported"),
       )
 
-      // No credential/config ambiguity and every known account positively says
-      // this model is unsupported: this provider/model belongs to the legacy
-      // direct-provider path, not the OpenCode account router.
-      if (!ownsModel && prepared.issues.length === 0 && !input.publicEligible) return undefined
+      // This source only knows the credentials it itself can enumerate. When
+      // every known account positively says the model is unsupported, and no
+      // issue implicates the requested account, the provider/model belongs to
+      // the provider's direct/plugin path instead of this account router.
+      //
+      // Strategy routing has always used that ownership gate. Explicit account
+      // pins must use it too: a catalog-variant provider (for example
+      // WorkBuddy, whose account-qualified models are served by its own plugin
+      // router) is invisible to the OpenCode Console candidate source, so
+      // failing the pin here would bypass the provider that actually owns it.
+      // An issue for the exact pinned account is evidence that this source does
+      // own it, so that case still fails closed instead of falling through.
+      if (!ownsModel && !input.publicEligible) {
+        if (input.routeIntent.kind === "account") {
+          const pinnedAccountID = input.routeIntent.accountID
+          const implicated = prepared.issues.some(
+            (issue) => issue.accountID === pinnedAccountID,
+          )
+          if (!implicated) return undefined
+        } else if (prepared.issues.length === 0) {
+          return undefined
+        }
+      }
 
       return yield* withPreparedCandidates(input, prepared)
     })

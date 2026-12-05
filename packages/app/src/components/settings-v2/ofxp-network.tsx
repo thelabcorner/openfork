@@ -73,6 +73,7 @@ const emptyGrant = (): OfxpGrant => ({
   automation: false,
   messaging: false,
   sessionSupervision: "none",
+  sessionControl: false,
   requestSupervision: false,
   delegation: "disabled",
   nestedDelegation: false,
@@ -89,10 +90,15 @@ const grantRows = [
   ["filesReceive", "settings.ofxp.capability.filesReceive.title", "settings.ofxp.capability.filesReceive.description"],
   ["filesSend", "settings.ofxp.capability.filesSend.title", "settings.ofxp.capability.filesSend.description"],
   ["automation", "settings.ofxp.capability.automation.title", "settings.ofxp.capability.automation.description"],
-  ["messaging", "settings.ofxp.capability.messaging.title", "settings.ofxp.capability.messaging.description"],
 ] as const
 
-type BooleanGrantKey = (typeof grantRows)[number][0] | "requestSupervision" | "nestedDelegation"
+const unavailableGrantRows = [
+  ["messaging", "settings.ofxp.capability.messaging.title", "settings.ofxp.capability.messaging.unavailable"],
+  ["delegation", "settings.ofxp.capability.delegation.title", "settings.ofxp.capability.delegation.unavailable"],
+  ["nested", "settings.ofxp.capability.nested.title", "settings.ofxp.capability.nested.unavailable"],
+] as const
+
+type BooleanGrantKey = (typeof grantRows)[number][0] | "requestSupervision" | "sessionControl" | "nestedDelegation"
 
 function activityStateKey(state: OfxpSettingsRecentActivity["state"]) {
   switch (state) {
@@ -152,16 +158,14 @@ function enabledGrantCount(grant: OfxpGrant) {
     grant.filesReceive,
     grant.filesSend,
     grant.automation,
-    grant.messaging,
     grant.sessionSupervision !== "none",
-    grant.requestSupervision,
-    grant.delegation !== "disabled",
-    grant.nestedDelegation,
+    grant.sessionControl && grant.sessionSupervision !== "none",
+    grant.requestSupervision && grant.sessionSupervision !== "none",
   ].filter(Boolean).length
 }
 
 function hasGlobalGrant(grant: OfxpGrant) {
-  return grant.messaging || grant.integrations || grant.browser || (grant.code ?? false)
+  return grant.integrations || grant.browser || (grant.code ?? false)
 }
 
 function hasRootScopedGrant(grant: OfxpGrant) {
@@ -174,9 +178,7 @@ function hasRootScopedGrant(grant: OfxpGrant) {
     grant.filesSend,
     grant.automation,
     grant.sessionSupervision !== "none",
-    grant.requestSupervision,
-    grant.delegation !== "disabled",
-    grant.nestedDelegation,
+    grant.sessionControl && grant.sessionSupervision !== "none",
   ].some(Boolean)
 }
 
@@ -467,16 +469,7 @@ export const OfxpNetworkSettingsV2 = (props: { children?: JSX.Element }) => {
     replaceGrant(peer, { ...peer.grant, [key]: value })
   }
 
-  const applyPreset = (peer: OfxpSettingsPeerOverview, preset: "none" | "messaging" | "collaborate") => {
-    const grant = emptyGrant()
-    if (preset === "messaging") grant.messaging = true
-    if (preset === "collaborate") {
-      grant.read = true
-      grant.messaging = true
-      grant.delegation = "spawn"
-    }
-    replaceGrant(peer, grant)
-  }
+  const clearGrants = (peer: OfxpSettingsPeerOverview) => replaceGrant(peer, emptyGrant())
 
   const addProjectRoot = (peer: OfxpSettingsPeerOverview) => {
     const current = api()
@@ -1012,9 +1005,7 @@ export const OfxpNetworkSettingsV2 = (props: { children?: JSX.Element }) => {
                                   <div class="settings-v2-ofxp-subsection-heading">
                                     <div><strong>{language.t("settings.ofxp.presets.title")}</strong><span>{language.t("settings.ofxp.presets.description")}</span></div>
                                     <div class="settings-v2-ofxp-preset-actions">
-                                      <ButtonV2 size="small" variant="outline" disabled={!!store.busy || authorityLocked()} onClick={() => applyPreset(peer, "none")}>{language.t("settings.ofxp.presets.none")}</ButtonV2>
-                                      <ButtonV2 size="small" variant="outline" disabled={!!store.busy || authorityLocked()} onClick={() => applyPreset(peer, "messaging")}>{language.t("settings.ofxp.presets.messaging")}</ButtonV2>
-                                      <ButtonV2 size="small" variant="outline" disabled={!!store.busy || authorityLocked()} onClick={() => applyPreset(peer, "collaborate")}>{language.t("settings.ofxp.presets.collaborate")}</ButtonV2>
+                                      <ButtonV2 size="small" variant="outline" disabled={!!store.busy || authorityLocked()} onClick={() => clearGrants(peer)}>{language.t("settings.ofxp.presets.none")}</ButtonV2>
                                     </div>
                                   </div>
                                 </div>
@@ -1100,50 +1091,47 @@ export const OfxpNetworkSettingsV2 = (props: { children?: JSX.Element }) => {
                                         </SettingsRowV2>
                                       )}
                                     </For>
+                                    <For each={unavailableGrantRows}>
+                                      {([, title, description]) => (
+                                        <SettingsRowV2 title={language.t(title)} description={language.t(description)}>
+                                          <Switch checked={false} disabled hideLabel>
+                                            {language.t(title)}
+                                          </Switch>
+                                        </SettingsRowV2>
+                                      )}
+                                    </For>
                                     <SettingsRowV2 title={language.t("settings.ofxp.capability.supervision.title")} description={language.t("settings.ofxp.capability.supervision.description")}>
                                       <Switch
                                         checked={peer.grant.sessionSupervision !== "none"}
                                         disabled={!!store.busy || authorityLocked()}
-                                        onChange={(value) => replaceGrant(peer, { ...peer.grant, sessionSupervision: value ? "approved-roots" : "none" })}
+                                        onChange={(value) => replaceGrant(peer, {
+                                          ...peer.grant,
+                                          sessionSupervision: value ? "approved-roots" : "none",
+                                          ...(value ? {} : { requestSupervision: false, sessionControl: false }),
+                                        })}
                                         hideLabel
                                       >
                                         {language.t("settings.ofxp.capability.supervision.title")}
                                       </Switch>
                                     </SettingsRowV2>
+                                    <SettingsRowV2 title={language.t("settings.ofxp.capability.sessionControl.title")} description={language.t("settings.ofxp.capability.sessionControl.description")}>
+                                      <Switch
+                                        checked={peer.grant.sessionControl}
+                                        disabled={!!store.busy || authorityLocked() || peer.grant.sessionSupervision === "none"}
+                                        onChange={(value) => setBooleanGrant(peer, "sessionControl", value)}
+                                        hideLabel
+                                      >
+                                        {language.t("settings.ofxp.capability.sessionControl.title")}
+                                      </Switch>
+                                    </SettingsRowV2>
                                     <SettingsRowV2 title={language.t("settings.ofxp.capability.requests.title")} description={language.t("settings.ofxp.capability.requests.description")}>
                                       <Switch
-                                        checked={peer.grant.requestSupervision}
-                                        disabled={!!store.busy || authorityLocked()}
+                                        checked={peer.grant.requestSupervision && peer.grant.sessionSupervision !== "none"}
+                                        disabled={!!store.busy || authorityLocked() || peer.grant.sessionSupervision === "none"}
                                         onChange={(value) => setBooleanGrant(peer, "requestSupervision", value)}
                                         hideLabel
                                       >
                                         {language.t("settings.ofxp.capability.requests.title")}
-                                      </Switch>
-                                    </SettingsRowV2>
-                                    <SettingsRowV2 title={language.t("settings.ofxp.capability.delegation.title")} description={language.t("settings.ofxp.capability.delegation.description")}>
-                                      <Switch
-                                        checked={peer.grant.delegation !== "disabled"}
-                                        disabled={!!store.busy || authorityLocked()}
-                                        onChange={(value) =>
-                                          replaceGrant(peer, {
-                                            ...peer.grant,
-                                            delegation: value ? "spawn" : "disabled",
-                                            nestedDelegation: value ? peer.grant.nestedDelegation : false,
-                                          })
-                                        }
-                                        hideLabel
-                                      >
-                                        {language.t("settings.ofxp.capability.delegation.title")}
-                                      </Switch>
-                                    </SettingsRowV2>
-                                    <SettingsRowV2 title={language.t("settings.ofxp.capability.nested.title")} description={language.t("settings.ofxp.capability.nested.description")}>
-                                      <Switch
-                                        checked={peer.grant.nestedDelegation}
-                                        disabled={!!store.busy || peer.grant.delegation === "disabled" || authorityLocked()}
-                                        onChange={(value) => setBooleanGrant(peer, "nestedDelegation", value)}
-                                        hideLabel
-                                      >
-                                        {language.t("settings.ofxp.capability.nested.title")}
                                       </Switch>
                                     </SettingsRowV2>
                                   </SettingsListV2>

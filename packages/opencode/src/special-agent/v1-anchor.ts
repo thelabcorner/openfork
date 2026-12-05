@@ -9,6 +9,7 @@ const AgentNameByKind = {
   prompt_revisor: "prompt-revisor",
   session_title: "title",
   spad_auditor: "spad-auditor",
+  supervision_auditor: "supervision-auditor",
 } as const satisfies Record<SpecialAgentSession.Kind, string>
 
 /**

@@ -290,6 +290,25 @@ export function isGoalAuthorizationTurn(message: WithParts) {
   return isDurableUserActionAuthorizationTurn(message)
 }
 
+/** Agent-originated Goal instruction: explicit host `agent.goal-instruction` turn. */
+export function isAgentGoalInstructionTurn(message: WithParts) {
+  if (message.info.role !== "user") return false
+  const provenance = resolve(message)
+  if (!provenance || provenance.confidence !== "explicit") return false
+  if (provenance.owner !== "host") return false
+  if (SharedTurnProvenance.isHistorical(provenance)) return false
+  return provenance.source === Source.AgentGoalInstruction
+}
+
+export function isAgentGoalInstructionInfo(info: ClassificationInfo) {
+  if (info.role !== "user") return false
+  const provenance = resolveInfo(info)
+  if (!provenance || provenance.confidence !== "explicit") return false
+  if (provenance.owner !== "host") return false
+  if (SharedTurnProvenance.isHistorical(provenance)) return false
+  return provenance.source === Source.AgentGoalInstruction
+}
+
 /** Exact first-party host worker-root producer; presentation may label this separately from other Synthetic turns. */
 export function isHostPromptInfo(info: ClassificationInfo) {
   const provenance = resolveInfo(info)

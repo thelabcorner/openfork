@@ -113,7 +113,7 @@ describe("ChunkStore", () => {
     )
   })
 
-  test("readAll fails closed on a corrupted chunk payload", async () => {
+  test("readAll and readRaw both fail closed on a corrupted chunk payload", async () => {
     await Effect.runPromise(
       Effect.acquireUseRelease(
         Effect.promise(() => tmpdir()),
@@ -123,7 +123,7 @@ describe("ChunkStore", () => {
               Effect.gen(function* () {
                 const entries = randomSortedPaths(100)
                 yield* store.append([{ kind: ChunkStore.KIND_FILE, entries }])
-              }),
+              })
             )
 
             // Tamper with the stored BLOB behind the store's back after the
@@ -145,7 +145,57 @@ describe("ChunkStore", () => {
               const rendered = String(exit.cause)
               expect(rendered).toMatch(/CRC mismatch|frame error|front-code/)
             }
+            const rawExit = yield* Effect.exit(withStore(tmp.path, (store) => store.readRaw(ChunkStore.KIND_FILE)))
+            expect(Exit.isFailure(rawExit)).toBe(true)
+            if (Exit.isFailure(rawExit)) expect(String(rawExit.cause)).toMatch(/CRC mismatch|frame error|front-code/)
           }),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ),
+    )
+  })
+
+  test("multi-chunk decode yields to event-loop timers without changing row order", async () => {
+    await Effect.runPromise(
+      Effect.acquireUseRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) =>
+          withStore(tmp.path, (store) =>
+            Effect.gen(function* () {
+              const chunks = Array.from({ length: 24 }, (_, index) => ({
+                kind: ChunkStore.KIND_FILE,
+                entries: [new TextEncoder().encode(`src/chunk-${String(index).padStart(3, "0")}.ts`)],
+              }))
+              yield* store.append(chunks)
+              let timerFiredDuringRaw = false
+              const rawTimer = setTimeout(() => { timerFiredDuringRaw = true }, 0)
+              let raw: ChunkStore.RawChunk[]
+              try {
+                raw = yield* store.readRaw(ChunkStore.KIND_FILE)
+              } finally {
+                clearTimeout(rawTimer)
+              }
+              // The old synchronous rows.map(decodeRowRaw) finished all rows
+              // before this queued timer could run. After eight chunks the new
+              // decode loop yields to a macrotask without changing the data.
+              expect(timerFiredDuringRaw).toBe(true)
+              expect(raw.map((chunk) => chunk.seq)).toEqual(
+                raw.map((chunk) => chunk.seq).toSorted((a, b) => a - b),
+              )
+              expect(raw.map((chunk) => chunk.count)).toEqual(Array(24).fill(1))
+              let timerFiredDuringAll = false
+              const allTimer = setTimeout(() => { timerFiredDuringAll = true }, 0)
+              let all: ChunkStore.StoredChunk[]
+              try {
+                all = yield* store.readAll(ChunkStore.KIND_FILE)
+              } finally {
+                clearTimeout(allTimer)
+              }
+              expect(timerFiredDuringAll).toBe(true)
+              expect(all.flatMap((chunk) => chunk.paths)).toEqual(
+                chunks.map((chunk) => new TextDecoder().decode(chunk.entries[0]!)),
+              )
+            }),
+          ),
         (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
       ),
     )

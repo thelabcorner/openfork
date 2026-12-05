@@ -69,7 +69,6 @@ const createFocused = Effect.gen(function* () {
     objective: "Keep mutable Goal state out of privileged System context.",
     constraints: ["Do not scan transcript history"],
     criteria: ["Projection is durable"],
-    steps: [{ title: "Implement", description: "Publish semantic snapshots" }],
   })
   yield* goals.focus({ goalID: detail.goal.id, sessionID })
   return detail

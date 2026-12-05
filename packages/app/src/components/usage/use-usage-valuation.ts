@@ -9,6 +9,7 @@ import {
   type CheapnessModel,
   type EffectiveCost,
 } from "@/utils/model-cost"
+import { barePricingModelID } from "@/utils/model-account-identity"
 import { computeSubsidy, type SubsidyReport, type SubsidyUsageRow } from "@/utils/usage-subsidy"
 
 export type ValuationProvider = {
@@ -51,7 +52,11 @@ function normalizeCost(cost: Partial<CheapnessModel["cost"]> | undefined): Cheap
   return {
     input: cost?.input ?? 0,
     output: cost?.output ?? 0,
-    cache: { read: cost?.cache?.read ?? 0, write: cost?.cache?.write ?? 0 },
+    cache: {
+      read: cost?.cache?.read ?? 0,
+      write: cost?.cache?.write ?? 0,
+      ...(cost?.cache?.readAssumed ? { readAssumed: true } : {}),
+    },
   }
 }
 
@@ -179,13 +184,17 @@ export function createUsageValuation(
     // all-unpriced × all-paid matrix was both unnecessary and very expensive.
     const paid = list.filter((model) => model.cost.input > 0 || model.cost.output > 0)
     const targets = usedModels().flatMap(({ providerID, modelID }) => {
-      const model = catalogByKey().get(`${providerID}:${modelID}`)
+      const bareID = barePricingModelID(modelID)
+      const model =
+        catalogByKey().get(`${providerID}:${modelID}`) ?? catalogByKey().get(`${providerID}:${bareID}`)
       if (model && (model.cost.input > 0 || model.cost.output > 0)) return []
-      if (exactFallback()?.has(modelID)) return []
+      if (exactFallback()?.has(bareID)) return []
       return [
         model ?? {
-          id: modelID,
-          name: modelID,
+          // Use the bare id so the fuzzy result map (keyed by bare pricing id)
+          // is looked up successfully by resolveEffectiveCost for this row.
+          id: bareID,
+          name: bareID,
           provider: { id: providerID },
           cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
         },

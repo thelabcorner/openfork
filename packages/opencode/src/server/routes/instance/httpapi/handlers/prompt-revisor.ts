@@ -11,6 +11,7 @@ import { Agent } from "@/agent/agent"
 import { PromptRevisorRuns } from "@/prompt-revisor/run-registry"
 import { makeRuntime } from "@/prompt-revisor/runtime"
 import { Effect } from "effect"
+import { createHash } from "node:crypto"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
 import { InvalidRequestError, ServiceUnavailableError } from "../errors"
@@ -31,7 +32,8 @@ export const promptRevisorHandlers = HttpApiBuilder.group(InstanceHttpApi, "prom
       }
       const instance = yield* InstanceState.context
       const services = locations.get(Location.Ref.make({ directory: AbsolutePath.make(instance.directory) }))
-      const run = PromptRevisor.Service.use((service) => service.reviseWithRuntime(ctx.payload, runtime)).pipe(
+      const run = (beginCommit: () => boolean) => PromptRevisor.Service.use((service) =>
+        service.reviseWithRuntime(ctx.payload, { ...runtime, beginCommit })).pipe(
         Effect.provide(services),
       )
       // With a durable target the run is owned by the process-global registry:
@@ -46,6 +48,7 @@ export const promptRevisorHandlers = HttpApiBuilder.group(InstanceHttpApi, "prom
           : {
               locator: { kind: target.kind, key: target.key },
               sourceFingerprint: target.sourceFingerprint,
+              requestFingerprint: createHash("sha256").update(JSON.stringify([instance.directory, ctx.payload])).digest("hex"),
               ...(ctx.payload.operationID === undefined ? {} : { operationID: ctx.payload.operationID }),
             },
         run,

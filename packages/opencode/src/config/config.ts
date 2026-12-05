@@ -587,14 +587,30 @@ const layer = Layer.effect(
 
           if (!options?.readOnly) yield* ensureGitignore(dir).pipe(Effect.orDie)
 
-          result.command = mergeDeep(result.command ?? {}, yield* Effect.promise(() => ConfigCommand.load(dir)))
-          result.agent = mergeDeep(result.agent ?? {}, yield* Effect.promise(() => ConfigAgent.load(dir)))
-          result.agent = mergeDeep(result.agent ?? {}, yield* Effect.promise(() => ConfigAgent.loadMode(dir)))
-          // Auto-discovered plugins under `.openfork/plugin(s)` (or a legacy
-          // `.opencode/plugin(s)` migration source) are already local files, so ConfigPlugin.load
-          // returns normalized Specs and we only need to attach origin metadata here.
-          const list = yield* Effect.promise(() => ConfigPlugin.load(dir))
-          yield* mergePluginOrigins(dir, list)
+           // These four directory searches are independent. Running them
+           // serially multiplied filesystem traversal latency on a cold
+           // project switch, especially across Windows symlinked config roots.
+           // Resolve in parallel, then merge in the original precedence order
+           // so agent/mode overrides and plugin provenance remain deterministic.
+           const discoveryStarted = performance.now()
+           const [commands, agents, modes, list] = yield* Effect.promise(() =>
+             Promise.all([
+               ConfigCommand.load(dir),
+               ConfigAgent.load(dir),
+               ConfigAgent.loadMode(dir),
+               ConfigPlugin.load(dir),
+             ]),
+           )
+           const discoveryMs = Math.round(performance.now() - discoveryStarted)
+           if (discoveryMs >= 250) {
+             yield* Effect.logWarning("slow config directory discovery", { dir, ms: discoveryMs })
+           }
+           result.command = mergeDeep(result.command ?? {}, commands)
+           result.agent = mergeDeep(result.agent ?? {}, agents)
+           result.agent = mergeDeep(result.agent ?? {}, modes)
+           // Auto-discovered plugins under .openfork/plugin(s) (or a legacy
+           // .opencode/plugin(s) source) are already local file specifications.
+           yield* mergePluginOrigins(dir, list)
 
           // The plugin API package is a runtime dependency for plugins owned by
           // this directory. Installing it in every discovered config directory
@@ -841,7 +857,9 @@ const layer = Layer.effect(
     })
 
     const invalidate = Effect.fn("Config.invalidate")(function* () {
-      // Version the Tier-2 resolved catalog before invalidating source caches.
+      // A changed config write retires every Tier-2 catalog built from the
+      // previous configuration. Bump the catalog fence before invalidating the
+      // caches so a response-ordered read cannot observe the old catalog.
       AgentCatalogRevision.bump()
       yield* invalidateGlobal
       yield* invalidateGlobalReadOnly

@@ -13,7 +13,8 @@ import { DEFAULT_SERVER_URL_KEY } from "./store-keys"
 import { waitForServerHealth } from "./server-health"
 import { resolveWorktreeStoreSidecarEnv } from "./worktree-store-env"
 import { dispatchOxpState } from "./oxp-state-dispatch"
-import { externalNodeRequested, forkExternalNodeSidecar, resolveExternalNodePlan } from "./sidecar-node-host"
+import { createCompletionControlClient } from "./completion-control-client"
+import { externalNodeRequested, forkExternalNodeSidecar, resolveExternalNodePlan, resolveExternalNodeSelectionEnv } from "./sidecar-node-host"
 import {
   isSidecarMessage,
   type SidecarCommand,
@@ -100,13 +101,14 @@ export async function spawnLocalServer(
     join(process.resourcesPath, "node-sidecar", "package.json"),
     join(process.resourcesPath, "node-sidecar", "node_modules", "@lydell", "node-pty-win32-x64", "package.json"),
   ].every((location) => existsSync(location))
-  const requestedExternal = externalNodeRequested() && !options.forceUtilityHost
+  const selectionEnv = options.forceUtilityHost ? process.env : await resolveExternalNodeSelectionEnv()
+  const requestedExternal = externalNodeRequested(selectionEnv) && !options.forceUtilityHost
   let external = false
   let externalHeapMiB = 0
   let child: SidecarChild
   if (requestedExternal && packagedNodeResourcesReady) {
     try {
-      const plan = await resolveExternalNodePlan()
+      const plan = await resolveExternalNodePlan(selectionEnv)
       child = forkExternalNodeSidecar(plan.executable, externalScript, createSidecarEnv(options.env), plan.heapMiB) as unknown as SidecarChild
       external = true
       externalHeapMiB = plan.heapMiB
@@ -251,6 +253,11 @@ export async function spawnLocalServer(
   })
   void exit.promise.then(() => stopLiveness())
   const oxp = createOxpSidecarClient(child, exit.promise)
+  const completion = createCompletionControlClient({
+    send: command => postSidecarMessage(child, command),
+    listen: listener => { child.on("message", listener); return () => { child.off("message", listener) } },
+    exit: exit.promise,
+  })
   let stopping: Promise<void> | undefined
   return {
     listener: {
@@ -269,6 +276,7 @@ export async function spawnLocalServer(
     },
     health: { wait },
     oxp,
+    completion,
     identity: { pid: child.pid, startedAt: sidecarStartedAt, get inspectorURL() { return inspectorURL } },
   }
 }

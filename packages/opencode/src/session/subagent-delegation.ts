@@ -6,6 +6,8 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { Database } from "@opencode-ai/core/database/database"
 import { Provider } from "@/provider/provider"
 import { SessionMetadataOwnership } from "@opencode-ai/core/session/metadata-ownership"
+import type { TaskFeedback } from "@opencode-ai/core/session/task-feedback"
+import { renderTaskFeedbackAttention } from "./task-feedback-attention"
 import type { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
 import { Effect, Exit, Option, Scope, Cause } from "effect"
 import { Agent as AgentContract } from "@opencode-ai/schema/agent"
@@ -14,12 +16,14 @@ import { Config } from "@/config/config"
 import { EffectBridge } from "@/effect/bridge"
 import { Agent } from "@/agent/agent"
 import { deriveSubagentSessionPermission } from "@/agent/subagent-permissions"
+import { sessionDepth } from "./task-availability"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
 import { MessageID, SessionID } from "./schema"
 import type { SessionPromptOps } from "./prompt-contract"
 import { DelegatedWorkerPolicy } from "./delegated-worker-policy"
 import { SupervisorRegistryTag } from "./subagent-supervision-contract"
+import { TaskForegroundGroup } from "./task-foreground-group"
 import { SessionAttachment } from "@opencode-ai/core/session/attachment"
 import type { SessionAttachment as SessionAttachmentContract } from "@opencode-ai/schema/session-attachment"
 import * as SubagentSupervisionMetadata from "./subagent-supervision-metadata"
@@ -57,6 +61,8 @@ export const SUPERVISOR_WORKER_PROTOCOL = [
   "Return concrete evidence: files, symbols, tests, findings, or artifacts - not merely a confidence statement.",
   "The supervisor owns cross-worker integration and final acceptance.",
   "Do not emit periodic status reports; complete the work and return your evidence.",
+  "For a real supervisor decision dependency, use task_feedback(action=send,kind=question,requestKey,body) and state the needed choice. The question is durable, may notify your registered supervisor, and NEVER blocks this run. Continue independent work or settle; only an explicit same-Session continuation/steer applies the parent reply.",
+  "After actually examining a parent answer through task_feedback(action=replies), you may explicitly acknowledge its EXACT answer receipt using task_feedback(action=acknowledge,receiptId). Merely listing replies never marks them consumed; acknowledgment proves a scoped tool invocation, not understanding or execution.",
 ].join("\n")
 const BACKGROUND_STARTED = [
   "The task is working in the background. You will be notified automatically when it finishes.",
@@ -73,6 +79,9 @@ const BACKGROUND_UPDATED = [
 const SUPERVISOR_STARTED = [
   "The supervised workers are running detached under your supervision. You remain responsible for them until they reach terminal states.",
   "Inspect the cohort when meaningful worker state changes occur: completion, failure, cancellation, a permission or question blocker, a material status change, or a finding that invalidates a sibling worker's assumption.",
+  "A worker_task_question notification is a durable Task-child question, NOT the human Question service. Inspect session(action=children) for unanswered question IDs, expand with task_feedback(action=get,receiptId), then answer with task_feedback(action=answer,questionId,body) and steer or explicitly continue the SAME worker as needed.",
+  "A worker_task_revision notice means a child recorded an immutable correction to one of its own findings. It contains NO child-authored body. Inspect session(action=children) for taskFindingRevisionAttention.receiptIDs after missed notifications, then expand both the exact revision and its replyToID predecessor with task_feedback(action=get,receiptId). Check the evidence instead of promoting either assertion to trusted fact. After genuine review you may explicitly acknowledge the correction; no acknowledgment or list read proves comprehension, and a revision never automatically restarts or steers the child.",
+  "After actually reviewing a child question/report, you may explicitly acknowledge its receipt using task_feedback(action=acknowledge,receiptId). Reading, inventory listing and an answer are NOT implicit acknowledgment; the original child can independently acknowledge its parent answer.",
   "Audit worker reasoning and evidence rather than trusting final responses. Steer workers that are blocked, drifting, duplicating, or out of scope; do not micromanage healthy workers or poll without a reason.",
   "Do not run a fixed-interval heartbeat or blind polling loop, and do not ask workers for periodic status reports.",
   "Do not finish the overarching task merely because workers are still running; own final synthesis and verification.",
@@ -183,6 +192,12 @@ export interface Input {
   readonly subagentType: string
   readonly taskID?: string
   readonly command?: string
+  /**
+   * Optional explicit agent Goal instruction to deliver into the child through
+   * the trusted `agentGoalInstruction` host seam. The child sees it as
+   * delegated `agent.goal-instruction` authority, never as a human turn.
+   */
+  readonly goalInstruction?: string
   readonly model?: {
     readonly providerID: string
     readonly modelID: string
@@ -210,6 +225,8 @@ export interface ExecutionContext {
   readonly promptOps: SessionPromptOps
   readonly metadata: (input: { title?: string; metadata?: Record<string, any> }) => Effect.Effect<void>
   readonly ask: (input: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">) => Effect.Effect<void>
+  /** Optional trusted Task adapter. Special-agent/external consumers never fabricate a Task-child identity. */
+  readonly taskFeedbackAttention?: (childSessionID: SessionID) => Effect.Effect<TaskFeedback.Attention, TaskFeedback.Rejected>
 }
 
 export interface Result {
@@ -256,7 +273,7 @@ function renderOutput(input: {
 }) {
   const tag = input.state === "error" ? "task_error" : "task_result"
   const escapeXml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-  const safeText = input.text.replace(/<\/?(?:task|task_result|task_error)(?:\s|>)/gi, (match) =>
+  const safeText = input.text.replace(/<\/?(?:task|task_result|task_error|task_feedback_attention)(?:\s|>)/gi, (match) =>
     match.replace("<", "&lt;").replace(">", "&gt;"),
   )
   return [
@@ -283,6 +300,38 @@ function lastTextPart(parts: SessionV1.WithParts["parts"]) {
     if (part?.type === "text" && part.text.trim() !== "") return part.text
   }
   return undefined
+}
+
+/**
+ * Exact child-tail predicate: the newest message whose last non-empty Text part
+ * carries text. Exported only as the semantic seam for the focused equivalence
+ * tests/bench; the authoritative bounded reader remains Session.findMessage.
+ */
+export function hasChildTailText(message: Pick<SessionV1.WithParts, "parts">) {
+  return lastTextPart(message.parts) !== undefined
+}
+
+/**
+ * Latest non-empty text tail of a child Session, searched newest-first by the
+ * canonical bounded history owner. The previous implementation hydrated the
+ * whole child transcript on cancellation; this reads only the pages up to the
+ * first message with text (no-match still exhausts history, exactly like the
+ * original scan). A missing Session or a typed history failure means no tail,
+ * which is the previous fallback. Message/Part order, whitespace skipping and
+ * truncation are unchanged.
+ */
+export function childTailText(
+  session: Pick<Session.Interface, "findMessage">,
+  sessionID: SessionID,
+): Effect.Effect<string | undefined> {
+  return Effect.gen(function* () {
+    const found = yield* session
+      .findMessage(sessionID, hasChildTailText)
+      .pipe(Effect.catch(() => Effect.succeed(Option.none<SessionV1.WithParts>())))
+    if (Option.isNone(found)) return undefined
+    const text = lastTextPart(found.value.parts)
+    return text ? truncatePartial(text) : undefined
+  })
 }
 
 function resumeHint(sessionID: SessionID, entry: DelegationEntry) {
@@ -346,14 +395,7 @@ export const make = Effect.gen(function* () {
     const supervisionGroupID = `sup:${context.assistantMessageID}`
 
     const parent = yield* sessions.get(context.parentSessionID)
-    let depth = 0
-    let current = parent
-    const visited = new Set<SessionID>([parent.id])
-    while (current.parentID && depth < 64 && !visited.has(current.parentID)) {
-      visited.add(current.parentID)
-      depth++
-      current = yield* sessions.get(current.parentID)
-    }
+    const depth = yield* sessionDepth(sessions, parent)
     if (depth >= (cfg.subagent_depth ?? 1)) {
       return yield* Effect.fail(
         new Error(
@@ -444,7 +486,7 @@ export const make = Effect.gen(function* () {
     if (input.taskID && !session) {
       return yield* Effect.fail(
         new Error(
-          `Unknown task_id "${input.taskID}". Omit task_id to start a new subagent instead of duplicating work.`,
+          `Unknown task_id "${input.taskID}". Recover existing children with session(action="children", order="created") and follow nextCursor before deciding to start genuinely new work; never invent an ID.`,
         ),
       )
     }
@@ -702,12 +744,6 @@ export const make = Effect.gen(function* () {
       autoApproveAsks: parent.agent === "yolo" || context.parentAgent === "yolo",
     })
     const childToolDenies = [
-      ...(next.permission.some((rule) => rule.permission === "todowrite")
-        ? []
-        : [{ permission: "todowrite" as const, pattern: "*" as const, action: "deny" as const }]),
-      ...(next.permission.some((rule) => rule.permission === ID)
-        ? []
-        : [{ permission: ID, pattern: "*" as const, action: "deny" as const }]),
       ...(cfg.experimental?.primary_tools?.map((permission) => ({
         permission,
         pattern: "*" as const,
@@ -726,7 +762,50 @@ export const make = Effect.gen(function* () {
           ...(selectedModel.accountID ? { accountID: selectedModel.accountID } : {}),
           ...(selectedVariant ? { variant: selectedVariant } : {}),
         },
-        ...(strictModel
+        ...(entry === "task" && !session
+          ? {
+              metadata: SessionMetadataOwnership.taskChild({
+                parentSessionID: context.parentSessionID,
+                agent: next.name,
+                model: {
+                  providerID: selectedModel.providerID,
+                  modelID: selectedModel.modelID,
+                  ...(selectedModel.accountID ? { accountID: selectedModel.accountID } : {}),
+                  ...(selectedVariant ? { variant: selectedVariant } : {}),
+                },
+                supervised: isSupervisor,
+                metadata: strictModel
+                  ? workerOrigin
+                    ? SessionMetadataOwnership.delegatedWorker({
+                        ...workerOrigin,
+                        agent: next.name,
+                        parentWorkerID: parent.id,
+                        model: {
+                          providerID: strictModel.providerID,
+                          modelID: strictModel.modelID,
+                          ...(strictModel.accountID ? { accountID: strictModel.accountID } : {}),
+                          ...(strictModel.variant ? { variant: strictModel.variant } : {}),
+                          ...(strictModel.routeIntent ? { routeIntent: strictModel.routeIntent } : {}),
+                        },
+                      })
+                    : {
+                        localMcp: {
+                          delegatedSubagent: true,
+                          strictSubagentModelPolicy: true,
+                          nestedSubagentsAllowed: true,
+                          modelSelection: {
+                            providerID: strictModel.providerID,
+                            modelID: strictModel.modelID,
+                            ...(strictModel.accountID ? { accountID: strictModel.accountID } : {}),
+                            variant: strictModel.variant ?? "default",
+                            source: "inherited_user_policy",
+                          },
+                        },
+                      }
+                  : undefined,
+              }),
+            }
+          : strictModel
           ? {
               metadata: workerOrigin
                 ? SessionMetadataOwnership.delegatedWorker({
@@ -788,6 +867,35 @@ export const make = Effect.gen(function* () {
       title: input.description,
       metadata,
     })
+
+    // Agent-originated Goal delegation: when the subagent's task is an explicit
+    // Goal-instruction carrier, additionally deliver the sender's instruction
+    // through the trusted host seam so the child sees it as delegated
+    // `agent.goal-instruction` authority, never as a human turn.
+    //
+    // The child's initial *task* prompt is already the host-admitted worker
+    // root. The `agent.goal-instruction` provenance is a second synthetic host
+    // admission, so Goal authorization state stays delegated and the worker
+    // root's ordinary delivery lane is unaffected. Absence is no-op.
+    if (input.goalInstruction) {
+      const instruction = input.goalInstruction.trim()
+      if (instruction && ops.agentGoalInstruction) {
+        yield* ops.agentGoalInstruction?.({
+          sessionInputID: MessageID.ascending(),
+          targetSessionID: nextSession.id,
+          senderSessionID: context.parentSessionID,
+          instruction,
+        })
+          .pipe(Effect.exit)
+          .pipe(
+            Effect.flatMap((exit) =>
+              exit._tag === "Success"
+                ? Effect.void
+                : Effect.logWarning("Goal delegation: agentGoalInstruction admission failed", { cause: exit.cause }),
+            ),
+          )
+      }
+    }
 
     // --- Attachment handoff -------------------------------------------------
     // Selection is explicit and empty by default. Handles resolve only against
@@ -876,6 +984,9 @@ export const make = Effect.gen(function* () {
     // Worker 4's supervision service is optional: consume it via serviceOption
     // so Task delegation compiles and works before/without the service.
     const supervisorRegistry = Option.getOrUndefined(yield* Effect.serviceOption(SupervisorRegistryTag))
+    const foregroundGroup = entry === "task" && !runInBackground
+      ? Option.getOrUndefined(yield* Effect.serviceOption(TaskForegroundGroup.Service))
+      : undefined
 
     const delegationEnvelope: SubagentSupervisionMetadata.TaskDelegation | undefined = isSupervisor
       ? {
@@ -897,16 +1008,48 @@ export const make = Effect.gen(function* () {
         sessionID: nextSession.id,
         metadata: SubagentSupervisionMetadata.withTaskDelegation(delegationEnvelope, current.metadata),
       })
-      if (supervisorRegistry) {
-        yield* supervisorRegistry.register({
-          supervisorSessionID: context.parentSessionID,
-          childSessionID: nextSession.id,
-          supervisionGroupID,
-          mode: "supervisor",
-          description: input.description,
-          createdFromMessageID: context.assistantMessageID,
-        })
-      }
+        if (supervisorRegistry) {
+          yield* supervisorRegistry.register({
+            supervisorSessionID: context.parentSessionID,
+            childSessionID: nextSession.id,
+            supervisionGroupID,
+            mode: "supervisor",
+            description: input.description,
+            createdFromMessageID: context.assistantMessageID,
+          })
+           // A background worker may have recorded a durable Task question
+           // OR finding revision BEFORE adoption (or while registration raced
+           // the tool call). One bounded host-owned Core read closes the
+           // missed-notice window without new polling, execution or mail.
+           // Failure of this auxiliary inspection must NEVER abort adoption.
+           if ((supervisorRegistry.notifyTaskQuestion || supervisorRegistry.notifyTaskRevision) &&
+             context.taskFeedbackAttention) {
+            const pending = yield* context.taskFeedbackAttention(nextSession.id).pipe(
+              Effect.catchCause((cause) => Effect.logWarning(
+                "Task supervisor catch-up inspection unavailable",
+                { childSessionID: nextSession.id, reason: String(cause) },
+              ).pipe(Effect.as(undefined))),
+            )
+            if (pending?.questionIDs.length && supervisorRegistry.notifyTaskQuestion) {
+              yield* supervisorRegistry.notifyTaskQuestion({
+                parentSessionID: context.parentSessionID,
+                childSessionID: nextSession.id,
+              }).pipe(Effect.catchCause((cause) => Effect.logWarning(
+                "Task supervisor catch-up notice unavailable",
+                { childSessionID: nextSession.id, reason: String(cause) },
+              )))
+            }
+            if (pending?.findingRevisionIDs?.length && supervisorRegistry.notifyTaskRevision) {
+              yield* supervisorRegistry.notifyTaskRevision({
+                parentSessionID: context.parentSessionID,
+                childSessionID: nextSession.id,
+              }).pipe(Effect.catchCause((cause) => Effect.logWarning(
+                "Task supervisor pre-adoption finding revision notice unavailable",
+                { childSessionID: nextSession.id, reason: String(cause) },
+              )))
+            }
+          }
+        }
     })
 
     // Relinquishing supervision keeps the child detached and running; it only
@@ -1036,14 +1179,7 @@ export const make = Effect.gen(function* () {
     })
 
     const childTail = Effect.fn("SubagentDelegation.childTail")(function* (sessionID: SessionID) {
-      const history = yield* sessions
-        .messages({ sessionID })
-        .pipe(Effect.catch(() => Effect.succeed([] as SessionV1.WithParts[])))
-      for (let i = history.length - 1; i >= 0; i--) {
-        const text = history[i] ? lastTextPart(history[i]!.parts) : undefined
-        if (text) return truncatePartial(text)
-      }
-      return undefined
+      return yield* childTailText(sessions, sessionID)
     })
 
     const inject = Effect.fn("SubagentDelegation.injectBackgroundResult")(function* (
@@ -1061,6 +1197,25 @@ export const make = Effect.gen(function* () {
         })
         return
       }
+      // Enrich the EXISTING completion/failure notification, not a second
+      // model turn or an independent wake. The adapter derives the target from
+      // our owned child and exact parent, then Core rechecks lineage.
+      const feedbackNotice = entry === "task" && context.taskFeedbackAttention
+        ? yield* context.taskFeedbackAttention(nextSession.id).pipe(
+            Effect.map((attention) => renderTaskFeedbackAttention(String(nextSession.id), attention)),
+            Effect.catch((error) => Effect.logWarning("Task feedback background attention unavailable", {
+              childSessionID: nextSession.id,
+              reason: String(error),
+            }).pipe(Effect.as(""))),
+            // The already-owned completion notification must survive a broken
+            // optional SQL attention read. Do NOT convert interrupted work
+            // into a success/empty notice.
+            Effect.catchDefect((defect) => Effect.logWarning("Task feedback background attention defect", {
+              childSessionID: nextSession.id,
+              reason: String(defect),
+            }).pipe(Effect.as(""))),
+          )
+        : ""
       yield* ops
         .prompt(
           {
@@ -1078,9 +1233,9 @@ export const make = Effect.gen(function* () {
                     state === "completed"
                       ? `Background task completed: ${input.description}`
                       : `Background task failed: ${input.description}`,
-                  text,
-                }),
-              },
+                   text,
+                 }) + feedbackNotice,
+               },
             ],
           },
           {
@@ -1135,7 +1290,51 @@ export const make = Effect.gen(function* () {
       metadata: { ...metadata, background: true, jobId: nextSession.id },
     })
 
+    let foregroundGroupRegistered = false
+    // Host-authored, content-free result. A parent decision has NOT been
+    // observed or answered; the same child generation remains alive detached.
+    function parentDecisionYieldResult(signal: TaskForegroundGroup.Signal) {
+      return {
+        title: input.description,
+        metadata: {
+          ...metadata,
+          background: true,
+          jobId: nextSession.id,
+          taskYield: "needs_parent",
+          requestingChildSessionID: signal.childSessionID,
+          questionReceiptID: signal.questionID,
+        },
+        output: renderOutput({
+          sessionID: nextSession.id,
+          state: "running",
+          summary: "Foreground Task group cooperatively yielded for a parent decision",
+          text: [
+            "This is not a completed Task. The original child remains running in the background.",
+            "A member of this same assistant tool-call group needs its parent to decide:",
+            `task_id=${signal.childSessionID}, questionReceiptID=${signal.questionID}.`,
+            "Read it with task_feedback(action=get,receiptId=<questionReceiptID>) and answer via task_feedback(action=answer,questionId,body).",
+            'For an active running child, use task(task_id=<child-session-id>,mode="supervisor",prompt="Read task_feedback(action=replies) and continue") for safe-boundary steering, or reattach using task(task_id) without a prompt.',
+            "Original foreground Task siblings in this group were cooperatively promoted when possible, not cancelled or restarted. Unrelated provider tool calls retain their own settlement behavior.",
+          ].join("\n"),
+        }),
+      }
+    }
+
     const waitForeground = Effect.fn("SubagentDelegation.waitForeground")(function* () {
+      // Close the launch-vs-question race: a child might request a parent
+      // decision before BackgroundJob.tryStart hands control to this wait.
+      // waitForPromotion also observes an already-promoted job atomically.
+      const groupSignal = foregroundGroup && foregroundGroupRegistered ? yield* foregroundGroup.current({
+        parentSessionID: context.parentSessionID,
+        assistantMessageID: context.assistantMessageID,
+      }) : undefined
+      if (groupSignal) {
+        const running = yield* background.get(nextSession.id)
+        if (running?.status === "running") {
+          const promoted = yield* background.promote(nextSession.id)
+          if (promoted?.metadata?.background === true) return parentDecisionYieldResult(groupSignal)
+        }
+      }
       const runCancel = yield* EffectBridge.make()
       // Once foreground Task cancellation begins, quiescing the owned child
       // Session is cleanup, not optional follow-up work. A parent runner
@@ -1161,7 +1360,12 @@ export const make = Effect.gen(function* () {
             )
             if (!result) return yield* Effect.fail(new Error(`Subagent job disappeared (task_id: ${nextSession.id}).`))
             if (result.metadata?.background === true) {
-              return backgroundResult("Task moved to background", BACKGROUND_STARTED)
+              const signal = foregroundGroup && foregroundGroupRegistered ? yield* foregroundGroup.current({
+                parentSessionID: context.parentSessionID,
+                assistantMessageID: context.assistantMessageID,
+              }) : undefined
+              return signal ? parentDecisionYieldResult(signal)
+                : backgroundResult("Task moved to background", BACKGROUND_STARTED)
             }
             if (result.status === "error") return yield* Effect.fail(new Error(result.error ?? "Task failed"))
             if (result.status === "cancelled") {
@@ -1198,6 +1402,7 @@ export const make = Effect.gen(function* () {
       )
     })
 
+    const runOwnedTask = Effect.gen(function* () {
     const existingJob = yield* background.get(nextSession.id)
     if (existingJob?.status === "running") {
       if (existingJob.type !== ID) {
@@ -1327,6 +1532,31 @@ export const make = Effect.gen(function* () {
         return yield* waitForeground()
       }
     }
+    })
+    if (!foregroundGroup) return yield* runOwnedTask
+    // Register BEFORE launching the child to close the question-before-wait
+    // race. Release registration with structured Effect finalization, not a
+    // Promise finally; provider-cancellation still owns child quiescence.
+    return yield* Effect.acquireUseRelease(
+      foregroundGroup.register({
+        parentSessionID: context.parentSessionID,
+        assistantMessageID: context.assistantMessageID,
+        childSessionID: nextSession.id,
+        promote: () => background.promote(nextSession.id).pipe(
+          Effect.map((job) => job?.status === "running" && job.metadata?.background === true),
+        ),
+      }),
+      (token) => Effect.gen(function* () {
+        if (token === undefined) {
+          return yield* Effect.fail(new Error(
+            "Foreground Task could not acquire its parent tool-call group membership; the child was NOT started. Retry after the competing Task settles or explicitly choose background/supervisor mode.",
+          ))
+        }
+        foregroundGroupRegistered = true
+        return yield* runOwnedTask
+      }),
+      (token) => token === undefined ? Effect.void : foregroundGroup.unregister(token),
+    )
   })
 
   const execute: Interface["execute"] = (input, context) => run(input, context, "task")

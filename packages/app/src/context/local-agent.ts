@@ -4,6 +4,13 @@ export function hasCustomAgent(items: Array<{ native?: boolean }>) {
   return items.some((item) => item.native === false)
 }
 
+/** The custom-agent visibility preference must not hide the built-in Build /
+ * Plan choice. Multiple eligible primary agents are a real user decision even
+ * when no custom agents are configured. */
+export function shouldShowAgentSelector(items: Array<{ native?: boolean }>, preference: boolean) {
+  return items.length > 1 || preference || hasCustomAgent(items)
+}
+
 /**
  * Chooser eligibility is derived from the shared agent contract rather than
  * re-encoding the `mode` enum here, so the composer, the @mention palette, and

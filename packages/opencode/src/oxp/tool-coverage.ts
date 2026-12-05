@@ -19,6 +19,7 @@ export const EXPLICIT_EXCEPTIONS = Object.freeze([
   "github", // Never forward ambient local GitHub credentials to an OXP principal.
   "quota", // Never forward ambient provider-account credentials or quotas.
   "plan_exit", // Interactive, local plan-mode transition; no remote Session action exists.
+  "task_feedback", // Native Task-child Tool.Context + protected lineage; OXP cannot impersonate a child Session.
 ] as const)
 
 export function unmappedNativeTools() {
@@ -42,6 +43,12 @@ export function unknownExceptions() {
  * schemas. Adding an action on either side forces an explicit audit.
  */
 export const ACTION_SCOPES = Object.freeze({
+  docker: Object.freeze({
+    exposed: ["status", "discover", "overview", "containers", "inspect", "logs", "topology", "diagnose", "plan"],
+    unavailable: [],
+    externalOnly: [],
+    reason: "One shared read-only Docker/Compose observation and single-container lifecycle preview contract across native, OXP and OFXP. Both read and process grants are required externally; lifecycle execution and arbitrary commands remain unavailable.",
+  }),
   code: Object.freeze({
     exposed: ["search", "describe", "run"],
     unavailable: ["save", "call"],

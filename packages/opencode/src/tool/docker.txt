@@ -1,0 +1,19 @@
+Inspect local Docker/Compose state and preview lifecycle operations without changing Docker state.
+
+Read-only actions (action is required; start with status or discover if the project is unknown):
+- "status": pinned local context, daemon reachability, client/server/Compose versions, scoped project count.
+- "discover": status plus the Compose projects whose real working directory and config files are inside the current project root.
+- "overview": one scoped Compose project with services, owned containers, states, health and published ports.
+- "containers": owned containers for one scoped Compose project (optional service filter).
+- "inspect": selected factual fields for one owned container; environment variables and raw inspect payloads are never returned.
+- "logs": bounded trailing logs for one owned container (tail default 100, max 500; 64 KB cap; no follow). Redaction is best-effort; treat logs as potentially sensitive.
+- "topology": services, owned containers, networks, published ports and Compose depends_on label edges.
+- "diagnose": bounded factual evidence and explicit coverage; no speculation and no log contents.
+- "plan": read-only preview of start/stop/restart for one existing owned container. Requires explicit project, full 64-hex container ID, and operation. Reports observed state, expected running state, no-op/change disposition and an observation fingerprint. Neither approval nor execution is available.
+
+Scope and safety:
+- Uses exact argv (never a shell string) and one verified, pinned local unix/npipe endpoint. Remote SSH/TCP contexts and inherited DOCKER_HOST/DOCKER_CONTEXT overrides are rejected.
+- Docker is daemon-wide: project names, container names and labels alone are not authority. Every project/container must have real Compose working_dir/config_files inside the authorized root, and subsequent commands use the immutable container ID.
+- Ambiguous project/container targets, out-of-root Compose evidence and missing ownership fail closed.
+- No lifecycle execution (start/stop/restart/rm), exec, build, prune, image/volume mutation, arbitrary argv or remote context access. A preview fingerprint is not authorization or a receipt.
+- Config rendering/validation/diff is intentionally deferred: Compose can resolve includes, env_file, extends and remote references outside the root, so running `docker compose config` on untrusted YAML is not treated as safe.

@@ -108,6 +108,7 @@ import { TypecheckOutput } from "./typecheck-tool"
 import { SqliteOutput } from "./sqlite-tool"
 import { SympyOutput } from "./sympy-tool"
 import { CodeOutput } from "./code-tool"
+import { DockerOutput, dockerActionLabel, dockerTriggerSummary } from "./docker-tool"
 import { QuotaOutput, UsageOutput } from "./accounting-tools"
 import { LazyTool, lazyToolIcon } from "./lazy-tool"
 import { lazyToolIdentity } from "./lazy-tool-model"
@@ -805,6 +806,19 @@ export function getToolInfo(
         title: i18n.t("ui.tool.sqlite"),
         subtitle: actionLabel(input.action),
       }
+    case "docker": {
+      const action =
+        typeof metadata?.action === "string"
+          ? metadata.action
+          : typeof input.action === "string"
+            ? input.action
+            : undefined
+      return {
+        icon: "server",
+        title: i18n.t("ui.tool.docker"),
+        subtitle: dockerActionLabel(i18n, action),
+      }
+    }
     case "quota":
       return {
         icon: "providers",
@@ -3599,7 +3613,7 @@ function visualToolResult(
 function BrowserVisualTool(props: ToolProps) {
   const i18n = useI18n()
   const info = createMemo(() => getToolInfo(props.tool, props.input, props.metadata))
-  const visual = createMemo(() => visualToolPresentation(props.tool, props.input, props.metadata))
+  const visual = createMemo(() => visualToolPresentation(props.tool, props.input, props.metadata, props.attachments))
   const trigger = createMemo<TriggerTitle>(() => {
     const presentation = visual()
     return {
@@ -3738,6 +3752,27 @@ ToolRegistry.register({
       <BasicTool {...props} icon={info().icon} trigger={trigger()}>
         <Show when={props.output}>
           <SqliteOutput action={action()} output={props.output!} />
+        </Show>
+      </BasicTool>
+    )
+  },
+})
+
+ToolRegistry.register({
+  name: "docker",
+  render(props) {
+    const i18n = useI18n()
+    const info = createMemo(() => getToolInfo(props.tool, props.input, props.metadata))
+    const trigger = createMemo(() => {
+      const base = toolTrigger(props)
+      const summary = dockerTriggerSummary(i18n, { metadata: props.metadata, status: props.status })
+      return summary ? { ...base, result: summary.text, resultTone: summary.tone } : base
+    })
+    return (
+      <BasicTool {...props} icon={info().icon} trigger={trigger()}>
+        <ToolParams input={props.input} skip={["action"]} />
+        <Show when={props.output}>
+          <DockerOutput output={props.output!} metadata={props.metadata} status={props.status} />
         </Show>
       </BasicTool>
     )
@@ -3933,7 +3968,7 @@ ToolRegistry.register({
 ToolRegistry.register({
   name: "browser",
   render(props) {
-    const visual = createMemo(() => visualToolPresentation(props.tool, props.input, props.metadata))
+    const visual = createMemo(() => visualToolPresentation(props.tool, props.input, props.metadata, props.attachments))
     const info = createMemo(() => getToolInfo(props.tool, props.input, props.metadata))
     const trigger = createMemo(() => toolTrigger(props))
     const params = createMemo(() => {

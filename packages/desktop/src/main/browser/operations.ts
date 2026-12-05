@@ -4,7 +4,7 @@
 // and the T3 mappings (deliverable/browser-phase0-embedding §2.5-2.6):
 //   click -> Input.dispatchMouseEvent (RAW CSS px coords)
 //   press -> Input.dispatchKeyEvent + focus emulation
-//   type  -> in-page Runtime.evaluate DOM editing (NOT Input.insertText)
+//   type  -> CDP Input.insertText + native-input event and page-state verification
 //   scroll-> in-page Runtime.evaluate scrollBy (NOT wheel)
 //   recording -> Page.startScreencast / stop (JPEG q80 ~12fps)
 // Every op returns an explicit object; failures throw typed errors (./errors)
@@ -13,6 +13,17 @@ import { randomUUID } from "node:crypto"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { nativeTheme } from "electron"
+import { modifierMask, keySequence as cdpKeySequence, modifierNames as cdpModifierNames } from "./cdp-input"
+import { boundedEvaluation, evaluationExpression } from "./browser-evaluation"
+import { webMcpExpression } from "./browser-webmcp"
+import { waitPredicateExpression, type ElementWaitState } from "./browser-wait"
+import { scrollExpression } from "./browser-scroll"
+import { isFreshReference, referenceCheckExpression } from "./browser-reference"
+import { validateTypingText, prepareTypingExpression, typingReceiptAliveExpression, finishTypingExpression, disposeTypingExpression } from "./browser-typing"
+import { prepareKeypressExpression, finishKeypressExpression, disposeKeypressExpression } from "./browser-keypress"
+import { prepareClickExpression, finishClickExpression, disposeClickExpression } from "./browser-click"
+import { BrowserObservationCapture } from "./browser-observation"
+import { encodeWebM, supportsOptionalWebM, validateCapturedJpegs } from "./browser-webm"
 import type { ControlSessionManager, SendCommand } from "./control-session"
 import type { GuestRecord, GuestRegistry } from "./guest"
 import type { WebviewVisualController } from "./visual/webview-controller"
@@ -64,14 +75,16 @@ import {
   RECORDING_FRAME_INTERVAL_MS,
   RECORDING_JPEG_QUALITY,
   WAIT_FOR_POLL_MS,
-  type A11yNode,
   type AnnotateInput,
   type AnnotateOutput,
   type AnnotationTarget,
   type BrowserDispatchContext,
   type BrowserPrincipal,
   type BrowserOperation,
+  type WebMcpListInput,
+  type WebMcpCallInput,
   type BrowserPointerEvent,
+  type ObserveInput,
   type ClaimInput,
   type ClaimOutput,
   type ClickInput,
@@ -91,6 +104,7 @@ import {
   type ProfilerStartOutput,
   type ProfilerStopOutput,
   type QueryMatch,
+  type QueryInput,
   type QueryOutput,
   type ReactComponentInfo,
   type ReactInspectOutput,
@@ -100,6 +114,7 @@ import {
   type ResolvedTarget,
   type ScreenshotInput,
   type ScreenshotOutput,
+  type SnapshotInput,
   type VisualCaptureInput,
   type VisualDiffInput,
   type VisualRecordInput,
@@ -110,10 +125,14 @@ import {
   type SnapshotOutput,
   type StatusOutput,
   type Viewport,
+  type WaitForInput,
   type WaitForOutput,
   type WireBrowserState,
   type WireGuestTabState,
 } from "./contracts"
+import {
+  buildA11yTree,
+} from "./a11y-tree"
 import { canClaimTab, canDispatchTab, isCoords, isLocator, isRefTarget, ownerForBrowserPrincipal } from "./contracts"
 export interface BrowserOperationsOptions {
   registry: GuestRegistry
@@ -122,7 +141,13 @@ export interface BrowserOperationsOptions {
   recordingDirectory: string
   maxResultBytes: number
   /** Broker-wire host state for the status op (connected + host identity). */
-  getHostState?: () => { connected: boolean; hostId: string; hostEpoch: number; protocolVersion: number; windowId: string }
+  getHostState?: () => {
+    connected: boolean
+    hostId: string
+    hostEpoch: number
+    protocolVersion: number
+    windowId: string
+  }
   /** Main allocates a logical lifetime, then renderer mounts its presentation. */
   onTabRequest: (request: { tabId: string; url: string; activate?: boolean }) => number
   /** A requested presentation never attached before the broker timeout. */
@@ -139,7 +164,9 @@ export interface BrowserOperationsOptions {
 interface SnapshotRef {
   x: number
   y: number
-  selector?: string
+  selector: string
+  documentId: string
+  identity: string
   locator?: Locator
 }
 type AnnotationScriptItem = Pick<AnnotationTarget, "label" | "tone"> & {
@@ -157,11 +184,127 @@ interface PendingOpen {
 }
 export class BrowserOperations {
   private readonly pendingOpens = new Map<string, PendingOpen>()
+  /** Host-local backstop across broker reconnects while Desktop remains live.
+   * Only a broker-confirmed human set_tab_owner clears this fence. */
+  private readonly releasedTabs = new Set<string>()
+  private readonly observations = new BrowserObservationCapture()
+  private readonly observationCleanups = new Map<string, Promise<void>>()
+  private readonly observationSubscriptions = new Map<string, {
+    captureId: string
+    principalKey: string
+    unsubscribe: () => void
+    timer: ReturnType<typeof setTimeout>
+    domains: string[]
+  }>()
   private readonly activeRecordings = new Map<string, ActiveRecording>()
   /** Removed-but-known extensions (id -> load info) so the UI can re-enable. */
   private readonly disabledExtensions = new Map<string, { path: string; name: string; version: string }>()
   private pointerSequence = 0
   constructor(private readonly deps: BrowserOperationsOptions) {}
+  /** BrowserEngine calls this on lifecycle/ownership changes outside broker ops. */
+  async invalidateObservation(runtimeTabId: string): Promise<void> {
+    await this.releaseObservation(runtimeTabId)
+    this.observations.clearTab(runtimeTabId)
+  }
+  /** Synchronous, fail-closed teardown for user close and owner revocation.
+   * Buffered frames are immediately discarded; only an explicitly authorized
+   * recording_stop may write a file artifact. */
+  invalidateRecording(runtimeTabId: string): void {
+    let revoked = false
+    for (const [id, record] of this.activeRecordings) {
+      if (record.tabId !== runtimeTabId) continue
+      revoked = true
+      record.controller?.abort()
+      clearTimeout(record.timer)
+      clearTimeout(record.retentionTimer)
+      record.unsubscribe()
+      record.frames.length = 0
+      this.activeRecordings.delete(id)
+    }
+    if (!revoked) return
+    this.deps.registry.setRecording({ active: false })
+    const tab = this.deps.registry.get(runtimeTabId)
+    if (tab && !tab.crashed)
+      void this.sendRaw(tab, "Page.stopScreencast", undefined, 1).catch(() => undefined)
+  }
+  forgetClosedTab(runtimeTabId: string): void {
+    this.releasedTabs.delete(runtimeTabId)
+  }
+
+  /**
+   * Finalization boundary for the installed Chrome extension. Raw JPEG frames
+   * travel only on the existing authenticated native/Desktop carrier, never
+   * to the broker/model. An exact tab/owner recheck runs AFTER optional WebM
+   * encoding and BEFORE the sole exclusive filesystem write.
+   */
+  async finalizeChromeRecording(
+    raw: unknown,
+    expectedTabId: string,
+    isStillOwned: () => boolean,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const input = raw && typeof raw === "object" ? raw as Record<string, unknown> : {}
+    const recordingId = input["recordingId"]
+    const format = input["format"]
+    const startedAt = input["startedAt"]
+    const stoppedAt = input["stoppedAt"]
+    const maxBytes = input["maxBytes"]
+    const frames = input["frames"]
+    if (typeof recordingId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(recordingId) ||
+      input["tabId"] !== expectedTabId ||
+      (format !== "webm" && format !== "jpeg-sequence") ||
+      typeof startedAt !== "number" || typeof stoppedAt !== "number" ||
+      !Number.isSafeInteger(startedAt) || !Number.isSafeInteger(stoppedAt) ||
+      stoppedAt < startedAt || stoppedAt - startedAt > 65_000 ||
+      typeof maxBytes !== "number" || !Number.isSafeInteger(maxBytes) ||
+      maxBytes < 65_536 || maxBytes > 25 * 1024 * 1024 ||
+      !Array.isArray(frames))
+      throw new BrowserOperationFailedError("Invalid or out-of-scope Chrome recording response")
+    const data = frames as string[]
+    if (!data.length || data.length > 720 ||
+      data.some((frame) => typeof frame !== "string" || frame.length > 2 * 1024 * 1024))
+      throw new BrowserOperationFailedError("Chrome recording frame bounds were violated")
+    if (data.reduce((bytes: number, frame: string) => bytes + frame.length, 0) > maxBytes)
+      throw new BrowserOperationFailedError("Chrome recording exceeded its granted memory budget")
+    try {
+      validateCapturedJpegs(data as string[])
+    } catch {
+      throw new BrowserOperationFailedError("Chrome sent invalid or inconsistent JPEG frames")
+    }
+    if (!isStillOwned() || signal?.aborted)
+      throw new BrowserControlInterruptedError("Chrome recording ownership was revoked before finalization")
+    let artifactBytes: Buffer
+    try {
+      artifactBytes = format === "webm"
+        ? await encodeWebM(data, { maxOutputBytes: maxBytes, timeoutMs: 45_000, signal })
+        : Buffer.from(framesToHtml(data), "utf8")
+    } catch {
+      if (!isStillOwned() || signal?.aborted)
+        throw new BrowserControlInterruptedError("Chrome recording was revoked during encoding")
+      throw new BrowserOperationFailedError("Chrome recording could not be encoded into a valid bounded artifact")
+    }
+    if (!isStillOwned() || signal?.aborted)
+      throw new BrowserControlInterruptedError("Chrome recording ownership was revoked during finalization")
+    if (artifactBytes.byteLength > maxBytes)
+      throw new BrowserOperationFailedError("Chrome recording artifact exceeded the granted size limit")
+    const ext = format === "webm" ? "webm" : "html"
+    const mime = format === "webm" ? "video/webm" : "text/html"
+    const dir = this.deps.recordingDirectory
+    mkdirSync(dir, { recursive: true })
+    const artifactPath = join(dir, `${recordingId}.${ext}`)
+    writeFileSync(artifactPath, artifactBytes, { flag: "wx" })
+    return {
+      recording: {
+        recordingId, stoppedAt, durationMs: stoppedAt - startedAt,
+        sizeBytes: artifactBytes.byteLength,
+        artifact: {
+          type: "file", mime, path: artifactPath,
+          url: `file://${artifactPath.replace(/\\/g, "/")}`,
+        },
+      },
+    }
+  }
   /** Cancel a logical tab that was requested but has not attached yet. Used by
    * user close/engine teardown so an agent `open` never waits for its timeout
    * after main has already revoked that lifetime. */
@@ -196,8 +339,13 @@ export class BrowserOperations {
     this.pendingOpens.delete(runtimeTabId)
     pending.resolve(tab)
   }
-  async dispatch(tabId: string | undefined, operation: BrowserOperation, context: BrowserDispatchContext): Promise<Record<string, unknown>> {
-    const principal = context.principal ?? (context.sessionId ? { kind: "session" as const, sessionId: context.sessionId } : undefined)
+  async dispatch(
+    tabId: string | undefined,
+    operation: BrowserOperation,
+    context: BrowserDispatchContext,
+  ): Promise<Record<string, unknown>> {
+    const principal =
+      context.principal ?? (context.sessionId ? { kind: "session" as const, sessionId: context.sessionId } : undefined)
     switch (operation.name) {
       case "status":
         return (await this.status(tabId)) as unknown as Record<string, unknown>
@@ -207,6 +355,9 @@ export class BrowserOperations {
       case "claim":
         if (!principal) throw new BrowserPermissionDeniedError()
         return (await this.claim(operation.input, principal)) as unknown as Record<string, unknown>
+      case "release":
+        if (!principal) throw new BrowserPermissionDeniedError()
+        return (await this.releaseTab(operation.input, principal)) as unknown as Record<string, unknown>
       case "set_tab_owner":
         return (await this.setTabOwner(operation.input)) as unknown as Record<string, unknown>
       case "navigate":
@@ -216,7 +367,7 @@ export class BrowserOperations {
       case "set_appearance":
         return (await this.setAppearance(operation.input)) as unknown as Record<string, unknown>
       case "snapshot":
-        return (await this.snapshot(tabId)) as unknown as Record<string, unknown>
+        return (await this.snapshot(tabId, operation.input)) as unknown as Record<string, unknown>
       case "screenshot":
         return (await this.screenshot(tabId, operation.input)) as unknown as Record<string, unknown>
       case "visual_capture":
@@ -235,12 +386,20 @@ export class BrowserOperations {
         return (await this.scroll(tabId, operation.input)) as unknown as Record<string, unknown>
       case "evaluate":
         return (await this.evaluateOp(tabId, operation.input)) as unknown as Record<string, unknown>
+      case "webmcp_list":
+        return await this.webMcp(tabId, operation.input)
+      case "webmcp_call":
+        return await this.webMcp(tabId, operation.input)
       case "wait_for":
         return (await this.waitFor(tabId, operation.input)) as unknown as Record<string, unknown>
+      case "observe":
+        return await this.observe(tabId, operation.input, context)
       case "recording_start":
-        return (await this.recordingStart(tabId, operation.input)) as unknown as Record<string, unknown>
+        if (!principal) throw new BrowserPermissionDeniedError()
+        return (await this.recordingStart(tabId, operation.input, principal)) as unknown as Record<string, unknown>
       case "recording_stop":
-        return (await this.recordingStop(tabId, operation.input)) as unknown as Record<string, unknown>
+        if (!principal) throw new BrowserPermissionDeniedError()
+        return (await this.recordingStop(tabId, operation.input, principal, context)) as unknown as Record<string, unknown>
       case "close":
         if (!principal) throw new BrowserPermissionDeniedError()
         return (await this.close(tabId, operation.input, principal)) as unknown as Record<string, unknown>
@@ -251,9 +410,15 @@ export class BrowserOperations {
       case "query":
         return (await this.query(tabId, operation.input)) as unknown as Record<string, unknown>
       case "profiler_start":
-        return (await this.profilerStart(tabId, operation.input as { component?: string })) as unknown as Record<string, unknown>
+        return (await this.profilerStart(tabId, operation.input as { component?: string })) as unknown as Record<
+          string,
+          unknown
+        >
       case "profiler_stop":
-        return (await this.profilerStop(tabId, operation.input as { component?: string })) as unknown as Record<string, unknown>
+        return (await this.profilerStop(tabId, operation.input as { component?: string })) as unknown as Record<
+          string,
+          unknown
+        >
       case "react_inspect":
         return (await this.reactInspect(tabId, operation.input)) as unknown as Record<string, unknown>
       case "refresh":
@@ -263,7 +428,10 @@ export class BrowserOperations {
       case "set_muted":
         return (await this.setMuted(operation.input)) as unknown as Record<string, unknown>
       case "open_devtools":
-        return (await this.openDevtools(tabId, operation.input as { tabId?: string })) as unknown as Record<string, unknown>
+        return (await this.openDevtools(tabId, operation.input as { tabId?: string })) as unknown as Record<
+          string,
+          unknown
+        >
       case "hard_reload":
         return (await this.hardReload(operation.input)) as unknown as Record<string, unknown>
       case "clear_cookies":
@@ -271,7 +439,10 @@ export class BrowserOperations {
       case "clear_cache":
         return (await this.clearCache(operation.input)) as unknown as Record<string, unknown>
       case "extensions_list":
-        return (await this.extensionsList(tabId, operation.input as { tabId?: string })) as unknown as Record<string, unknown>
+        return (await this.extensionsList(tabId, operation.input as { tabId?: string })) as unknown as Record<
+          string,
+          unknown
+        >
       case "extension_set_enabled":
         return (await this.extensionSetEnabled(operation.input)) as unknown as Record<string, unknown>
       default:
@@ -291,7 +462,13 @@ export class BrowserOperations {
       ...input,
       target: selector ? { kind: "css" as const, selector } : { kind: "document" as const },
     }
-    return this.deps.visual.run(tab, operation, normalizedInput, context, this.deps.registry.getAppearance()) as unknown as Promise<Record<string, unknown>>
+    return this.deps.visual.run(
+      tab,
+      operation,
+      normalizedInput,
+      context,
+      this.deps.registry.getAppearance(),
+    ) as unknown as Promise<Record<string, unknown>>
   }
   // --- status -----------------------------------------------------------------
   private async status(tabId: string | undefined): Promise<StatusOutput> {
@@ -351,6 +528,10 @@ export class BrowserOperations {
       if (gate === "other-agent") throw new BrowserPermissionDeniedError()
       if (gate === "user-owned" && input.claim !== true) throw new BrowserPermissionDeniedError()
       if (input.claim === true && gate === "user-owned") {
+        if (this.releasedTabs.has(tab.runtimeTabId))
+          throw new BrowserPermissionDeniedError("Released tab requires a fresh human assignment")
+        await this.invalidateObservation(tab.runtimeTabId)
+        this.invalidateRecording(tab.runtimeTabId)
         this.deps.registry.setOwner(tab.runtimeTabId, owner)
       }
       const from = tab.url
@@ -383,7 +564,11 @@ export class BrowserOperations {
       timer.unref?.()
       this.pendingOpens.set(runtimeTabId, { resolve, reject, timer, principal, lifecycleGeneration: 0 })
     })
-    const lifecycleGeneration = this.deps.onTabRequest({ tabId: runtimeTabId, url: input.url, activate: input.activate ?? true })
+    const lifecycleGeneration = this.deps.onTabRequest({
+      tabId: runtimeTabId,
+      url: input.url,
+      activate: input.activate ?? false,
+    })
     const pendingEntry = this.pendingOpens.get(runtimeTabId)
     if (pendingEntry) pendingEntry.lifecycleGeneration = lifecycleGeneration
     const attached = await pending
@@ -406,16 +591,42 @@ export class BrowserOperations {
     const gate = canClaimTab(tab.owner, principal)
     if (gate === "denied") throw new BrowserPermissionDeniedError()
     if (gate === "ok") {
+      if (this.releasedTabs.has(tab.runtimeTabId))
+        throw new BrowserPermissionDeniedError("Released tab requires a fresh human assignment")
+      await this.invalidateObservation(tab.runtimeTabId)
+      this.invalidateRecording(tab.runtimeTabId)
       this.deps.registry.setOwner(tab.runtimeTabId, owner)
     }
     // Idempotent for the session's own tab.
     return { claimed: { tabId: tab.runtimeTabId, owner } }
   }
+  /** An owner may voluntarily return control to the user; the operation
+   * cannot choose any other owner or mint a resume/claim capability. */
+  private async releaseTab(input: { tabId: string }, principal: BrowserPrincipal) {
+    const tab = this.resolveTab(input.tabId)
+    if (canDispatchTab(tab.owner, principal) !== "ok")
+      throw new BrowserPermissionDeniedError()
+    await this.invalidateObservation(tab.runtimeTabId)
+    this.invalidateRecording(tab.runtimeTabId)
+    const owner = { kind: "user" as const }
+    this.deps.registry.setOwner(tab.runtimeTabId, owner)
+    this.releasedTabs.add(tab.runtimeTabId)
+    return { released: { tabId: tab.runtimeTabId, owner } }
+  }
   /** Broker-minted control op (D7): set the tab's owner to ANY value the user
    * chose. An agent tool can never invoke this — only `assign` mints it. */
   private async setTabOwner(input: SetTabOwnerInput): Promise<SetTabOwnerOutput> {
+    const owner = input.owner
+    if (!owner || (owner.kind !== "user" &&
+      !(owner.kind === "agent" && typeof owner.sessionId === "string" && owner.sessionId.length > 0) &&
+      !(owner.kind === "external" && typeof owner.principalId === "string" && owner.principalId.length > 0)))
+      throw new BrowserOperationFailedError("Broker-controlled tab assignment requires a valid owner")
     const tab = this.resolveTab(input.tabId)
+    await this.invalidateObservation(tab.runtimeTabId)
+    this.invalidateRecording(tab.runtimeTabId)
     this.deps.registry.setOwner(tab.runtimeTabId, input.owner)
+    if (input.owner.kind === "user") this.releasedTabs.add(tab.runtimeTabId)
+    else this.releasedTabs.delete(tab.runtimeTabId)
     return { assigned: { tabId: tab.runtimeTabId, owner: input.owner } }
   }
   private async navigate(
@@ -423,6 +634,7 @@ export class BrowserOperations {
     input: { url: string; waitUntil?: string },
   ): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(tabId)
+    await this.invalidateObservation(tab.runtimeTabId)
     const from = tab.url
     await this.withControl(tab, "navigate", async (send) => {
       await send("Page.navigate", { url: input.url })
@@ -440,13 +652,19 @@ export class BrowserOperations {
       },
     }
   }
-  private async close(tabId: string | undefined, input: { tabId?: string }, principal: BrowserPrincipal): Promise<Record<string, unknown>> {
+  private async close(
+    tabId: string | undefined,
+    input: { tabId?: string },
+    principal: BrowserPrincipal,
+  ): Promise<Record<string, unknown>> {
     const target = input.tabId ?? tabId
     const tab = target ? this.deps.registry.get(target) : this.deps.registry.activeTab
     if (!tab) throw new BrowserTabNotFoundError(target)
     // Broker is authoritative; the host double-checks ownership (own tab only).
     if (canDispatchTab(tab.owner, principal) !== "ok") throw new BrowserPermissionDeniedError()
     const wasActive = this.deps.registry.activeTab?.runtimeTabId === tab.runtimeTabId
+    await this.invalidateObservation(tab.runtimeTabId)
+    this.invalidateRecording(tab.runtimeTabId)
     this.deps.onTabClose(tab.runtimeTabId)
     this.deps.registry.remove(tab.runtimeTabId)
     this.deps.onTabClosed(tab.runtimeTabId)
@@ -461,6 +679,7 @@ export class BrowserOperations {
   // --- host-internal context-menu ops (D8/D8a/D8b; never on the broker wire) ---
   private async refresh(input: RefreshTabInput): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(input.tabId)
+    await this.invalidateObservation(tab.runtimeTabId)
     tab.webContents.reload()
     return { refreshed: { tabId: tab.runtimeTabId } }
   }
@@ -476,7 +695,13 @@ export class BrowserOperations {
         reject(new BrowserTimeoutError("duplicate", OPEN_ATTACH_TIMEOUT_MS))
       }, OPEN_ATTACH_TIMEOUT_MS)
       timer.unref?.()
-      this.pendingOpens.set(runtimeTabId, { resolve, reject, timer, inheritOwnerFrom: source.runtimeTabId, lifecycleGeneration: 0 })
+      this.pendingOpens.set(runtimeTabId, {
+        resolve,
+        reject,
+        timer,
+        inheritOwnerFrom: source.runtimeTabId,
+        lifecycleGeneration: 0,
+      })
     })
     const lifecycleGeneration = this.deps.onTabRequest({ tabId: runtimeTabId, url: source.url, activate: true })
     const pendingEntry = this.pendingOpens.get(runtimeTabId)
@@ -503,7 +728,10 @@ export class BrowserOperations {
   // a detached/conflicting debugger (it captures via capturePage, not CDP), and
   // the control session simply re-attaches when DevTools closes. Any failure is
   // swallowed and reported as a non-crashing devtools result.
-  private async openDevtools(envelopeTabId: string | undefined, input: { tabId?: string }): Promise<Record<string, unknown>> {
+  private async openDevtools(
+    envelopeTabId: string | undefined,
+    input: { tabId?: string },
+  ): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(input.tabId ?? envelopeTabId)
     const wc = tab.webContents
     try {
@@ -520,14 +748,12 @@ export class BrowserOperations {
         // Re-attach on close and re-apply emulated media (which lives in the
         // CDP session, not the WebContents). Never let a failure here crash
         // the host — it is best-effort recovery of a control capability.
-        this.deps.sessions
-          .reattach(wc, tab.runtimeTabId)
-          .catch((error: unknown) => {
-            this.deps.logger?.error?.("browser devtools re-attach failed", {
-              tabId: tab.runtimeTabId,
-              error: error instanceof Error ? error.message : String(error),
-            })
+        this.deps.sessions.reattach(wc, tab.runtimeTabId).catch((error: unknown) => {
+          this.deps.logger?.error?.("browser devtools re-attach failed", {
+            tabId: tab.runtimeTabId,
+            error: error instanceof Error ? error.message : String(error),
           })
+        })
       })
       return { devtools: { tabId: tab.runtimeTabId, open: true } }
     } catch (error) {
@@ -536,6 +762,7 @@ export class BrowserOperations {
   }
   private async hardReload(input: RefreshTabInput): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(input.tabId)
+    await this.invalidateObservation(tab.runtimeTabId)
     tab.webContents.reloadIgnoringCache()
     return { reloaded: { tabId: tab.runtimeTabId, hard: true } }
   }
@@ -549,7 +776,10 @@ export class BrowserOperations {
     await tab.webContents.session.clearCache()
     return { cleared: { tabId: tab.runtimeTabId, scope: "cache" } }
   }
-  private async extensionsList(envelopeTabId: string | undefined, input: { tabId?: string }): Promise<Record<string, unknown>> {
+  private async extensionsList(
+    envelopeTabId: string | undefined,
+    input: { tabId?: string },
+  ): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(input.tabId ?? envelopeTabId)
     const extensions = tab.webContents.session.extensions.getAllExtensions().map((extension) => ({
       id: extension.id,
@@ -570,7 +800,10 @@ export class BrowserOperations {
     const session = tab.webContents.session
     if (input.enabled) {
       const known = this.disabledExtensions.get(input.extensionId)
-      if (!known) throw new BrowserOperationFailedError(`Extension "${input.extensionId}" is not known; it must be loaded from its path`)
+      if (!known)
+        throw new BrowserOperationFailedError(
+          `Extension "${input.extensionId}" is not known; it must be loaded from its path`,
+        )
       await session.extensions.loadExtension(known.path)
       this.disabledExtensions.delete(input.extensionId)
       return { extension: { id: input.extensionId, enabled: true } }
@@ -625,11 +858,16 @@ export class BrowserOperations {
     return { appearance: input.appearance, effective }
   }
   // --- snapshot (premium: refs + selector synthesis + state) -------------------
-  private async snapshot(tabId: string | undefined): Promise<SnapshotOutput> {
-    const tab = this.resolveTab(tabId)
+  private async snapshot(tabId: string | undefined, input: SnapshotInput): Promise<SnapshotOutput> {
+    const tab = this.resolveTab(input.tabId ?? tabId)
+    const maxDepth = Math.min(16, Math.max(1, input.maxDepth ?? 4))
+    const includeHidden = input.includeHidden === true
     const version = this.deps.registry.bumpSnapshotVersion(tab.runtimeTabId)
     const result = await this.withControl(tab, "snapshot", async (send) => {
-      const scan = (await this.evaluate(send, interactiveElementsScanScript(), true)) as
+      const frameBefore = await send("Page.getFrameTree") as { frameTree?: { frame?: { loaderId?: string } } }
+      const documentId = frameBefore?.frameTree?.frame?.loaderId
+      if (!documentId) throw new BrowserOperationFailedError("Cannot bind snapshot to a stable Electron document identity")
+      const scan = (await this.evaluate(send, interactiveElementsScanScript(includeHidden), true)) as
         | { error: string }
         | {
             elements: Array<Record<string, unknown>>
@@ -644,9 +882,14 @@ export class BrowserOperations {
         | null
       if (scan && "error" in scan) throw new BrowserOperationFailedError(scan.error)
       const axTree = await send("Accessibility.getFullAXTree").catch(() => undefined)
-      const tree = buildA11yTree(axTree, 4)
-      return { scan, tree }
+      const frameAfter = await send("Page.getFrameTree") as { frameTree?: { frame?: { loaderId?: string } } }
+      if (frameAfter?.frameTree?.frame?.loaderId !== documentId)
+        throw new BrowserStaleRefError("snapshot", version, version)
+      const tree = input.format === "text" ? [] : buildA11yTree(axTree, maxDepth, includeHidden)
+      return { scan, tree, documentId }
     })
+    if (tab.snapshotVersion !== version)
+      throw new BrowserStaleRefError("snapshot", tab.snapshotVersion, version)
     const scan = result.scan
     const elements: SnapshotElement[] = []
     const refs = new Map<string, SnapshotRef>()
@@ -654,13 +897,18 @@ export class BrowserOperations {
       for (const raw of scan.elements) {
         const ref = typeof raw["ref"] === "string" ? raw["ref"] : `e${elements.length + 1}`
         const rect = asRect(raw["rect"])
-        const center = asPoint(raw["center"]) ?? { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) }
+        const center = asPoint(raw["center"]) ?? {
+          x: Math.round(rect.x + rect.width / 2),
+          y: Math.round(rect.y + rect.height / 2),
+        }
         const selector = asSelector(raw["selector"])
         const locator = raw["locator"] && isLocator(raw["locator"]) ? (raw["locator"] as Locator) : undefined
-        refs.set(ref, {
+        if (selector?.value && typeof raw["identity"] === "string" && raw["identity"]) refs.set(ref, {
           x: center.x,
           y: center.y,
-          ...(selector?.value ? { selector: selector.value } : {}),
+          selector: selector.value,
+          documentId: result.documentId,
+          identity: raw["identity"],
           ...(locator ? { locator } : {}),
         })
         elements.push({
@@ -675,8 +923,13 @@ export class BrowserOperations {
         })
       }
     }
+    if (tab.snapshotVersion !== version)
+      throw new BrowserStaleRefError("snapshot", tab.snapshotVersion, version)
     this.deps.registry.setSnapshotRefs(tab.runtimeTabId, refs)
-    const viewport = scan && "viewport" in scan ? { ...scan.viewport, dpr: scan.viewport.dpr } : { width: 0, height: 0, dpr: 1, scrollX: 0, scrollY: 0 }
+    const viewport =
+      scan && "viewport" in scan
+        ? { ...scan.viewport, dpr: scan.viewport.dpr }
+        : { width: 0, height: 0, dpr: 1, scrollX: 0, scrollY: 0 }
     return {
       snapshot: {
         tabId: tab.runtimeTabId,
@@ -695,37 +948,59 @@ export class BrowserOperations {
     const tab = this.resolveTab(input.tabId ?? tabId)
     let viewport = await this.readViewport(tab)
     if (viewport.width === 0 || viewport.height === 0) {
-      await this.resize(undefined, { width: 1440, height: 900 })
+      await this.resize(tab.runtimeTabId, { width: 1440, height: 900 })
       viewport = await this.readViewport(tab)
     }
     return this.withControl(tab, "screenshot", async (send) => {
       const format = input.format ?? "png"
-      const params =
-        format === "jpeg"
-          ? { format, quality: Math.max(1, Math.min(100, input.quality ?? RECORDING_JPEG_QUALITY)), fromSurface: true, captureBeyondViewport: input.fullPage ?? false }
-          : { format, fromSurface: true, captureBeyondViewport: input.fullPage ?? false }
-      const captured = (await send("Page.captureScreenshot", params)) as { data?: unknown }
-      if (typeof captured.data !== "string") throw new BrowserOperationFailedError("Screenshot capture returned no image data")
-      const dir = this.deps.recordingDirectory
-      mkdirSync(dir, { recursive: true })
-      const timestamp = Date.now()
-      const ext = format === "jpeg" ? "jpg" : "png"
-      const artifactPath = join(dir, `screenshot-${timestamp}.${ext}`)
-      const buffer = Buffer.from(captured.data, "base64")
-      writeFileSync(artifactPath, buffer)
-      return {
-        screenshot: {
-          tabId: tab.runtimeTabId,
-          url: tab.url,
-          title: tab.title,
-          mime: format === "jpeg" ? "image/jpeg" : "image/png",
-          data: captured.data,
-          width: viewport.width,
-          height: viewport.height,
-          viewport,
-          capturedAt: timestamp,
-          path: artifactPath,
-        },
+      await this.evaluate(send, `(() => {
+        const selector = "[data-openfork-screenshot-overlay]";
+        if (document.querySelector(selector)) return true;
+        const style = document.createElement("style");
+        style.setAttribute("data-openfork-screenshot-overlay", "");
+        style.textContent = "[data-openfork-annotation-ui]{display:none!important}";
+        (document.head || document.documentElement).appendChild(style);
+        return true;
+      })()`, true)
+      try {
+        const params =
+          format === "jpeg"
+            ? {
+                format,
+                quality: Math.max(1, Math.min(100, input.quality ?? RECORDING_JPEG_QUALITY)),
+                fromSurface: true,
+                captureBeyondViewport: input.fullPage ?? false,
+              }
+            : { format, fromSurface: true, captureBeyondViewport: input.fullPage ?? false }
+        const captured = (await send("Page.captureScreenshot", params)) as { data?: unknown }
+        if (typeof captured.data !== "string")
+          throw new BrowserOperationFailedError("Screenshot capture returned no image data")
+        const buffer = decodeScreenshotData(captured.data, format)
+        const dir = this.deps.recordingDirectory
+        mkdirSync(dir, { recursive: true })
+        const timestamp = Date.now()
+        const ext = format === "jpeg" ? "jpg" : "png"
+        const artifactPath = join(dir, `screenshot-${timestamp}.${ext}`)
+        writeFileSync(artifactPath, buffer)
+        return {
+          screenshot: {
+            tabId: tab.runtimeTabId,
+            url: tab.url,
+            title: tab.title,
+            mime: format === "jpeg" ? "image/jpeg" : "image/png",
+            data: captured.data,
+            width: viewport.width,
+            height: viewport.height,
+            viewport,
+            capturedAt: timestamp,
+            path: artifactPath,
+          },
+        }
+      } finally {
+        await this.evaluate(send, `(() => {
+          document.querySelectorAll("[data-openfork-screenshot-overlay]").forEach((node) => node.remove());
+          return true;
+        })()`, true).catch(() => undefined)
       }
     })
   }
@@ -734,12 +1009,18 @@ export class BrowserOperations {
     const tab = this.resolveTab(tabId)
     return this.withControl(tab, "click", async (send) => {
       const { coords, resolved } = await this.resolveTarget(send, tab, input.target)
-      const viewport = (await this.evaluate(send, "({ width: window.innerWidth, height: window.innerHeight })", true)) as {
+      const viewport = (await this.evaluate(
+        send,
+        "({ width: window.innerWidth, height: window.innerHeight })",
+        true,
+      )) as {
         width: number
         height: number
       }
       if (coords.x < 0 || coords.y < 0 || coords.x > viewport.width || coords.y > viewport.height) {
-        throw new BrowserTargetNotFoundError(`Click coordinates (${coords.x},${coords.y}) outside viewport ${viewport.width}x${viewport.height}`)
+        throw new BrowserTargetNotFoundError(
+          `Click coordinates (${coords.x},${coords.y}) outside viewport ${viewport.width}x${viewport.height}`,
+        )
       }
       const button = input.button ?? "left"
       const clickCount = input.clickCount ?? 1
@@ -753,9 +1034,25 @@ export class BrowserOperations {
         y: coords.y,
         button: button === "left" ? 0 : button === "middle" ? 1 : 2,
       })
-      const params = { x: coords.x, y: coords.y, button, clickCount }
-      await send("Input.dispatchMouseEvent", { ...params, type: "mousePressed" })
-      await send("Input.dispatchMouseEvent", { ...params, type: "mouseReleased" })
+      const params = { x: coords.x, y: coords.y, button, clickCount, modifiers: modifierMask(input.modifiers) }
+      const targetExpr = isCoords(input.target) ? undefined
+        : `(${await this.targetExpression(send, tab, input.target)})()`
+      const receiptID = randomUUID().replace(/-/g, "")
+      const prepared = (await this.evaluate(send,
+        prepareClickExpression(coords.x, coords.y, button, receiptID, targetExpr), true)) as
+        { ok?: boolean; reason?: string }
+      if (prepared?.ok !== true)
+        throw new BrowserTargetNotFoundError(`Click target was not actionable: ${prepared?.reason ?? "unknown"}`)
+      try {
+        await send("Input.dispatchMouseEvent", { ...params, type: "mousePressed" })
+        await send("Input.dispatchMouseEvent", { ...params, type: "mouseReleased" })
+        const receipt = (await this.evaluate(send, finishClickExpression(receiptID), true)) as
+          { ok?: boolean; reason?: string }
+        if (receipt?.ok !== true)
+          throw new BrowserOperationFailedError(`Native click event was not observed: ${receipt?.reason ?? "unknown"}`)
+      } finally {
+        await this.evaluate(send, disposeClickExpression(receiptID), true).catch(() => undefined)
+      }
       const after = this.deps.registry.get(tab.runtimeTabId)
       return {
         clicked: {
@@ -768,10 +1065,92 @@ export class BrowserOperations {
       }
     })
   }
-  private async highlight(
-    tabId: string | undefined,
-    input: { target: ElementTarget },
-  ): Promise<HighlightOutput> {
+  /** An observation is scoped to one authorized principal and tab. */
+  private async observe(tabId: string | undefined, input: ObserveInput, context: BrowserDispatchContext): Promise<Record<string, unknown>> {
+    const principal = context.principal ?? (context.sessionId
+      ? { kind: "session" as const, sessionId: context.sessionId } : undefined)
+    if (!principal) throw new BrowserPermissionDeniedError()
+    const tab = this.resolveTab(tabId)
+    if (canDispatchTab(tab.owner, principal) !== "ok") throw new BrowserPermissionDeniedError()
+    const principalKey = principal.kind === "session" ? `session:${principal.sessionId}` : `external:${principal.principalId}`
+    const key = tab.runtimeTabId
+    if (input.action === "start") {
+      await this.observationCleanups.get(key)
+      const previous = this.observationSubscriptions.get(key)
+      if (previous) {
+        if (this.observations.status(key, previous.captureId, previous.principalKey)?.active)
+          throw new BrowserOperationFailedError("A browser observation is already active on this tab")
+        await this.releaseObservation(key)
+      }
+      const captureId = randomUUID()
+      const kind = input.kind ?? "both"
+      const observation = this.observations.start(key, captureId,
+        { kind, maxEvents: input.maxEvents, durationMs: input.durationMs, filter: input.filter }, principalKey)
+      const domains = kind === "console" ? ["Runtime", "Log"] :
+        kind === "network" ? ["Network"] : ["Runtime", "Log", "Network"]
+      try {
+        await this.withControl(tab, "observe", async (send) => {
+          const unsubscribe = this.deps.sessions.onTabDebuggerEvent(key, tab.webContents, (method, params) => {
+            this.observations.accept(key, method, params)
+          })
+          const timer = setTimeout(() => {
+            if (this.observationSubscriptions.get(key)?.captureId !== captureId) return
+            this.observations.stop(key, captureId, "deadline", principalKey)
+            void this.releaseObservation(key)
+          }, observation.endsAt - observation.startedAt)
+          timer.unref?.()
+          this.observationSubscriptions.set(key, { captureId, principalKey, unsubscribe, timer, domains })
+          for (const domain of domains) await send(`${domain}.enable`, {})
+        })
+      } catch (error) {
+        await this.releaseObservation(key)
+        this.observations.cancel(key, captureId, principalKey)
+        throw error
+      }
+      return { observation }
+    }
+    const state = this.observations.status(key, input.captureId, principalKey)
+    if (!state) throw new BrowserTargetNotFoundError("Owned observation does not exist")
+    if (!state.active && this.observationSubscriptions.get(key)?.captureId === state.captureId)
+      await this.releaseObservation(key)
+    if (input.action === "status") return { observation: state }
+    if (input.action === "stop") {
+      const stopped = this.observations.stop(key, state.captureId, "user", principalKey)
+      await this.releaseObservation(key)
+      return { observation: stopped }
+    }
+    if (input.action === "cancel") {
+      const cancelled = this.observations.stop(key, state.captureId, "cancelled", principalKey)
+      await this.releaseObservation(key)
+      this.observations.cancel(key, state.captureId, principalKey)
+      return { observation: cancelled }
+    }
+    if (input.action === "export") {
+      const exported = this.observations.exportHar(key, state.captureId, principalKey)
+      if (!exported) throw new BrowserInvalidSelectorError("Stop a network capture before exporting sanitized HAR")
+      return { observation: { ...state, har: exported.har, harBytes: exported.bytes } }
+    }
+    throw new BrowserInvalidSelectorError("Unsupported observation action")
+  }
+
+  private releaseObservation(tabId: string): Promise<void> {
+    const current = this.observationSubscriptions.get(tabId)
+    if (!current) return this.observationCleanups.get(tabId) ?? Promise.resolve()
+    this.observationSubscriptions.delete(tabId)
+    clearTimeout(current.timer)
+    current.unsubscribe()
+    const tab = this.deps.registry.get(tabId)
+    if (!tab || tab.crashed) return Promise.resolve()
+    const cleanup = this.withControl(tab, "observe_cleanup", async (send) => {
+      for (const domain of current.domains) await send(`${domain}.disable`, {}).catch(() => undefined)
+    }).catch(() => undefined)
+    this.observationCleanups.set(tabId, cleanup)
+    return cleanup.finally(() => {
+      if (this.observationCleanups.get(tabId) === cleanup) this.observationCleanups.delete(tabId)
+    })
+  }
+
+  private async highlight(tabId: string | undefined, input: { target: ElementTarget }): Promise<HighlightOutput> {
     const tab = this.resolveTab(tabId)
     return this.withControl(tab, "highlight", async (send) => {
       const findExpr = await this.targetExpression(send, tab, input.target)
@@ -828,88 +1207,96 @@ export class BrowserOperations {
   // --- type / press / scroll --------------------------------------------------
   private async type(
     tabId: string | undefined,
-    input: { text: string; target?: ElementTarget; clear?: boolean; submit?: boolean },
+    input: { text: string; target?: ElementTarget; clear?: boolean; submit?: boolean; delayMs?: number },
   ): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(tabId)
     return this.withControl(tab, "type", async (send) => {
-      const focusExpr = input.target
-        ? await this.targetExpression(send, tab, input.target)
-        : "document.activeElement"
-      const encoded = JSON.stringify(input.text)
-      const clear = input.clear ?? false
-      const expression = `(() => {
-        try {
-          const target = ${focusExpr};
-          if (!target) return { notFound: true };
-          const isInput = (el) => el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement;
-          const isEditable = !!target.isContentEditable;
-          const control = isInput(target) ? target : isEditable ? target : null;
-          if (!control) return { notText: true };
-          const text = ${encoded};
-          if (clear) {
-            if (isEditable) control.innerText = '';
-            else control.value = '';
-          } else if (isEditable) {
-            control.innerText = (control.innerText || '') + text;
-          } else {
-            control.value = (control.value || '') + text;
+      validateTypingText(input.text)
+      const delayMs = input.delayMs ?? 0
+      if (!Number.isSafeInteger(delayMs) || delayMs < 0 || delayMs > 1000 || [...input.text].length * delayMs > 15000)
+        throw new BrowserInvalidSelectorError("Type delay must be a bounded per-character interval")
+      const targetExpr = input.target ? `(${await this.targetExpression(send, tab, input.target)})()` : undefined
+      const receiptID = randomUUID().replace(/-/g, "")
+      const prepared = (await this.evaluate(send, prepareTypingExpression(targetExpr, input.clear === true, receiptID), true)) as
+        { ok?: boolean; beforeLength?: number; reason?: string; notFound?: boolean }
+      if (prepared?.ok !== true) {
+        if (prepared?.notFound || prepared?.reason === "not-found")
+          throw new BrowserTargetNotFoundError("Typing target no longer exists")
+        throw new BrowserOperationFailedError(`Typing target was not ready: ${prepared?.reason ?? "unknown"}`)
+      }
+      let result: { ok?: boolean; start?: number; end?: number; reason?: string }
+      try {
+        const alive = await this.evaluate(send, typingReceiptAliveExpression(receiptID), true)
+        if (alive !== true) throw new BrowserTargetNotFoundError("Typing target lost focus or document identity")
+        if (input.text.length > 0) {
+          const chunks = delayMs > 0 ? [...input.text] : [input.text]
+          for (const chunk of chunks) {
+            await send("Input.insertText", { text: chunk })
+            if (delayMs > 0) await sleep(delayMs)
           }
-          control.dispatchEvent(new Event('input', { bubbles: true }));
-          control.dispatchEvent(new Event('change', { bubbles: true }));
-          const len = (control.innerText || control.value || '').length;
-          const selectionStart = control.selectionStart ?? len;
-          const selectionEnd = selectionStart;
-          if (!isEditable && !clear) control.setSelectionRange(len, len);
-          ${input.submit ? "control.closest('form')?.requestSubmit();" : ""}
-          return { ok: true, selectionStart, selectionEnd, submitted: ${input.submit ? "true" : "false"}, isEditable };
-        } catch (error) { return { error: String(error) }; }
-      })()`
-      const result = (await this.evaluate(send, expression, true)) as Record<string, unknown>
-      if (result["error"]) throw new BrowserOperationFailedError(String(result["error"]))
+        } else if (input.clear && (prepared.beforeLength ?? 0) > 0) {
+          const key = { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }
+          await send("Input.dispatchKeyEvent", { ...key, type: "keyDown" })
+          await send("Input.dispatchKeyEvent", { ...key, type: "keyUp" })
+        }
+        result = (await this.evaluate(send, finishTypingExpression(input.text, input.clear === true, receiptID), true)) as
+          { ok?: boolean; start?: number; end?: number; reason?: string }
+        if (result?.ok !== true) throw new BrowserOperationFailedError(`Native edit could not be verified: ${result?.reason ?? "unknown"}`)
+      } finally {
+        await this.evaluate(send, disposeTypingExpression(receiptID), true).catch(() => undefined)
+      }
+      if (input.submit) {
+        const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }
+        await send("Input.dispatchKeyEvent", { ...key, type: "keyDown", text: "\r" })
+        await send("Input.dispatchKeyEvent", { ...key, type: "keyUp" })
+      }
       return {
         typed: {
           value: input.text,
           caret: {
-            selectionStart: typeof result["selectionStart"] === "number" ? result["selectionStart"] : 0,
-            selectionEnd: typeof result["selectionEnd"] === "number" ? result["selectionEnd"] : input.text.length,
+            selectionStart: typeof result.start === "number" ? result.start : 0,
+            selectionEnd: typeof result.end === "number" ? result.end : input.text.length,
           },
-          submitted: result["submitted"] === true,
+          submitted: input.submit === true,
         },
       }
     })
   }
-  private async press(
-    tabId: string | undefined,
-    input: { key: string },
-  ): Promise<Record<string, unknown>> {
+  private async press(tabId: string | undefined, input: { key: string; target?: ElementTarget }): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(tabId)
-    const sequence = keySequence(input.key)
+    const sequence = cdpKeySequence(input.key)
     return this.withControl(tab, "press", async (send, cleanup) => {
       try {
         await send("Page.bringToFront")
         await send("Emulation.setFocusEmulationEnabled", { enabled: true })
+        const target = input.target ? `(${await this.targetExpression(send, tab, input.target)})()` : undefined
+        const receiptID = randomUUID().replace(/-/g, "")
+        const prepared = (await this.evaluate(send, prepareKeypressExpression(target, receiptID), true)) as
+          { ok?: boolean; reason?: string }
+        if (prepared?.ok !== true)
+          throw new BrowserTargetNotFoundError(`Keyboard target could not be focused: ${prepared?.reason ?? "unknown"}`)
         this.deps.registry.expectAgentInput({ kind: "key", key: sequence.key, code: sequence.code })
-        await send("Input.dispatchKeyEvent", {
-          type: "keyDown",
-          key: sequence.key,
-          code: sequence.code,
-          modifiers: sequence.modifiers,
-          windowsVirtualKeyCode: sequence.virtualKeyCode,
-          nativeVirtualKeyCode: sequence.virtualKeyCode,
-        })
-        await send("Input.dispatchKeyEvent", {
-          type: "keyUp",
-          key: sequence.key,
-          code: sequence.code,
-          modifiers: sequence.modifiers,
-          windowsVirtualKeyCode: sequence.virtualKeyCode,
-          nativeVirtualKeyCode: sequence.virtualKeyCode,
-        })
+        try {
+          const base = { key: sequence.key, code: sequence.code, modifiers: sequence.modifiers,
+            windowsVirtualKeyCode: sequence.virtualKeyCode, nativeVirtualKeyCode: sequence.virtualKeyCode }
+          await send("Input.dispatchKeyEvent", {
+            ...base, type: "keyDown",
+            ...(sequence.text === undefined ? {} : { text: sequence.text, unmodifiedText: sequence.unmodifiedText }),
+          })
+          await send("Input.dispatchKeyEvent", { ...base, type: "keyUp" })
+          const observed = (await this.evaluate(send,
+            finishKeypressExpression(receiptID, sequence.key, sequence.code, sequence.modifiers), true)) as
+              { ok?: boolean; reason?: string }
+          if (observed?.ok !== true)
+            throw new BrowserOperationFailedError(`Native keyboard event was not observed: ${observed?.reason ?? "unknown"}`)
+        } finally {
+          await this.evaluate(send, disposeKeypressExpression(receiptID), true).catch(() => undefined)
+        }
       } finally {
         await cleanup("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => undefined)
       }
       return {
-        pressed: { key: input.key, repeat: false, modifiers: modifierNames(sequence.modifiers) },
+        pressed: { key: input.key, repeat: false, modifiers: cdpModifierNames(sequence.modifiers) },
       }
     })
   }
@@ -919,78 +1306,122 @@ export class BrowserOperations {
   ): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(tabId)
     return this.withControl(tab, "scroll", async (send) => {
-      const targetExpr = input.target ? await this.targetExpression(send, tab, input.target) : "window"
-      const deltaX = input.delta?.x ?? 0
-      const deltaY = input.delta?.y ?? 0
-      const position =
-        input.to === "top" ? "target.scrollTo({top: 0, behavior: 'instant'});"
-        : input.to === "bottom" ? "target.scrollTo({top: target.scrollHeight, behavior: 'instant'});"
-        : input.to === "start" ? "target.scrollTo({left: 0, behavior: 'instant'});"
-        : input.to === "end" ? "target.scrollTo({left: target.scrollWidth, behavior: 'instant'});"
-        : `target.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: 'instant' });`
-      const expression = `(() => { try { const target = ${targetExpr}; if (!target) return { notFound: true }; ${position} return { ok: true }; } catch (error) { return { error: String(error) }; } })()`
-      const result = (await this.evaluate(send, expression, true)) as Record<string, unknown>
+      const targetExpr = input.target ? `(${await this.targetExpression(send, tab, input.target)})()` : undefined
+      const result = (await this.evaluate(send, scrollExpression(targetExpr, input), true)) as Record<string, unknown>
       if (result["notFound"]) throw new BrowserTargetNotFoundError("Scroll target not found")
-      if (result["error"]) throw new BrowserOperationFailedError(String(result["error"]))
-      const viewport = await this.readViewport(tab)
-      return { scrolled: { viewport, scrollX: viewport.scrollX, scrollY: viewport.scrollY } }
+      if (result["notScrollable"]) throw new BrowserTargetNotFoundError(
+        "Scroll target is not inside a scrollable container; target the scroll container or omit target to scroll the page",
+      )
+      if (result["ok"] !== true || !Number.isFinite(result["scrollX"]) || !Number.isFinite(result["scrollY"]) ||
+        !result["viewport"]) throw new BrowserOperationFailedError("Scroll state could not be confirmed")
+      return { scrolled: { viewport: result["viewport"], scrollX: result["scrollX"], scrollY: result["scrollY"] } }
     })
   }
-  // --- evaluate / wait_for ----------------------------------------------------
+  // --- WebMCP / evaluate / wait_for --------------------------------------------
+  private async webMcp(
+    tabId: string | undefined,
+    input: WebMcpListInput | WebMcpCallInput,
+  ): Promise<Record<string, unknown>> {
+    const tab = this.resolveTab(input.tabId ?? tabId)
+    return this.withControl(tab, "webmcp", async (send) => {
+      const loader = async (): Promise<string> => {
+        const tree = await send("Page.getFrameTree", {}) as {
+          frameTree?: { frame?: { loaderId?: string } }
+        }
+        const id = tree?.frameTree?.frame?.loaderId
+        if (!id) throw new BrowserOperationFailedError("WebMCP requires a stable main-frame document identity")
+        return id
+      }
+      const before = await loader()
+      const call = "name" in input ? input : undefined
+      if (call && call.documentId !== before) {
+        throw new BrowserControlInterruptedError(
+          "WebMCP page has navigated since the tool list was observed; list again before invoking anything.",
+        )
+      }
+      const expression = webMcpExpression(call
+        ? { name: call.name, signature: call.signature, input: call.input }
+        : null)
+      // Once evaluation starts, loss of its reply is ambiguous for calls. Do
+      // not turn a website-side effect into an ordinary retryable CDP error.
+      let value: unknown
+      try {
+        value = await this.evaluate(send, expression, true)
+      } catch (error) {
+        if (!call) throw error
+        throw new BrowserError(
+          "BrowserControlInterrupted",
+          "WebMCP evaluation was interrupted; website action may have executed. Inspect before replay.",
+          false,
+          undefined,
+          "dispatched_unconfirmed",
+        )
+      }
+      if (!value || typeof value !== "object" ||
+          typeof (value as { supported?: unknown }).supported !== "boolean") {
+        if (!call) throw new BrowserOperationFailedError("WebMCP returned an invalid browser-native registry response")
+        throw new BrowserError(
+          "BrowserOperationFailed",
+          "WebMCP invocation returned an invalid receipt; website action may have executed. Inspect before replay.",
+          false, undefined, "dispatched_unconfirmed",
+        )
+      }
+      let after: string
+      try {
+        after = await loader()
+      } catch (error) {
+        if (!call) throw error
+        throw new BrowserError(
+          "BrowserControlInterrupted",
+          "WebMCP document identity could not be verified after execution. Inspect before replay.",
+          false, undefined, "dispatched_unconfirmed",
+        )
+      }
+      if (after !== before) {
+        if (!call) throw new BrowserControlInterruptedError("WebMCP page navigated while discovering tools; list again.")
+        throw new BrowserError(
+          "BrowserControlInterrupted",
+          "WebMCP page navigated during the operation. It may have executed; inspect before replay.",
+          false, undefined, "dispatched_unconfirmed",
+        )
+      }
+      return {
+        webmcp: { ...(value as Record<string, unknown>), tabId: tab.runtimeTabId, documentId: before },
+      }
+    })
+  }
+
   private async evaluateOp(
     tabId: string | undefined,
-    input: { script: string; awaitPromise?: boolean; maxResultBytes?: number },
+    input: { script: string; args?: unknown[]; awaitPromise?: boolean; maxResultBytes?: number },
   ): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(tabId)
-    const maxBytes = Math.min(input.maxResultBytes ?? this.deps.maxResultBytes, this.deps.maxResultBytes)
     const value = await this.withControl(tab, "evaluate", async (send) =>
-      this.evaluate(send, input.script, input.awaitPromise ?? true),
+      this.evaluate(send, evaluationExpression(input.script, input.args), input.awaitPromise ?? true),
     )
-    const serialized = JSON.stringify(value)
-    if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
-      const prefix = serialized.slice(0, Math.max(0, maxBytes - 32))
-      let result: unknown = null
-      try {
-        result = JSON.parse(prefix) ?? null
-      } catch {
-        result = null
-      }
-      return { evaluated: { result, type: Array.isArray(value) ? "array" : typeof value, truncated: true } }
-    }
-    return {
-      evaluated: {
-        result: value === undefined ? null : value,
-        type: Array.isArray(value) ? "array" : typeof value,
-        truncated: false,
-      },
-    }
+    return { evaluated: boundedEvaluation(value, input.maxResultBytes, this.deps.maxResultBytes) }
   }
   private async waitFor(
     tabId: string | undefined,
-    input: { condition: { type: string; value?: string; text?: string; pattern?: string; script?: string; selector?: Locator }; state?: string; timeoutMs?: number },
+    input: {
+      condition?: WaitForInput["condition"]
+      target?: ElementTarget
+      state?: ElementWaitState
+      timeoutMs?: number
+    },
   ): Promise<WaitForOutput> {
     const tab = this.resolveTab(tabId)
+    if (!input.condition && !input.target) throw new BrowserInvalidSelectorError("wait_for requires condition or target")
     const deadline = Date.now() + Math.min(input.timeoutMs ?? 10_000, 60_000)
-    const conditionExpr = conditionExpression(input.condition)
-    const state = input.state ?? "visible"
+    const targetExpr = input.target
+      ? await this.withControl(tab, "wait_for", async (send) =>
+        `(${await this.targetExpression(send, tab, input.target!)})()`)
+      : undefined
+    const conditionExpr = waitPredicateExpression(input.condition, targetExpr, input.state)
     let satisfied = false
     while (Date.now() < deadline) {
       const result = await this.withControl(tab, "wait_for", async (send) =>
-        this.evaluate(
-          send,
-          `(() => {
-            const r = ${conditionExpr};
-            if (!r.found) return { satisfied: false };
-            if (r.element) {
-              const rect = r.element.getBoundingClientRect();
-              const visible = rect.width > 0 && rect.height > 0;
-              if (${state === "visible" ? "!visible" : "false"}) return { satisfied: false };
-              return { satisfied: true };
-            }
-            return { satisfied: true };
-          })()`,
-          true,
-        ),
+        this.evaluate(send, conditionExpr, true),
       )
       if ((result as { satisfied?: boolean }).satisfied) {
         satisfied = true
@@ -1001,7 +1432,7 @@ export class BrowserOperations {
     if (!satisfied) throw new BrowserTimeoutError("wait_for", input.timeoutMs ?? 10_000)
     return {
       waited: {
-        condition: input.condition as unknown as WaitForOutput["waited"]["condition"],
+        ...(input.condition ? { condition: input.condition } : {}),
         satisfied: true,
         at: { time: Date.now(), url: tab.url, title: tab.title },
       },
@@ -1010,32 +1441,66 @@ export class BrowserOperations {
   // --- recording --------------------------------------------------------------
   private async recordingStart(
     tabId: string | undefined,
-    input: { format?: string; maxBytes?: number; maxDurationMs?: number },
+    input: { format?: string; includeAudio?: boolean; maxBytes?: number; maxDurationMs?: number },
+    principal: BrowserPrincipal,
   ): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(tabId)
+    if (canDispatchTab(tab.owner, principal) !== "ok") throw new BrowserPermissionDeniedError()
+    const format = input.format ?? "jpeg-sequence"
+    if (format !== "jpeg-sequence" && format !== "webm")
+      throw new BrowserUnsupportedOperationError("Continuous GIF encoding is not implemented; choose jpeg-sequence or optional webm")
+    if (format === "webm" && !await supportsOptionalWebM())
+      throw new BrowserUnsupportedOperationError("WebM requires an available local FFmpeg/libvpx encoder; no encoder is bundled or installed automatically")
+    if (input.includeAudio)
+      throw new BrowserUnsupportedOperationError("Audio recording is not implemented")
+    if (this.activeRecordings.size > 0)
+      throw new BrowserOperationFailedError("A continuous browser recording is already active")
     const recordingId = randomUUID()
     const maxBytes = input.maxBytes ?? RECORDING_DEFAULT_MAX_BYTES
     const maxDurationMs = input.maxDurationMs ?? RECORDING_DEFAULT_MAX_DURATION_MS
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 64 * 1024 || maxBytes > RECORDING_DEFAULT_MAX_BYTES)
+      throw new BrowserOperationFailedError("Recording maxBytes must be between 65536 and 26214400")
+    if (!Number.isSafeInteger(maxDurationMs) || maxDurationMs < 1000 || maxDurationMs > RECORDING_DEFAULT_MAX_DURATION_MS)
+      throw new BrowserOperationFailedError("Recording duration must be between 1000 and 60000ms")
     const startedAt = Date.now()
     const frames: string[] = []
     let budget = maxBytes
+    let record!: ActiveRecording
+    const finishCapture = () => {
+      if (record.finished) return
+      record.finished = true
+      record.endedAt = Date.now()
+      clearTimeout(record.timer)
+      record.unsubscribe()
+      this.deps.registry.setRecording({ active: false })
+      void this.sendRaw(tab, "Page.stopScreencast", undefined, 1).catch(() => undefined)
+    }
     const unsubscribe = this.deps.sessions.onScreencastFrame((sourceTabId, params) => {
       if (sourceTabId !== tab.runtimeTabId) return
       if (typeof params["sessionId"] === "number") {
         this.sendRaw(tab, "Page.screencastFrameAck", { sessionId: params["sessionId"] }, 1).catch(() => undefined)
       }
-      if (typeof params["data"] !== "string") return
-      if (budget - params["data"].length < 0) {
-        this.sendRaw(tab, "Page.stopScreencast", undefined, 1).catch(() => undefined)
+      if (record.finished || record.stopping || typeof params["data"] !== "string") return
+      // Frames are untrusted CDP messages: bounded count, valid encoded bytes,
+      // no unbounded capture even when the host emits tiny or empty frames.
+      if (!params["data"] || !/^[A-Za-z0-9+/]+={0,2}$/.test(params["data"])) return
+      if (budget < params["data"].length || frames.length >= 720) {
+        finishCapture()
         return
       }
       budget -= params["data"].length
       frames.push(params["data"])
     })
-    const timer = setTimeout(() => {
-      this.sendRaw(tab, "Page.stopScreencast", undefined, 1).catch(() => undefined)
-    }, maxDurationMs)
-    const record: ActiveRecording = { recordingId, tabId: tab.runtimeTabId, startedAt, frames, timer, unsubscribe }
+    const timer = setTimeout(finishCapture, maxDurationMs)
+    const retentionTimer = setTimeout(
+      () => this.invalidateRecording(tab.runtimeTabId), maxDurationMs + 5 * 60_000,
+    )
+    timer.unref?.()
+    retentionTimer.unref?.()
+    record = {
+      recordingId, tabId: tab.runtimeTabId, startedAt, frames, timer, retentionTimer, unsubscribe,
+      finished: false, stopping: false, format, maxBytes, controller: new AbortController(),
+    }
     this.activeRecordings.set(recordingId, record)
     this.deps.registry.setRecording({ active: true, recordingId })
     try {
@@ -1047,80 +1512,139 @@ export class BrowserOperations {
           everyNthFrame: 1,
         })
       })
+      if (this.activeRecordings.get(recordingId) !== record ||
+        canDispatchTab(tab.owner, principal) !== "ok")
+        throw new BrowserControlInterruptedError("Recording ownership was revoked during startup")
     } catch (error) {
+      if (!tab.crashed)
+        await this.sendRaw(tab, "Page.stopScreencast", undefined, 1).catch(() => undefined)
       clearTimeout(timer)
+      clearTimeout(retentionTimer)
       unsubscribe()
       this.activeRecordings.delete(recordingId)
       this.deps.registry.setRecording({ active: false })
       throw error
     }
     return {
-      recording: { recordingId, format: input.format ?? "jpeg-sequence", startedAt, tabId: tab.runtimeTabId },
+      recording: { recordingId, format, startedAt, tabId: tab.runtimeTabId },
     }
   }
   private async recordingStop(
     tabId: string | undefined,
     input: { recordingId?: string },
+    principal: BrowserPrincipal,
+    context: BrowserDispatchContext,
   ): Promise<Record<string, unknown>> {
-    void tabId
-    const recordingId = input.recordingId ?? Array.from(this.activeRecordings.keys())[0]
+    const ownedTab = this.resolveTab(tabId)
+    if (canDispatchTab(ownedTab.owner, principal) !== "ok") throw new BrowserPermissionDeniedError()
+    const recordingId = input.recordingId ??
+      Array.from(this.activeRecordings.values()).find((record) => record.tabId === ownedTab.runtimeTabId)?.recordingId
     const record = recordingId ? this.activeRecordings.get(recordingId) : undefined
-    if (!record) throw new BrowserUnsupportedOperationError("No active recording to stop")
-    const stoppedAt = Date.now()
+    // Do not reveal the existence or contents of a different principal's
+    // recording even if its globally unique ID is supplied by an attacker.
+    if (!recordingId || !record || record.tabId !== ownedTab.runtimeTabId)
+      throw new BrowserUnsupportedOperationError("No active recording for the owned tab")
+    if (record.stopping) throw new BrowserOperationFailedError("The recording is already being stopped/encoded")
+    record.stopping = true
+    const stoppedAt = record.endedAt ?? Date.now()
     clearTimeout(record.timer)
+    clearTimeout(record.retentionTimer)
     this.deps.registry.setRecording({ active: false })
     const tab = this.deps.registry.get(record.tabId)
-    if (tab) {
-      try {
+    const cancel = () => record.controller.abort()
+    if (context.signal?.aborted) cancel()
+    context.signal?.addEventListener("abort", cancel, { once: true })
+    try {
+      if (!tab) throw new BrowserTabNotFoundError(record.tabId)
+      if (record.controller.signal.aborted)
+        throw new BrowserControlInterruptedError("Recording export cancelled before finalization")
+      if (!record.finished) {
         await this.withControl(tab, "recording_stop", async (send) => {
           await send("Page.stopScreencast")
         })
-      } finally {
-        record.unsubscribe()
-        this.activeRecordings.delete(recordingId)
       }
-    }
-    const dir = this.deps.recordingDirectory
-    mkdirSync(dir, { recursive: true })
-    const artifactPath = join(dir, `${recordingId}.html`)
-    writeFileSync(artifactPath, framesToHtml(record.frames))
-    const sizeBytes = record.frames.reduce((acc, frame) => acc + Math.ceil((frame.length * 3) / 4), 0)
-    return {
-      recording: {
-        recordingId,
+      if (this.activeRecordings.get(recordingId) !== record ||
+        canDispatchTab(tab.owner, principal) !== "ok" || record.controller.signal.aborted)
+        throw new BrowserControlInterruptedError("Recording ownership was revoked before export")
+      if (record.frames.length === 0)
+        throw new BrowserOperationFailedError("Screencast produced no JPEG frames; no recording artifact was written")
+
+      const artifactBytes = record.format === "webm"
+        ? await encodeWebM(record.frames, {
+            signal: record.controller.signal,
+            timeoutMs: 45_000,
+            maxOutputBytes: record.maxBytes,
+          })
+        : Buffer.from(framesToHtml(record.frames), "utf8")
+
+      // The encoding step can take time. Never write output if the human took
+      // the tab back, the guest closed, the request aborted, or another
+      // recording replaced this one while the encoder was running.
+      if (record.controller.signal.aborted ||
+        this.activeRecordings.get(recordingId) !== record ||
+        canDispatchTab(tab.owner, principal) !== "ok" ||
+        context.signal?.aborted || tab.crashed)
+        throw new BrowserControlInterruptedError("Recording authority expired during encoding")
+
+      const dir = this.deps.recordingDirectory
+      mkdirSync(dir, { recursive: true })
+      const ext = record.format === "webm" ? "webm" : "html"
+      const mime = record.format === "webm" ? "video/webm" : "text/html"
+      const artifactPath = join(dir, `${recordingId}.${ext}`)
+      // Cryptographically random recording ID and exclusive create: no
+      // unexpected overwrite of a pre-existing file in this directory.
+      writeFileSync(artifactPath, artifactBytes, { flag: "wx" })
+      return {
+        recording: {
+          recordingId,
           stoppedAt,
           durationMs: Math.max(0, stoppedAt - record.startedAt),
-        sizeBytes,
-        artifact: {
-          type: "file",
-          mime: "text/html",
-          url: `file://${artifactPath.replace(/\\/g, "/")}`,
-          path: artifactPath,
+          sizeBytes: artifactBytes.byteLength,
+          artifact: {
+            type: "file",
+            mime,
+            url: `file://${artifactPath.replace(/\\/g, "/")}`,
+            path: artifactPath,
+          },
         },
-      },
+      }
+    } catch (error) {
+      if (record.controller.signal.aborted || context.signal?.aborted)
+        throw new BrowserControlInterruptedError("Recording was cancelled or its owner changed")
+      if (error instanceof Error && error.message.startsWith("FFmpeg"))
+        throw new BrowserOperationFailedError("Optional WebM encoding failed; no recording artifact was created")
+      throw error
+    } finally {
+      context.signal?.removeEventListener("abort", cancel)
+      clearTimeout(record.timer)
+      clearTimeout(record.retentionTimer)
+      record.unsubscribe()
+      record.controller.abort()
+      record.frames.length = 0
+      if (this.activeRecordings.get(recordingId) === record)
+        this.activeRecordings.delete(recordingId)
     }
   }
   // --- premium: query / profiler ----------------------------------------------
   private async query(
     tabId: string | undefined,
-    input: { selector?: string; role?: string; text?: string; maxResults?: number },
+    input: QueryInput,
   ): Promise<QueryOutput> {
     const tab = this.resolveTab(tabId)
-    const maxResults = Math.min(input.maxResults ?? 50, 100)
-    const locator: Locator = input.selector
-      ? { type: "css", value: input.selector }
-      : input.role
-        ? { type: "role", value: input.role }
-        : input.text
-          ? { type: "text", value: input.text }
-          : { type: "css", value: "*" }
+    const maxResults = Math.min(input.maxResults ?? 20, 100)
+    const locator: Locator = input.target
+    if (!locator || typeof locator.type !== "string" || typeof locator.value !== "string")
+      throw new BrowserInvalidSelectorError("Browser query requires the canonical typed target locator")
     const result = await this.withControl(tab, "query", async (send) =>
       this.evaluate(send, queryElementsScript(locator, maxResults), true),
     )
     const parsed = result as { matches?: Array<Record<string, unknown>>; count?: number; truncated?: boolean } | null
     const matches: QueryMatch[] = (parsed?.matches ?? []).map((raw) => {
       const rect = asRect(raw["rect"])
-      const center = asPoint(raw["center"]) ?? { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) }
+      const center = asPoint(raw["center"]) ?? {
+        x: Math.round(rect.x + rect.width / 2),
+        y: Math.round(rect.y + rect.height / 2),
+      }
       const selector = asSelector(raw["selector"])
       const position: QueryMatch["position"] =
         raw["position"] === "static" ||
@@ -1134,6 +1658,7 @@ export class BrowserOperations {
         ...(typeof raw["role"] === "string" ? { role: raw["role"] } : {}),
         ...(typeof raw["name"] === "string" ? { name: raw["name"] } : {}),
         ...(selector ? { selector } : {}),
+        ...(locator.scope ? { scope: locator.scope } : {}),
         rect,
         center,
         visibility: raw["visibility"] === "hidden" ? "hidden" : "visible",
@@ -1152,7 +1677,10 @@ export class BrowserOperations {
       },
     }
   }
-  private async profilerStart(tabId: string | undefined, input?: { component?: string }): Promise<Record<string, unknown>> {
+  private async profilerStart(
+    tabId: string | undefined,
+    input?: { component?: string },
+  ): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(tabId)
     const component = input?.component
     return this.withControl(tab, "profiler_start", async (send) => {
@@ -1164,17 +1692,25 @@ export class BrowserOperations {
           "No React DevTools renderer is connected to this page. Install or enable React DevTools, then reload the page before profiling.",
         )
       }
-      const started = (await this.evaluate(send, profilerStartScript(component), true)) as
-        | { noReact?: boolean; noDevtools?: boolean; already?: boolean; started?: boolean }
-        | null
+      const started = (await this.evaluate(send, profilerStartScript(component), true)) as {
+        noReact?: boolean
+        noDevtools?: boolean
+        already?: boolean
+        started?: boolean
+      } | null
       if (started?.noReact) throw new BrowserNotAReactAppError()
       if (started?.noDevtools) {
-        throw new BrowserOperationFailedError("React DevTools disconnected before profiling could start. Reload the page and retry.")
+        throw new BrowserOperationFailedError(
+          "React DevTools disconnected before profiling could start. Reload the page and retry.",
+        )
       }
       return { started: { snapshotVersion: this.deps.registry.get(tab.runtimeTabId)?.snapshotVersion ?? 0 } }
     })
   }
-  private async profilerStop(tabId: string | undefined, _input?: { component?: string }): Promise<Record<string, unknown>> {
+  private async profilerStop(
+    tabId: string | undefined,
+    _input?: { component?: string },
+  ): Promise<Record<string, unknown>> {
     const tab = this.resolveTab(tabId)
     const result = await this.withControl(tab, "profiler_stop", async (send) =>
       this.evaluate(send, profilerStopScript(), true),
@@ -1233,14 +1769,19 @@ export class BrowserOperations {
   }
   // --- helpers ----------------------------------------------------------------
   private resolveTab(tabId?: string): GuestRecord {
-    const tab = this.deps.registry.requireTab(tabId)
-    if (tab) return tab
+    // Explicit identity is authoritative: never redirect stale IDs to the
+    // active tab (potentially owned by a different controller).
+    if (tabId !== undefined) {
+      const tab = this.deps.registry.requireTab(tabId)
+      if (tab) return tab
+      throw new BrowserTabNotFoundError(tabId)
+    }
     const active = this.deps.registry.activeTab
     if (active) return active
     throw new BrowserTabNotFoundError(tabId)
   }
   private activeTab(tabId?: string): GuestRecord | undefined {
-    return this.deps.registry.requireTab(tabId) ?? this.deps.registry.activeTab
+    return tabId === undefined ? this.deps.registry.activeTab : this.deps.registry.requireTab(tabId)
   }
   private async withControl<T>(
     tab: GuestRecord,
@@ -1262,8 +1803,19 @@ export class BrowserOperations {
     }
   }
   /** Fire a CDP command with a short permit wait (frame acks / teardown). */
-  private sendRaw(tab: GuestRecord, method: string, params?: Record<string, unknown>, waitMs = 15_000): Promise<unknown> {
-    return this.deps.sessions.withSession(tab.runtimeTabId, tab.webContents, "raw", (send) => send(method, params), waitMs)
+  private sendRaw(
+    tab: GuestRecord,
+    method: string,
+    params?: Record<string, unknown>,
+    waitMs = 15_000,
+  ): Promise<unknown> {
+    return this.deps.sessions.withSession(
+      tab.runtimeTabId,
+      tab.webContents,
+      "raw",
+      (send) => send(method, params),
+      waitMs,
+    )
   }
   private async evaluate(send: SendCommand, expression: string, awaitPromise: boolean): Promise<unknown> {
     const response = (await send("Runtime.evaluate", {
@@ -1271,12 +1823,13 @@ export class BrowserOperations {
       awaitPromise,
       returnByValue: true,
       userGesture: true,
-    })) as { result?: { value?: unknown; description?: string }; exceptionDetails?: { text?: string; exception?: { description?: string } } }
+    })) as {
+      result?: { value?: unknown; description?: string }
+      exceptionDetails?: { text?: string; exception?: { description?: string } }
+    }
     if (response.exceptionDetails) {
       const detail =
-        response.exceptionDetails.exception?.description ??
-        response.exceptionDetails.text ??
-        "Evaluation failed"
+        response.exceptionDetails.exception?.description ?? response.exceptionDetails.text ?? "Evaluation failed"
       throw new BrowserOperationFailedError(String(detail))
     }
     return response.result?.value
@@ -1298,6 +1851,7 @@ export class BrowserOperations {
       }
       const ref = this.deps.registry.getSnapshotRefs(tab.runtimeTabId)?.get(target.ref) as SnapshotRef | undefined
       if (!ref) throw new BrowserStaleRefError(target.ref, version, target.snapshotVersion)
+      await this.assertCurrentRef(send, tab, target, ref)
       return {
         coords: { x: ref.x, y: ref.y },
         resolved: {
@@ -1332,7 +1886,17 @@ export class BrowserOperations {
     if (isLocator(target)) {
       const result = (await this.evaluate(send, resolveElementScript(target, false), true)) as
         | { error: string }
-        | { center?: { x: number; y: number }; rect?: { x: number; y: number; width: number; height: number }; selector?: { kind: string; value: string; confidence: string }; role?: string | null; name?: string | null; state?: Record<string, unknown>; display?: string | null; position?: string | null; zIndex?: number | null }
+        | {
+            center?: { x: number; y: number }
+            rect?: { x: number; y: number; width: number; height: number }
+            selector?: { kind: string; value: string; confidence: string }
+            role?: string | null
+            name?: string | null
+            state?: Record<string, unknown>
+            display?: string | null
+            position?: string | null
+            zIndex?: number | null
+          }
         | null
       if (result && "error" in result) throw new BrowserInvalidSelectorError(result.error)
       if (!result || !result.center) throw new BrowserTargetNotFoundError()
@@ -1376,7 +1940,9 @@ export class BrowserOperations {
       if (elementTarget.snapshotVersion !== version) {
         throw new BrowserStaleRefError(elementTarget.ref, version, elementTarget.snapshotVersion)
       }
-      const ref = this.deps.registry.getSnapshotRefs(tab.runtimeTabId)?.get(elementTarget.ref) as SnapshotRef | undefined
+      const ref = this.deps.registry.getSnapshotRefs(tab.runtimeTabId)?.get(elementTarget.ref) as
+        | SnapshotRef
+        | undefined
       if (!ref) throw new BrowserStaleRefError(elementTarget.ref, version, elementTarget.snapshotVersion)
       if (ref.selector) return ref.selector
       const fallback: ElementTarget = ref.locator ?? { x: ref.x, y: ref.y }
@@ -1394,9 +1960,17 @@ export class BrowserOperations {
         | null
       if (result && "error" in result) throw new BrowserInvalidSelectorError(result.error)
       const selector = result?.selector?.value
-      if (!selector) throw new BrowserTargetNotFoundError("Visual target could not be converted to a stable CSS selector")
+      if (!selector)
+        throw new BrowserTargetNotFoundError("Visual target could not be converted to a stable CSS selector")
       return selector
     })
+  }
+  /** Fail closed before using a snapshot binding whose document or DOM position has changed. */
+  private async assertCurrentRef(send: SendCommand, tab: GuestRecord, target: RefTarget, ref: SnapshotRef): Promise<void> {
+    const frame = await send("Page.getFrameTree") as { frameTree?: { frame?: { loaderId?: string } } }
+    const result = await this.evaluate(send, referenceCheckExpression(ref.selector), true)
+    if (!isFreshReference(ref, frame?.frameTree?.frame?.loaderId, result))
+      throw new BrowserStaleRefError(target.ref, tab.snapshotVersion, target.snapshotVersion)
   }
   /** Build the in-page expression that finds the element for a target. */
   private async targetExpression(send: SendCommand, tab: GuestRecord, target: ElementTarget): Promise<string> {
@@ -1406,9 +1980,9 @@ export class BrowserOperations {
         throw new BrowserStaleRefError(target.ref, version, target.snapshotVersion)
       }
       const ref = this.deps.registry.getSnapshotRefs(tab.runtimeTabId)?.get(target.ref) as SnapshotRef | undefined
-      if (ref?.locator) return findLocatorExpression(ref.locator)
-      if (ref) return findCoordsExpression(ref.x, ref.y)
-      throw new BrowserStaleRefError(target.ref, version, target.snapshotVersion)
+      if (!ref) throw new BrowserStaleRefError(target.ref, version, target.snapshotVersion)
+      await this.assertCurrentRef(send, tab, target, ref)
+      return `function() { return document.querySelector(${JSON.stringify(ref.selector)}); }`
     }
     if (isLocator(target)) return findLocatorExpression(target)
     if (isCoords(target)) return findCoordsExpression(target.x, target.y)
@@ -1430,7 +2004,11 @@ export class BrowserOperations {
     if (tab.crashed) return { width: 0, height: 0, dpr: 1, scrollX: 0, scrollY: 0 }
     try {
       const result = await this.withControl(tab, "readViewport", async (send) =>
-        this.evaluate(send, "({ width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio, scrollX: window.scrollX, scrollY: window.scrollY })", true),
+        this.evaluate(
+          send,
+          "({ width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio, scrollX: window.scrollX, scrollY: window.scrollY })",
+          true,
+        ),
       )
       const parsed = (result ?? {}) as Record<string, unknown>
       const viewport: Viewport = {
@@ -1479,11 +2057,37 @@ interface ActiveRecording {
   startedAt: number
   frames: string[]
   timer: ReturnType<typeof setTimeout>
+  retentionTimer: ReturnType<typeof setTimeout>
   unsubscribe: () => void
+  finished: boolean
+  stopping: boolean
+  format: "jpeg-sequence" | "webm"
+  maxBytes: number
+  controller: AbortController
+  endedAt?: number
 }
 // --- small helpers -----------------------------------------------------------
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-const emptyState = (): ElementState => ({ visible: false, enabled: true, checked: false, focused: false, readonly: false })
+function decodeScreenshotData(data: string, format: "png" | "jpeg"): Buffer {
+  const validBase64 = data.length > 0 && data.length % 4 === 0 &&
+    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data)
+  if (!validBase64) throw new BrowserOperationFailedError("Screenshot capture returned invalid image data")
+  const buffer = Buffer.from(data, "base64")
+  if (buffer.toString("base64") !== data)
+    throw new BrowserOperationFailedError("Screenshot capture returned invalid image data")
+  const validImage = format === "png"
+    ? buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    : buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
+  if (!validImage) throw new BrowserOperationFailedError("Screenshot capture returned invalid image data")
+  return buffer
+}
+const emptyState = (): ElementState => ({
+  visible: false,
+  enabled: true,
+  checked: false,
+  focused: false,
+  readonly: false,
+})
 const asRect = (value: unknown): { x: number; y: number; width: number; height: number } => {
   const record = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>
   return {
@@ -1503,7 +2107,10 @@ const asSelector = (value: unknown): ElementSelector | undefined => {
   if (typeof record["value"] !== "string") return undefined
   const confidence = record["confidence"] === "high" || record["confidence"] === "med" ? record["confidence"] : "low"
   const kind =
-    record["kind"] === "testid" || record["kind"] === "id" || record["kind"] === "aria" || record["kind"] === "role-name"
+    record["kind"] === "testid" ||
+    record["kind"] === "id" ||
+    record["kind"] === "aria" ||
+    record["kind"] === "role-name"
       ? record["kind"]
       : "structural"
   return { kind, value: record["value"], confidence }
@@ -1650,7 +2257,14 @@ const modifierNames = (bitmask: number): string[] => {
   if (bitmask & 8) names.push("shift")
   return names
 }
-const conditionExpression = (condition: { type: string; value?: string; text?: string; pattern?: string; script?: string; selector?: Locator }): string => {
+const conditionExpression = (condition: {
+  type: string
+  value?: string
+  text?: string
+  pattern?: string
+  script?: string
+  selector?: Locator
+}): string => {
   switch (condition.type) {
     case "selector": {
       const locator = condition.selector ?? { type: "css" as const, value: condition.value ?? "" }
@@ -1677,73 +2291,7 @@ const conditionExpression = (condition: { type: string; value?: string; text?: s
       throw new BrowserUnsupportedOperationError(`Unsupported condition kind ${condition.type}`)
   }
 }
-const buildA11yTree = (axTree: unknown, maxDepth: number): A11yNode[] => {
-  const raw = axTree as { nodes?: Array<Record<string, unknown>> } | null
-  if (!raw || !Array.isArray(raw.nodes)) return []
-  const nodes = raw.nodes
-  const byId = new Map<number, Record<string, unknown>>()
-  for (const node of nodes) {
-    if (typeof node["nodeId"] === "number") byId.set(node["nodeId"], node)
-  }
-  const convert = (node: Record<string, unknown>, depth: number): A11yNode | null => {
-    if (depth > maxDepth) return null
-    const role =
-      typeof node["role"] === "object" && node["role"] !== null
-        ? String((node["role"] as Record<string, unknown>)["value"] ?? "generic")
-        : "generic"
-    if (role === "none" || role === "presentation") return null
-    const name =
-      typeof node["name"] === "object" && node["name"] !== null
-        ? String((node["name"] as Record<string, unknown>)["value"] ?? "")
-        : ""
-    const value =
-      typeof node["value"] === "object" && node["value"] !== null
-        ? String((node["value"] as Record<string, unknown>)["value"] ?? undefined)
-        : undefined
-    const states: string[] = []
-    if (Array.isArray(node["states"])) {
-      for (const state of node["states"]) {
-        if (typeof state === "object" && state !== null) {
-          const record = state as Record<string, unknown>
-          const key = String(record["name"] ?? "")
-          if (key && record["value"] !== false) states.push(key)
-        }
-      }
-    }
-    const children: A11yNode[] = []
-    for (const child of Array.isArray(node["childIds"]) ? (node["childIds"] as number[]) : []) {
-      const childNode = byId.get(child)
-      if (!childNode) continue
-      const converted = convert(childNode, depth + 1)
-      if (converted) children.push(converted)
-    }
-    const box = (typeof node["boundingBox"] === "object" && node["boundingBox"] !== null ? node["boundingBox"] : {}) as Record<string, unknown>
-    const w = Number(box["width"] ?? 0)
-    const h = Number(box["height"] ?? 0)
-    const target =
-      w > 0 && h > 0
-        ? {
-            locator: { type: "role" as const, value: name ? `${role}: "${name}"` : role },
-            rect: { x: Math.round(Number(box["x"] ?? 0)), y: Math.round(Number(box["y"] ?? 0)), width: Math.round(w), height: Math.round(h) },
-          }
-        : undefined
-    return { role, name, value, states, ...(target ? { target } : {}), children }
-  }
-  const roots: A11yNode[] = []
-  for (const node of nodes) {
-    const isRoot =
-      node["nodeId"] === 1 ||
-      (typeof node["parentId"] !== "number" &&
-        !Array.from(byId.values()).some(
-          (n) => Array.isArray(n["childIds"]) && (n["childIds"] as number[]).includes(node["nodeId"] as number),
-        ))
-    if (isRoot) {
-      const converted = convert(node, 0)
-      if (converted) roots.push(converted)
-    }
-  }
-  return roots
-}
+export { buildA11yTree } from "./a11y-tree"
 const framesToHtml = (frames: string[]): string => {
   const images = frames
     .map((frame) => `<img src="data:image/jpeg;base64,${frame}" alt="" style="display:none">`)

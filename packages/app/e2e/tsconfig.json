@@ -16,6 +16,7 @@
     "./regression/new-session-panel-corner.spec.ts",
     "./regression/session-timeline-accessibility.spec.ts",
     "./regression/session-timeline-context-resize.spec.ts",
+    "./regression/subagent-child-navigation.spec.ts",
     "./utils/**/*.ts"
   ]
 }

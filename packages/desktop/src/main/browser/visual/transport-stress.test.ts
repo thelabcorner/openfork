@@ -15,6 +15,7 @@ afterEach(async () => {
 const environment = { engineMajor: 140, appearance: "dark" as const, snapeyeVersion: "0.4.0", snapdomVersion: "3.0.0" }
 const context = (directory: string, requestId: string): BrowserDispatchContext => ({
   requestId,
+  principal: { kind: "session", sessionId: "ses-transport" },
   sessionId: "ses-transport",
   windowId: "win-transport",
   workspaceId: "workspace-transport",

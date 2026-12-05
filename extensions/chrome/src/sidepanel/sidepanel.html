@@ -44,6 +44,8 @@
       }
       button:disabled { opacity: 0.5; cursor: default; }
       button.secondary { background: transparent; color: var(--fg); }
+      .agent-toggle { display: flex; gap: 10px; align-items: start; cursor: pointer; }
+      .agent-toggle input { margin-top: 3px; accent-color: var(--accent); }
       code { font-size: 11px; background: var(--border); padding: 1px 4px; border-radius: 4px; }
       .mono { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
       .hint { font-size: 11px; color: var(--muted); margin-top: 8px; }
@@ -65,6 +67,15 @@
         <button id="btn-reconnect">Reconnect</button>
       </div>
       <p class="hint" id="status-hint"></p>
+    </div>
+
+    <div class="card">
+      <label class="agent-toggle"><input id="agent-foreground-opt-in" type="checkbox" />
+        <span><strong>Allow agent-requested tab focus</strong>
+          <span class="hint" style="display:block">Off by default. Agents may bring an important new tab to the front only when you enable this.</span>
+        </span>
+      </label>
+      <p class="hint" id="agent-focus-status" aria-live="polite"></p>
     </div>
 
     <div class="card">

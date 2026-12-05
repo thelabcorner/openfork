@@ -93,6 +93,8 @@ const make = (options: SqliteWorkerOptions) =>
               maxDelayMs: 160,
             })
           : request()).pipe(
+          // Only a returned native worker result is an ACK that BEGIN took the WAL writer slot.
+          Effect.tap(() => Effect.sync(() => endStatement(true))),
           Effect.catch((cause) => failStatement(cause, query)),
           Effect.ensuring(Effect.sync(endStatement)),
         )

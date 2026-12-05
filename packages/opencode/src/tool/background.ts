@@ -32,10 +32,16 @@ export const Parameters = Schema.Struct({
     description: "Job id. Required for status/read/wait/send/kill; optional custom id when action=monitor.",
   }),
   offset: Schema.optional(NonNegativeInt).annotate({
-    description: "For 'read': 1-indexed line to start from (default 1)",
+    description: "For 'read': 1-indexed line to start from (default 1); use byteOffset for continued pages.",
+  }),
+  byteOffset: Schema.optional(NonNegativeInt).annotate({
+    description: "For 'read': 0-indexed byte position; use the returned endByteOffset, not offset.",
+  }),
+  maxBytes: Schema.optional(PositiveInt).annotate({
+    description: "For 'read': maximum source bytes per page (4–32768, default 32768).",
   }),
   limit: Schema.optional(PositiveInt).annotate({
-    description: "For 'read': max lines (default 2000). For 'list': max rows (default 20, maximum 50).",
+    description: "For 'read': max lines (default and maximum 2000), subject to byte limit. For 'list': max rows (default 20, maximum 50).",
   }),
   scope: Schema.optional(Schema.Literals(["project", "session", "global"])).annotate({
     description: "For 'list': project (default, cross-session), current session, or explicit bounded global artifact history.",
@@ -143,18 +149,6 @@ export const BackgroundTool = Tool.define(
       return userChildEnvironment(process.env, extra.env)
     })
 
-    const readLog = Effect.fn("BackgroundTool.readLog")(function* (logPath: string, offset: number, limit: number) {
-      const text = yield* fs.readFileStringSafe(logPath)
-      if (!text) return "(no output yet)"
-      const lines = text.replace(/\n/g, "\n").split("\n")
-      const start = Math.max(0, offset - 1)
-      const shown = lines.slice(start, start + limit)
-      const out = shown.join("\n") || "(no output yet)"
-      if (start + shown.length < lines.length) {
-        return `${out}\n...\n(Showing lines ${start + 1}-${start + shown.length} of ${lines.length}; use offset=${start + shown.length + 1} to continue)`
-      }
-      return out
-    })
 
     const jobRow = Effect.fn("BackgroundTool.jobRow")(function* (id: string) {
       const entry = yield* jobs.get(id)
@@ -428,8 +422,8 @@ export const BackgroundTool = Tool.define(
                   if (info?.status === "error" && info.error) lines.push(`Error: ${info.error}`)
                   if (info?.status === "completed" && info.output) {
                     lines.push("")
-                    lines.push("Output tail:")
-                    lines.push(info.output.slice(0, 2000))
+                     lines.push("Retained output preview (up to 2000 bytes):")
+                     lines.push(BackgroundList.clipUtf8(info.output, 2000))
                   }
                   lines.push("</job>")
                   return {
@@ -453,12 +447,34 @@ export const BackgroundTool = Tool.define(
                   if (!row) throw new Error(`No such job: ${params.id}`)
                   const logPath = row.logPath ?? (BackgroundList.validID(params.id) ? JobArtifacts.artifactPaths(params.id).logPath : undefined)
                   if (!logPath) throw new Error(`No such job: ${params.id}`)
-                  const offset = params.offset ?? 1
-                  const limit = params.limit ?? 2000
-                  const output = yield* readLog(logPath, offset, limit)
-                  return {
-                    title: `background read ${params.id}`,
-                    metadata: { action: "read", jobId: params.id, logPath },
+                   const page = yield* JobArtifacts.readJobLogPage(params.id, logPath, {
+                     offset: params.offset, byteOffset: params.byteOffset,
+                     limit: Math.min(params.limit ?? 2000, Math.max(1, (cfg.tool_output?.max_lines ?? 2000) - 4)),
+                     maxBytes: Math.min(params.maxBytes ?? JobArtifacts.MAX_JOB_LOG_PAGE_BYTES,
+                       Math.max(4, (cfg.tool_output?.max_bytes ?? 50 * 1024) - 512)),
+                     signal: ctx.abort,
+                   })
+                   const metadata = { action: "read", jobId: params.id, logPath, status: row.status, logState: page.state }
+                   if (page.state !== "ok") {
+                     return {
+                       title: `background read ${params.id}`,
+                       metadata,
+                       output: page.state === "missing"
+                         ? "Job log unavailable: the artifact is missing. This does not establish that the job produced no output."
+                         : page.state === "scan-limit"
+                           ? `Line offset requires scanning more than ${JobArtifacts.MAX_JOB_LOG_LINE_SCAN_BYTES} bytes. Read with byteOffset:0 and continue using endByteOffset.`
+                           : `Requested offset is beyond the sampled log (${page.snapshotBytes} bytes). No output was read.`,
+                     }
+                   }
+                   const output = [
+                     page.text || (page.snapshotBytes === 0 ? "(no output yet)" : "(at sampled end of log)"),
+                     page.lossy ? "[Log contains invalid UTF-8; text projection is lossy.]" : "",
+                     `[Log bytes ${page.startByteOffset}–${page.endByteOffset} of sampled ${page.snapshotBytes}. ${page.more ? "More output available;" : "Sampled end; running logs may grow;"} continue with byteOffset:${page.endByteOffset}.]`,
+                   ].filter(Boolean).join("\n")
+                   return {
+                     title: `background read ${params.id}`,
+                     metadata: { ...metadata, startByteOffset: page.startByteOffset, endByteOffset: page.endByteOffset,
+                       snapshotBytes: page.snapshotBytes, truncated: page.more, lossy: page.lossy },
                     output,
                   }
                 }
@@ -471,8 +487,16 @@ export const BackgroundTool = Tool.define(
                   })
                   if (!result.info) {
                     const stale = yield* jobRow(params.id)
-                    if (stale?.status === "unknown")
-                      throw new Error(`Job ${params.id} is not attached to this instance; its runtime state is unknown`)
+                     if (stale?.status === "unknown")
+                       throw new Error(`Job ${params.id} is not attached to this instance; its runtime state is unknown`)
+                     if (stale && ["completed", "error", "cancelled"].includes(stale.status)) {
+                       return {
+                         title: `background wait ${params.id}`,
+                         metadata: { action: "wait", jobId: params.id, status: stale.status, logPath: stale.logPath,
+                           exit: stale.exit ?? null, timedOut: false, source: "terminal-artifact" },
+                         output: `Job ${params.id} already ${stale.status} (durable terminal artifact). Use background read for retained log output.`,
+                       }
+                     }
                     throw new Error(`No such job: ${params.id}`)
                   }
                   const info = result.info
@@ -481,7 +505,8 @@ export const BackgroundTool = Tool.define(
                     `<job id="${info.id}" status="${info.status}">`,
                     `Status: ${info.status}${exit !== null ? ` (exit ${exit})` : ""}`,
                     ...(info.error ? [`Error: ${info.error}`] : []),
-                    ...(info.output ? ["", "Output tail:", info.output.slice(0, 2000)] : []),
+                     ...(result.timedOut ? ["Wait deadline elapsed; this wait did not cancel the job."] : []),
+                     ...(info.output ? ["", "Retained output preview (up to 2000 bytes):", BackgroundList.clipUtf8(info.output, 2000)] : []),
                     "</job>",
                   ]
                   return {

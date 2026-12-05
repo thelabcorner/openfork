@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | `opencode` (Zen) | Connected Zen identity, optional qualified legacy model alias | **Adaptive**, **Round Robin**, or an independent explicit account pin | Unified Zen account roster and window quota projections |
 | `opencode-go` (Go) | Connected Zen/Go identity, optional qualified legacy model alias | **Adaptive**, **Round Robin**, or an independent explicit account pin | Unified account roster and Go allowance windows |
-| `workbuddy` | Provider-owned `@wb-...` catalog-qualified account variants | WorkBuddy's provider-default routing or explicit catalog account selection; *not* a Zen/Go account-strategy control | WorkBuddy credit and model-entitlement projections |
+| `workbuddy` | Provider-owned `@wb-...` catalog-qualified account variants, plus the bare catalog model | **Adaptive**, **Round Robin**, exported Provider default, or an independent catalog-qualified account pin | WorkBuddy credit and model-entitlement projections |
 | `openrouter` | One provider key with separately selectable upstream providers | OpenRouter-specific upstream selection, independent of OpenFork Zen/Go account strategies | Provider quota and credits |
 | Other providers | Provider-native model IDs | Provider-specific; never implicitly enroll in the hosted account strategy router | Provider-owned |
 

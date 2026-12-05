@@ -217,6 +217,12 @@ export const Locator = Schema.Struct({
   type: Schema.Literals(["css", "text", "role", "testid", "xpath", "placeholder", "label", "name"]),
   value: Schema.String,
   exact: Schema.optional(Schema.Boolean),
+  /** Explicit same-origin iframe and open shadow-root traversal. No implicit
+   * cross-origin frame fallback, shadow piercing, or tab enumeration. */
+  scope: Schema.optional(Schema.Struct({
+    frame: Schema.optional(Schema.String),
+    shadowHosts: Schema.optional(Schema.Array(Schema.String)),
+  })),
 })
 export type Locator = Schema.Schema.Type<typeof Locator>
 
@@ -350,17 +356,33 @@ export const StatusInput = Schema.Struct({
   timeoutMs: Schema.optional(Schema.Number),
 })
 
+/** Voluntary handoff of the current owner's tab to the user. Release must not
+ * grant implicit future claim/resumption authority. */
+export const ReleaseInput = Schema.Struct({
+  tabId: Schema.String,
+  timeoutMs: Schema.optional(Schema.Number),
+})
+export const ReleaseOutput = Schema.Struct({
+  released: Schema.Struct({ tabId: Schema.String, owner: HostOwner }),
+})
+
 export const OpenInput = Schema.Struct({
   url: Schema.String,
+  /** Explicitly choose existing Chrome, the embedded browser, or automatic
+   * selection. chrome is strict: do not silently fall back to Electron. */
+  lane: Schema.optional(Schema.Literals(["auto", "chrome", "webview"])),
   tabId: Schema.optional(Schema.String),
   claim: Schema.optional(Schema.Boolean),
   newTab: Schema.optional(Schema.Boolean),
+  /** Short, agent-chosen visible label for the workflow's Chrome tab group. */
+  groupName: Schema.optional(Schema.String),
   activate: Schema.optional(Schema.Boolean),
   appearance: Schema.optional(Schema.Literals(["system", "light", "dark"])),
   timeoutMs: Schema.optional(Schema.Number),
 })
 
 export const NavigateInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
   url: Schema.String,
   waitUntil: Schema.optional(Schema.Literals(["load", "domcontentloaded", "networkidle", "commit"])),
   timeoutMs: Schema.optional(Schema.Number),
@@ -403,21 +425,11 @@ export const ScreenshotInput = Schema.Struct({
 // These intentionally mirror Desktop's SnapEye path-safety identifiers so bad
 // identity never crosses the broker boundary merely to be rejected later by
 // the host store. Baseline names may contain single dots; `..` is forbidden.
-const VisualName = Schema.String.check(
-  Schema.isPattern(/^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
-)
-const VisualRunId = Schema.String.check(
-  Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/),
-)
+const VisualName = Schema.String.check(Schema.isPattern(/^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/))
+const VisualRunId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/))
 const VisualSelector = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096))
-const VisualWaitMs = Schema.Number.check(
-  Schema.isGreaterThanOrEqualTo(0),
-  Schema.isLessThanOrEqualTo(60_000),
-)
-const VisualTimeoutMs = Schema.Number.check(
-  Schema.isGreaterThanOrEqualTo(1),
-  Schema.isLessThanOrEqualTo(60_000),
-)
+const VisualWaitMs = Schema.Number.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(60_000))
+const VisualTimeoutMs = Schema.Number.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(60_000))
 const VisualOperationTimeoutMs = Schema.Number.check(
   Schema.isGreaterThanOrEqualTo(1),
   Schema.isLessThanOrEqualTo(120_000),
@@ -426,22 +438,18 @@ const VisualInspectionTimeoutMs = Schema.Number.check(
   Schema.isGreaterThanOrEqualTo(1),
   Schema.isLessThanOrEqualTo(30_000),
 )
-const VisualScale = Schema.Number.check(
-  Schema.isGreaterThanOrEqualTo(0.1),
-  Schema.isLessThanOrEqualTo(2),
-)
+const VisualScale = Schema.Number.check(Schema.isGreaterThanOrEqualTo(0.1), Schema.isLessThanOrEqualTo(2))
 const VisualSelectorList = Schema.Array(VisualSelector).check(Schema.isMaxLength(64))
 const VisualAttributeName = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))
 const VisualAttributeNames = Schema.Array(VisualAttributeName).check(Schema.isMaxLength(32))
-const VisualRedactionAttributes = Schema.Array(Schema.Struct({
-  selector: VisualSelector,
-  names: VisualAttributeNames,
-})).check(Schema.isMaxLength(64))
+const VisualRedactionAttributes = Schema.Array(
+  Schema.Struct({
+    selector: VisualSelector,
+    names: VisualAttributeNames,
+  }),
+).check(Schema.isMaxLength(64))
 const VisualDurationMs = PositiveInt.check(Schema.isLessThanOrEqualTo(15_000))
-const VisualFps = Schema.Number.check(
-  Schema.isGreaterThanOrEqualTo(1),
-  Schema.isLessThanOrEqualTo(30),
-)
+const VisualFps = Schema.Number.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(30))
 // MediaRecorder buffers its chunks in the renderer before the host sees the
 // artifact. 20 Mbps for the maximum 15 s record is ~37.5 MB before container
 // overhead, leaving useful headroom under the 64 MiB per-artifact host ceiling.
@@ -451,10 +459,7 @@ const VisualFilmstripColumns = PositiveInt.check(Schema.isLessThanOrEqualTo(150)
 const VisualFilmstripWidth = PositiveInt.check(Schema.isLessThanOrEqualTo(4096))
 const VisualFilmstripGap = NonNegativeInt.check(Schema.isLessThanOrEqualTo(128))
 const VisualFilmstripBackground = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))
-const VisualThreshold = Schema.Number.check(
-  Schema.isGreaterThanOrEqualTo(0),
-  Schema.isLessThanOrEqualTo(1),
-)
+const VisualThreshold = Schema.Number.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(1))
 const VisualTileSize = PositiveInt.check(Schema.isLessThanOrEqualTo(1024))
 const VisualGapTiles = NonNegativeInt.check(Schema.isLessThanOrEqualTo(64))
 const VisualRegionDimension = Schema.Number.check(
@@ -810,6 +815,7 @@ export const AnnotateInput = Schema.Struct({
 })
 
 export const ClickInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
   target: ElementTarget,
   button: Schema.optional(Schema.Literals(["left", "middle", "right"])),
   clickCount: Schema.optional(PositiveInt),
@@ -819,6 +825,7 @@ export const ClickInput = Schema.Struct({
 })
 
 export const TypeInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
   text: Schema.String,
   target: Schema.optional(ElementTarget),
   clear: Schema.optional(Schema.Boolean),
@@ -828,12 +835,14 @@ export const TypeInput = Schema.Struct({
 })
 
 export const PressInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
   key: Schema.String,
   target: Schema.optional(ElementTarget),
   timeoutMs: Schema.optional(Schema.Number),
 })
 
 export const ScrollInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
   target: Schema.optional(ElementTarget),
   delta: Schema.optional(Schema.Struct({ x: Schema.Int, y: Schema.Int })),
   to: Schema.optional(Schema.Literals(["top", "bottom", "start", "end"])),
@@ -841,11 +850,69 @@ export const ScrollInput = Schema.Struct({
 })
 
 export const EvaluateInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
   script: Schema.String,
   args: Schema.optional(Schema.Array(Schema.Json)),
   awaitPromise: Schema.optional(Schema.Boolean),
   timeoutMs: Schema.optional(Schema.Number),
   maxResultBytes: Schema.optional(Schema.Number),
+})
+
+/**
+ * WebMCP is the browser's document.modelContext tool registry, NOT an MCP
+ * server. The descriptor and result are untrusted website content.
+ * tool signature + loaderId fence a stale registration or navigation.
+ */
+export const WebMcpListInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
+  timeoutMs: Schema.optional(Schema.Number),
+})
+export const WebMcpCallInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
+  documentId: Schema.String,
+  name: Schema.String,
+  signature: Schema.String,
+  input: Schema.Json,
+  timeoutMs: Schema.optional(Schema.Number),
+})
+export const WebMcpAnnotations = Schema.Struct({
+  readOnlyHint: Schema.optional(Schema.Boolean),
+  consequentialHint: Schema.optional(Schema.Boolean),
+  untrustedContentHint: Schema.optional(Schema.Boolean),
+  debugging: Schema.optional(Schema.Boolean),
+})
+export const WebMcpListOutput = Schema.Struct({
+  webmcp: Schema.Struct({
+    tabId: Schema.String,
+    documentId: Schema.String,
+    url: Schema.String,
+    origin: Schema.String,
+    supported: Schema.Boolean,
+    tools: Schema.Array(Schema.Struct({
+      name: Schema.String,
+      title: Schema.optional(Schema.String),
+      description: Schema.String,
+      signature: Schema.String,
+      inputSchema: Schema.Json,
+      outputSchema: Schema.optional(Schema.Json),
+      annotations: Schema.optional(WebMcpAnnotations),
+    })),
+    total: Schema.Number,
+    truncated: Schema.Boolean,
+    error: Schema.optional(Schema.String),
+  }),
+})
+export const WebMcpCallOutput = Schema.Struct({
+  webmcp: Schema.Struct({
+    tabId: Schema.String,
+    documentId: Schema.String,
+    url: Schema.String,
+    origin: Schema.String,
+    supported: Schema.Boolean,
+    status: Schema.Literals(["returned", "unsupported", "stale-tool", "registry-error", "execution-error", "result-too-large"]),
+    output: Schema.String,
+    executionMayHaveOccurred: Schema.Boolean,
+  }),
 })
 
 export const WaitForCondition = Schema.Union([
@@ -857,20 +924,70 @@ export const WaitForCondition = Schema.Union([
 export type WaitForCondition = Schema.Schema.Type<typeof WaitForCondition>
 
 export const WaitForInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
   condition: Schema.optional(WaitForCondition),
   target: Schema.optional(ElementTarget),
   state: Schema.optional(Schema.Literals(["visible", "enabled", "checked", "hidden", "attached", "detached"])),
   timeoutMs: Schema.optional(Schema.Number),
 })
 
+/** Privacy-safe, ephemeral per-owned-tab CDP diagnostics. No request bodies,
+ * credential headers, raw console strings or unrestricted HAR artifact paths. */
+export const ObserveInput = Schema.Struct({
+  action: Schema.Literals(["start", "status", "stop", "cancel", "export"]),
+  tabId: Schema.optional(Schema.String),
+  kind: Schema.optional(Schema.Literals(["console", "network", "both"])),
+  captureId: Schema.optional(Schema.String),
+  filter: Schema.optional(Schema.String),
+  maxEvents: Schema.optional(PositiveInt),
+  durationMs: Schema.optional(PositiveInt),
+  timeoutMs: Schema.optional(Schema.Number),
+})
+export type ObserveInput = Schema.Schema.Type<typeof ObserveInput>
+
+export const ObserveEvent = Schema.Struct({
+  kind: Schema.Literals(["console", "request", "response", "failed"]),
+  at: Schema.Number,
+  severity: Schema.optional(Schema.Literals(["error", "warning"])),
+  type: Schema.optional(Schema.String),
+  method: Schema.optional(Schema.String),
+  url: Schema.optional(Schema.String),
+  status: Schema.optional(Schema.Number),
+  resourceType: Schema.optional(Schema.String),
+  headerNames: Schema.optional(Schema.Array(Schema.String)),
+  requestID: Schema.optional(Schema.String),
+  errorName: Schema.optional(Schema.String),
+})
+export const ObserveOutput = Schema.Struct({
+  observation: Schema.Struct({
+    tabId: Schema.String,
+    captureId: Schema.String,
+    startedAt: Schema.Number,
+    endsAt: Schema.Number,
+    active: Schema.Boolean,
+    stoppedReason: Schema.optional(Schema.Literals(["user", "cancelled", "deadline", "tab-closed", "disconnected"])),
+    events: Schema.Array(ObserveEvent),
+    count: Schema.Number,
+    dropped: Schema.Number,
+    truncated: Schema.Boolean,
+    har: Schema.optional(Schema.Json),
+    harBytes: Schema.optional(Schema.Number),
+  }),
+})
+export type ObserveOutput = Schema.Schema.Type<typeof ObserveOutput>
+
 export const RecordingStartInput = Schema.Struct({
-  format: Schema.optional(Schema.Literals(["webm", "gif"])),
+  // Continuous screencast currently yields a JPEG-sequence HTML preview. Do
+  // not advertise playable video formats without an actual verified encoder.
+  format: Schema.optional(Schema.Literals(["jpeg-sequence", "webm", "gif"])),
+  tabId: Schema.optional(Schema.String),
   includeAudio: Schema.optional(Schema.Boolean),
   maxDurationMs: Schema.optional(Schema.Number),
   maxBytes: Schema.optional(Schema.Number),
 })
 
 export const RecordingStopInput = Schema.Struct({
+  tabId: Schema.optional(Schema.String),
   recordingId: Schema.optional(Schema.String),
 })
 
@@ -950,6 +1067,9 @@ export type SessionTabInfo = Schema.Schema.Type<typeof SessionTabInfo>
 export const StatusOutput = Schema.Struct({
   status: BrowserState,
   tabs: Schema.Array(SessionTabInfo),
+  /** Chrome extension transport health only. Active URL and other principals'
+   * Chrome tab lists must not cross the external OXP/OFXP boundary. */
+  chrome: Schema.optional(Schema.Struct({ attached: Schema.Boolean })),
 })
 
 export const OpenOutput = Schema.Struct({
@@ -960,6 +1080,7 @@ export const OpenOutput = Schema.Struct({
     readyState: Schema.String,
     viewport: Viewport,
     owner: HostOwner,
+    lane: Schema.optional(Schema.Literals(["chrome", "webview"])),
   }),
 })
 
@@ -1079,6 +1200,10 @@ export const ScrollOutput = Schema.Struct({
   scrolled: Schema.Struct({
     target: Schema.optional(ResolvedTarget),
     viewport: Viewport,
+    // Measured scroll offsets of the actual scroller. For a targeted element
+    // these differ from the page viewport's scrollX/scrollY.
+    scrollX: Schema.optional(Schema.Number),
+    scrollY: Schema.optional(Schema.Number),
   }),
 })
 
@@ -1138,6 +1263,10 @@ export const QueryMatch = Schema.Struct({
   role: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   selector: Schema.optional(ElementSelector),
+  scope: Schema.optional(Schema.Struct({
+    frame: Schema.optional(Schema.String),
+    shadowHosts: Schema.optional(Schema.Array(Schema.String)),
+  })),
   rect: Rect,
   center: Coords,
   visibility: Schema.Literals(["visible", "hidden"]),
@@ -1211,7 +1340,13 @@ export const ProfilerStopOutput = Schema.Struct({
  * no `contextIsolation=false` relaxation. */
 export const ReactComponentInfo = Schema.Struct({
   name: Schema.String,
-  source: Schema.optional(Schema.Struct({ file: Schema.String, line: Schema.optional(Schema.Number), column: Schema.optional(Schema.Number) })),
+  source: Schema.optional(
+    Schema.Struct({
+      file: Schema.String,
+      line: Schema.optional(Schema.Number),
+      column: Schema.optional(Schema.Number),
+    }),
+  ),
   props: Schema.optional(Schema.Json),
   hooks: Schema.optional(Schema.Array(Schema.Json)),
 })
@@ -1235,6 +1370,7 @@ export const BrowserOperation = Schema.Union([
   Schema.Struct({ name: Schema.Literal("status"), input: Schema.Unknown }),
   Schema.Struct({ name: Schema.Literal("open"), input: OpenInput }),
   Schema.Struct({ name: Schema.Literal("claim"), input: ClaimInput }),
+  Schema.Struct({ name: Schema.Literal("release"), input: ReleaseInput }),
   Schema.Struct({ name: Schema.Literal("set_tab_owner"), input: SetTabOwnerInput }),
   Schema.Struct({ name: Schema.Literal("navigate"), input: NavigateInput }),
   Schema.Struct({ name: Schema.Literal("resize"), input: ResizeInput }),
@@ -1251,7 +1387,10 @@ export const BrowserOperation = Schema.Union([
   Schema.Struct({ name: Schema.Literal("press"), input: PressInput }),
   Schema.Struct({ name: Schema.Literal("scroll"), input: ScrollInput }),
   Schema.Struct({ name: Schema.Literal("evaluate"), input: EvaluateInput }),
+  Schema.Struct({ name: Schema.Literal("webmcp_list"), input: WebMcpListInput }),
+  Schema.Struct({ name: Schema.Literal("webmcp_call"), input: WebMcpCallInput }),
   Schema.Struct({ name: Schema.Literal("wait_for"), input: WaitForInput }),
+  Schema.Struct({ name: Schema.Literal("observe"), input: ObserveInput }),
   Schema.Struct({ name: Schema.Literal("recording_start"), input: RecordingStartInput }),
   Schema.Struct({ name: Schema.Literal("recording_stop"), input: RecordingStopInput }),
   Schema.Struct({ name: Schema.Literal("close"), input: CloseInput }),
@@ -1274,6 +1413,9 @@ export const BrokerRequest = Schema.Struct({
   /** Native-v2 compatibility projection. New non-Session callers use principal. */
   sessionId: Schema.optional(Session.ID),
   principal: Schema.optional(BrowserPrincipal),
+  /** Broker-only, human-initiated control over an existing tab. Not a
+   * replacement for native/remote agent identity and never agent-facing. */
+  control: Schema.optional(Schema.Struct({ kind: Schema.Literal("user-assignment") })),
   windowId: Schema.String,
   workspaceId: Schema.optional(Workspace.ID),
   directory: Schema.optional(AbsolutePath),

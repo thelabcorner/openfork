@@ -7,6 +7,7 @@ import { Protocol } from "../route/protocol"
 import {
   LLMEvent,
   Usage,
+  UsageEconomics,
   type FinishReason,
   type JsonSchema,
   type LLMRequest,
@@ -183,6 +184,7 @@ const OpenAIResponsesUsage = Schema.Struct({
   output_tokens: Schema.optional(Schema.Number),
   output_tokens_details: optionalNull(Schema.Struct({ reasoning_tokens: Schema.optional(Schema.Number) })),
   total_tokens: Schema.optional(Schema.Number),
+  opencode: Schema.optional(Schema.Unknown),
 })
 type OpenAIResponsesUsage = Schema.Schema.Type<typeof OpenAIResponsesUsage>
 
@@ -570,6 +572,7 @@ const mapUsage = (usage: OpenAIResponsesUsage | null | undefined) => {
   const written = usage.input_tokens_details?.cache_write_tokens
   const reasoning = usage.output_tokens_details?.reasoning_tokens
   const nonCached = ProviderShared.subtractTokens(usage.input_tokens, ProviderShared.sumTokens(cached, written))
+  const economics = UsageEconomics.from(usage)
   return new Usage({
     ...ProviderShared.reportedBilling(usage),
     inputTokens: usage.input_tokens,
@@ -579,7 +582,8 @@ const mapUsage = (usage: OpenAIResponsesUsage | null | undefined) => {
     cacheWriteInputTokens: written,
     reasoningTokens: reasoning,
     totalTokens: ProviderShared.totalTokens(usage.input_tokens, usage.output_tokens, usage.total_tokens),
-    providerMetadata: { openai: usage },
+    providerMetadata: { openai: ProviderShared.providerUsage(usage) },
+    ...(economics ? { economics } : {}),
   })
 }
 

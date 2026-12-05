@@ -16,7 +16,7 @@ import type { ModelCost, PricingRegime, Workload } from "./usage-yield"
 import {
   FALLBACK_WORKLOAD_CORPUS,
   FALLBACK_CORPUS_FINGERPRINT,
-  blendedCost,
+  PERSONAL_MIN_SAMPLES,
   buildStandardWorkloadCorpus,
   classifyMonetaryClass,
   compareModelsByUsageYield,
@@ -24,8 +24,18 @@ import {
   priceWorkloadExpected,
 } from "./usage-yield"
 import { freeTierOf, hasPublishedPricing, isUnlimitedModel } from "./badges"
+import { barePricingModelID } from "../model-account-identity"
 import type { UsageProfile } from "./usage-profile"
 import { bigramCounts, normalizeModelName, similarityWithCounts } from "./string-similarity"
+
+/**
+ * Canonical key for the pricing-fallback maps. Transport decorations (`@wb-`,
+ * `@zen-`, `#ctx-<n>`) are routing/context metadata, not part of a model's
+ * per-token price: the same model at any context window or account has the
+ * same rate. Keying fallbacks by the bare id lets a decorated usage row resolve
+ * to its priced sibling for every provider, not just one special case.
+ */
+const pricingKey = (modelID: string) => barePricingModelID(modelID)
 
 export type { ModelCost, Workload }
 export { FALLBACK_WORKLOAD_CORPUS, FALLBACK_CORPUS_FINGERPRINT, classifyMonetaryClass, compareModelsByUsageYield }
@@ -36,123 +46,144 @@ export type CheapnessModel = {
   family?: string
   provider: { id: string; name?: string }
   cost: ModelCost
+  /** Context window the model accepts; a typical request above it cannot be served. */
+  limit?: { context?: number }
 }
 
 // ---------------------------------------------------------------------------
-//  Synchronous comparator for `Array.sort` (hot path)
+//  Model ranking: cheapest first
+//
+//  Every model is priced on the SAME request mix: the user's own typical request
+//  when it is known, otherwise the standardized coding corpus. That makes one
+//  number orderable across models, and it is the same $/request the picker shows
+//  as requests per $1, so the order always agrees with the visible figure.
+//
+//  Ties in price are broken by how well the price is known: recorded (you have
+//  used the model) > calculated (the provider's complete price list) > listed
+//  (a borrowed price, or a discounted re-read price that was assumed).
+//
+//  Recorded per-model dollars are deliberately NOT a price. They are what each
+//  model cost for the request sizes you sent it, so models are not comparable on
+//  them. Using them as the price made the order depend on your request history.
 // ---------------------------------------------------------------------------
 
+/** Your own recorded cost per request for one `provider:model`. */
+export type RecordedCost = { cost: number; count: number }
+
+export type RankingBasis = {
+  /** The request mix every model is priced on. One workload is one typical
+   * request; several are reduced to their median. Omitted: the standardized corpus. */
+  workloads?: readonly Workload[]
+  /** Context-threshold price rows keyed by `provider:model`. */
+  thresholdPricing?: Map<string, Array<{ thresholdTokens: number; operator: "<=" | ">"; cost: ModelCost }>>
+  /** Borrowed prices for models that publish none of their own. */
+  pricingFallback?: Map<string, ModelCost>
+  /** Your recorded costs. Only breaks exact price ties; never changes a price. */
+  recorded?: ReadonlyMap<string, RecordedCost>
+}
+
+export type PriceConfidence = "recorded" | "calculated" | "listed"
+
+const CONFIDENCE_RANK: Record<PriceConfidence, number> = { recorded: 0, calculated: 1, listed: 2 }
+
 /**
- * Drop-in replacement for the old `byCost = (a,b)=> (input+output)` that now
- * implements Usage Yield V2 (§5-6, §19, §31) synchronously.
- *
- * - Free taxonomy (§10, §19): quota-exempt → free-limited-known → free-unknown
- *   always sort before paid, in that tier order.
- * - Paid: workload-normalized median cost via the fallback corpus (§5.1) with
- *   time-weighted DeepSeek blending (§9) and context-threshold selection (§8)
- *   when a thresholdPricing hint is supplied.
- * - Personal measured $/request (§31) is blended heavily (≥70% weight, ≥3 samples)
- *   over the standardized corpus — your own history is more relevant than the
- *   generic 16-tuple, but the corpus remains a 30% prior to avoid overfitting
- *   a handful of early samples. The same weighting is applied across *all*
- *   providers, so a model you use heavily on any provider will outrank its
- *   generic corpus position.
- * - Unpriced (no published $/M) sorts last within its tier (§25).
- * - Deterministic tiebreakers (§28): name → id → provider.
- *
- * `corpus` is optional — when omitted the pinned fallback is used so the call
- * stays synchronous. `thresholdPricing` lets callers that resolved tier rows
- * from `collectThresholdPricing` inject them without an extra lookup.
- * `personalCosts` is the measured yield index (heavily weighted when present).
+ * How well a model's own price is known, strongest evidence first:
+ * - recorded: you have used it (at least PERSONAL_MIN_SAMPLES recorded requests).
+ * - calculated: the provider publishes a complete price list, including the
+ *   discounted re-read price.
+ * - listed: the price is borrowed from another provider, or the discounted
+ *   re-read price is missing and was assumed to equal the normal input price.
  */
-export function compareByCheapness(
-  a: CheapnessModel,
-  b: CheapnessModel,
-  corpus?: Workload[],
-  thresholdPricingMap?: Map<string, Array<{ thresholdTokens: number; operator: "<=" | ">"; cost: ModelCost }>>,
-  personalCosts?: Map<string, { cost: number; count: number }>,
-  pricingFallback?: Map<string, ModelCost>,
-  personalFallback?: Map<string, { cost: number; count: number }>,
-  hitRates?: Map<string, number>,
-  hitRateFallback?: Map<string, number>,
+export function priceConfidence(model: CheapnessModel, basis: RankingBasis = {}): PriceConfidence {
+  const recorded = basis.recorded?.get(`${model.provider.id}:${model.id}`)
+  if (recorded && recorded.count >= PERSONAL_MIN_SAMPLES) return "recorded"
+  const cache = model.cost.cache
+  if (!hasPublishedPricing(model.cost) || !cache || cache.readAssumed) return "listed"
+  return "calculated"
+}
+
+/** True when the provider published no discounted re-read price, so the normal input price is used. */
+export function readPriceAssumed(cost: { cache?: unknown } | undefined): boolean {
+  return (cost?.cache as { readAssumed?: boolean } | undefined)?.readAssumed === true
+}
+
+const monetaryTier = { "quota-exempt": 0, "free-limited-known": 1, "free-limited-unknown": 2, paid: 3 } as const
+
+type Rank = {
+  /** Monetary class: quota-exempt, then free-known, free-unknown, paid. */
+  tier: number
+  /** Paid: 0 priced and fits the typical request, 1 priced but the typical
+   * request is larger than its context window, 2 unpriced. Free: 0 has an
+   * inferred value, 1 none. */
+  group: number
+  /** Paid: expected $/request. Free with an inferred value: the negated value,
+   * so the better deal sorts first. */
+  price: number
+  confidence: number
+  name: string
+  id: string
+  provider: string
+}
+
+function resolveBasis(basis: RankingBasis) {
+  const workloads = basis.workloads && basis.workloads.length > 0 ? basis.workloads : FALLBACK_WORKLOAD_CORPUS
+  let maxContext = 0
+  for (const workload of workloads) if (workload.contextTokens > maxContext) maxContext = workload.contextTokens
+  return { workloads, maxContext }
+}
+type ResolvedBasis = ReturnType<typeof resolveBasis>
+
+/** Expected $/request of the basis request mix under one model's own price row. */
+function expectedPrice(
+  model: CheapnessModel,
+  cost: ModelCost,
+  workloads: readonly Workload[],
+  thresholds: Array<{ thresholdTokens: number; operator: "<=" | ">"; cost: ModelCost }> | undefined,
 ): number {
-  // HOT PATH: called O(n log n) times per sort (~3k compares for 400 models).
-  // Avoid per-compare allocations: reuse the fallback corpus directly and avoid
-  // wrapping it in a fresh {corpus,…} object or cloning the array.
-  const effectiveCorpus = (corpus ?? FALLBACK_WORKLOAD_CORPUS) as unknown as Workload[]
+  const regimes = compilePricingRegimes(model as CheapnessModel & { provider: { id: string } }, cost, thresholds)
+  return medianPriceForRegimes(workloads, regimes, undefined)
+}
 
-  const keyA = `${a.provider.id}:${a.id}`
-  const keyB = `${b.provider.id}:${b.id}`
-
-  // Tier check first (§19): free taxonomy always outranks paid regardless of personal data.
-  const classA = classifyMonetaryClass({ id: a.id, name: a.name, provider: a.provider, cost: a.cost })
-  const classB = classifyMonetaryClass({ id: b.id, name: b.name, provider: b.provider, cost: b.cost })
-  const tierOrder: Record<ReturnType<typeof classifyMonetaryClass>, number> = { "quota-exempt": 0, "free-limited-known": 1, "free-limited-unknown": 2, paid: 3 }
-  if (classA !== classB) return tierOrder[classA] - tierOrder[classB]
-  if (classA !== "paid") {
-    // Free/quota-exempt tier (§19): the model still costs the user $0 either
-    // way, so an inferred sibling price never moves it out of this tier —
-    // but it DOES tell us which free option is the better deal, so use it as
-    // the in-tier sort key instead of falling straight to alphabetical.
-    // Without this, a fuzzy/exact-inferred price is computed and available
-    // (via `pricingFallback`) but silently never consulted for any model
-    // that classifies as free before reaching the paid-only code below.
-    const inferredA = hasPublishedPricing(a.cost) ? a.cost : pricingFallback?.get(a.id)
-    const inferredB = hasPublishedPricing(b.cost) ? b.cost : pricingFallback?.get(b.id)
-    if (!!inferredA !== !!inferredB) return inferredA ? -1 : 1
-    if (inferredA && inferredB) {
-      const valueA = corpusMedianCost(a, inferredA, effectiveCorpus, keyA, thresholdPricingMap, hitRates, hitRateFallback)
-      const valueB = corpusMedianCost(b, inferredB, effectiveCorpus, keyB, thresholdPricingMap, hitRates, hitRateFallback)
-      if (valueA !== valueB) return valueB - valueA // higher inferred value (better free deal) first
-    }
-    return a.name.localeCompare(b.name)
+function rankOf(model: CheapnessModel, basis: RankingBasis, resolved: ResolvedBasis): Rank {
+  const klass = classifyMonetaryClass({ id: model.id, name: model.name, provider: model.provider, cost: model.cost })
+  const base = {
+    tier: monetaryTier[klass],
+    confidence: CONFIDENCE_RANK[priceConfidence(model, basis)],
+    name: model.name,
+    id: model.id,
+    provider: model.provider.id,
   }
+  const thresholds = basis.thresholdPricing?.get(`${model.provider.id}:${model.id}`)
+  const effective = hasPublishedPricing(model.cost) ? model.cost : basis.pricingFallback?.get(model.id)
+  if (klass !== "paid") {
+    // A free model costs $0, but a published sibling price still says which free
+    // deal is better, so it orders inside its tier. It never changes the tier.
+    if (!effective) return { ...base, group: 1, price: 0 }
+    const value = expectedPrice(model, effective, resolved.workloads, thresholds)
+    if (!Number.isFinite(value)) return { ...base, group: 1, price: 0 }
+    return { ...base, group: 0, price: -value }
+  }
+  if (!effective || !hasPublishedPricing(effective)) return { ...base, group: 2, price: 0 }
+  const price = expectedPrice(model, effective, resolved.workloads, thresholds)
+  if (!Number.isFinite(price)) return { ...base, group: 2, price: 0 }
+  const limit = model.limit?.context ?? 0
+  const overflows = limit > 0 && resolved.maxContext > limit
+  return { ...base, group: overflows ? 1 : 0, price }
+}
 
-  // Effective pricing: if a model is unpriced on this provider but the same
-  // model id has published pricing on another provider (common, §pricing-fallback),
-  // borrow that sibling's pricing. Across providers the same model is ~same cost
-  // (except openrouter, which is excluded from the fallback map), so this is
-  // far better than treating it as unpriced/last. The fallback map is keyed by
-  // model id only (not provider) and prefers non-openrouter sources.
-  const effectiveCostA = hasPublishedPricing(a.cost) ? a.cost : pricingFallback?.get(a.id) ?? a.cost
-  const effectiveCostB = hasPublishedPricing(b.cost) ? b.cost : pricingFallback?.get(b.id) ?? b.cost
+function compareRanks(a: Rank, b: Rank): number {
+  if (a.tier !== b.tier) return a.tier - b.tier
+  if (a.group !== b.group) return a.group - b.group
+  if (a.price !== b.price) return a.price < b.price ? -1 : 1
+  if (a.confidence !== b.confidence) return a.confidence - b.confidence
+  return a.name.localeCompare(b.name) || a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)
+}
 
-  // Both paid: priced vs unpriced (§25) still dominates before yield — but now
-  // after sibling fallback, far fewer models remain unpriced.
-  const pricedA = hasPublishedPricing(effectiveCostA)
-  const pricedB = hasPublishedPricing(effectiveCostB)
-  if (pricedA !== pricedB) return pricedA ? -1 : 1
-  if (!pricedA && !pricedB) return a.name.localeCompare(b.name) || a.id.localeCompare(b.id)
-  if (keyA === keyB) return 0
-
-  // Corpus-derived cost via workload-normalized median (§5-6) with
-  // context-threshold (§8) and time-blended (§9) regimes. Use the effective
-  // (fallback-aware) cost for the yield calculation. If a cache hit rate is
-  // available for this provider+model (openrouter telemetry or own aggregate),
-  // the workload's prompt is re-split as `K'=T*h`, `I'=T*(1-h)` so a cheap
-  // cache hit directly improves yield.
-  const ta = thresholdPricingMap?.get(keyA)
-  const tb = thresholdPricingMap?.get(keyB)
-  const ra = compilePricingRegimes(a as CheapnessModel & { provider: { id: string } }, effectiveCostA, ta)
-  const rb = compilePricingRegimes(b as CheapnessModel & { provider: { id: string } }, effectiveCostB, tb)
-  const hitRateA = hitRates?.get(keyA) ?? hitRateFallback?.get(a.id)
-  const hitRateB = hitRates?.get(keyB) ?? hitRateFallback?.get(b.id)
-  const corpusA = medianPriceForRegimes(effectiveCorpus, ra, hitRateA)
-  const corpusB = medianPriceForRegimes(effectiveCorpus, rb, hitRateB)
-
-  // Blend in personal measured $/request when available — heavily weighted
-  // (§31, user feedback). Both are $/request, so blending is linear in cost.
-  // If the exact provider:model has no personal data, fall back to any
-  // provider's personal data for the same model id (§personal-fallback): your
-  // workload shape for a given model is similar across providers, so personal
-  // data from anthropic:claude-sonnet can value openrouter:claude-sonnet etc.
-  const pa = personalCosts?.get(keyA) ?? personalFallback?.get(a.id)
-  const pb = personalCosts?.get(keyB) ?? personalFallback?.get(b.id)
-  const blendedA = pa ? blendedCost(corpusA, pa.cost, pa.count) : corpusA
-  const blendedB = pb ? blendedCost(corpusB, pb.cost, pb.count) : corpusB
-
-  if (blendedA !== blendedB) return blendedA - blendedB
-  return a.name.localeCompare(b.name) || a.id.localeCompare(b.id) || a.provider.id.localeCompare(b.provider.id)
+/** Pairwise form of `sortByCheapness`, on the same basis and the same order. */
+export function compareByCheapness(a: CheapnessModel, b: CheapnessModel, basis: RankingBasis = {}): number {
+  if (a.provider.id === b.provider.id && a.id === b.id) return 0
+  const resolved = resolveBasis(basis)
+  return compareRanks(rankOf(a, basis, resolved), rankOf(b, basis, resolved))
 }
 
 /** Pre-size the short-lived median buffer: no callback allocation or growing
@@ -210,81 +241,15 @@ export function medianCost(values: number[]): number {
   return (lower + upper) / 2
 }
 
-/** Workload-corpus median $/request for an already-resolved cost — shared by
- * the paid-tier ranking path and the free-tier "which free deal is better"
- * in-tier ranking path (see the `classA !== "paid"` branches above/below). */
-function corpusMedianCost(
-  m: CheapnessModel,
-  cost: ModelCost,
-  effectiveCorpus: Workload[],
-  key: string,
-  thresholdPricingMap?: Map<string, Array<{ thresholdTokens: number; operator: "<=" | ">"; cost: ModelCost }>>,
-  hitRates?: Map<string, number>,
-  hitRateFallback?: Map<string, number>,
-): number {
-  const t = thresholdPricingMap?.get(key)
-  const regimes = compilePricingRegimes(m as CheapnessModel & { provider: { id: string } }, cost, t)
-  const hr = hitRates?.get(key) ?? hitRateFallback?.get(m.id)
-  return medianPriceForRegimes(effectiveCorpus, regimes, hr)
-}
-
 /**
- * Bulk O(n) ranking helper for hot sort paths (dialog-select-model).
- * Computes the blended corpus cost once per model instead of once per
- * compare (≈ O(n log n) redundant median evaluations). Returns models
- * sorted cheap→expensive with the same tier/tiebreaker semantics as
- * `compareByCheapness` but ~7× fewer `priceWorkload` evaluations for
- * n≈400 (400×16 vs ~3000×32).
+ * Cheapest first, for a whole list. Each model is priced once and then the list
+ * is sorted, so this costs one pricing pass per model, not one per comparison.
  */
-export function sortByCheapness(
-  models: CheapnessModel[],
-  corpus?: Workload[],
-  thresholdPricingMap?: Map<string, Array<{ thresholdTokens: number; operator: "<=" | ">"; cost: ModelCost }>>,
-  personalCosts?: Map<string, { cost: number; count: number }>,
-  pricingFallback?: Map<string, ModelCost>,
-  personalFallback?: Map<string, { cost: number; count: number }>,
-  hitRates?: Map<string, number>,
-  hitRateFallback?: Map<string, number>,
-): CheapnessModel[] {
-  const effectiveCorpus = (corpus ?? FALLBACK_WORKLOAD_CORPUS) as unknown as Workload[]
-  type Rank = { tier: number; isPaid: boolean; priced: number; blended: number; hasFreeValue: number; freeValue: number; name: string; id: string; provider: string }
-  const rankOf = (m: CheapnessModel): Rank => {
-    const klass = classifyMonetaryClass({ id: m.id, name: m.name, provider: m.provider, cost: m.cost })
-    const tierOrder: Record<ReturnType<typeof classifyMonetaryClass>, number> = { "quota-exempt": 0, "free-limited-known": 1, "free-limited-unknown": 2, paid: 3 }
-    const tier = tierOrder[klass]
-    const key = `${m.provider.id}:${m.id}`
-    if (klass !== "paid") {
-      // Mirrors compareByCheapness's free-tier branch: cost stays $0 either
-      // way (tier never changes), but an inferred sibling price still ranks
-      // "which free deal is better" instead of falling straight to
-      // alphabetical — see the comment there for why this branch exists.
-      const inferred = hasPublishedPricing(m.cost) ? m.cost : pricingFallback?.get(m.id)
-      if (!inferred) return { tier, isPaid: false, priced: 0, blended: 0, hasFreeValue: 0, freeValue: 0, name: m.name, id: m.id, provider: m.provider.id }
-      const freeValue = corpusMedianCost(m, inferred, effectiveCorpus, key, thresholdPricingMap, hitRates, hitRateFallback)
-      return { tier, isPaid: false, priced: 0, blended: 0, hasFreeValue: 1, freeValue, name: m.name, id: m.id, provider: m.provider.id }
-    }
-    const effCost = hasPublishedPricing(m.cost) ? m.cost : pricingFallback?.get(m.id) ?? m.cost
-    const priced = hasPublishedPricing(effCost) ? 0 : 1
-    if (priced) return { tier, isPaid: true, priced, blended: 0, hasFreeValue: 0, freeValue: 0, name: m.name, id: m.id, provider: m.provider.id }
-    const corpusCost = corpusMedianCost(m, effCost, effectiveCorpus, key, thresholdPricingMap, hitRates, hitRateFallback)
-    const p = personalCosts?.get(key) ?? personalFallback?.get(m.id)
-    const blended = p ? blendedCost(corpusCost, p.cost, p.count) : corpusCost
-    return { tier, isPaid: true, priced, blended, hasFreeValue: 0, freeValue: 0, name: m.name, id: m.id, provider: m.provider.id }
-  }
-  const scored = models.map((m) => ({ m, r: rankOf(m) }))
-  scored.sort((a, b) => {
-    if (a.r.tier !== b.r.tier) return a.r.tier - b.r.tier
-    if (!a.r.isPaid) {
-      if (a.r.hasFreeValue !== b.r.hasFreeValue) return b.r.hasFreeValue - a.r.hasFreeValue
-      if (a.r.hasFreeValue && a.r.freeValue !== b.r.freeValue) return b.r.freeValue - a.r.freeValue
-      return a.r.name.localeCompare(b.r.name) || a.r.id.localeCompare(b.r.id)
-    }
-    if (a.r.priced !== b.r.priced) return a.r.priced - b.r.priced
-    if (a.r.priced) return a.r.name.localeCompare(b.r.name) || a.r.id.localeCompare(b.r.id)
-    if (a.r.blended !== b.r.blended) return a.r.blended - b.r.blended
-    return a.r.name.localeCompare(b.r.name) || a.r.id.localeCompare(b.r.id) || a.r.provider.localeCompare(b.r.provider)
-  })
-  return scored.map((s) => s.m)
+export function sortByCheapness(models: CheapnessModel[], basis: RankingBasis = {}): CheapnessModel[] {
+  const resolved = resolveBasis(basis)
+  const ranked = models.map((model) => ({ model, rank: rankOf(model, basis, resolved) }))
+  ranked.sort((a, b) => compareRanks(a.rank, b.rank))
+  return ranked.map(({ model }) => model)
 }
 
 /**
@@ -299,14 +264,15 @@ export function buildPricingFallbackMap(models: CheapnessModel[]): Map<string, M
   const isOpenRouter = (m: CheapnessModel) => m.provider.id === "openrouter"
   for (const m of models) {
     if (!hasPublishedPricing(m.cost)) continue
-    const existing = map.get(m.id)
+    const key = pricingKey(m.id)
+    const existing = map.get(key)
     if (!existing) {
-      map.set(m.id, m.cost)
+      map.set(key, m.cost)
       continue
     }
     // Prefer non-openrouter: if current is non-OR, overwrite; if current is OR, never overwrite a non-OR entry.
     if (!isOpenRouter(m)) {
-      map.set(m.id, m.cost)
+      map.set(key, m.cost)
     }
   }
   return map
@@ -354,7 +320,9 @@ export function buildFuzzyPricingFallbackMap(
     const published = hasPublishedPricing(model.cost)
     // Exact coverage comes from a fully built published-donor map. A covered
     // unpriced row is dead work even before expensive name normalization.
-    if (!published && exactCovered?.has(model.id)) continue
+    // Use the same bare pricing key the exact map is keyed by so a decorated
+    // alias is recognised as covered by its bare sibling.
+    if (!published && exactCovered?.has(pricingKey(model.id))) continue
     const key = normalizeModelName(model.name || model.id)
     if (!key) continue
     if (published) {
@@ -498,40 +466,11 @@ export function buildFuzzyPricingFallbackMap(
     }
     if (!best) continue
     for (const model of group) {
-      if (!result.has(model.id)) result.set(model.id, { cost: best.model.cost, score: best.score, donorId: best.model.id })
+      const key = pricingKey(model.id)
+      if (!result.has(key)) result.set(key, { cost: best.model.cost, score: best.score, donorId: best.model.id })
     }
   }
   return result
-}
-
-/**
- * Personal usage fallback (§personal-fallback): same model across providers
- * shares your workload shape. Aggregate personal $/request by model id
- * (weighted by sample count) so that a model you used via anthropic can
- * value the same model via openrouter etc., instead of falling back to the
- * generic corpus.
- */
-export function buildPersonalFallbackMap(
-  personalCosts: Map<string, { cost: number; count: number }>,
-): Map<string, { cost: number; count: number }> {
-  const byModel = new Map<string, { sumCost: number; sumCount: number }>()
-  for (const [key, entry] of personalCosts.entries()) {
-    const sep = key.indexOf(":")
-    const modelId = sep >= 0 ? key.slice(sep + 1) : key
-    const agg = byModel.get(modelId)
-    if (!agg) byModel.set(modelId, { sumCost: entry.cost * entry.count, sumCount: entry.count })
-    else {
-      agg.sumCost += entry.cost * entry.count
-      agg.sumCount += entry.count
-    }
-  }
-  const out = new Map<string, { cost: number; count: number }>()
-  for (const [modelId, agg] of byModel.entries()) {
-    // Only useful as fallback if we have at least 2 providers or a decent sample;
-    // but we always emit, blendedCost will still require ≥3 samples to apply.
-    out.set(modelId, { cost: agg.sumCost / agg.sumCount, count: agg.sumCount })
-  }
-  return out
 }
 
 // ---------------------------------------------------------------------------
@@ -560,9 +499,10 @@ export function resolveEffectiveCost(
   fuzzyFallback?: Map<string, FuzzyPricingMatch>,
 ): EffectiveCost {
   if (hasPublishedPricing(model.cost)) return { cost: model.cost, borrowed: false }
-  const exact = exactFallback?.get(model.id)
+  const key = pricingKey(model.id)
+  const exact = exactFallback?.get(key)
   if (exact) return { cost: exact, borrowed: true }
-  const fuzzy = fuzzyFallback?.get(model.id)
+  const fuzzy = fuzzyFallback?.get(key)
   if (fuzzy) return { cost: fuzzy.cost, borrowed: true, fuzzyScore: fuzzy.score }
   return { cost: model.cost, borrowed: false }
 }

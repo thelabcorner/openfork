@@ -16,7 +16,10 @@ import {
   SyntheticExecution,
   SyntheticItem,
   SyntheticOrigin,
+  UserExecution,
   UserItem,
+  sameUserExecution,
+  userExecutionFromV1,
 } from "@opencode-ai/schema/session-input"
 import type { Database } from "../database/database"
 import type { EventV2 } from "../event"
@@ -27,6 +30,10 @@ import { Prompt } from "./prompt"
 import { SessionSchema } from "./schema"
 import { MessageTable, PartTable, SessionInputTable, SessionMessageTable } from "./sql"
 import { SessionTurnProvenance } from "./turn-provenance"
+import { Supervision } from "@opencode-ai/schema/supervision"
+import {
+  admitCompletionCorrectionFrom, validateCompletionCorrectionPromotionFrom, RepositoryError,
+} from "../supervision/repository"
 
 type DatabaseService = Database.Interface["db"]
 type Row = typeof SessionInputTable.$inferSelect
@@ -45,7 +52,10 @@ export {
   SyntheticExecution,
   SyntheticItem,
   SyntheticOrigin,
+  UserExecution,
   UserItem,
+  sameUserExecution,
+  userExecutionFromV1,
 }
 
 const decodePrompt = Schema.decodeUnknownSync(Prompt)
@@ -81,6 +91,7 @@ const admittedFromRow = (row: Row): Admitted | undefined => {
     id: SessionMessage.ID.make(row.id),
     sessionID: SessionSchema.ID.make(row.session_id),
     prompt: item.prompt,
+    ...(item.execution === undefined ? {} : { execution: item.execution }),
     delivery: row.delivery,
     ...(row.provenance === null ? {} : { provenance: row.provenance }),
     timeCreated: DateTime.makeUnsafe(row.time_created),
@@ -215,6 +226,7 @@ export const projectAdmitted = Effect.fn("SessionInput.projectAdmitted")(functio
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly prompt: Prompt
+    readonly execution?: UserExecution
     readonly delivery: Delivery
     readonly provenance?: SessionMessage.Provenance
     readonly timeCreated: DateTime.Utc
@@ -229,7 +241,12 @@ export const projectAdmitted = Effect.fn("SessionInput.projectAdmitted")(functio
   if (message !== undefined) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
 
   const admissionClass = promptAdmissionClass(input.provenance)
-  const item = UserItem.make({ type: "user", prompt: input.prompt })
+  if (input.execution && (input.delivery !== "queue" || input.provenance?.owner !== "user" ||
+    input.provenance.source !== "prompt" || input.provenance.lifetime !== undefined ||
+    !input.prompt.text.trim() || input.prompt.files?.length || input.prompt.agents?.length))
+    return yield* Effect.die(new InvalidAdmissionPolicy("Turn-owned execution requires a genuine plain-text queued user prompt"))
+  const item = UserItem.make({ type: "user", prompt: input.prompt,
+    ...(input.execution === undefined ? {} : { execution: input.execution }) })
   const stored = yield* db
     .insert(SessionInputTable)
     .values({
@@ -346,6 +363,7 @@ export const projectPrompted = Effect.fn("SessionInput.projectPrompted")(functio
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly prompt: Prompt
+    readonly execution?: UserExecution
     readonly delivery: Delivery
     readonly provenance?: SessionMessage.Provenance
     readonly timeCreated: DateTime.Utc
@@ -382,6 +400,7 @@ export const projectPrompted = Effect.fn("SessionInput.projectPrompted")(functio
 
   // Historical Prompted events predate admission. Preserve that replay seam;
   // new writers always emit PromptAdmitted first.
+  if (input.execution !== undefined) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
   const item = UserItem.make({ type: "user", prompt: input.prompt })
   yield* db
     .insert(SessionInputTable)
@@ -624,6 +643,15 @@ export const admitSynthetic = Effect.fn("SessionInput.admitSynthetic")(function*
   const hasUserFence =
     input.admissionClass === "automatic" || Object.prototype.hasOwnProperty.call(input, "expectedLatestUserSeq")
   const userPreemptible = input.admissionClass === "automatic" ? true : (input.userPreemptible ?? false)
+  const isCompletionCorrection = input.origin.producer === SessionTurnProvenance.Source.SupervisionCompletionCorrection
+  const correctionCause = input.origin.cause
+  const correctionRef = input.origin.ref
+  if (isCompletionCorrection && (input.admissionClass !== "automatic" || delivery !== "queue" ||
+      input.origin.actor.type !== "host" || correctionCause?.sessionID !== input.sessionID ||
+      !correctionCause.messageID || !correctionRef || !/^csd_[a-f0-9]{32}$/.test(correctionRef) ||
+      !input.execution || input.delegated !== undefined || input.content.files?.length ||
+      input.commit !== undefined))
+    return yield* Effect.die(new InvalidAdmissionPolicy("Invalid completion correction admission"))
   const item = SyntheticItem.make({
     type: "synthetic",
     content: input.content,
@@ -644,7 +672,7 @@ export const admitSynthetic = Effect.fn("SessionInput.admitSynthetic")(function*
 
   const existing = yield* findEntry(db, input.id)
   if (existing) {
-    if (input.rejectExisting) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
+    if (input.rejectExisting || isCompletionCorrection) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
     if (!equivalentEntry(existing, expected)) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
     return existing
   }
@@ -665,8 +693,15 @@ export const admitSynthetic = Effect.fn("SessionInput.admitSynthetic")(function*
         admissionClass: input.admissionClass,
         userPreemptible,
       },
-      hasUserFence || input.commit
+      hasUserFence || input.commit || isCompletionCorrection
         ? {
+            ...(isCompletionCorrection ? {
+              admit: (_seq: number, tx: DatabaseService) => admitCompletionCorrectionFrom(tx, {
+                sessionID: input.sessionID, rootMessageID: correctionCause!.messageID,
+                decisionID: Supervision.DecisionID.make(correctionRef!), inputID: input.id,
+                text: input.content.text,
+              }).pipe(Effect.orDie),
+            } : {}),
             commit: (seq) =>
               Effect.gen(function* () {
                 if (hasUserFence) yield* verifyLatestUserSeq(db, input.sessionID, input.expectedLatestUserSeq)
@@ -694,7 +729,7 @@ export const admitSynthetic = Effect.fn("SessionInput.admitSynthetic")(function*
             ),
       ),
       Effect.catchDefect((defect) =>
-        input.rejectExisting
+        input.rejectExisting || isCompletionCorrection
           ? Effect.die(defect)
           : findEntry(db, input.id).pipe(
               Effect.flatMap((stored) =>
@@ -1252,12 +1287,14 @@ export const equivalent = (
   expected: {
     readonly sessionID: SessionSchema.ID
     readonly prompt: Prompt
+    readonly execution?: UserExecution
     readonly delivery: Delivery
     readonly provenance?: SessionMessage.Provenance
   },
 ) =>
   input.delivery === expected.delivery &&
   matchesPrompt(input, expected) &&
+  sameUserExecution(input.execution, expected.execution) &&
   equivalentProvenance(input.provenance, expected.provenance)
 
 const equivalentProvenance = (
@@ -1293,6 +1330,7 @@ const matchesProjection = (
   expected: {
     readonly sessionID: SessionSchema.ID
     readonly prompt: Prompt
+    readonly execution?: UserExecution
     readonly delivery: Delivery
     readonly provenance?: SessionMessage.Provenance
     readonly timeCreated: DateTime.Utc
@@ -1321,6 +1359,7 @@ const combinePromoteResult = (left: PromoteResult, right: PromoteResult): Promot
  * parts for every V1 part update.
  */
 const resolveLegacyPrompt = Effect.fnUntraced(function* (db: DatabaseService, row: Row, item: UserItem) {
+  if (item.execution) return item
   if (item.prompt.text || item.prompt.files?.length || item.prompt.agents?.length) return item
   const messageID = SessionV1.MessageID.ascending(row.id)
   const legacy = yield* db
@@ -1386,12 +1425,17 @@ const publishRows = Effect.fn("SessionInput.publishRows")(function* (
   events: EventV2.Interface,
   sessionID: SessionSchema.ID,
   rows: ReadonlyArray<Row>,
+  runtime?: "v1",
 ) {
   const result = { selected: rows.length, promoted: 0, staleRevoked: 0 }
   for (const row of rows) {
     const id = SessionMessage.ID.make(row.id)
     const storedItem = itemFromRow(row)
+    if (storedItem.type === "user" && storedItem.execution && storedItem.execution.runtime !== runtime)
+      return yield* Effect.die(new InvalidAdmissionPolicy("Queued execution selection requires the V1 runtime"))
     const item = storedItem.type === "user" ? yield* resolveLegacyPrompt(db, row, storedItem) : storedItem
+    const isCompletionCorrection = item.type === "synthetic" &&
+      item.origin.producer === SessionTurnProvenance.Source.SupervisionCompletionCorrection
     const publish =
       item.type === "user"
         ? events
@@ -1400,6 +1444,7 @@ const publishRows = Effect.fn("SessionInput.publishRows")(function* (
               timestamp: DateTime.makeUnsafe(row.time_created),
               messageID: id,
               prompt: item.prompt,
+              ...(item.execution === undefined ? {} : { execution: item.execution }),
               delivery: row.delivery,
               ...(row.provenance === null ? {} : { provenance: row.provenance }),
             })
@@ -1422,7 +1467,9 @@ const publishRows = Effect.fn("SessionInput.publishRows")(function* (
                     delivery: row.delivery,
                     admissionClass,
                     userPreemptible: row.user_preemptible,
-                  }),
+                  }, isCompletionCorrection ? {
+                    admit: (_seq, tx) => validateCompletionCorrectionPromotionFrom(tx, sessionID, id).pipe(Effect.orDie),
+                  } : undefined),
                 ),
                 Effect.asVoid,
               )
@@ -1430,7 +1477,12 @@ const publishRows = Effect.fn("SessionInput.publishRows")(function* (
     const outcome = yield* publish.pipe(
       Effect.as("promoted" as const),
       Effect.catchDefect((defect) =>
-        defect instanceof LifecycleConflict
+        isCompletionCorrection && defect instanceof RepositoryError &&
+          !["storage_unknown", "storage_unavailable"].includes(defect.code)
+          ? revokeSynthetic(db, events, { sessionID, id, reason: "policy" }).pipe(
+              Effect.map(revoked => revoked.state === "too-late" ? "already-promoted" as const : "stale-revoked" as const),
+            )
+          : defect instanceof LifecycleConflict
           ? findEntry(db, id).pipe(
               Effect.flatMap((stored) => {
                 if (stored?.revokedSeq !== undefined) return Effect.succeed("stale-revoked" as const)
@@ -1509,6 +1561,7 @@ export const promoteLane = Effect.fn("SessionInput.promoteLane")(function* (
   sessionID: SessionSchema.ID,
   lane: PendingLane,
   cutoff: number,
+  runtime?: "v1",
 ) {
   if (lane.admissionClass === "automatic" && lane.delivery !== "queue")
     return yield* Effect.die(new InvalidAdmissionPolicy("Automatic Session input is queue-only"))
@@ -1521,7 +1574,7 @@ export const promoteLane = Effect.fn("SessionInput.promoteLane")(function* (
       .orderBy(asc(SessionInputTable.admitted_seq))
       .all()
       .pipe(Effect.orDie)
-    return yield* publishRows(db, events, sessionID, rows)
+    return yield* publishRows(db, events, sessionID, rows, runtime)
   }
 
   const queue = yield* db
@@ -1532,7 +1585,7 @@ export const promoteLane = Effect.fn("SessionInput.promoteLane")(function* (
     .limit(1)
     .get()
     .pipe(Effect.orDie)
-  let result = queue ? yield* publishRows(db, events, sessionID, [queue]) : emptyPromoteResult()
+  let result = queue ? yield* publishRows(db, events, sessionID, [queue], runtime) : emptyPromoteResult()
 
   const steerLane = { admissionClass: lane.admissionClass, delivery: "steer" } as const
   const steers = yield* db
@@ -1542,7 +1595,7 @@ export const promoteLane = Effect.fn("SessionInput.promoteLane")(function* (
     .orderBy(asc(SessionInputTable.admitted_seq))
     .all()
     .pipe(Effect.orDie)
-  if (steers.length) result = combinePromoteResult(result, yield* publishRows(db, events, sessionID, steers))
+  if (steers.length) result = combinePromoteResult(result, yield* publishRows(db, events, sessionID, steers, runtime))
   return result
 })
 

@@ -107,20 +107,14 @@ export function expandForQuery<T extends AccountModelItem>(groups: readonly Mode
   return result
 }
 
-export function variantForPolicy<T extends AccountModelItem>(
+/**
+ * Resolve an explicit account selection to its catalog variant. Strategy
+ * selection is a route intent, never a synthesized model id or catalog alias.
+ */
+export function variantForAccount<T extends AccountModelItem>(
   group: ModelGroup<T>,
   selection: string,
-  provider: MultiAccountProviderRegistry = MULTI_ACCOUNT_PROVIDERS,
 ): T | undefined {
-  const descriptor = provider[group.canonical.provider.id]
-  if (!descriptor) return undefined
-  if (selection === "sticky" || selection === "headroom" || selection === "spread") {
-    if (!group.auto) return undefined
-    return {
-      ...group.auto,
-      id: `${group.auto.id}@${descriptor.accountPrefix}auto:${selection}`,
-    } as T
-  }
   return group.variants.find((variant) => variant.accountID === selection)?.item
 }
 

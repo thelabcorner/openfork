@@ -9,9 +9,15 @@ const CONTROL_PLANE_POLL = /\bpoll (?:failed|timed out(?:;\s*backing off)?)\b/i
 const UNREACHABLE_NETWORK =
   /no such host|dial tcp|i\/o timeout|timed out|context deadline exceeded|connection (was )?(aborted|refused|reset)|network is (unreachable|down)|no route to host|tls handshake timeout|temporary failure in name resolution|forcibly closed/i
 const AUTH_FAILURE = /\b(401|403|unauthorized|invalid[_ ]api[_ ]key|invalid_request_error|forbidden)\b/i
+// A local MCP server's 401/403 (including expected OAuth startup probes) is
+// NOT rejection of the Secure MCP Tunnel's control-plane API key. This matters
+// with tunnel-client v0.0.20+, which logs expected MCP auth probes at INFO.
+const CONTROL_PLANE_AUTH_CONTEXT = /\b(?:control[ _-]?plane|controlplane|poll failed|response post failed|tunnel metadata)\b/i
+const MCP_SIDE_CONTEXT = /\b(?:mcp (?:upstream|startup|oauth|probe|metadata)|harpoon)\b/i
 
 export function isAuthFailure(raw: string) {
-  return AUTH_FAILURE.test(String(raw || ""))
+  const message = String(raw || "")
+  return AUTH_FAILURE.test(message) && !MCP_SIDE_CONTEXT.test(message) && CONTROL_PLANE_AUTH_CONTEXT.test(message)
 }
 
 export function restartBackoffMs(attempt: number) {

@@ -128,7 +128,8 @@ const browserApi: BrowserAPI = {
   visualHistory: (context, input) => ipcRenderer.invoke("browser-visual-history", context, input),
   visualArtifact: (context, input) => ipcRenderer.invoke("browser-visual-artifact", context, input),
   visualArtifactPreview: (context, input) => ipcRenderer.invoke("browser-visual-artifact-preview", context, input),
-  visualApproveRun: (context, runId, expected) => ipcRenderer.invoke("browser-visual-approve-run", context, runId, expected),
+  visualApproveRun: (context, runId, expected) =>
+    ipcRenderer.invoke("browser-visual-approve-run", context, runId, expected),
 }
 
 const api: ElectronAPI = {
@@ -217,17 +218,19 @@ const api: ElectronAPI = {
     },
     setEnabled: (enabled) => ipcRenderer.invoke("oxp-set-enabled", enabled),
     setGrant: (patch) => ipcRenderer.invoke("oxp-set-grant", patch),
-    setWorkerDefaultModel: (model) =>
-      ipcRenderer.invoke("oxp-set-worker-default-model", model),
-    listWorkerAgents: (rootID) =>
-      ipcRenderer.invoke("oxp-list-worker-agents", rootID),
-    setWorkerDefaultAgent: (rootID, agent) =>
-      ipcRenderer.invoke("oxp-set-worker-default-agent", rootID, agent),
+    setWorkerDefaultModel: (model) => ipcRenderer.invoke("oxp-set-worker-default-model", model),
+    listWorkerAgents: (rootID) => ipcRenderer.invoke("oxp-list-worker-agents", rootID),
+    setWorkerDefaultAgent: (rootID, agent) => ipcRenderer.invoke("oxp-set-worker-default-agent", rootID, agent),
     addRoot: () => ipcRenderer.invoke("oxp-add-root"),
     syncProjectRoots: (paths) => ipcRenderer.invoke("oxp-sync-project-roots", paths),
     renameRoot: (rootID, alias) => ipcRenderer.invoke("oxp-rename-root", rootID, alias),
     removeRoot: (rootID) => ipcRenderer.invoke("oxp-remove-root", rootID),
     revealRoot: (rootID) => ipcRenderer.invoke("oxp-reveal-root", rootID),
+    saveAttachment: (input) => ipcRenderer.invoke("oxp-save-attachment", input),
+    clearAttachmentSecret: (attachmentID) => ipcRenderer.invoke("oxp-clear-attachment-secret", attachmentID),
+    deleteAttachment: (attachmentID) => ipcRenderer.invoke("oxp-delete-attachment", attachmentID),
+    connectAttachment: (attachmentID) => ipcRenderer.invoke("oxp-connect-attachment", attachmentID),
+    disconnectAttachment: (attachmentID) => ipcRenderer.invoke("oxp-disconnect-attachment", attachmentID),
     setTunnelID: (value) => ipcRenderer.invoke("oxp-set-tunnel-id", value),
     setCloudflareHostname: (value) => ipcRenderer.invoke("oxp-set-cloudflare-hostname", value),
     setCloudflareTunnelToken: (value) => ipcRenderer.invoke("oxp-set-cloudflare-tunnel-token", value),
@@ -245,6 +248,10 @@ const api: ElectronAPI = {
     exportDiagnostics: () => ipcRenderer.invoke("oxp-export-diagnostics"),
   },
   consumeInitialDeepLinks: () => ipcRenderer.invoke("consume-initial-deep-links"),
+  supervisionConfirmCompletion: (serverURL, intent) =>
+    ipcRenderer.invoke("supervision-confirm-completion", serverURL, intent),
+  supervisionCompletionLocalAvailable: serverURL =>
+    ipcRenderer.invoke("supervision-completion-local-available", serverURL),
   getDefaultServerUrl: () => ipcRenderer.invoke("get-default-server-url"),
   setDefaultServerUrl: (url) => ipcRenderer.invoke("set-default-server-url", url),
   isFirstLaunchOnboardingPending: () => ipcRenderer.invoke("is-first-launch-onboarding-pending"),
@@ -301,8 +308,8 @@ const api: ElectronAPI = {
     return () => ipcRenderer.removeListener("window-fullscreen-changed", handler)
   },
   setWindowFocus: () => ipcRenderer.invoke("set-window-focus"),
-   showWindow: () => ipcRenderer.invoke("show-window"),
-   showNotification: (input) => ipcRenderer.invoke("show-notification", input),
+  showWindow: () => ipcRenderer.invoke("show-window"),
+  showNotification: (input) => ipcRenderer.invoke("show-notification", input),
   relaunch: () => ipcRenderer.send("relaunch"),
   getZoomFactor: () => ipcRenderer.invoke("get-zoom-factor"),
   setZoomFactor: (factor) => ipcRenderer.invoke("set-zoom-factor", factor),

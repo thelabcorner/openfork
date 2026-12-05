@@ -1,11 +1,17 @@
 import { afterAll, describe, expect } from "bun:test"
 import path from "path"
 import { Worker } from "node:worker_threads"
-import { sql } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { Effect, Layer, Schema } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Project } from "@opencode-ai/core/project"
+import { ProjectTable } from "@opencode-ai/core/project/sql"
+import { AbsolutePath } from "@opencode-ai/core/schema"
+import { SessionSchema } from "@opencode-ai/core/session/schema"
+import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Usage } from "@/usage/usage"
 import { shouldIndexUsageProject } from "@/usage/project-read-plan"
 import { usageSummaryDimensionsQuery, usageSummaryRawRowsQuery } from "@/usage/summary-row-query"
@@ -262,6 +268,105 @@ afterAll(async () => {
 })
 
 describe("usage summary aggregation", () => {
+  it.live("compact session usage reads the V1 producer aggregate and latest assistant without Part hydration", () =>
+    Effect.gen(function* () {
+      const usage = yield* Usage.Service
+      const projectID = Project.ID.make("project-session-usage")
+      const sessionID = SessionSchema.ID.make("ses_session_usage_compact")
+      yield* Effect.gen(function* () {
+        const { db } = yield* Database.Service
+        yield* db
+          .insert(ProjectTable)
+          .values({ id: projectID, worktree: AbsolutePath.make("/session-usage"), sandboxes: [] })
+          .onConflictDoNothing()
+          .run()
+          .pipe(Effect.orDie)
+        yield* db
+          .insert(SessionTable)
+          .values({
+            id: sessionID,
+            project_id: projectID,
+            slug: "session-usage",
+            directory: "/session-usage",
+            title: "session usage",
+            version: "test",
+            cost: 4.5,
+            tokens_input: 40,
+            tokens_output: 6,
+            time_created: 100,
+            time_updated: 200,
+          })
+          .run()
+          .pipe(Effect.orDie)
+        yield* db
+          .insert(MessageTable)
+          .values([
+            {
+              id: SessionV1.MessageID.make("msg_session_usage_a") as never,
+              session_id: sessionID,
+              time_created: 110,
+              time_updated: 110,
+              recovery_state: "assistant_closed",
+              data: {
+                role: "assistant",
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+                mode: "build",
+                agent: "build",
+                cost: 1.5,
+                tokens: { input: 10, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+                time: { created: 110 },
+              } as never,
+            },
+            {
+              id: SessionV1.MessageID.make("msg_session_usage_b") as never,
+              session_id: sessionID,
+              time_created: 120,
+              time_updated: 120,
+              recovery_state: "assistant_closed",
+              data: {
+                role: "assistant",
+                providerID: "openai",
+                modelID: "gpt-4o",
+                mode: "build",
+                agent: "build",
+                cost: 3,
+                tokens: { input: 30, output: 4, reasoning: 1, cache: { read: 2, write: 3 } },
+                time: { created: 120 },
+              } as never,
+            },
+          ])
+          .run()
+          .pipe(Effect.orDie)
+        // A malformed Part must never be consulted by the compact projection.
+        yield* db.run(
+          sql`INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+              VALUES ('prt_session_usage_broken', 'msg_session_usage_b', ${sessionID}, 120, 120, 'not-json')`,
+        )
+      }).pipe(Effect.provide(Database.layerFromPath(dbPath)))
+
+      const projection = yield* usage.sessionUsage(sessionID)
+      expect(projection).toMatchObject({
+        sessionID,
+        totalCost: 4.5,
+        timeUpdated: 200,
+        latestAssistant: {
+          messageID: "msg_session_usage_b",
+          providerID: "openai",
+          modelID: "gpt-4o",
+          cost: 3,
+          tokens: { input: 30, output: 4, reasoning: 1, cache: { read: 2, write: 3 } },
+        },
+      })
+      expect(yield* usage.sessionUsage("ses_session_usage_missing")).toBeUndefined()
+
+      yield* Effect.gen(function* () {
+        const { db } = yield* Database.Service
+        yield* db.delete(ProjectTable).where(eq(ProjectTable.id, projectID)).run().pipe(Effect.orDie)
+      }).pipe(Effect.provide(Database.layerFromPath(dbPath)))
+    }),
+  )
+
   it.live("experimental worker reuses the exact rich accumulator with full response parity", () =>
     Effect.gen(function* () {
       const usage=yield* Usage.Service
@@ -576,6 +681,27 @@ describe("usage summary aggregation", () => {
       expect(second.totals.messages).toBe(1)
       expect(first.since).toBe(BASE)
       expect(second.since).toBe(BASE + 3_600_000)
+    }),
+  )
+
+  it.live("coalesces queued model-profile cache misses on the same analytics reader", () =>
+    Effect.gen(function* () {
+      const usage = yield* Usage.Service
+      Usage.resetUsageSummaryCache()
+      const profiles = yield* Effect.all(
+        Array.from({ length: 12 }, () => usage.modelProfile()),
+        { concurrency: "unbounded" },
+      )
+      expect(profiles).toHaveLength(12)
+      expect(profiles[0]?.models.length).toBeGreaterThan(0)
+      // All callers started cold. Only the first should scan; the queued
+      // callers must reuse its exact value after acquiring the bulk lease.
+      expect(profiles.every((value) => value === profiles[0])).toBe(true)
+      expect(yield* usage.modelProfile()).toBe(profiles[0])
+      Usage.resetUsageSummaryCache()
+      const refreshed = yield* usage.modelProfile()
+      expect(refreshed).not.toBe(profiles[0])
+      expect(refreshed).toEqual(profiles[0])
     }),
   )
 

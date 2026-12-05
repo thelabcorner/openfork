@@ -34,6 +34,7 @@ docs/                 documentation
 | Browser visual capture support | `packages/browser-visual/src` |
 | Mobile client | `packages/mobile/src` |
 | Current durable session/domain behavior | `packages/core/src/session` |
+| Model-visible Session identity projection (shared Core source; V1/Core prompt adapters) | `packages/core/src/session/identity-context.ts`, `packages/core/src/session/runner/llm.ts`, `packages/opencode/src/session/{system,prompt}.ts` |
 | Cross-generation V1/V2 historical FTS ranking and read-only evidence fusion | `packages/core/src/session/{search,recall}.ts`, `packages/core/test/session-search.test.ts`, `docs/perf/2026-10-09-oxp-memory-recall-fidelity.md` |
 | Current built-in tool contracts | `packages/core/src/tool` |
 | Durable DB schema/migrations | `packages/core/src/**/*.sql.ts`, `packages/core/src/database` |
@@ -46,11 +47,12 @@ docs/                 documentation
 | Plugin tool contracts and registration APIs | `packages/plugin/src` (see its `AGENTS.md`) |
 | Cross-surface executable tool mapping / disposition (not proof of dispatch) | `packages/opencode/src/exchange/tool-coverage.ts` |
 | Native + lazy tool exposure policy | `packages/opencode/src/tool/registry.ts`, `packages/opencode/src/tool/exposure.ts` |
+| Agent-focused read-only PDF retrieval, bookmarks, page citations and native/OXP/OFXP authority | `packages/opencode/src/pdf/reader.ts`, `packages/opencode/src/tool/pdf.ts`, `packages/opencode/src/oxp/pdf.ts`, `packages/opencode/src/ofxp/augmentation/pdf.ts`, `docs/architecture/pdf-readonly-agent-experience-2026-10-31.md` |
 | Code search/describe/run gateway | `packages/opencode/src/tool/code.ts`, `packages/codemode` |
 | Full local HTTP API composition | `packages/opencode/src/server/routes/instance/httpapi` |
 | OXP external-agent semantics / MCP endpoint / parent-tool continuity | `packages/opencode/src/oxp` |
 | Swarm AX-focused OXP broker schemas / contract compression | `packages/opencode/src/oxp/schema-projection.ts` (reviewed flat action focus plus discriminated unions), `packages/opencode/src/oxp/capability.ts` (per-action Swarm field inventory and action-bound contract), `docs/architecture/swarm-agent-experience-audit-2026-10-09.md` (AX test ledger) |
-| OFXP peer capability dispatcher | `packages/opencode/src/ofxp`, `packages/core/src/ofxp-*` |
+| OFXP authenticated peer dispatcher, augmentation, Session reads/control, request supervision and their OXP single-entry route | `packages/opencode/src/ofxp/capability.ts`, `packages/opencode/src/ofxp/supervision`, `packages/opencode/src/oxp/ofxp.ts`, `packages/core/src/ofxp-*`, `docs/architecture/ofxp-executable-parity.md` |
 | ACP agent/editor tool bridge | `packages/opencode/src/acp` |
 | MCP imports, OXP-isolated on-demand connections, native agent leases, manual override, dynamic tool catalogs and explicit export boundaries | `packages/opencode/src/mcp/index.ts`, `packages/opencode/src/oxp/{mcp,mcp-control-v1,capability}.ts`, `packages/opencode/src/tool/{registry,code-mode}.ts`, `packages/opencode/test/{mcp/lifecycle,oxp/mcp}.test.ts` |
 | OXP OpenAI and Cloudflare transports, loopback relay, secure credentials, tray/autostart, standalone migration | `packages/desktop/src/main/oxp`, `packages/desktop/scripts/fetch-cloudflared.ts`, `packages/desktop/src/main/sidecar.ts` |
@@ -70,6 +72,7 @@ docs/                 documentation
 
 ```text
 session/            session state, input, runner, execution, history, projectors
+                    native Todo storage/repository/projection (todo-*.ts)
 tool/               current built-in tools and registry
 event/              durable/current event services
 database/           database and migrations
@@ -104,7 +107,7 @@ plugin/             plugin activation
 cli/                embedded legacy CLI/TUI host code
 acp/                ACP integration
 oxp/                ChatGPT/OpenAI external-agent adapter + MCP endpoint
-background/         background execution support
+background/         background execution support, operational discovery, artifact retention
 browser/            browser-related runtime support
 goal/               Goal host integration
 quota/              fork quota behavior

@@ -27,7 +27,18 @@ export const settingsGeneralDict = {
     "Fix vetted English spelling mistakes locally before sending normal prompts. Preserves code, commands, and references. No model requests; off by default.",
   "settings.general.section.goalAuditor": "Goal auditor",
   "settings.general.section.spadAuditor": "SPAD auditor",
+  "settings.general.section.continuousSupervision": "Continuous supervision",
   "settings.general.section.compaction": "Compaction",
+  "settings.general.row.autoCompaction.title": "Automatic compaction",
+  "settings.general.row.autoCompaction.description":
+    "Compact long conversations when context fills up. Required for background compaction; disabling this may interrupt long sessions. On by default.",
+  "settings.general.row.backgroundCompaction.title": "Background compaction (experimental)",
+  "settings.general.row.backgroundCompaction.description":
+    "Prepare summaries while you keep working, starting near 85% context usage (minimum 64k tokens). Discarded summaries can incur extra model costs. Off by default.",
+  "settings.general.row.backgroundCompaction.requiresAuto": "Requires automatic compaction, which is currently disabled in configuration.",
+  "settings.general.row.backgroundCompaction.saving": "Saving setting…",
+  "settings.general.row.backgroundCompaction.error": "Could not update background compaction",
+  "settings.general.row.autoCompaction.error": "Could not update automatic compaction",
   "settings.general.row.compactionModel.small.title": "Compaction small model",
   "settings.general.row.compactionModel.small.description": "Model for small compaction contexts (cheapest)",
   "settings.general.row.compactionModel.medium.title": "Compaction medium model",
@@ -156,6 +167,13 @@ export const settingsGeneralDict = {
   "settings.general.row.spadAuditorModel.description":
     "Model used for bounded SPAD repetition-quality review. Must support tool calls.",
   "settings.general.row.spadAuditorModel.default": "Default (small tool-capable model)",
+  "settings.general.row.continuousSupervisionEnabled.title": "Enable continuous supervision",
+  "settings.general.row.continuousSupervisionEnabled.description":
+    "Available by default; turn this off to disable the feature. Each session still requires explicit activation, and completion review requires separate consent.",
+  "settings.general.row.continuousSupervisionModel.title": "Supervision auditor model",
+  "settings.general.row.continuousSupervisionModel.description":
+    "Model used for bounded continuous-supervision reviews. Defaults to the worker session route; cross-provider routes require explicit data-sharing consent.",
+  "settings.general.row.continuousSupervisionModel.default": "Default (worker session route)",
 
   "settings.general.row.wayland.title": "Use native Wayland",
   "settings.general.row.wayland.description": "Disable X11 fallback on Wayland. Requires restart.",

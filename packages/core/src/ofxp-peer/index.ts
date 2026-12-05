@@ -1000,9 +1000,12 @@ const layer = Layer.effect(
         case "filesSend":
         case "automation":
         case "messaging":
-        case "requestSupervision":
         case "nestedDelegation":
           return grant[capability]
+        case "sessionControl":
+          return grant.sessionControl
+        case "requestSupervision":
+          return grant.requestSupervision && grant.sessionSupervision === "approved-roots"
         case "code":
           return grant.code ?? false
         case "sessionSupervision":

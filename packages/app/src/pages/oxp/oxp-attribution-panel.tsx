@@ -5,7 +5,8 @@ import { Icon } from "@opencode-ai/ui/v2/icon"
 import { useLanguage } from "@/context/language"
 import "./oxp-attribution.css"
 import { OxpApiCostPanel } from "./oxp-api-cost-panel"
-import { OxpWorkloadPanel, type OxpWorkloadProfile } from "./oxp-workload-panel"
+import { OxpWorkloadPanel } from "./oxp-workload-panel"
+import { projectOxpWorkloadProfile } from "./oxp-workload-projection"
 import type { OxpLocalDonor } from "./oxp-local-donor"
 
 type Source = OxpAttributionSnapshot["totals"]["bySource"][number]["source"]
@@ -78,7 +79,7 @@ function Metric(props: { label: string; value: string; detail?: string; tooltip?
 }
 
 export function OxpAttributionPanel(props: {
-  snapshot?: OxpAttributionSnapshot & { workload?: OxpWorkloadProfile }
+  snapshot?: OxpAttributionSnapshot
   loading?: boolean
   error?: unknown
   onRefresh?: () => void
@@ -171,7 +172,7 @@ export function OxpAttributionPanel(props: {
             </div>
 
             <Show when={value().workload}>
-              {(workload) => <OxpWorkloadPanel profile={workload()} />}
+              {(workload) => <OxpWorkloadPanel profile={projectOxpWorkloadProfile(workload())} />}
             </Show>
 
             <OxpApiCostPanel

@@ -448,6 +448,16 @@ describe("goCapacityView", () => {
     expect(view.accountID).toBe("zen-abc")
   })
 
+  test("catalog estimates retain the unverified-plan and stale-economics provenance", () => {
+    const view = goCapacityView(goEstimate({
+      economicsBasis: "official-catalog", entitlementBasis: "minimum-published-plan", economicsStatus: "stale",
+    }))
+    expect(view.estimatedRequests).toBe(412)
+    expect(view.economicsBasis).toBe("official-catalog")
+    expect(view.reason).toContain("Subscription plan unverified")
+    expect(view.reason).toContain("last-known-good")
+  })
+
   test("an older server with no window list still yields the single 5h estimate", () => {
     const view = goCapacityView(goEstimate({ windowCapacity: undefined }))
     expect(view.capacityWindows).toBeUndefined()

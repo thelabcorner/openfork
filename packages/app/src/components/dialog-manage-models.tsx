@@ -21,7 +21,10 @@ import { DialogConnectProvider } from "./dialog-connect-provider"
 import { decode64 } from "@/utils/base64"
 import { SettingsListV2 } from "./settings-v2/parts/list"
 import { SettingsRowV2 } from "./settings-v2/parts/row"
-import { buildPersonalFallbackMap, buildPricingFallbackMap, compareByCheapness } from "@/utils/model-cost"
+import { compareByCheapness } from "@/utils/model-cost"
+import { rankingWorkloadsFor } from "@/utils/model-ranking"
+import { pricingFallbackForCatalog } from "./dialog-select-model-sorting"
+import { useForkUsage } from "@/context/fork-usage"
 import { usePersonalUsage } from "@/context/personal-usage"
 import "./settings-v2/settings-v2.css"
 
@@ -151,30 +154,23 @@ export const DialogManageModelsV2: Component = () => {
   createEffect(() => {
     void personal?.ensure()
   })
-  const personalCosts = createMemo(() => {
-    const map = personal?.personalCosts()
-    if (!map || map.size === 0) return undefined
-    return map
-  })
-  const pricingFallback = createMemo(() => {
-    const map = buildPricingFallbackMap(local.model.list() as never)
-    return map.size > 0 ? map : undefined
-  })
-  const personalFallback = createMemo(() => {
-    const p = personalCosts()
-    if (!p) return undefined
-    const map = buildPersonalFallbackMap(p)
-    return map.size > 0 ? map : undefined
-  })
-  // Usage Yield V2: workload-normalized cheapness (§5-6) blended heavily with
-  // personal measured yield (§31) plus cross-provider pricing/usage fallbacks
-  // (same model id ~same cost). Falls back to pinned 16-tuple when no live corpus.
+  let forkUsage: ReturnType<typeof useForkUsage> | undefined
+  try {
+    forkUsage = useForkUsage()
+  } catch {
+    forkUsage = undefined
+  }
+  // The picker's order: the user's own request mix, recorded use for ties.
+  const rankingBasis = createMemo(() => ({
+    workloads: rankingWorkloadsFor(forkUsage?.commonGeneralUsage()?.workload),
+    pricingFallback: pricingFallbackForCatalog(local.model.list() as never),
+    recorded: personal?.personalCosts(),
+  }))
   const list = useFilteredList<ModelItem>({
     items: () => local.model.list(),
     key: (x) => `${x.provider.id}:${x.id}`,
     filterKeys: ["provider.name", "name", "id"],
-    sortBy: (a, b) =>
-      compareByCheapness(a as never, b as never, undefined, undefined, personalCosts() as never, pricingFallback() as never, personalFallback() as never),
+    sortBy: (a, b) => compareByCheapness(a as never, b as never, rankingBasis()),
     groupBy: (x) => x.provider.id,
     sortGroupsBy: (a, b) => {
       const aRank = popularProviders.indexOf(a.category)

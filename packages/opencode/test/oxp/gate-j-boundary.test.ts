@@ -156,6 +156,6 @@ describe("OXP Gate J delegation architecture boundary", () => {
       (worker?.inputSchema as { properties?: Record<string, unknown> } | undefined)
         ?.properties,
     ).toHaveProperty("workdir")
-    expect(OxpSurface.TOOLS.length).toBeLessThanOrEqual(15)
+    expect(OxpSurface.TOOLS.length).toBeLessThanOrEqual(14)
   })
 })

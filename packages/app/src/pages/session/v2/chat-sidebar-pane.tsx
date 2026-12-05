@@ -44,6 +44,12 @@ import { useServerSDK } from "@/context/server-sdk"
 import { ServerConnection } from "@/context/server"
 import { sessionGroupMemberSession, useSessionGroups } from "@/context/session-groups"
 import { sessionPreviewProjectionCache } from "@/components/session-preview/session-preview-cache"
+import {
+  type ChatSidebarTooltipIntent,
+  isRichTooltipIntent,
+  sameTooltipIntent,
+  tooltipIntentFromAnchor,
+} from "./chat-sidebar-tooltip-intent"
 import { sessionTitle } from "@/utils/session-title"
 import { pathKey } from "@/utils/path-key"
 import { sessionHref } from "@/utils/session-route"
@@ -248,15 +254,6 @@ type ChatRowLive = {
   accumulatedSeconds: number
   rate: number | null
   phase: SessionTelemetryPhase
-}
-
-type ChatSidebarTooltipPlacement = "top" | "right" | "bottom"
-
-type ChatSidebarTooltipIntent = {
-  anchor: HTMLElement
-  placement: ChatSidebarTooltipPlacement
-  sessionID?: string
-  text?: string
 }
 
 type ChatRowRuntime = {
@@ -1487,7 +1484,7 @@ export function ChatSidebarPane(props: {
     const current = sharedTooltip()
     if (!current) return
     setTooltipSurfaceRequested(true)
-    if (current.sessionID) setRichPreviewRequested(true)
+    if (isRichTooltipIntent(current)) setRichPreviewRequested(true)
   })
   const [sharedTooltipText, setSharedTooltipText] = createSignal("")
   const [sharedTooltipPosition, setSharedTooltipPosition] = createSignal<{ x: number; y: number }>()
@@ -1526,7 +1523,7 @@ export function ChatSidebarPane(props: {
 
   const syncTooltipText = (intent: ChatSidebarTooltipIntent) => {
     stopTooltipTextObserver()
-    if (intent.sessionID) {
+    if (isRichTooltipIntent(intent)) {
       setSharedTooltipText("")
       return
     }
@@ -1535,7 +1532,7 @@ export function ChatSidebarPane(props: {
     const Observer = intent.anchor.ownerDocument.defaultView?.MutationObserver ?? globalThis.MutationObserver
     tooltipTextObserver ??= new Observer(() => {
       const current = sharedTooltip()
-      if (!current || current.sessionID) return
+      if (!current || isRichTooltipIntent(current)) return
       setSharedTooltipText(current.anchor.dataset.chatTooltipText ?? current.text ?? "")
     })
     tooltipTextObserver.observe(intent.anchor, {
@@ -1562,7 +1559,7 @@ export function ChatSidebarPane(props: {
     // card mounted while it is open, or moving the pointer into the menu
     // would dispose the row (and therefore the menu) underneath the user —
     // mirrors the titlebar preview's own context-menu-open guard.
-    if (current.sessionID && sharedTooltipCardContextMenuOpen()) return
+    if (isRichTooltipIntent(current) && sharedTooltipCardContextMenuOpen()) return
     clearTooltipDescription()
     stopTooltipTextObserver()
     setSharedTooltip(undefined)
@@ -1659,8 +1656,8 @@ export function ChatSidebarPane(props: {
       tooltipCloseGraceTimer = undefined
     }
     const current = sharedTooltip()
-    if (current?.anchor === intent.anchor && current.sessionID === intent.sessionID) {
-      if (intent.sessionID) {
+    if (current?.anchor === intent.anchor && sameTooltipIntent(current, intent)) {
+      if (isRichTooltipIntent(intent)) {
         const block = intent.anchor.closest<HTMLElement>("[data-chat-sidebar-virtual-block]")
         setHoveredTreeKey(block?.dataset.blockKey)
       }
@@ -1670,7 +1667,7 @@ export function ChatSidebarPane(props: {
     }
     describeTooltipAnchor(intent.anchor)
     syncTooltipText(intent)
-    if (intent.sessionID) {
+    if (isRichTooltipIntent(intent)) {
       const block = intent.anchor.closest<HTMLElement>("[data-chat-sidebar-virtual-block]")
       setHoveredTreeKey(block?.dataset.blockKey)
     } else {
@@ -1689,7 +1686,7 @@ export function ChatSidebarPane(props: {
     if (suppressedTooltipAnchor === intent.anchor) return
     // The rich inspector is hover-only. Start downloading its chunk during the
     // intent window instead of paying for that module graph at sidebar startup.
-    if (intent.sessionID) void loadSessionPreviewCard()
+    if (isRichTooltipIntent(intent)) void loadSessionPreviewCard()
     const current = sharedTooltip()
     if (current?.anchor === intent.anchor) {
       if (pendingTooltip && pendingTooltip.anchor !== intent.anchor) {
@@ -1709,14 +1706,14 @@ export function ChatSidebarPane(props: {
     pendingTooltip = intent
     // A session inspector needs a deliberate initial dwell. Once it is open,
     // keep it responsive while the pointer moves between related rows.
-    const skipDelay = intent.sessionID
-      ? !!current?.sessionID
+    const skipDelay = isRichTooltipIntent(intent)
+      ? isRichTooltipIntent(current)
       : !!current || performance.now() - lastTooltipClosedAt < 300
     if (skipDelay) {
       showSharedTooltip(intent)
       return
     }
-    const delay = intent.sessionID ? SESSION_PREVIEW_HOVER_DELAY_MS : 400
+    const delay = isRichTooltipIntent(intent) ? SESSION_PREVIEW_HOVER_DELAY_MS : 400
     tooltipOpenTimer = setTimeout(() => {
       tooltipOpenTimer = undefined
       if (pendingTooltip !== intent) return
@@ -1726,6 +1723,10 @@ export function ChatSidebarPane(props: {
 
   const tooltipAnchorFrom = (target: EventTarget | null) => {
     if (!(target instanceof Element)) return undefined
+    // The folded group header owns its own group identity. It is not a
+    // representative session row and must never resolve to one.
+    const groupAnchor = target.closest<HTMLElement>("[data-chat-tooltip-group]")
+    if (groupAnchor && paneElement?.contains(groupAnchor)) return groupAnchor
     // A row's mini-tooltips (context %, cache hit, permission/question
     // badges, archive button, ...) each carry their own data-chat-tooltip-text
     // and live INSIDE that row's data-chat-tooltip-session wrapper. Plain
@@ -1742,26 +1743,12 @@ export function ChatSidebarPane(props: {
     return anchor
   }
 
-  const tooltipIntentFrom = (anchor: HTMLElement): ChatSidebarTooltipIntent | undefined => {
-    const sessionID = anchor.dataset.chatTooltipSession
-    const text = anchor.dataset.chatTooltipText
-    if (!sessionID && text === undefined) return undefined
-    const requested = anchor.dataset.chatTooltipPlacement
-    const placement: ChatSidebarTooltipPlacement =
-      requested === "right" || requested === "bottom" || requested === "top"
-        ? requested
-        : sessionID
-          ? "right"
-          : "top"
-    return { anchor, placement, sessionID, text }
-  }
-
   const handleTooltipPointerOver = (event: PointerEvent) => {
     const next = tooltipAnchorFrom(event.target)
     const previous = tooltipAnchorFrom(event.relatedTarget)
     if (!next || next === previous) return
     if (suppressedTooltipAnchor && suppressedTooltipAnchor !== next) suppressedTooltipAnchor = undefined
-    const intent = tooltipIntentFrom(next)
+    const intent = tooltipIntentFromAnchor(next)
     if (intent) scheduleSharedTooltip(intent)
   }
 
@@ -1801,7 +1788,7 @@ export function ChatSidebarPane(props: {
     if (!previous || previous === next) return
     if (suppressedTooltipAnchor === previous) suppressedTooltipAnchor = undefined
     if (next) {
-      const intent = tooltipIntentFrom(next)
+      const intent = tooltipIntentFromAnchor(next)
       if (intent) {
         scheduleCloseSharedTooltip(previous)
         scheduleSharedTooltip(intent)
@@ -1814,7 +1801,7 @@ export function ChatSidebarPane(props: {
   const handleTooltipFocusIn = (event: FocusEvent) => {
     const anchor = tooltipAnchorFrom(event.target)
     if (!anchor) return
-    const intent = tooltipIntentFrom(anchor)
+    const intent = tooltipIntentFromAnchor(anchor)
     if (intent) scheduleSharedTooltip(intent)
   }
 
@@ -1823,7 +1810,7 @@ export function ChatSidebarPane(props: {
     const next = tooltipAnchorFrom(event.relatedTarget)
     if (!previous || previous === next) return
     if (next) {
-      const intent = tooltipIntentFrom(next)
+      const intent = tooltipIntentFromAnchor(next)
       if (intent) scheduleSharedTooltip(intent)
       return
     }
@@ -1843,6 +1830,10 @@ export function ChatSidebarPane(props: {
   })
 
   const sharedTooltipSession = createMemo(() => sharedTooltipRuntime()?.session())
+  const sharedTooltipGroup = createMemo(() => {
+    const id = sharedTooltip()?.groupID
+    return id ? sessionGroups.byID(id) : undefined
+  })
   const sharedTooltipProjectName = () => {
     const session = sharedTooltipSession()
     if (!session) return ""
@@ -1854,8 +1845,12 @@ export function ChatSidebarPane(props: {
   }
   // Feeds the shared rich SessionPreviewCard — same canonical card/model the
   // titlebar tab popover renders. Computed only while the rich branch of the
-  // pooled tooltip is actually showing (sharedTooltip()?.sessionID set).
+  // pooled tooltip is actually showing (a session OR group identity is set).
   const sharedTooltipData = createMemo(() => {
+    const groupID = sharedTooltip()?.groupID
+    if (groupID) {
+      return { title: sharedTooltipGroup()?.name }
+    }
     const session = sharedTooltipSession()
     if (!session) return undefined
     const branch = (session as Session & { branch?: string; vcsBranch?: string }).branch ?? undefined
@@ -1869,6 +1864,11 @@ export function ChatSidebarPane(props: {
     }
   })
   const sharedTooltipRelationships = createMemo(() => {
+    const groupID = sharedTooltip()?.groupID
+    if (groupID) {
+      const group = sharedTooltipGroup()
+      return group ? { sections: [sessionPreviewProjectionCache.group(group)], specialAgents: [] } : undefined
+    }
     const sessionID = sharedTooltip()?.sessionID
     if (!sessionID) return undefined
     const groups = sessionGroups.list()
@@ -1892,12 +1892,12 @@ export function ChatSidebarPane(props: {
   // the pointer has genuinely been away for a short window.
   createEffect(() => {
     const intent = sharedTooltip()
-    if (!intent?.sessionID) return
+    if (!isRichTooltipIntent(intent)) return
     let awayTicks = 0
     const POLL_MS = 400
     const AWAY_TICKS_TO_CLOSE = 3
     const timer = setInterval(() => {
-      const stillNear = intent.anchor.matches(":hover") || !!sharedTooltipElement?.matches(":hover")
+      const stillNear = intent?.anchor.matches(":hover") || !!sharedTooltipElement?.matches(":hover")
       if (stillNear) {
         awayTicks = 0
         return
@@ -1927,6 +1927,7 @@ export function ChatSidebarPane(props: {
   })
 
   const tooltipVisible = createMemo(() => !!sharedTooltip())
+  const richTooltipActive = createMemo(() => isRichTooltipIntent(sharedTooltip()))
   createEffect(() => {
     if (!tooltipVisible()) return
     // One active positioning observer pair per pane, zero listeners while
@@ -2573,7 +2574,7 @@ const memberForBlock = (
           data-tree-item
           data-cluster-id={groupID}
           data-current={containsActive() ? "" : undefined}
-          data-chat-tooltip-session={node.item().lead.id}
+          data-chat-tooltip-group={groupID}
           data-chat-tooltip-placement="right"
           aria-expanded={expanded()}
           aria-label={`${node.item().group.name}, ${summary()}`}
@@ -3333,19 +3334,20 @@ const memberForBlock = (
             data-component="tooltip-v2"
             data-chat-sidebar-shared-tooltip
             data-session-id={sharedTooltip()?.sessionID}
-            class={sharedTooltip()?.sessionID ? "!p-0 overflow-hidden" : undefined}
+            data-group-id={sharedTooltip()?.groupID}
+            class={richTooltipActive() ? "!p-0 overflow-hidden" : undefined}
             style={{
               position: "fixed",
               left: `${sharedTooltipPosition()?.x ?? 0}px`,
               top: `${sharedTooltipPosition()?.y ?? 0}px`,
               display: sharedTooltip() && sharedTooltipPosition() ? "block" : "none",
-              "pointer-events": sharedTooltip()?.sessionID ? "auto" : "none",
+              "pointer-events": richTooltipActive() ? "auto" : "none",
               "z-index": 1000,
               "max-width": "calc(100vw - 30px)",
               "max-height": "calc(100vh - 30px)",
             } as JSX.CSSProperties}
             onPointerEnter={() => {
-              if (!sharedTooltip()?.sessionID) return
+              if (!richTooltipActive()) return
               sharedTooltipCardHovered = true
               if (tooltipCloseGraceTimer !== undefined) {
                 clearTimeout(tooltipCloseGraceTimer)
@@ -3353,7 +3355,7 @@ const memberForBlock = (
               }
             }}
             onPointerLeave={() => {
-              if (!sharedTooltip()?.sessionID) return
+              if (!richTooltipActive()) return
               sharedTooltipCardHovered = false
               requestAnimationFrame(() => {
                 if (sharedTooltipCardHovered || sharedTooltipCardContextMenuOpen()) return
@@ -3366,16 +3368,18 @@ const memberForBlock = (
                 It is lazy-created on the first session hover, then reused for
                 every other session without recreating its virtualizer. */}
             <Show when={richPreviewRequested()}>
-              <div style={{ display: sharedTooltip()?.sessionID ? "block" : "none" }}>
+              <div style={{ display: richTooltipActive() ? "block" : "none" }}>
                 <Suspense fallback={null}>
                   <SessionPreviewCard
                     data={sharedTooltipData() ?? {}}
                     relationships={sharedTooltipRelationships}
                     currentSessionID={sharedTooltip()?.sessionID}
-                    previewKey={sharedTooltip()?.sessionID}
+                    groupID={sharedTooltip()?.groupID}
+                    group={sharedTooltipGroup}
+                    previewKey={sharedTooltip()?.groupID ? `group:${sharedTooltip()!.groupID}` : sharedTooltip()?.sessionID}
                     server={paneServerKey()}
                     serverCtx={paneServerCtx}
-                    active={() => !!sharedTooltip()?.sessionID}
+                    active={richTooltipActive}
                     onOpenSession={() => closeSharedTooltip()}
                     onRowContextMenuOpenChange={setSharedTooltipCardContextMenuOpen}
                     maxHeight={sharedTooltipMaxHeight}
@@ -3383,7 +3387,7 @@ const memberForBlock = (
                 </Suspense>
               </div>
             </Show>
-            <Show when={!!sharedTooltip() && !sharedTooltip()?.sessionID}>
+            <Show when={tooltipVisible() && !richTooltipActive()}>
               {sharedTooltipText()}
             </Show>
           </div>

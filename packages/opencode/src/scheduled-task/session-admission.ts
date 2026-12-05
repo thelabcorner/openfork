@@ -10,6 +10,7 @@ import { SessionTurnProvenance } from "@opencode-ai/core/session/turn-provenance
 import { SessionID } from "@opencode-ai/schema/session-id"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { SessionPrompt, HostOwnedSessionError } from "@/session/prompt"
+import { Session } from "@/session/session"
 
 export interface DispatchInput {
   readonly runID: ScheduledTask.RunID
@@ -34,12 +35,12 @@ export type DispatchError =
 
 export interface Interface {
   readonly admit: (input: DispatchInput) => Effect.Effect<SessionInput.Entry, DispatchError>
-  readonly run: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts>
+  readonly run: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
   readonly revoke: (input: {
     readonly runID: ScheduledTask.RunID
     readonly attempt: number
   }) => Effect.Effect<RevokeResult | undefined>
-  readonly dispatch: (input: DispatchInput) => Effect.Effect<SessionV1.WithParts, DispatchError>
+  readonly dispatch: (input: DispatchInput) => Effect.Effect<SessionV1.WithParts, DispatchError | Session.BusyError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ScheduledTaskSessionAdmission") {}

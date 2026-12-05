@@ -72,7 +72,8 @@ function storedKey(row: {
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const { db, readDb } = yield* Database.Service
+    const database = yield* Database.Service
+    const { db, readDb } = database
 
     const writeObservation = Effect.fnUntraced(function* (
       client: DatabaseClient | Transaction,
@@ -285,22 +286,31 @@ const layer = Layer.effect(
     })
 
     const list = Effect.fn("UsageYield.list")(function* () {
-      const rows = yield* readDb
-        .select({
-          provider_id: UsageYieldStatTable.provider_id,
-          base_model_id: UsageYieldStatTable.base_model_id,
-          account_id: UsageYieldStatTable.account_id,
-          state: UsageYieldStatTable.state,
-          updated_at: UsageYieldStatTable.updated_at,
-        })
-        .from(UsageYieldStatTable)
-        .all()
-        .pipe(Effect.orDie)
-      return rows.map((row) => ({
-        key: storedKey(row),
-        state: snapshotYieldStatistic(row.state),
-        updatedAt: row.updated_at,
-      }))
+      // This is a bulk JSON-state read, not an interactive point lookup.
+      // A real-world 2 MiB snapshot held the interactive reader for >1 s with
+      // seven UI requests queued behind it. Read and project it on a leased
+      // scan worker; get() remains on the fast indexed interactive lane.
+      const read = (reader: Database.DatabaseShape) => Effect.gen(function* () {
+        const rows = yield* reader
+          .select({
+            provider_id: UsageYieldStatTable.provider_id,
+            base_model_id: UsageYieldStatTable.base_model_id,
+            account_id: UsageYieldStatTable.account_id,
+            state: UsageYieldStatTable.state,
+            updated_at: UsageYieldStatTable.updated_at,
+          })
+          .from(UsageYieldStatTable)
+          .all()
+          .pipe(Effect.orDie)
+        return rows.map((row) => ({
+          key: storedKey(row),
+          state: snapshotYieldStatistic(row.state),
+          updatedAt: row.updated_at,
+        }))
+      })
+      return yield* (database.withScanDb
+        ? database.withScanDb(read, { admissionTimeoutMs: 30_000 })
+        : read(readDb))
     })
 
     return Service.of({ observe, get, list, rebuild })

@@ -4,8 +4,25 @@ import { app, shell } from "electron"
 import { write as writeLog } from "../logging"
 import type { OxpSidecarClient } from "../server"
 import type { SidecarOxpGrant, SidecarOxpState } from "../sidecar-protocol"
+import {
+  OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID,
+  OXP_OPENAI_PRIMARY_ATTACHMENT_ID,
+  OxpAttachmentValidationError,
+  primaryOxpAttachment,
+  type OxpAttachmentConfig,
+  type OxpAttachmentCreate,
+  type OxpAttachmentSaveInput,
+  type OxpCloudflareAttachmentView,
+  type OxpOpenAIAttachmentView,
+} from "./attachments"
 import { OxpDesktopConfigStore, type OxpLifecycle, isValidTunnelID } from "./config"
-import { EMPTY_GRANT, EMPTY_METRICS, type OxpDesktopState, type OxpStateListener } from "./contracts"
+import {
+  EMPTY_GRANT,
+  EMPTY_METRICS,
+  type OxpAttachmentView,
+  type OxpDesktopState,
+  type OxpStateListener,
+} from "./contracts"
 import { OxpCredentials, type SecureStorageStatus } from "./credentials"
 import { OxpEndpointGenerationTracker } from "./generation"
 import { projectOxpIpcError } from "./ipc-error"
@@ -14,7 +31,7 @@ import { findLocalMcpMigrationFile, readLocalMcpMigration, retireLocalMcpConfig 
 import { normalizeProjectRootsForHost } from "./project-roots"
 import { startOpenAiTunnel, type OxpTunnelReport, type TunnelHandle } from "./tunnel"
 import { startCloudflareTunnel } from "./cloudflare-tunnel"
-import { startOxpCloudflareRelay, type OxpCloudflareRelay } from "./cloudflare-relay"
+import { startOxpCloudflareRelay, type OxpCloudflareRelay, type OxpCloudflareRoute } from "./cloudflare-relay"
 
 const DEFAULT_CONNECTOR = Object.freeze({ id: "unavailable", label: "OpenFork OXP" })
 
@@ -27,6 +44,18 @@ function normalizeGrantPatch(current: SidecarOxpGrant, patch: Partial<SidecarOxp
 
 function activeTunnel(state: OxpTunnelReport["state"]) {
   return state === "starting" || state === "connected" || state === "offline"
+}
+
+export type OxpAttachmentRuntime = {
+  startOpenAiTunnel: typeof startOpenAiTunnel
+  startCloudflareTunnel: typeof startCloudflareTunnel
+  startOxpCloudflareRelay: typeof startOxpCloudflareRelay
+}
+
+const DEFAULT_ATTACHMENT_RUNTIME: OxpAttachmentRuntime = {
+  startOpenAiTunnel,
+  startCloudflareTunnel,
+  startOxpCloudflareRelay,
 }
 
 function sameProjection(a: OxpDesktopState | undefined, b: OxpDesktopState) {
@@ -49,10 +78,16 @@ export class OxpController {
   private sidecarClosedSubscription: (() => void) | undefined
   private sidecarEpoch = 0
   private readonly endpointGeneration = new OxpEndpointGenerationTracker()
-  private tunnel: TunnelHandle | undefined
-  private tunnelReport: OxpTunnelReport = { state: "disconnected", detail: "Disconnected." }
-  private cloudflareTunnel: TunnelHandle | undefined
-  private cloudflareReport: OxpTunnelReport = { state: "disconnected", detail: "Cloudflare Tunnel is not connected." }
+  private readonly openAiTunnels = new Map<string, TunnelHandle>()
+  private readonly openAiReports = new Map<string, OxpTunnelReport>()
+  private readonly openAiGenerations = new Map<string, number>()
+  private readonly cloudflareTunnels = new Map<string, TunnelHandle>()
+  private readonly cloudflareReports = new Map<string, OxpTunnelReport>()
+  private readonly cloudflareGenerations = new Map<string, number>()
+  private readonly cloudflareRoutes = new Map<string, OxpCloudflareRoute>()
+  private readonly blockedOpenAi = new Set<string>()
+  private readonly blockedCloudflare = new Set<string>()
+  private readonly scheduledConnections = new Set<string>()
   private cloudflareRelay: OxpCloudflareRelay | undefined
   private connectionGeneration = 0
   private operation: Promise<void> = Promise.resolve()
@@ -66,6 +101,7 @@ export class OxpController {
   constructor(
     private readonly userDataPath: string,
     credentials?: OxpCredentials,
+    private readonly runtime: OxpAttachmentRuntime = DEFAULT_ATTACHMENT_RUNTIME,
   ) {
     this.config = new OxpDesktopConfigStore(userDataPath)
     this.credentials = credentials ?? new OxpCredentials(userDataPath)
@@ -101,8 +137,61 @@ export class OxpController {
   private async projectState(stateRevision: number): Promise<OxpDesktopState> {
     const desktop = this.config.get()
     const sidecar = this.sidecarState
-    const apiKeyPresent = this.secureStorage.available ? await this.credentials.hasOpenAiApiKey().catch(() => false) : false
-    const cloudflareTokenPresent = this.secureStorage.available ? await this.credentials.hasCloudflareTunnelToken().catch(() => false) : false
+    const apiKeyPresent = this.secureStorage.available
+      ? await this.credentials.hasOpenAiApiKey().catch(() => false)
+      : false
+    const attachments: OxpAttachmentView[] = []
+    for (const attachment of desktop.attachments) {
+      if (attachment.kind === "openai") {
+        const report = this.openAiReports.get(attachment.id) ?? {
+          state: "disconnected" as const,
+          detail: "Disconnected.",
+        }
+        attachments.push({
+          ...attachment,
+          state: report.state,
+          credentialPresent: apiKeyPresent,
+          ...(report.handshakeAt ? { lastHandshakeAt: report.handshakeAt } : {}),
+          ...(report.detail ? { detail: report.detail } : {}),
+        })
+        continue
+      }
+      const report = this.cloudflareReports.get(attachment.id) ?? {
+        state: "disconnected" as const,
+        detail: "Disconnected.",
+      }
+      const credentialPresent = this.secureStorage.available
+        ? await this.credentials.hasCloudflareTunnelToken(attachment.id).catch(() => false)
+        : false
+      const routeToken = this.secureStorage.available
+        ? await this.credentials.getStoredCloudflareRouteToken(attachment.id).catch(() => null)
+        : null
+      attachments.push({
+        ...attachment,
+        state: report.state,
+        credentialPresent,
+        ...(attachment.hostname && routeToken && report.state === "connected"
+          ? { publicUrl: `https://${attachment.hostname}/mcp/${routeToken}` }
+          : {}),
+        ...(report.detail ? { detail: report.detail } : {}),
+      })
+    }
+    const openAiPrimary = attachments.find(
+      (attachment): attachment is OxpOpenAIAttachmentView =>
+        attachment.kind === "openai" &&
+        (attachment.id === OXP_OPENAI_PRIMARY_ATTACHMENT_ID ||
+          !attachments.some(
+            (candidate) => candidate.kind === "openai" && candidate.id === OXP_OPENAI_PRIMARY_ATTACHMENT_ID,
+          )),
+    )
+    const cloudflarePrimary = attachments.find(
+      (attachment): attachment is OxpCloudflareAttachmentView =>
+        attachment.kind === "cloudflare" &&
+        (attachment.id === OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID ||
+          !attachments.some(
+            (candidate) => candidate.kind === "cloudflare" && candidate.id === OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID,
+          )),
+    )
     const importedAt = desktop.migration.importedAt
     const retiredAt = desktop.migration.retiredAt
     const migrationVerified =
@@ -111,10 +200,10 @@ export class OxpController {
       sidecar?.enabled === true &&
       sidecar.endpoint.state === "ready" &&
       this.endpointGeneration.current() > 0 &&
-      this.tunnelReport.state === "connected" &&
-      this.tunnelReport.handshakeAt !== undefined
+      openAiPrimary?.state === "connected" &&
+      openAiPrimary.lastHandshakeAt !== undefined
     return {
-      version: 1,
+      version: 2,
       stateRevision,
       enabled: sidecar?.enabled ?? false,
       connector: sidecar?.connector ?? DEFAULT_CONNECTOR,
@@ -125,25 +214,20 @@ export class OxpController {
         ? {
             models: sidecar.workerPolicy.models.map((model) => ({ ...model })),
             agents: [...sidecar.workerPolicy.agents],
-            ...(sidecar.workerPolicy.defaultModel
-              ? { defaultModel: { ...sidecar.workerPolicy.defaultModel } }
-              : {}),
-            ...(sidecar.workerPolicy.defaultAgent
-              ? { defaultAgent: sidecar.workerPolicy.defaultAgent }
-              : {}),
+            ...(sidecar.workerPolicy.defaultModel ? { defaultModel: { ...sidecar.workerPolicy.defaultModel } } : {}),
+            ...(sidecar.workerPolicy.defaultAgent ? { defaultAgent: sidecar.workerPolicy.defaultAgent } : {}),
             ...(sidecar.workerPolicy.agentRoots
               ? {
                   agentRoots: sidecar.workerPolicy.agentRoots.map((entry) => ({
                     rootID: entry.rootID,
                     agents: [...entry.agents],
-                    ...(entry.defaultAgent
-                      ? { defaultAgent: entry.defaultAgent }
-                      : {}),
+                    ...(entry.defaultAgent ? { defaultAgent: entry.defaultAgent } : {}),
                   })),
                 }
               : {}),
           }
         : { models: [], agents: [], agentRoots: [] },
+      attachments,
       endpoint: sidecar
         ? {
             state: sidecar.endpoint.state,
@@ -154,20 +238,18 @@ export class OxpController {
           }
         : { state: "stopped" },
       tunnel: {
-        state: this.tunnelReport.state,
-        tunnelID: desktop.tunnelID,
-        ...(this.tunnelReport.handshakeAt ? { lastHandshakeAt: this.tunnelReport.handshakeAt } : {}),
-        ...(this.tunnelReport.detail ? { detail: this.tunnelReport.detail } : {}),
+        state: openAiPrimary?.state ?? "disconnected",
+        tunnelID: openAiPrimary?.tunnelID ?? "",
+        ...(openAiPrimary?.lastHandshakeAt ? { lastHandshakeAt: openAiPrimary.lastHandshakeAt } : {}),
+        ...(openAiPrimary?.detail ? { detail: openAiPrimary.detail } : {}),
       },
       cloudflare: {
-        state: this.cloudflareReport.state,
-        hostname: desktop.cloudflareHostname,
-        autoConnect: desktop.cloudflareAutoConnect,
-        ...(desktop.cloudflareHostname && (await this.credentials.getStoredCloudflareRouteToken().catch(() => null))
-          ? { endpointUrl: `https://${desktop.cloudflareHostname}/mcp/${await this.credentials.getStoredCloudflareRouteToken()}` }
-          : {}),
-        tunnelTokenPresent: cloudflareTokenPresent,
-        ...(this.cloudflareReport.detail ? { detail: this.cloudflareReport.detail } : {}),
+        state: cloudflarePrimary?.state ?? "disconnected",
+        hostname: cloudflarePrimary?.hostname ?? "",
+        autoConnect: cloudflarePrimary?.autoConnect ?? false,
+        ...(cloudflarePrimary?.publicUrl ? { endpointUrl: cloudflarePrimary.publicUrl } : {}),
+        tunnelTokenPresent: cloudflarePrimary?.credentialPresent ?? false,
+        ...(cloudflarePrimary?.detail ? { detail: cloudflarePrimary.detail } : {}),
       },
       openai: { apiKeyPresent },
       secureStorage: { ...this.secureStorage, credentialState: this.credentials.credentialState() },
@@ -212,62 +294,28 @@ export class OxpController {
     this.sidecarState = undefined
     this.endpointGeneration.attach(epoch)
     this.connectionGeneration += 1
-    let retirementBlocked = false
-    try {
-      await this.stopTunnelOnly()
-      await this.stopCloudflareTunnel()
-    } catch {
-      // The replacement sidecar still becomes the authoritative local runtime,
-      // but an unproven old tunnel tree remains owned and blocks all future
-      // Connect attempts through stopTunnelOnly(). Do not abandon sidecar state
-      // subscriptions merely because transport retirement failed.
-      retirementBlocked = true
-    }
-    this.tunnelReport = retirementBlocked
-      ? { state: "unavailable", detail: "The previous tunnel process could not be stopped safely." }
-      : { state: "disconnected", detail: "Local OpenFork runtime changed. Reconnect when ready." }
+    await this.stopAllOpenAi()
+    await this.stopAllCloudflare()
     this.sidecarSubscription = sidecar.subscribe((state) => {
       if (this.shuttingDown) return false
       if (this.sidecarEpoch !== epoch || this.sidecar !== sidecar) return false
       const observed = this.observeSidecarState(sidecar, state)
       if (!observed.accepted) return false
-      if (observed.endpointChanged && this.cloudflareRelay) {
-        const endpoint = this.sidecarState?.endpoint
-        const route = this.cloudflareReport.state !== "disconnected" ? this.lastProjection?.cloudflare.endpointUrl : undefined
-        if (endpoint?.state === "ready" && endpoint.url && route) {
-          this.cloudflareRelay.setTarget(endpoint.url, route)
-        } else {
-          this.cloudflareRelay.setTarget(undefined)
+      if (observed.endpointChanged) {
+        this.syncCloudflareRoutes()
+        const ids = this.activeOpenAiAttachmentIDs()
+        for (const id of ids) {
+          this.invalidateOpenAi(id)
+          this.openAiReports.set(id, { state: "starting", detail: "Local OXP endpoint changed; reconnecting…" })
         }
-      }
-      if (observed.endpointChanged && (this.tunnel !== undefined || activeTunnel(this.tunnelReport.state))) {
-        // A tunnel is bound to one exact secret local URL. Invalidate callbacks
-        // immediately even if Connect is still starting and has not installed
-        // its handle yet. Then serialize retirement/reconnection so an old
-        // route can never become authoritative or coexist with a new tree.
-        this.connectionGeneration += 1
-        this.tunnelReport = { state: "starting", detail: "Local OXP endpoint changed; reconnecting…" }
-        void this.refreshProjection()
-        void this.enqueue(async () => {
-          if (this.sidecarEpoch !== epoch || this.sidecar !== sidecar) return
-          try {
-            await this.stopTunnelOnly()
-          } catch {
-            this.tunnelReport = { state: "unavailable", detail: "The previous tunnel process could not be stopped safely." }
-            await this.refreshProjection()
-            return
-          }
-          if (this.sidecarEpoch !== epoch || this.sidecar !== sidecar || !this.sidecarState?.enabled) {
-            this.tunnelReport = { state: "disconnected", detail: "Disconnected." }
-            await this.refreshProjection()
-            return
-          }
-          await this.connectNow().catch(async () => {
-            this.tunnelReport = { state: "unavailable", detail: "Unable to reconnect to the refreshed local OXP endpoint." }
-            await this.refreshProjection()
+        if (ids.length) {
+          void this.refreshProjection()
+          void this.enqueue(async () => {
+            if (this.sidecarEpoch !== epoch || this.sidecar !== sidecar) return
+            const errors = await this.reconnectOpenAiAttachments(ids)
+            if (errors.length) writeLog("oxp", "one or more OpenAI attachments could not reconnect", undefined, "warn")
           })
-        })
-        return true
+        }
       }
       void this.refreshProjection()
       return true
@@ -280,57 +328,37 @@ export class OxpController {
       this.endpointGeneration.detach()
       this.sidecarSubscription?.()
       this.sidecarSubscription = undefined
+      this.sidecarClosedSubscription?.()
       this.sidecarClosedSubscription = undefined
       this.connectionGeneration += 1
-      this.tunnelReport = { state: "unavailable", detail: "The local OpenFork runtime stopped." }
-      void this.stopCloudflareTunnel().finally(() => this.refreshProjection())
-      void this.stopTunnelOnly()
-        .catch((error) => {
-          writeLog("oxp", "could not prove the tunnel tree stopped after sidecar exit", undefined, "error")
-          this.tunnelReport = { state: "unavailable", detail: "The previous tunnel process could not be stopped safely." }
-          return error
-        })
-        .finally(() => this.refreshProjection())
+      void (async () => {
+        const openAi = await this.stopAllOpenAi()
+        const cloudflare = await this.stopAllCloudflare()
+        if (openAi.errors.length || cloudflare.errors.length) {
+          writeLog("oxp", "could not prove every attachment stopped after sidecar exit", undefined, "error")
+        }
+        await this.refreshProjection()
+      })()
     })
     let initialStateRead = false
-    let autoConnectScheduled = false
-    let cloudflareAutoConnectScheduled = false
-    const scheduleAutoConnect = () => {
-      if (autoConnectScheduled || retirementBlocked || !this.config.get().lifecycle.autoConnect) return
-      autoConnectScheduled = true
-      // Queue after attachment so credentials and desired roots have had a
-      // chance to synchronize, but do not make those optional syncs a gate for
-      // reconnecting an already enabled connector.
-      void this.connect().catch(async (error) => {
-        const detail = projectOxpIpcError(error).message
-        writeLog("oxp", "automatic tunnel connection failed", { detail }, "warn")
-        this.tunnelReport = { state: "unavailable", detail }
-        await this.refreshProjection().catch(() => undefined)
-      })
-    }
-    const scheduleCloudflareAutoConnect = () => {
-      if (cloudflareAutoConnectScheduled || retirementBlocked || !this.config.get().cloudflareAutoConnect) return
-      cloudflareAutoConnectScheduled = true
-      void this.connectCloudflare().catch(async (error) => {
-        const detail = projectOxpIpcError(error).message
-        writeLog("oxp", "automatic Cloudflare backup connection failed", { detail }, "warn")
-        this.cloudflareReport = { state: "unavailable", detail }
-        await this.refreshProjection().catch(() => undefined)
-      })
+    const scheduleAutoConnect = (allowUnknown = false) => {
+      if (!allowUnknown && !this.sidecarState?.enabled) return
+      for (const attachment of this.config.get().attachments) {
+        if (attachment.autoConnect) this.scheduleAttachmentConnect(attachment.id, allowUnknown)
+      }
     }
     try {
       const state = await sidecar.request({ action: "get-state" })
       if (this.sidecarEpoch !== epoch || this.sidecar !== sidecar) return
       const accepted = this.acceptSidecarState(sidecar, state)
       initialStateRead = true
-      if (accepted.enabled) {
-        scheduleAutoConnect()
-        scheduleCloudflareAutoConnect()
-      }
+      if (accepted.enabled) scheduleAutoConnect()
       this.secureStorage = await this.credentials.status()
-      // Electron main is the sole durable credential owner. Every sidecar
-      // attachment receives the same OXP OpenAI key (or an explicit clear), so
-      // Files and future OXP-owned OpenAI APIs cannot drift from tunnel auth.
+      if (this.secureStorage.available && (await this.credentials.getCloudflareTunnelToken().catch(() => null))) {
+        if (!this.config.get().attachments.some((attachment) => attachment.kind === "cloudflare")) {
+          await this.config.ensurePrimaryCloudflareAttachment()
+        }
+      }
       const openAiCredential = this.secureStorage.available
         ? await this.credentials.getOpenAiApiKey().catch(() => null)
         : null
@@ -346,22 +374,22 @@ export class OxpController {
         this.acceptSidecarState(sidecar, synced)
       }
       await this.refreshProjection()
-      if (accepted.enabled) scheduleCloudflareAutoConnect()
+      if (accepted.enabled) scheduleAutoConnect()
     } catch {
       if (this.sidecarEpoch !== epoch || this.sidecar !== sidecar) return
       writeLog("oxp", "could not read OXP state from sidecar", undefined, "warn")
       await this.refreshProjection()
-      // If the first state read itself raced sidecar recovery, Connect retries
-      // that read and still checks the durable enabled flag before launching.
-      if (!initialStateRead) scheduleAutoConnect()
-      if (!initialStateRead) scheduleCloudflareAutoConnect()
+      if (!initialStateRead) scheduleAutoConnect(true)
     }
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     if (this.shuttingDown) return Promise.reject(new Error("OpenAI Exchange is shutting down."))
     const run = this.operation.then(operation, operation)
-    this.operation = run.then(() => undefined, () => undefined)
+    this.operation = run.then(
+      () => undefined,
+      () => undefined,
+    )
     return run
   }
 
@@ -389,48 +417,20 @@ export class OxpController {
     return this.enqueue(async () => {
       const sidecar = this.requireSidecar()
       if (!enabled) {
-        // Revoke admission first. Existing tunnel/process teardown happens only
-        // after the sidecar has committed the new config revision.
         this.acceptSidecarState(sidecar, await sidecar.request({ action: "set-enabled", enabled: false }))
         this.connectionGeneration += 1
-        let tunnelError: unknown
-        try {
-          await this.stopTunnelOnly()
-        } catch (error) {
-          tunnelError = error
-        }
-        try {
-          await this.stopCloudflareTunnel()
-        } catch (error) {
-          tunnelError ??= error
-        }
-        // The local listener must still retire after authority has been revoked,
-        // even if the old remote process tree could not be proven dead.
+        const openAi = await this.stopAllOpenAi()
+        const cloudflare = await this.stopAllCloudflare()
         this.acceptSidecarState(sidecar, await sidecar.request({ action: "stop" }))
-        this.tunnelReport = tunnelError
-          ? { state: "unavailable", detail: "OXP is disabled, but the previous tunnel process could not be stopped safely." }
-          : { state: "disconnected", detail: "OXP is disabled." }
+        const errors = [...openAi.errors, ...cloudflare.errors]
         const state = await this.refreshProjection()
-        if (tunnelError) throw tunnelError
+        if (errors.length) throw errors[0]
         return state
       }
       this.acceptSidecarState(sidecar, await sidecar.request({ action: "set-enabled", enabled: true }))
       const state = await this.refreshProjection()
-      if (this.config.get().lifecycle.autoConnect) {
-        void this.connect().catch(async (error) => {
-          const detail = projectOxpIpcError(error).message
-          writeLog("oxp", "automatic tunnel connection failed", { detail }, "warn")
-          this.tunnelReport = { state: "unavailable", detail }
-          await this.refreshProjection().catch(() => undefined)
-        })
-      }
-      if (this.config.get().cloudflareAutoConnect) {
-        void this.connectCloudflare().catch(async (error) => {
-          const detail = projectOxpIpcError(error).message
-          writeLog("oxp", "automatic Cloudflare backup connection failed", { detail }, "warn")
-          this.cloudflareReport = { state: "unavailable", detail }
-          await this.refreshProjection().catch(() => undefined)
-        })
+      for (const attachment of this.config.get().attachments) {
+        if (attachment.autoConnect) this.scheduleAttachmentConnect(attachment.id)
       }
       return state
     })
@@ -452,9 +452,7 @@ export class OxpController {
     })
   }
 
-  async setWorkerDefaultModel(
-    model?: import("../sidecar-protocol").SidecarOxpModelSelection,
-  ) {
+  async setWorkerDefaultModel(model?: import("../sidecar-protocol").SidecarOxpModelSelection) {
     await this.initialize()
     return this.enqueue(async () => {
       const sidecar = this.requireSidecar()
@@ -492,7 +490,6 @@ export class OxpController {
       return this.refreshProjection()
     })
   }
-
 
   async addRoot(candidate: string) {
     await this.initialize()
@@ -553,189 +550,666 @@ export class OxpController {
     return true
   }
 
+  private attachment(id: string) {
+    return this.config.get().attachments.find((attachment) => attachment.id === id)
+  }
+
+  private requireAttachment(id: string): OxpAttachmentConfig {
+    const attachment = this.attachment(id)
+    if (!attachment) throw new OxpAttachmentValidationError("OXP_ATTACHMENT_NOT_FOUND")
+    return attachment
+  }
+
+  private primaryAttachment(kind: "openai" | "cloudflare") {
+    return kind === "openai"
+      ? primaryOxpAttachment(this.config.get().attachments, "openai")
+      : primaryOxpAttachment(this.config.get().attachments, "cloudflare")
+  }
+
+  private invalidateOpenAi(id: string) {
+    this.openAiGenerations.set(id, (this.openAiGenerations.get(id) ?? 0) + 1)
+  }
+
+  private invalidateCloudflare(id: string) {
+    this.cloudflareGenerations.set(id, (this.cloudflareGenerations.get(id) ?? 0) + 1)
+  }
+
+  private async stopOpenAiAttachment(id: string) {
+    this.invalidateOpenAi(id)
+    const tunnel = this.openAiTunnels.get(id)
+    if (!tunnel) {
+      this.blockedOpenAi.delete(id)
+      this.openAiReports.set(id, { state: "disconnected", detail: "Disconnected." })
+      return
+    }
+    try {
+      await tunnel.stop()
+    } catch (error) {
+      this.blockedOpenAi.add(id)
+      this.openAiReports.set(id, {
+        state: "unavailable",
+        detail: "The previous tunnel process could not be stopped safely.",
+      })
+      throw error
+    }
+    if (this.openAiTunnels.get(id) === tunnel) this.openAiTunnels.delete(id)
+    this.blockedOpenAi.delete(id)
+    this.openAiReports.set(id, { state: "disconnected", detail: "Disconnected." })
+  }
+
+  private async stopAllOpenAi() {
+    const ids = new Set([
+      ...this.config
+        .get()
+        .attachments.filter((attachment) => attachment.kind === "openai")
+        .map((attachment) => attachment.id),
+      ...this.openAiTunnels.keys(),
+      ...this.openAiReports.keys(),
+    ])
+    const errors: unknown[] = []
+    const stopped = new Set<string>()
+    for (const id of ids) {
+      try {
+        await this.stopOpenAiAttachment(id)
+        stopped.add(id)
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+    return { errors, stopped }
+  }
+
+  private syncCloudflareRoutes() {
+    if (!this.cloudflareRelay) return
+    const endpoint = this.sidecarState?.endpoint
+    this.cloudflareRelay.setRoutes(endpoint?.state === "ready" && endpoint.url ? endpoint.url : undefined, [
+      ...this.cloudflareRoutes.values(),
+    ])
+  }
+
+  private async stopCloudflareAttachment(id: string) {
+    this.invalidateCloudflare(id)
+    this.cloudflareRoutes.delete(id)
+    this.syncCloudflareRoutes()
+    const tunnel = this.cloudflareTunnels.get(id)
+    if (!tunnel) {
+      this.blockedCloudflare.delete(id)
+      this.cloudflareReports.set(id, { state: "disconnected", detail: "Cloudflare Tunnel disconnected." })
+      return
+    }
+    try {
+      await tunnel.stop()
+    } catch (error) {
+      this.blockedCloudflare.add(id)
+      this.cloudflareReports.set(id, {
+        state: "unavailable",
+        detail: "Cloudflare tunnel shutdown could not be fully confirmed; the local route has been revoked.",
+      })
+      throw error
+    }
+    if (this.cloudflareTunnels.get(id) === tunnel) this.cloudflareTunnels.delete(id)
+    this.blockedCloudflare.delete(id)
+    this.cloudflareReports.set(id, { state: "disconnected", detail: "Cloudflare Tunnel disconnected." })
+  }
+
+  private async stopAllCloudflare() {
+    this.cloudflareRoutes.clear()
+    this.cloudflareRelay?.setRoutes(undefined, [])
+    const ids = new Set([
+      ...this.config
+        .get()
+        .attachments.filter((attachment) => attachment.kind === "cloudflare")
+        .map((attachment) => attachment.id),
+      ...this.cloudflareTunnels.keys(),
+      ...this.cloudflareReports.keys(),
+    ])
+    const errors: unknown[] = []
+    for (const id of ids) {
+      try {
+        await this.stopCloudflareAttachment(id)
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+    const relay = this.cloudflareRelay
+    if (relay) {
+      try {
+        await relay.stop()
+        if (this.cloudflareRelay === relay) this.cloudflareRelay = undefined
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+    return { errors }
+  }
+
+  private activeOpenAiAttachmentIDs() {
+    return this.config
+      .get()
+      .attachments.filter(
+        (attachment) =>
+          attachment.kind === "openai" && activeTunnel(this.openAiReports.get(attachment.id)?.state ?? "disconnected"),
+      )
+      .map((attachment) => attachment.id)
+  }
+
+  private async reconnectOpenAiAttachments(ids: readonly string[]) {
+    const errors: unknown[] = []
+    for (const id of ids) {
+      if (this.blockedOpenAi.has(id) || !this.sidecarState?.enabled || this.attachment(id)?.kind !== "openai") continue
+      try {
+        await this.connectOpenAiNow(id, true)
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+    return errors
+  }
+
+  private scheduleAttachmentConnect(id: string, allowUnknown = false, force = false) {
+    if (this.shuttingDown || this.scheduledConnections.has(id)) return
+    const attachment = this.attachment(id)
+    if (!attachment || (!force && !attachment.autoConnect)) return
+    if (attachment.kind === "openai" ? this.blockedOpenAi.has(id) : this.blockedCloudflare.has(id)) return
+    if (!allowUnknown && !this.sidecarState?.enabled) return
+    this.scheduledConnections.add(id)
+    void this.connectAttachment(id)
+      .catch(async (error) => {
+        const detail = projectOxpIpcError(error).message
+        writeLog("oxp", "automatic attachment connection failed", { id, detail }, "warn")
+        if (attachment.kind === "openai") this.openAiReports.set(id, { state: "unavailable", detail })
+        else this.cloudflareReports.set(id, { state: "unavailable", detail })
+        await this.refreshProjection().catch(() => undefined)
+      })
+      .finally(() => this.scheduledConnections.delete(id))
+  }
+
+  async saveAttachment(input: OxpAttachmentSaveInput) {
+    await this.initialize()
+    return this.enqueue(() => this.saveAttachmentNow(input))
+  }
+
+  private async saveAttachmentNow(input: OxpAttachmentSaveInput) {
+    const existing = input.id ? this.attachment(input.id) : undefined
+    if (input.id && !existing) throw new OxpAttachmentValidationError("OXP_ATTACHMENT_NOT_FOUND")
+    if (existing && existing.kind !== input.kind) throw new OxpAttachmentValidationError("OXP_ATTACHMENT_KIND_MISMATCH")
+    const tunnelID = input.tunnelID?.trim()
+    const hostname = input.hostname?.trim().toLowerCase()
+    const transportChanged =
+      !existing ||
+      (input.kind === "openai"
+        ? tunnelID !== undefined && existing.kind === "openai" && tunnelID !== existing.tunnelID
+        : (hostname !== undefined && existing.kind === "cloudflare" && hostname !== existing.hostname) ||
+          input.tunnelToken !== undefined)
+    const wasActive = existing
+      ? existing.kind === "openai"
+        ? this.openAiTunnels.has(existing.id) ||
+          activeTunnel(this.openAiReports.get(existing.id)?.state ?? "disconnected")
+        : this.cloudflareTunnels.has(existing.id) ||
+          this.cloudflareRoutes.has(existing.id) ||
+          activeTunnel(this.cloudflareReports.get(existing.id)?.state ?? "disconnected")
+      : false
+    if (existing && transportChanged) {
+      if (existing.kind === "openai") await this.stopOpenAiAttachment(existing.id)
+      else await this.stopCloudflareAttachment(existing.id)
+    }
+    let previousToken: string | null = null
+    if (existing?.kind === "cloudflare" && input.tunnelToken !== undefined) {
+      previousToken = await this.credentials.getCloudflareTunnelToken(existing.id).catch(() => null)
+    }
+    let saved: OxpAttachmentConfig
+    let createdID: string | undefined
+    try {
+      if (input.kind === "openai") {
+        const label = input.label.trim()
+        const nextTunnelID = tunnelID ?? (existing?.kind === "openai" ? existing.tunnelID : "")
+        const create: OxpAttachmentCreate = {
+          kind: "openai",
+          label,
+          tunnelID: nextTunnelID,
+          autoConnect: input.autoConnect,
+        }
+        saved = existing
+          ? await this.config.updateAttachment(existing.id, {
+              label,
+              tunnelID: nextTunnelID,
+              autoConnect: input.autoConnect,
+            })
+          : await this.config.createAttachment(create)
+      } else {
+        const label = input.label.trim()
+        const nextHostname = hostname ?? (existing?.kind === "cloudflare" ? existing.hostname : "")
+        const create: OxpAttachmentCreate = {
+          kind: "cloudflare",
+          label,
+          hostname: nextHostname,
+          autoConnect: input.autoConnect,
+        }
+        saved = existing
+          ? await this.config.updateAttachment(existing.id, {
+              label,
+              hostname: nextHostname,
+              autoConnect: input.autoConnect,
+            })
+          : await this.config.createAttachment(create)
+        if (!existing) createdID = saved.id
+        if (input.tunnelToken !== undefined)
+          await this.credentials.setAttachmentCloudflareTunnelToken(saved.id, input.tunnelToken)
+      }
+    } catch (error) {
+      if (existing && transportChanged) {
+        if (existing.kind === "cloudflare" && input.tunnelToken !== undefined) {
+          await this.credentials
+            .setAttachmentCloudflareTunnelToken(existing.id, previousToken ?? "")
+            .catch(() => undefined)
+          await this.config
+            .updateAttachment(existing.id, {
+              label: existing.label,
+              hostname: existing.hostname,
+              autoConnect: existing.autoConnect,
+            })
+            .catch(() => undefined)
+        } else if (existing.kind === "openai") {
+          await this.config
+            .updateAttachment(existing.id, {
+              label: existing.label,
+              tunnelID: existing.tunnelID,
+              autoConnect: existing.autoConnect,
+            })
+            .catch(() => undefined)
+        }
+        this.scheduleAttachmentConnect(existing.id, false, wasActive || existing.autoConnect)
+      } else if (createdID) {
+        await this.config.removeAttachment(createdID).catch(() => undefined)
+        await this.credentials.deleteAttachmentCredentials(createdID).catch(() => undefined)
+      }
+      throw error
+    }
+    this.secureStorage = await this.credentials.status()
+    const state = await this.refreshProjection()
+    const secretCleared = input.kind === "cloudflare" && input.tunnelToken !== undefined && !input.tunnelToken.trim()
+    if (!secretCleared && (saved.autoConnect || wasActive)) this.scheduleAttachmentConnect(saved.id, false, true)
+    return state
+  }
+
+  async clearAttachmentSecret(id: string) {
+    await this.initialize()
+    return this.enqueue(async () => {
+      const attachment = this.requireAttachment(id)
+      if (attachment.kind !== "cloudflare") throw new OxpAttachmentValidationError("OXP_ATTACHMENT_KIND_MISMATCH")
+      const wasActive =
+        this.cloudflareTunnels.has(id) ||
+        this.cloudflareRoutes.has(id) ||
+        activeTunnel(this.cloudflareReports.get(id)?.state ?? "disconnected")
+      await this.stopCloudflareAttachment(id)
+      try {
+        await this.credentials.setAttachmentCloudflareTunnelToken(id, "")
+      } catch (error) {
+        if (wasActive || attachment.autoConnect) this.scheduleAttachmentConnect(id, false, true)
+        throw error
+      }
+      this.secureStorage = await this.credentials.status()
+      return this.refreshProjection()
+    })
+  }
+
+  async deleteAttachment(id: string) {
+    await this.initialize()
+    return this.enqueue(async () => {
+      const attachment = this.requireAttachment(id)
+      const wasActive =
+        attachment.kind === "openai"
+          ? this.openAiTunnels.has(id) || activeTunnel(this.openAiReports.get(id)?.state ?? "disconnected")
+          : this.cloudflareTunnels.has(id) ||
+            this.cloudflareRoutes.has(id) ||
+            activeTunnel(this.cloudflareReports.get(id)?.state ?? "disconnected")
+      if (attachment.kind === "openai") await this.stopOpenAiAttachment(id)
+      else await this.stopCloudflareAttachment(id)
+      if (attachment.kind === "cloudflare") {
+        const previousToken = await this.credentials.getCloudflareTunnelToken(id).catch(() => null)
+        const previousRouteToken = await this.credentials.getStoredCloudflareRouteToken(id).catch(() => null)
+        try {
+          await this.credentials.deleteAttachmentCredentials(id)
+        } catch (error) {
+          if (wasActive || attachment.autoConnect) this.scheduleAttachmentConnect(id, false, true)
+          throw error
+        }
+        try {
+          await this.config.removeAttachment(id)
+        } catch (error) {
+          await this.credentials
+            .restoreAttachmentCredentials(id, {
+              tunnelToken: previousToken,
+              routeToken: previousRouteToken,
+            })
+            .catch(() => undefined)
+          if (wasActive || attachment.autoConnect) this.scheduleAttachmentConnect(id, false, true)
+          throw error
+        }
+      } else {
+        await this.config.removeAttachment(id)
+      }
+      this.openAiReports.delete(id)
+      this.cloudflareReports.delete(id)
+      this.openAiGenerations.delete(id)
+      this.cloudflareGenerations.delete(id)
+      this.blockedOpenAi.delete(id)
+      this.blockedCloudflare.delete(id)
+      this.secureStorage = await this.credentials.status()
+      return this.refreshProjection()
+    })
+  }
+
+  async connectAttachment(id: string) {
+    await this.initialize()
+    return this.enqueue(async () => {
+      const attachment = this.requireAttachment(id)
+      return attachment.kind === "openai" ? this.connectOpenAiNow(id) : this.connectCloudflareNow(id)
+    })
+  }
+
+  async disconnectAttachment(id: string) {
+    await this.initialize()
+    return this.enqueue(async () => {
+      const attachment = this.requireAttachment(id)
+      if (attachment.kind === "openai") await this.stopOpenAiAttachment(id)
+      else await this.stopCloudflareAttachment(id)
+      return this.refreshProjection()
+    })
+  }
+
   async setTunnelID(value: string) {
     await this.initialize()
     return this.enqueue(async () => {
-      const reconnect = activeTunnel(this.tunnelReport.state)
-      if (reconnect) {
-        this.connectionGeneration += 1
-        await this.stopTunnelOnly()
-      }
-      try {
-        await this.config.setTunnelID(value)
-      } catch (error) {
-        if (reconnect) {
-          // The old ID is still durable because config publication is atomic.
-          // Restore the prior desired connection rather than leaving a dead
-          // process projected as connected after a settings write failure.
-          await this.connectNow().catch(async () => {
-            this.tunnelReport = { state: "unavailable", detail: "Tunnel settings were not saved and the previous connection could not be restored." }
-            await this.refreshProjection()
-          })
-        }
-        throw error
-      }
-      await this.refreshProjection()
-      if (reconnect) await this.connectNow()
-      return this.refreshProjection()
+      const current = this.primaryAttachment("openai")
+      return this.saveAttachmentNow({
+        ...(current ? { id: current.id } : {}),
+        kind: "openai",
+        label: current?.label ?? "OpenAI",
+        autoConnect: current?.autoConnect ?? this.config.get().lifecycle.autoConnect,
+        tunnelID: value,
+      })
     })
   }
 
   async setCloudflareHostname(value: string) {
     await this.initialize()
     return this.enqueue(async () => {
-      const reconnect = this.cloudflareTunnel !== undefined && value.trim().toLowerCase() !== this.config.get().cloudflareHostname
-      if (reconnect) await this.stopCloudflareTunnel()
-      await this.config.setCloudflareHostname(value)
-      if (reconnect && this.config.get().cloudflareAutoConnect && value.trim()) return this.connectCloudflareNow()
-      return this.refreshProjection()
+      const current = await this.config.ensurePrimaryCloudflareAttachment()
+      return this.saveAttachmentNow({
+        id: current.id,
+        kind: "cloudflare",
+        label: current.label,
+        autoConnect: current.autoConnect,
+        hostname: value,
+      })
     })
   }
 
   async setCloudflareTunnelToken(value: string) {
     await this.initialize()
     return this.enqueue(async () => {
-      const reconnect = this.cloudflareTunnel !== undefined && value.trim().length > 0
-      if (this.cloudflareTunnel) await this.stopCloudflareTunnel()
-      await this.credentials.setCloudflareTunnelToken(value)
-      this.secureStorage = await this.credentials.status()
+      const current = await this.config.ensurePrimaryCloudflareAttachment()
+      await this.saveAttachmentNow({
+        id: current.id,
+        kind: "cloudflare",
+        label: current.label,
+        autoConnect: current.autoConnect,
+        tunnelToken: value,
+      })
       if (!value.trim()) await this.config.setCloudflareAutoConnect(false)
-      if (reconnect) return this.connectCloudflareNow()
       return this.refreshProjection()
     })
   }
 
   connectCloudflare() {
-    return this.initialize().then(() => this.enqueue(() => this.connectCloudflareNow()))
-  }
-
-  private async connectCloudflareNow() {
-    if (this.cloudflareTunnel && activeTunnel(this.cloudflareReport.state)) return this.refreshProjection()
-    const sidecar = this.requireSidecar()
-    const current = this.sidecarState ?? this.acceptSidecarState(sidecar, await sidecar.request({ action: "get-state" }))
-    if (!current.enabled) throw new Error("Enable OXP before connecting the Cloudflare backup.")
-    const desktop = this.config.get()
-    const token = await this.credentials.getCloudflareTunnelToken()
-    if (!token) throw new Error("Save a Cloudflare Tunnel token first.")
-    if (!desktop.cloudflareAutoConnect) await this.config.setCloudflareAutoConnect(true)
-    this.cloudflareReport = { state: "starting", detail: "Preparing the Cloudflare backup endpoint…" }
-    await this.refreshProjection()
-    const started = this.acceptSidecarState(sidecar, await sidecar.request({ action: "start" }))
-    if (started.endpoint.state !== "ready" || !started.endpoint.url) throw new Error("The sidecar did not provide a ready OXP endpoint.")
-    const routeToken = await this.credentials.getCloudflareRouteToken()
-    const publicUrl = desktop.cloudflareHostname ? `https://${desktop.cloudflareHostname}/mcp/${routeToken}` : undefined
-    try {
-      this.cloudflareRelay ??= await startOxpCloudflareRelay(42991)
-      this.cloudflareRelay.setTarget(started.endpoint.url, publicUrl)
-      const handle = await startCloudflareTunnel({
-        token,
-        endpointUrl: publicUrl,
-        report: (report) => {
-          if (this.sidecar !== sidecar) return
-          this.cloudflareReport = report
-          void this.refreshProjection()
-        },
-      })
-      this.cloudflareTunnel = handle
-      return this.refreshProjection()
-    } catch (error) {
-      this.cloudflareReport = { state: "unavailable", detail: error instanceof Error ? error.message : "Unable to start Cloudflare Tunnel." }
-      this.cloudflareRelay?.setTarget(undefined)
-      await this.refreshProjection()
-      throw error
-    }
+    return this.initialize().then(() =>
+      this.enqueue(async () => {
+        const current = await this.config.ensurePrimaryCloudflareAttachment()
+        await this.config.setCloudflareAutoConnect(true)
+        return this.connectCloudflareNow(current.id)
+      }),
+    )
   }
 
   disconnectCloudflare() {
-    return this.initialize().then(() => this.enqueue(async () => {
-      await this.stopCloudflareTunnel()
-      await this.config.setCloudflareAutoConnect(false)
-      this.cloudflareReport = { state: "disconnected", detail: "Cloudflare backup disconnected." }
-      return this.refreshProjection()
-    }))
+    return this.initialize().then(() =>
+      this.enqueue(async () => {
+        const current = this.primaryAttachment("cloudflare")
+        if (!current) return this.refreshProjection()
+        await this.stopCloudflareAttachment(current.id)
+        await this.config.setCloudflareAutoConnect(false)
+        return this.refreshProjection()
+      }),
+    )
   }
 
-  private async stopCloudflareTunnel() {
-    const tunnel = this.cloudflareTunnel
-    this.cloudflareRelay?.setTarget(undefined)
-    const relay = this.cloudflareRelay
-    let failure: unknown
+  private async connectOpenAiNow(id: string, force = false) {
+    const attachment = this.requireAttachment(id)
+    if (attachment.kind !== "openai") throw new OxpAttachmentValidationError("OXP_ATTACHMENT_KIND_MISMATCH")
+    if (!force && this.openAiTunnels.has(id) && activeTunnel(this.openAiReports.get(id)?.state ?? "disconnected"))
+      return this.refreshProjection()
+    const sidecar = this.requireSidecar()
+    const current =
+      this.sidecarState ?? this.acceptSidecarState(sidecar, await sidecar.request({ action: "get-state" }))
+    if (!current.enabled) throw new Error("Enable OXP before connecting the Secure MCP Tunnel.")
+    if (!isValidTunnelID(attachment.tunnelID)) throw new Error("Save a valid OpenAI Secure MCP Tunnel ID first.")
+    const apiKey = await this.credentials.getOpenAiApiKey()
+    if (!apiKey) throw new Error("Save an OXP OpenAI API key first.")
+    await this.stopOpenAiAttachment(id)
+    const generation = (this.openAiGenerations.get(id) ?? 0) + 1
+    this.openAiGenerations.set(id, generation)
+    const connectionGeneration = this.connectionGeneration
+    this.openAiReports.set(id, { state: "starting", detail: "Starting local OXP endpoint…" })
+    await this.refreshProjection()
+    let started: SidecarOxpState
     try {
-      if (tunnel) await tunnel.stop()
+      started = this.acceptSidecarState(sidecar, await sidecar.request({ action: "start" }))
     } catch (error) {
-      failure = error
+      if (generation === this.openAiGenerations.get(id) && connectionGeneration === this.connectionGeneration) {
+        this.openAiReports.set(id, { state: "unavailable", detail: "Unable to start the OpenAI Secure MCP Tunnel." })
+        await this.refreshProjection()
+      }
+      throw error
     }
-    if (this.cloudflareTunnel === tunnel && !failure) this.cloudflareTunnel = undefined
+    const endpointUrl = started.endpoint.url
+    if (started.endpoint.state !== "ready" || !endpointUrl) {
+      this.openAiReports.set(id, { state: "unavailable", detail: "The sidecar did not provide a ready OXP endpoint." })
+      await this.refreshProjection()
+      throw new Error("The sidecar did not provide a ready OXP endpoint.")
+    }
+    const endpointGeneration = this.endpointGeneration.current()
+    let handle: TunnelHandle
     try {
-      if (relay) await relay.stop()
-      if (this.cloudflareRelay === relay) this.cloudflareRelay = undefined
+      handle = await this.runtime.startOpenAiTunnel({
+        localUrl: endpointUrl,
+        tunnelID: attachment.tunnelID,
+        apiKey,
+        label: attachment.label,
+        report: (report) => {
+          if (
+            generation !== this.openAiGenerations.get(id) ||
+            connectionGeneration !== this.connectionGeneration ||
+            this.sidecar !== sidecar ||
+            endpointGeneration !== this.endpointGeneration.current()
+          )
+            return
+          this.openAiReports.set(id, report)
+          void this.refreshProjection()
+        },
+      })
     } catch (error) {
-      failure ??= error
+      if (
+        generation === this.openAiGenerations.get(id) &&
+        connectionGeneration === this.connectionGeneration &&
+        this.sidecar === sidecar
+      ) {
+        this.openAiReports.set(id, { state: "unavailable", detail: "Unable to start the OpenAI Secure MCP Tunnel." })
+        await this.refreshProjection()
+      }
+      throw error
     }
-    this.cloudflareReport = failure
-      ? { state: "unavailable", detail: "Cloudflare tunnel shutdown could not be fully confirmed; the local route has been revoked." }
-      : { state: "disconnected", detail: "Cloudflare backup disconnected." }
-    if (failure) throw failure
+    if (
+      generation !== this.openAiGenerations.get(id) ||
+      connectionGeneration !== this.connectionGeneration ||
+      this.sidecar !== sidecar ||
+      endpointGeneration !== this.endpointGeneration.current()
+    ) {
+      try {
+        await handle.stop()
+      } catch (error) {
+        this.openAiTunnels.set(id, handle)
+        this.blockedOpenAi.add(id)
+        this.openAiReports.set(id, {
+          state: "unavailable",
+          detail: "A stale tunnel process could not be stopped safely.",
+        })
+        await this.refreshProjection()
+        throw error
+      }
+      return this.refreshProjection()
+    }
+    this.openAiTunnels.set(id, handle)
+    return this.refreshProjection()
+  }
+
+  private async connectCloudflareNow(id: string) {
+    const attachment = this.requireAttachment(id)
+    if (attachment.kind !== "cloudflare") throw new OxpAttachmentValidationError("OXP_ATTACHMENT_KIND_MISMATCH")
+    if (this.cloudflareTunnels.has(id) && activeTunnel(this.cloudflareReports.get(id)?.state ?? "disconnected"))
+      return this.refreshProjection()
+    const sidecar = this.requireSidecar()
+    const current =
+      this.sidecarState ?? this.acceptSidecarState(sidecar, await sidecar.request({ action: "get-state" }))
+    if (!current.enabled) throw new Error("Enable OXP before connecting Cloudflare Tunnel.")
+    const token = await this.credentials.getCloudflareTunnelToken(id)
+    if (!token) throw new Error("Save a Cloudflare Tunnel token first.")
+    await this.stopCloudflareAttachment(id)
+    const generation = (this.cloudflareGenerations.get(id) ?? 0) + 1
+    this.cloudflareGenerations.set(id, generation)
+    const connectionGeneration = this.connectionGeneration
+    this.cloudflareReports.set(id, { state: "starting", detail: "Preparing the Cloudflare Tunnel endpoint…" })
+    await this.refreshProjection()
+    let started: SidecarOxpState
+    try {
+      started = this.acceptSidecarState(sidecar, await sidecar.request({ action: "start" }))
+    } catch (error) {
+      if (generation === this.cloudflareGenerations.get(id) && connectionGeneration === this.connectionGeneration) {
+        this.cloudflareReports.set(id, { state: "unavailable", detail: "Unable to start Cloudflare Tunnel." })
+        await this.refreshProjection()
+      }
+      throw error
+    }
+    if (started.endpoint.state !== "ready" || !started.endpoint.url) {
+      this.cloudflareReports.set(id, {
+        state: "unavailable",
+        detail: "The sidecar did not provide a ready OXP endpoint.",
+      })
+      await this.refreshProjection()
+      throw new Error("The sidecar did not provide a ready OXP endpoint.")
+    }
+    const routeToken = attachment.hostname ? await this.credentials.getCloudflareRouteToken(id) : null
+    const publicUrl = attachment.hostname && routeToken ? `https://${attachment.hostname}/mcp/${routeToken}` : undefined
+    try {
+      if (publicUrl) {
+        this.cloudflareRelay ??= await this.runtime.startOxpCloudflareRelay(42991)
+        this.cloudflareRoutes.set(id, { path: new URL(publicUrl).pathname, publicUrl })
+        this.syncCloudflareRoutes()
+      }
+      const handle = await this.runtime.startCloudflareTunnel({
+        token,
+        endpointUrl: publicUrl,
+        report: (report) => {
+          if (
+            generation !== this.cloudflareGenerations.get(id) ||
+            connectionGeneration !== this.connectionGeneration ||
+            this.sidecar !== sidecar
+          )
+            return
+          this.cloudflareReports.set(id, report)
+          void this.refreshProjection()
+        },
+      })
+      if (
+        generation !== this.cloudflareGenerations.get(id) ||
+        connectionGeneration !== this.connectionGeneration ||
+        this.sidecar !== sidecar
+      ) {
+        this.cloudflareRoutes.delete(id)
+        this.syncCloudflareRoutes()
+        try {
+          await handle.stop()
+        } catch (error) {
+          this.cloudflareTunnels.set(id, handle)
+          this.blockedCloudflare.add(id)
+          this.cloudflareReports.set(id, {
+            state: "unavailable",
+            detail: "A stale Cloudflare tunnel process could not be stopped safely.",
+          })
+          await this.refreshProjection()
+          throw error
+        }
+        return this.refreshProjection()
+      }
+      this.cloudflareTunnels.set(id, handle)
+      return this.refreshProjection()
+    } catch (error) {
+      if (generation === this.cloudflareGenerations.get(id)) {
+        this.cloudflareRoutes.delete(id)
+        this.syncCloudflareRoutes()
+        this.cloudflareReports.set(id, { state: "unavailable", detail: "Unable to start Cloudflare Tunnel." })
+        await this.refreshProjection()
+      }
+      throw error
+    }
   }
 
   async setOpenAiApiKey(value: string) {
     await this.initialize()
     return this.enqueue(async () => {
       const previous = await this.credentials.getOpenAiApiKey()
-      const reconnect = activeTunnel(this.tunnelReport.state)
-      if (reconnect) {
-        this.connectionGeneration += 1
-        await this.stopTunnelOnly()
+      const reconnect = this.activeOpenAiAttachmentIDs()
+      const stopped = await this.stopAllOpenAi()
+      if (stopped.errors.length) {
+        await this.reconnectOpenAiAttachments(reconnect.filter((id) => stopped.stopped.has(id)))
+        await this.refreshProjection()
+        throw stopped.errors[0]
       }
       try {
         await this.credentials.setOpenAiApiKey(value)
         const sidecar = this.sidecar
         if (sidecar) {
-          this.acceptSidecarState(
-            sidecar,
-            await sidecar.request({ action: "set-openai-api-key", value: value.trim() }),
-          )
+          this.acceptSidecarState(sidecar, await sidecar.request({ action: "set-openai-api-key", value: value.trim() }))
         }
       } catch (error) {
-        // Credential persistence and the sidecar's in-memory projection form a
-        // small cross-process transaction. Compensate back to the previously
-        // authoritative value if the second leg fails.
         await this.credentials.setOpenAiApiKey(previous ?? "").catch(() => undefined)
         const sidecar = this.sidecar
         if (sidecar) {
-          await sidecar.request({
-            action: "set-openai-api-key",
-            ...(previous ? { value: previous } : {}),
-          }).then((state) => this.acceptSidecarState(sidecar, state)).catch(() => undefined)
+          await sidecar
+            .request({
+              action: "set-openai-api-key",
+              ...(previous ? { value: previous } : {}),
+            })
+            .then((state) => this.acceptSidecarState(sidecar, state))
+            .catch(() => undefined)
         }
-        if (reconnect) {
-          await this.connectNow().catch(async () => {
-            this.tunnelReport = { state: "unavailable", detail: "OXP OpenAI credential could not be changed and the previous connection could not be restored." }
-            await this.refreshProjection()
-          })
-        }
+        await this.reconnectOpenAiAttachments(reconnect)
         await this.refreshProjection().catch(() => undefined)
         throw error
       }
       this.secureStorage = await this.credentials.status()
       await this.refreshProjection()
-      if (reconnect) await this.connectNow()
-      return this.refreshProjection()
+      const errors = await this.reconnectOpenAiAttachments(reconnect)
+      const state = await this.refreshProjection()
+      if (errors.length) throw errors[0]
+      return state
     })
   }
 
   async clearOpenAiApiKey() {
     await this.initialize()
     return this.enqueue(async () => {
-      this.connectionGeneration += 1
-      let tunnelError: unknown
-      try {
-        await this.stopTunnelOnly()
-      } catch (error) {
-        tunnelError = error
-      }
-      // Credential deletion is its own security operation. Do not let a stuck
-      // child process prevent removal of the durable secret from safeStorage.
+      const stopped = await this.stopAllOpenAi()
       await this.credentials.clearOpenAiApiKey()
       let sidecarError: unknown
       const sidecar = this.sidecar
@@ -743,19 +1217,24 @@ export class OxpController {
         try {
           this.acceptSidecarState(sidecar, await sidecar.request({ action: "set-openai-api-key" }))
         } catch (error) {
-          // The durable secret is already gone. Surface inability to prove the
-          // live sidecar forgot its in-memory projection instead of pretending
-          // credential revocation fully succeeded.
           sidecarError = error
         }
       }
       this.secureStorage = await this.credentials.status()
-      this.tunnelReport = tunnelError || sidecarError
-        ? { state: "unavailable", detail: "OXP OpenAI credential removed from secure storage, but complete live-process revocation could not be proven." }
-        : { state: "disconnected", detail: "OXP OpenAI credential removed." }
+      if (sidecarError) {
+        for (const attachment of this.config.get().attachments) {
+          if (attachment.kind === "openai") {
+            this.openAiReports.set(attachment.id, {
+              state: "unavailable",
+              detail:
+                "OXP OpenAI credential removed from secure storage, but complete live-process revocation could not be proven.",
+            })
+          }
+        }
+      }
       const state = await this.refreshProjection()
       if (sidecarError) throw sidecarError
-      if (tunnelError) throw tunnelError
+      if (stopped.errors.length) throw stopped.errors[0]
       return state
     })
   }
@@ -763,22 +1242,14 @@ export class OxpController {
   async resetUnreadableCredentialStore() {
     await this.initialize()
     return this.enqueue(async () => {
-      // Force one authoritative read so stale renderer state cannot trigger a
-      // destructive reset after the store has become readable again.
       await this.credentials.getOpenAiApiKey().catch(() => null)
       if (this.credentials.credentialState() !== "unreadable") return this.refreshProjection()
-
       this.connectionGeneration += 1
-      let tunnelError: unknown
-      try {
-        await this.stopTunnelOnly()
-      } catch (error) {
-        tunnelError = error
-      }
-
+      const openAi = await this.stopAllOpenAi()
+      const cloudflare = await this.stopAllCloudflare()
+      const stopErrors = [...openAi.errors, ...cloudflare.errors]
       const reset = await this.credentials.resetUnreadable()
       if (!reset) return this.refreshProjection()
-
       let sidecarError: unknown
       const sidecar = this.sidecar
       if (sidecar) {
@@ -788,14 +1259,26 @@ export class OxpController {
           sidecarError = error
         }
       }
-
       this.secureStorage = await this.credentials.status()
-      this.tunnelReport = tunnelError || sidecarError
-        ? { state: "unavailable", detail: "Unreadable OXP credential state was reset, but complete live-process revocation could not be proven." }
-        : { state: "disconnected", detail: "Unreadable OXP credential state reset." }
+      if (sidecarError || stopErrors.length) {
+        for (const attachment of this.config.get().attachments) {
+          if (attachment.kind === "openai")
+            this.openAiReports.set(attachment.id, {
+              state: "unavailable",
+              detail:
+                "Unreadable OXP credential state was reset, but complete live-process revocation could not be proven.",
+            })
+          else
+            this.cloudflareReports.set(attachment.id, {
+              state: "unavailable",
+              detail:
+                "Unreadable OXP credential state was reset, but complete live-process revocation could not be proven.",
+            })
+        }
+      }
       const state = await this.refreshProjection()
       if (sidecarError) throw sidecarError
-      if (tunnelError) throw tunnelError
+      if (stopErrors.length) throw stopErrors[0]
       return state
     })
   }
@@ -813,13 +1296,9 @@ export class OxpController {
         throw error
       }
       const state = await this.refreshProjection()
-      if (patch.autoConnect === true && this.sidecarState?.enabled && !activeTunnel(this.tunnelReport.state)) {
-        void this.connect().catch(async (error) => {
-          const detail = projectOxpIpcError(error).message
-          writeLog("oxp", "automatic tunnel connection failed", { detail }, "warn")
-          this.tunnelReport = { state: "unavailable", detail }
-          await this.refreshProjection().catch(() => undefined)
-        })
+      if (patch.autoConnect === true) {
+        const primary = this.primaryAttachment("openai")
+        if (primary) this.scheduleAttachmentConnect(primary.id)
       }
       return state
     })
@@ -837,10 +1316,7 @@ export class OxpController {
         // The installed build preserves the standalone user's preference.
         launchAtLogin: app.isPackaged && plan.lifecycle.launchAtLogin,
       }
-      this.acceptSidecarState(
-        sidecar,
-        await sidecar.request({ action: "import-legacy-config", plan: plan.sidecar }),
-      )
+      this.acceptSidecarState(sidecar, await sidecar.request({ action: "import-legacy-config", plan: plan.sidecar }))
       await this.lifecycle.apply(lifecycle)
       try {
         await this.config.applyLegacyMigration({
@@ -881,100 +1357,19 @@ export class OxpController {
   }
 
   connect() {
-    return this.initialize().then(() => this.enqueue(() => this.connectNow()))
-  }
-
-  private async connectNow() {
-    // Connect is idempotent at the desktop owner. Repeated renderer actions or
-    // auto-connect convergence must never churn a healthy tunnel tree merely
-    // because the same desired state was requested twice.
-    if (this.tunnel && activeTunnel(this.tunnelReport.state)) return this.refreshProjection()
-    const sidecar = this.requireSidecar()
-    const current = this.sidecarState ?? this.acceptSidecarState(sidecar, await sidecar.request({ action: "get-state" }))
-    if (!current.enabled) throw new Error("Enable OXP before connecting the Secure MCP Tunnel.")
-    const desktop = this.config.get()
-    if (!isValidTunnelID(desktop.tunnelID)) throw new Error("Save a valid OpenAI Secure MCP Tunnel ID first.")
-    const apiKey = await this.credentials.getOpenAiApiKey()
-    if (!apiKey) throw new Error("Save an OXP OpenAI API key first.")
-
-    const generation = ++this.connectionGeneration
-    await this.stopTunnelOnly()
-    this.tunnelReport = { state: "starting", detail: "Starting local OXP endpoint…" }
-    await this.refreshProjection()
-    const started = this.acceptSidecarState(sidecar, await sidecar.request({ action: "start" }))
-    const endpointUrl = started.endpoint.url
-    if (started.endpoint.state !== "ready" || !endpointUrl) throw new Error("The sidecar did not provide a ready OXP endpoint.")
-    const endpointGeneration = this.endpointGeneration.current()
-    let handle: TunnelHandle
-    try {
-      handle = await startOpenAiTunnel({
-        localUrl: endpointUrl,
-        tunnelID: desktop.tunnelID,
-        apiKey,
-        label: started.connector.label,
-        report: (report) => {
-          if (
-            generation !== this.connectionGeneration ||
-            this.sidecar !== sidecar ||
-            endpointGeneration !== this.endpointGeneration.current()
-          ) return
-          this.tunnelReport = report
-          void this.refreshProjection()
-        },
-      })
-    } catch (error) {
-      if (generation === this.connectionGeneration && this.sidecar === sidecar) {
-        this.tunnelReport = { state: "unavailable", detail: "Unable to start the OpenAI Secure MCP Tunnel." }
-        await this.refreshProjection()
-      }
-      throw error
-    }
-    if (
-      generation !== this.connectionGeneration ||
-      this.sidecar !== sidecar ||
-      endpointGeneration !== this.endpointGeneration.current()
-    ) {
-      try {
-        await handle.stop()
-      } catch (error) {
-        // Keep ownership of an unproven stale tree. A later Connect must hit
-        // stopTunnelOnly() and fail closed rather than starting in parallel.
-        if (!this.tunnel) this.tunnel = handle
-        this.tunnelReport = { state: "unavailable", detail: "A stale tunnel process could not be stopped safely." }
-        await this.refreshProjection()
-        throw error
-      }
-      return this.refreshProjection()
-    }
-    this.tunnel = handle
-    return this.refreshProjection()
+    return this.initialize().then(() => {
+      const primary = this.primaryAttachment("openai")
+      if (!primary) throw new OxpAttachmentValidationError("OXP_ATTACHMENT_NOT_FOUND")
+      return this.connectAttachment(primary.id)
+    })
   }
 
   disconnect() {
-    return this.initialize().then(() =>
-      this.enqueue(async () => {
-        this.connectionGeneration += 1
-        try {
-          await this.stopTunnelOnly()
-        } catch (error) {
-          this.tunnelReport = { state: "unavailable", detail: "The previous tunnel process could not be stopped safely." }
-          await this.refreshProjection()
-          throw error
-        }
-        // Disconnect is transport-only. An enabled connector deliberately keeps
-        // its secret loopback endpoint ready; only Disable or application
-        // shutdown retires local OXP authority.
-        this.tunnelReport = { state: "disconnected", detail: "Disconnected." }
-        return this.refreshProjection()
-      }),
-    )
-  }
-
-  private async stopTunnelOnly() {
-    const tunnel = this.tunnel
-    if (!tunnel) return
-    await tunnel.stop()
-    if (this.tunnel === tunnel) this.tunnel = undefined
+    return this.initialize().then(() => {
+      const primary = this.primaryAttachment("openai")
+      if (!primary) throw new OxpAttachmentValidationError("OXP_ATTACHMENT_NOT_FOUND")
+      return this.disconnectAttachment(primary.id)
+    })
   }
 
   async exportDiagnostics() {
@@ -983,10 +1378,6 @@ export class OxpController {
     const directory = path.join(this.userDataPath, "diagnostics")
     await fs.mkdir(directory, { recursive: true })
     const file = path.join(directory, `openfork-oxp-${new Date().toISOString().replaceAll(":", "-")}.json`)
-    // Diagnostics are deliberately less privileged than the live Settings
-    // projection. Preserve useful topology/counters while removing native root
-    // paths and the account-scoped tunnel identifier. Secret endpoint URLs and
-    // API-key material never enter OxpDesktopState in the first place.
     const payload = {
       generatedAt: new Date().toISOString(),
       appVersion: app.getVersion(),
@@ -995,6 +1386,11 @@ export class OxpController {
       state: {
         ...state,
         roots: state.roots.map(({ path: _path, ...root }) => root),
+        attachments: state.attachments.map((attachment) =>
+          attachment.kind === "openai"
+            ? { ...attachment, tunnelID: attachment.tunnelID ? "[configured]" : "" }
+            : { ...attachment, publicUrl: attachment.publicUrl ? "[configured]" : undefined },
+        ),
         tunnel: { ...state.tunnel, tunnelID: state.tunnel.tunnelID ? "[configured]" : "" },
         cloudflare: {
           ...state.cloudflare,
@@ -1014,28 +1410,16 @@ export class OxpController {
   private async shutdownNow() {
     this.shuttingDown = true
     this.connectionGeneration += 1
-    // Drain the operation owner after closing admission. Existing work may
-    // finish, but nothing queued after the shutdown fence can create a fresh
-    // endpoint/tunnel behind teardown.
+    this.scheduledConnections.clear()
     await this.operation.catch(() => undefined)
     this.connectionGeneration += 1
     const sidecar = this.sidecar
-    // Stop remote reachability first, then the secret local endpoint. The
-    // ordinary OpenFork sidecar process is terminated by the outer desktop
-    // owner only after this method resolves.
-    let tunnelError: unknown
-    try {
-      await this.stopTunnelOnly()
-    } catch (error) {
-      tunnelError = error
-      writeLog("oxp", "could not prove tunnel process-tree termination during shutdown", undefined, "error")
-    }
-    try {
-      await this.stopCloudflareTunnel()
-    } catch (error) {
-      tunnelError ??= error
-      writeLog("oxp", "could not stop Cloudflare tunnel during shutdown", undefined, "error")
-    }
+    const openAi = await this.stopAllOpenAi()
+    const cloudflare = await this.stopAllCloudflare()
+    if (openAi.errors.length)
+      writeLog("oxp", "could not prove every OpenAI tunnel stopped during shutdown", undefined, "error")
+    if (cloudflare.errors.length)
+      writeLog("oxp", "could not stop every Cloudflare tunnel during shutdown", undefined, "error")
     if (sidecar) await sidecar.request({ action: "stop" }).catch(() => undefined)
     this.sidecarSubscription?.()
     this.sidecarClosedSubscription?.()
@@ -1045,6 +1429,7 @@ export class OxpController {
     this.sidecarState = undefined
     this.endpointGeneration.detach()
     this.lifecycle.dispose()
-    if (tunnelError) throw tunnelError
+    const errors = [...openAi.errors, ...cloudflare.errors]
+    if (errors.length) throw errors[0]
   }
 }

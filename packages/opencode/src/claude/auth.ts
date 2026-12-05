@@ -3,6 +3,7 @@
 // SDK loading stays lazy; no credential writes occur here.
 
 import { Schema } from "effect"
+import { createHash } from "crypto"
 import { buildChildEnv } from "./env"
 import { sanitizeDetail } from "./errors"
 import type { ClaudeProcessPort, SpawnHandle } from "./process"
@@ -20,6 +21,10 @@ export interface AuthInfo {
   readonly cliExecutableDetected: boolean
   readonly cliVersion?: string
   readonly requiresUserApproval: boolean
+  /** Current CLI account identity, when available. Never a credential. */
+  readonly account?: ClaudeAccountInfo
+  /** Non-secret account digest used for account-scoped catalog binding. */
+  readonly accountFingerprint?: string
   // Redacted correlation token (never the actual credential)
   readonly correlationHash?: string
 }
@@ -52,38 +57,109 @@ export const defaultContract: ClaudeAuthContract = {
 // and reads success from the CLI exit code alone. No token ever passes
 // through this module; nothing is read from or written to credential stores.
 
+/**
+ * Non-secret account identity reported by `claude auth status --json`.
+ * Credential material is never extracted, persisted, or returned here.
+ */
+export interface ClaudeAccountInfo {
+  readonly email?: string
+  readonly orgId?: string
+  readonly orgName?: string
+  readonly subscriptionType?: string
+  readonly apiProvider?: string
+}
+
 export interface AuthStatusResult {
   readonly loggedIn: boolean
   /** Stable machine-readable category, e.g. "auth-status-oauth". */
   readonly detail: string
   readonly authMethod?: string
+  /** Current CLI account, when the CLI reports one. */
+  readonly account?: ClaudeAccountInfo
+  /**
+   * Stable non-secret digest of the account identity. Used only to bind
+   * account-scoped model catalogs and never as a credential.
+   */
+  readonly accountFingerprint?: string
+}
+
+const ACCOUNT_FIELD_LIMIT = 320
+
+function accountField(value: unknown, max = ACCOUNT_FIELD_LIMIT): string | undefined {
+  if (typeof value !== "string") return undefined
+  const cleaned = stripAnsi(value)
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (!cleaned) return undefined
+  return cleaned.slice(0, max)
+}
+
+/**
+ * Stable, non-secret account binding derived from identity metadata. Callers
+ * may persist this digest; the underlying email/org values never become a
+ * credential and are not used for authentication.
+ */
+export function claudeAccountFingerprint(account: ClaudeAccountInfo | undefined): string | undefined {
+  if (!account) return undefined
+  // Org ID is the stable account discriminator; email distinguishes members
+  // of the same org. At least one is required. Plan/provider metadata alone is
+  // not account identity and must never bind a catalog across accounts.
+  const identity = [account.orgId?.trim(), account.email?.trim()].filter(Boolean).join("\u0000")
+  if (!identity) return undefined
+  const parts = [account.apiProvider, identity, account.subscriptionType].map((value) =>
+    (value ?? "").trim().toLowerCase(),
+  )
+  return createHash("sha256").update(`claude-account:v1\u0000${parts.join("\u0000")}`).digest("hex").slice(0, 24)
 }
 
 /**
  * Interpret a parsed `claude auth status --json` payload. API-key/console
- * methods do not count as subscription login.
+ * methods do not count as subscription login. Only an actual JSON boolean
+ * `true` authenticates; malformed payloads must fail closed.
  */
 export function interpretAuthStatus(payload: unknown): AuthStatusResult {
   if (!payload || typeof payload !== "object") {
     return { loggedIn: false, detail: "invalid-auth-status" }
   }
   const root = payload as Record<string, unknown>
-  const loggedIn = Boolean(root.loggedIn)
-  const authMethod = typeof root.authMethod === "string" ? root.authMethod : "none"
-  const normalized = authMethod.trim().toLowerCase()
+  const loggedIn = root.loggedIn === true
+  const authMethod = accountField(root.authMethod, 64) ?? "none"
+  const normalized = authMethod.toLowerCase()
 
   if (!loggedIn) {
     return { loggedIn: false, detail: "auth-status-logged-out", authMethod }
+  }
+  // The subscription provider must never mistake a CLI login routed through
+  // Bedrock, Vertex, Foundry or another cloud account for a Claude plan.
+  // Keep API-key/cloud routes distinct from the first-party Claude login.
+  const apiProvider = accountField(root.apiProvider, 64)
+  if (apiProvider && apiProvider.toLowerCase() !== "firstparty") {
+    return { loggedIn: false, detail: "third-party-provider", authMethod }
   }
   if (normalized === "none" || normalized.includes("api") || normalized.includes("console")) {
     return { loggedIn: false, detail: "api-key-only", authMethod }
   }
 
+  const email = accountField(root.email)
+  const orgId = accountField(root.orgId)
+  const orgName = accountField(root.orgName)
+  const subscriptionType = accountField(root.subscriptionType)
+  const account = {
+    ...(email ? { email } : {}),
+    ...(orgId ? { orgId } : {}),
+    ...(orgName ? { orgName } : {}),
+    ...(subscriptionType ? { subscriptionType } : {}),
+    ...(apiProvider ? { apiProvider } : {}),
+  } satisfies ClaudeAccountInfo
+  const fingerprint = claudeAccountFingerprint(account)
   const subscription = ["oauth", "claude", "subscription"].some((hint) => normalized.includes(hint))
   return {
     loggedIn: true,
     detail: subscription ? "auth-status-oauth" : "auth-status-logged-in",
     authMethod,
+    ...(Object.keys(account).length > 0 ? { account } : {}),
+    ...(fingerprint ? { accountFingerprint: fingerprint } : {}),
   }
 }
 
@@ -128,6 +204,34 @@ export async function fetchCliAuthStatus(binaryPath: string, deps: CliAuthDeps):
   const payload = extractJsonPayload(result.stdout)
   if (payload === undefined) return undefined
   return interpretAuthStatus(payload)
+}
+
+export interface LogoutResult {
+  readonly ok: boolean
+  /** Sanitized failure reason; never contains credentials. */
+  readonly message?: string
+}
+
+/**
+ * Ask the official CLI to sign out. OpenFork never deletes or edits CLI-owned
+ * credentials; this relay exists only so an explicit user logout uses the CLI's
+ * own account operation. The external `claude-code` plugin shares this CLI
+ * account, so callers must treat this as a CLI-wide sign-out.
+ */
+export async function logoutCli(binaryPath: string, deps: CliAuthDeps): Promise<LogoutResult> {
+  const result = await deps.process.exec(binaryPath, ["auth", "logout"], {
+    env: buildChildEnv(deps.env ?? process.env),
+    timeoutMs: deps.timeoutMs ?? 6000,
+  })
+  if (result.error && !result.stdout) {
+    return { ok: false, message: sanitizeDetail(result.error) }
+  }
+  if (result.code === 0) return { ok: true }
+  const notice = firstMeaningfulLine(result.stdout + "\n" + result.stderr)
+  return {
+    ok: false,
+    message: sanitizeDetail(notice || describeExit(result.code, result.signal)),
+  }
 }
 
 // ── Login relay ──

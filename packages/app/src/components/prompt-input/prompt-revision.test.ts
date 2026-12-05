@@ -547,6 +547,65 @@ describe("resumed revision run supervision", () => {
     expect(recovered).toBe(1)
   })
 
+  test("an idle composer does not poll an unsupported or offline server forever", async () => {
+    let reads = 0
+    await pollRevisionRun({
+      readStatus: async () => { reads++; throw new Error("offline") },
+      recover: async () => { throw new Error("must not infer completion") },
+      onRunning: () => {},
+      onFailed: () => {},
+      isCurrent: () => true,
+      signal: new AbortController().signal,
+      wait: async () => {},
+    })
+    expect(reads).toBe(3)
+  })
+
+  test("a run that settles during reattachment is recovered after the status read, even when recovery transiently fails", async () => {
+    const calls: string[] = []
+    let attempts = 0
+    await pollRevisionRun({
+      knownRunning: true,
+      readStatus: async () => {
+        calls.push("status")
+        return null
+      },
+      recover: async () => {
+        calls.push("recover")
+        if (++attempts === 1) throw new Error("mailbox temporarily unavailable")
+        return true
+      },
+      onRunning: () => {},
+      onFailed: () => {},
+      isCurrent: () => true,
+      signal: new AbortController().signal,
+      wait: async () => { calls.push("wait") },
+    })
+    expect(calls).toEqual(["status", "recover", "wait", "status", "recover"])
+  })
+
+  test("progress from a different operation or an old correlation id is never displayed", async () => {
+    const statuses = [running("old"), running("new"), running(), null]
+    const reads: string[] = []
+    const seen: number[] = []
+    await pollRevisionRun({
+      readStatus: async () => statuses.shift() ?? null,
+      readProgress: async (operationID) => {
+        reads.push(operationID)
+        return { operationID: "old", percent: 40, updatedAt: 1 }
+      },
+      recover: async () => false,
+      onRunning: () => {},
+      onProgress: (next) => seen.push(next.percent),
+      onFailed: () => {},
+      isCurrent: () => true,
+      signal: new AbortController().signal,
+      wait: async () => {},
+    })
+    expect(reads).toEqual(["old", "new"])
+    expect(seen).toEqual([40])
+  })
+
   test("aborting a resumed run tears down only the local polls", async () => {
     let statusReads = 0
     const run = resumeRevisionRun({

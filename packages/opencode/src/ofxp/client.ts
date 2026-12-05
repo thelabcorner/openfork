@@ -46,6 +46,13 @@ export type Invocation = InvocationBase & (
   | { readonly source: Ofxp.InvocationSource; readonly sourceSessionID?: never }
 )
 
+function planeForCapability(capability: Ofxp.CapabilityID): Ofxp.Plane {
+  if (capability.startsWith("session.") || capability.startsWith("request.")) return "supervision"
+  if (capability.startsWith("message.")) return "messaging"
+  if (capability.startsWith("worker.")) return "delegation"
+  return "augmentation"
+}
+
 export type EndpointResolver = (peerID: Ofxp.PeerID) => readonly OfxpConnectionManager.TargetEndpoint[]
 
 function trustError(record: OfxpPeer.Record) {
@@ -144,7 +151,7 @@ export class Client {
       sourcePeerID: this.local.id,
       ...(input.sourceSessionID ? { sourceSessionID: input.sourceSessionID } : {}),
       ...(input.source ? { source: input.source } : {}),
-      plane: "augmentation",
+      plane: planeForCapability(input.capability),
       hopCount: input.hopCount ?? 0,
     }
     const body: Ofxp.CapabilityCall = {

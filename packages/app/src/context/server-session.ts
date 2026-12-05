@@ -39,6 +39,8 @@ import {
 import {
   dropSessionCaches,
   estimateSessionCacheBytes,
+  estimateSessionPageBytes,
+  estimateSessionStatusBytes,
   pickSessionCacheEvictions,
   SESSION_CACHE_BYTE_LIMIT,
   SESSION_CACHE_LIMIT,
@@ -62,6 +64,25 @@ const initialMessagePageSize = 20
 const historyMessagePageSize = 200
 const sessionInfoLimit = 2_048
 const emptyIDs: ReadonlySet<string> = new Set()
+
+/** Map whose membership changes invalidate an external derived revision. */
+class TrackedMap<K, V> extends Map<K, V> {
+  constructor(private readonly onChange: () => void) {
+    super()
+  }
+
+  override set(key: K, value: V) {
+    super.set(key, value)
+    this.onChange()
+    return this
+  }
+
+  override delete(key: K) {
+    const removed = super.delete(key)
+    if (removed) this.onChange()
+    return removed
+  }
+}
 
 async function mapAsyncLimited<A, B>(
   items: readonly A[],
@@ -321,10 +342,19 @@ export function createServerSession(
       return this.paused[id] === true
     },
   })
-  const requests = new Map<string, Promise<Session>>()
-  const inflight = new Map<string, Promise<void>>()
-  const inflightTodo = new Map<string, Promise<void>>()
-  const optimistic = new Map<string, Map<string, OptimisticItem>>()
+  // Cache-pressure bookkeeping. touch() runs for every stream event, so the
+  // retained-byte aggregate and the protection revision are maintained
+  // incrementally instead of rescanning every retained session per delta.
+  let pressureVersion = 0
+  let saturatedPressureVersion = -1
+  let pressurePasses = 0
+  const invalidatePressure = () => {
+    pressureVersion++
+  }
+  const requests = new TrackedMap<string, Promise<Session>>(invalidatePressure)
+  const inflight = new TrackedMap<string, Promise<void>>(invalidatePressure)
+  const inflightTodo = new TrackedMap<string, Promise<void>>(invalidatePressure)
+  const optimistic = new TrackedMap<string, Map<string, OptimisticItem>>(invalidatePressure)
   const v2 = createV2SessionReducer()
   const v2Normalizers = new Map<string, ReturnType<typeof createSessionMessageNormalizer>>()
   const legacySourceIDs = new Map<string, Set<string>>()
@@ -352,9 +382,9 @@ export function createServerSession(
     structureSignals.set(sessionID, signal)
     return signal.get
   }
-  const messageLoads = new Map<string, MessageLoadState>()
+  const messageLoads = new TrackedMap<string, MessageLoadState>(invalidatePressure)
   const pendingParts = new Map<string, Map<string, Set<string>>>()
-  const timelineContentLoads = new Map<string, Promise<void>>()
+  const timelineContentLoads = new Map<string, { controller: AbortController; pending: Promise<void> }>()
   const timelineRecoveryChanges = new Map<string, { owners: Set<string>; parts: Set<string>; removedMessages: Set<string> }>()
   const orphanParts = new Map<string, Set<string>>()
   const removedMessages = new Map<string, Set<string>>()
@@ -399,11 +429,35 @@ export function createServerSession(
   }
   const seen = new Set<string>()
   const infoSeen = new Set<string>()
-  const pinned = new Map<string, number>()
-  // Updated only at cache/background lifecycle boundaries. Per-token stream
-  // events reuse the cached weight so byte-aware eviction adds no hot-path
-  // history walk or JSON serialization.
+  const pinned = new TrackedMap<string, number>(invalidatePressure)
+  // Updated at cache/background lifecycle boundaries, status transitions and
+  // completed hydration. Per-token stream events reuse the cached weight so
+  // byte-aware eviction adds no hot-path history walk or JSON serialization.
   const cacheBytes = new Map<string, number>()
+  let retainedCacheBytes = 0
+  const setCacheBytes = (sessionID: string, bytes: number) => {
+    const size = Math.max(0, Math.round(bytes))
+    const previous = cacheBytes.get(sessionID)
+    if (previous === size) return
+    cacheBytes.set(sessionID, size)
+    retainedCacheBytes += size - (previous ?? 0)
+    invalidatePressure()
+  }
+  const deleteCacheBytes = (sessionID: string) => {
+    const previous = cacheBytes.get(sessionID)
+    if (previous === undefined) return
+    cacheBytes.delete(sessionID)
+    // The map entry is the sole owner of this weight, so a negative aggregate
+    // can only mean an accounting bug; clamp so it cannot disable eviction.
+    retainedCacheBytes = Math.max(0, retainedCacheBytes - previous)
+    invalidatePressure()
+  }
+  const refreshCacheBytes = (sessionID: string) => setCacheBytes(sessionID, estimateSessionCacheBytes(data, sessionID))
+  const correctCacheBytes = (sessionID: string, delta: number) => {
+    const previous = cacheBytes.get(sessionID)
+    if (previous === undefined || delta === 0) return
+    setCacheBytes(sessionID, previous + delta)
+  }
   const generations = new Map<string, object>()
   const generation = (sessionID: string) => {
     const current = generations.get(sessionID)
@@ -715,9 +769,10 @@ export function createServerSession(
       if (evicted.has(item.sessionID)) deltaBases.delete(partID)
     }
     sessionIDs.forEach((sessionID) => {
+      timelineContentLoads.get(sessionID)?.controller.abort()
       timelineContentLoads.delete(sessionID)
       timelineRecoveryChanges.delete(sessionID)
-      cacheBytes.delete(sessionID)
+      deleteCacheBytes(sessionID)
       generations.delete(sessionID)
       clearOptimistic(sessionID)
       requests.delete(sessionID)
@@ -752,6 +807,10 @@ export function createServerSession(
         }
       }),
     )
+    // dropSessionCaches removed status/permission/question records that are
+    // part of the protection predicate; the next budget decision must not
+    // reuse a stale protected set.
+    invalidatePressure()
   }
 
   const protectedSessions = () =>
@@ -773,34 +832,39 @@ export function createServerSession(
         .map(([sessionID]) => sessionID),
     ])
 
-  const refreshCacheBytes = (sessionID: string) => {
-    cacheBytes.set(sessionID, estimateSessionCacheBytes(data, sessionID))
+  const enforceCacheBudget = (keep: string) => {
+    if (seen.size <= SESSION_CACHE_LIMIT && retainedCacheBytes <= SESSION_CACHE_BYTE_LIMIT) return
+    // An over-budget pass that could not free anything is stable until a real
+    // cache/protection/weight mutation; token-rate touches must not repeat it.
+    if (saturatedPressureVersion === pressureVersion) return
+    pressurePasses++
+    const stale = pickSessionCacheEvictions({
+      seen,
+      keep,
+      limit: SESSION_CACHE_LIMIT,
+      preserve: protectedSessions(),
+      weights: cacheBytes,
+      maxBytes: SESSION_CACHE_BYTE_LIMIT,
+      retainedBytes: retainedCacheBytes,
+    })
+    evict(stale)
+    if (stale.length === 0 || seen.size > SESSION_CACHE_LIMIT || retainedCacheBytes > SESSION_CACHE_BYTE_LIMIT)
+      saturatedPressureVersion = pressureVersion
   }
 
   const touch = (sessionID: string) => {
-    if (seen.has(sessionID)) seen.delete(sessionID)
+    const existed = seen.delete(sessionID)
     seen.add(sessionID)
-
-    // Most events only refresh the LRU position. Protection state can span
-    // thousands of sessions, so materialize it only when the bounded cache is
-    // actually over its count or byte budget and an eviction decision is due.
-    let retainedBytes = 0
-    for (const id of seen) retainedBytes += cacheBytes.get(id) ?? 0
-    if (seen.size <= SESSION_CACHE_LIMIT && retainedBytes <= SESSION_CACHE_BYTE_LIMIT) return
-
-    evict(
-      pickSessionCacheEvictions({
-        seen,
-        keep: sessionID,
-        limit: SESSION_CACHE_LIMIT,
-        preserve: protectedSessions(),
-        weights: cacheBytes,
-        maxBytes: SESSION_CACHE_BYTE_LIMIT,
-      }),
-    )
+    // Reordering an existing LRU entry cannot make a protected session
+    // evictable; only a new member needs a fresh budget decision.
+    if (!existed) invalidatePressure()
+    enforceCacheBudget(sessionID)
   }
 
   const setSessionStatus = (sessionID: string, status: SessionStatus) => {
+    // Snapshot before the Solid reconcile mutates the existing status object in
+    // place; a live proxy would otherwise report the new size as the old one.
+    const previousBytes = estimateSessionStatusBytes(data.session_status[sessionID])
     if (status.type === "idle") {
       setData(
         "session_status",
@@ -808,9 +872,24 @@ export function createServerSession(
           delete draft[sessionID]
         }),
       )
-      return
+    } else {
+      setData("session_status", sessionID, reconcile(status))
     }
-    setData("session_status", sessionID, reconcile(status))
+    // Status records participate in the byte estimate. Correct an established
+    // weight by the exact record-size delta instead of re-walking the history;
+    // hydrate/release boundaries still take a full estimate when no weight is
+    // known yet.
+    invalidatePressure()
+    if (cacheBytes.has(sessionID)) {
+      correctCacheBytes(
+        sessionID,
+        estimateSessionStatusBytes(status.type === "idle" ? undefined : status) - previousBytes,
+      )
+    } else if (data.message[sessionID] === undefined && data.session_message[sessionID] === undefined) {
+      // A status-only cache has no hydrated history to rescan; establish its
+      // weight now so the aggregate includes the status record immediately.
+      refreshCacheBytes(sessionID)
+    }
   }
 
   const fetchMessages = async (
@@ -1015,13 +1094,17 @@ export function createServerSession(
   }
 
   const hydrateWindowedTimelineContent = (sessionID: string) => {
-    if (!activated.has(sessionID) || timelineContentLoads.has(sessionID)) return timelineContentLoads.get(sessionID)
+    const existing = timelineContentLoads.get(sessionID)
+    if (!activated.has(sessionID) || existing) return existing?.pending
     const active = generation(sessionID)
     const messageIDs = (data.message[sessionID] ?? [])
       .filter((message) => !!message && !!data.message_window[message.id] && !data.message_window[message.id]?.error)
       .map((message) => message.id)
       .slice(0, 200)
     if (!messageIDs.length) return Promise.resolve()
+    const controller = new AbortController()
+    const signal = controller.signal
+    const isCurrent = () => !signal.aborted && activated.has(sessionID) && generations.get(sessionID) === active
     const owners = new Set(messageIDs)
     const windows = new Map(messageIDs.map((messageID) => [messageID, data.message_window[messageID]]))
     const changes = { owners, parts: new Set<string>(), removedMessages: new Set<string>() }
@@ -1029,13 +1112,18 @@ export function createServerSession(
     const run = async () => {
       let cursor: string | undefined
       const seen = new Set<string>()
-      while (activated.has(sessionID) && generations.get(sessionID) === active) {
-        const response = await (options?.retry ?? retry)(() =>
-          scheduleRequest(sessionID, "background", "session-timeline-content", () =>
-            client.sessionRead.timelinePartsBatch({ sessionID, messageIDs, ...(cursor ? { cursor } : {}) }),
-          ),
-        )
-        if (generations.get(sessionID) !== active || !activated.has(sessionID)) return
+      while (isCurrent()) {
+        // A navigation request promotes only work it actually depends on.
+        // Recovery is optional background hydration, even for an active tab.
+        // Its independent key cannot be promoted by the session request lane.
+        const response = await (options?.retry ?? retry)(() => {
+          signal.throwIfAborted()
+          return requestScheduler.schedule("background", () => {
+            signal.throwIfAborted()
+            return client.sessionRead.timelinePartsBatch({ sessionID, messageIDs, ...(cursor ? { cursor } : {}) }, { signal })
+          }, { kind: "session-timeline-content", signal })
+        }, { signal })
+        if (!isCurrent()) return
         if (!response.data) throw response.error ?? new Error("Session timeline recovery is unavailable")
         const page = response.data
         const grouped = new Map<string, Part[]>()
@@ -1049,7 +1137,7 @@ export function createServerSession(
           parts.push(entry.part as Part)
           grouped.set(entry.messageID, parts)
         }
-        if (generations.get(sessionID) !== active || !activated.has(sessionID)) return
+        if (!isCurrent()) return
         for (const [messageID, recovered] of grouped) {
           if (changes.removedMessages.has(messageID) || data.message_window[messageID] !== windows.get(messageID)) continue
           const current = data.part[messageID] ?? []
@@ -1067,6 +1155,9 @@ export function createServerSession(
         if (next && next === cursor) throw new Error("Session timeline recovery cursor did not advance")
         if (next) {
           if (page.completeMessageIDs.length) throw new Error("Session timeline recovery completed owners before the page set")
+          // A newer bootstrap may replace every owner while this page is in
+          // flight. Do not decode the rest of an obsolete owner set.
+          if (!messageIDs.some((messageID) => !changes.removedMessages.has(messageID) && data.message_window[messageID] === windows.get(messageID))) return
           cursor = next
           continue
         }
@@ -1083,7 +1174,7 @@ export function createServerSession(
     }
     const pending = run()
       .catch((error) => {
-        if (generations.get(sessionID) !== active) return
+        if (!isCurrent()) return
         const message = error instanceof Error ? error.message : String(error)
         setData(produce((draft) => {
           for (const messageID of messageIDs) {
@@ -1095,16 +1186,17 @@ export function createServerSession(
       })
       .finally(() => {
         if (timelineRecoveryChanges.get(sessionID) === changes) timelineRecoveryChanges.delete(sessionID)
-        if (timelineContentLoads.get(sessionID) === pending) timelineContentLoads.delete(sessionID)
+        if (timelineContentLoads.get(sessionID)?.pending !== pending) return
+        timelineContentLoads.delete(sessionID)
         if (activated.has(sessionID) && generations.get(sessionID) === active) {
           const unstarted = (data.message[sessionID] ?? []).some((message) => {
             const window = data.message_window[message.id]
-            return !!window && !window.error && window !== windows.get(message.id)
+            return !!window && !window.error && (signal.aborted || window !== windows.get(message.id))
           })
           if (unstarted) queueMicrotask(() => hydrateWindowedTimelineContent(sessionID))
         }
       })
-    timelineContentLoads.set(sessionID, pending)
+    timelineContentLoads.set(sessionID, { controller, pending })
     return pending
   }
 
@@ -1225,6 +1317,30 @@ export function createServerSession(
     }
   }
 
+  // Estimate only the bytes of one fetched page. History prepends add content
+  // without replacing the cache, so this keeps the aggregate accurate without
+  // re-walking (or reading) already cached messages at that boundary.
+  const estimateMessagePageBytes = (page: MessagePage) => {
+    const messageIDs = new Set(page.session.flatMap((message) => (message ? [message.id] : [])))
+    const parts: Record<string, Part[]> = {}
+    const partText: Record<string, string | undefined> = {}
+    const windows: Record<string, unknown> = {}
+    for (const item of page.part) {
+      if (!messageIDs.has(item.id)) continue
+      const kept = item.part.filter((part) => !!part?.id)
+      parts[item.id] = kept
+      for (const part of kept) partText[part.id] = data.part_text_accum_delta[part.id]
+    }
+    for (const message of page.session) if (message) windows[message.id] = data.message_window[message.id]
+    return estimateSessionPageBytes({
+      messages: page.session,
+      source: page.source,
+      parts,
+      partTextDelta: partText,
+      windows,
+    })
+  }
+
   const applyMessagePage = (
     sessionID: string,
     page: MessagePage,
@@ -1271,6 +1387,23 @@ export function createServerSession(
       preserveUnfetched,
       compare: compareMessages,
     })
+    // A bounded latest-page refresh must not move the history cursor forward
+    // across older messages already present in the cache. Only retain the
+    // established oldest frontier when the server page overlaps our previous
+    // newest message, proving that no intervening messages were skipped.
+    const previous = data.message[sessionID] ?? []
+    const previousNewest = previous.at(-1)
+    const oldestFetched = page.session[0]
+    const retainHistoryFrontier =
+      !!preserveUnfetched &&
+      !page.complete &&
+      !!previousNewest &&
+      !!oldestFetched &&
+      (meta.complete[sessionID] === true || meta.cursor[sessionID] !== undefined) &&
+      page.session.some((message) => message.id === previousNewest.id) &&
+      previous.some((message) => compareMessages(message, oldestFetched) < 0)
+    const historyCursor = retainHistoryFrontier ? meta.cursor[sessionID] : merged.cursor
+    const historyComplete = retainHistoryFrontier ? meta.complete[sessionID] : merged.complete
     batch(() => {
       if (source) {
         setData("session_message", sessionID, reconcile(source))
@@ -1313,8 +1446,8 @@ export function createServerSession(
         orphanParts.delete(sessionID)
       }
       setMeta("limit", sessionID, messages.length)
-      setMeta("cursor", sessionID, merged.cursor)
-      setMeta("complete", sessionID, merged.complete)
+      setMeta("cursor", sessionID, historyCursor)
+      setMeta("complete", sessionID, historyComplete)
       setMeta("at", sessionID, Date.now())
       if (source) publishStructureChange(sessionID, { kind: "reset" })
     })
@@ -1414,6 +1547,14 @@ export function createServerSession(
       const preserveUnfetched =
         mode === "prepend" ||
         (!result.complete && (!first || ((message: Message) => compareMessages(message, first) < 0)))
+      const cachedMessageIDs =
+        mode === "prepend"
+          ? new Set(
+              (data.message[sessionID] ?? [])
+                .map((message) => message?.id)
+                .filter((id): id is string => !!id),
+            )
+          : undefined
       applyMessagePage(
         sessionID,
         result,
@@ -1421,6 +1562,20 @@ export function createServerSession(
         preserveUnfetched,
         mode !== "prepend",
       )
+      // A replacement page is the authoritative content boundary, so correct
+      // the cached weight with one full estimate. A history prepend only adds
+      // content; estimate that page instead of re-reading the cached timeline.
+      if (mode === "prepend" && cachedMessageIDs) {
+        correctCacheBytes(
+          sessionID,
+          estimateMessagePageBytes({
+            ...result,
+            session: result.session.filter((message) => !cachedMessageIDs.has(message.id)),
+            part: result.part.filter((item) => !cachedMessageIDs.has(item.id)),
+            source: result.source?.filter((message) => !cachedMessageIDs.has(message.id)),
+          }),
+        )
+      } else refreshCacheBytes(sessionID)
       applied = true
     } finally {
       if (!applied && generations.get(sessionID) === active && messageLoads.get(sessionID) === load) {
@@ -1492,7 +1647,10 @@ export function createServerSession(
               ? Promise.resolve()
               : loadMessages(
                   sessionID,
-                  options?.messageLimit ?? meta.limit[sessionID] ?? initialMessagePageSize,
+                  // Older history is retained by applyMessagePage's incomplete-window
+                  // reconciliation. Do not turn a warm revisit or stream repair into
+                  // an increasingly large refetch merely because the user paged back.
+                  options?.messageLimit ?? initialMessagePageSize,
                   undefined,
                   undefined,
                   priority,
@@ -1537,6 +1695,9 @@ export function createServerSession(
 
   const release = (sessionID: string) => {
     const changed = activated.delete(sessionID)
+    // Fence this recovery even if the transport completes after reactivation.
+    // Keep its owner until settlement so two recoveries cannot overlap.
+    timelineContentLoads.get(sessionID)?.controller.abort()
     suspended.add(sessionID)
     refreshCacheBytes(sessionID)
     touch(sessionID)
@@ -1993,13 +2154,21 @@ export function createServerSession(
   const apply = (event: { type: string; properties?: unknown }) => {
     const eventID = eventSessionID(event)
     if (eventID) {
-      touch(eventID)
       const content = isSessionStreamContentEvent(event.type)
+      const loaded = data.message[eventID] !== undefined || data.session_message[eventID] !== undefined
+      // Only part payload that will be discarded below may skip the LRU touch:
+      // an uncached session with no page load, or a suspended session whose
+      // deltas are represented by the stale latch. message.updated stays an
+      // intentional first-message seed, and lifecycle/metadata events keep
+      // their touch.
+      const discardedPartContent =
+        (event.type === "message.part.delta" || event.type === "message.part.updated") &&
+        (suspended.has(eventID) || (!loaded && !messageLoads.has(eventID)))
+      if (!discardedPartContent) touch(eventID)
       if (content && suspended.has(eventID)) {
         markStale(eventID)
         return
       }
-      const loaded = data.message[eventID] !== undefined || data.session_message[eventID] !== undefined
       // A complete message event is a safe seed for an as-yet-unloaded
       // session. Keeping it lets a concurrent initial load merge the event
       // instead of silently deleting a message that arrived just before the
@@ -2323,6 +2492,7 @@ export function createServerSession(
         return
       }
       case "permission.asked": {
+        invalidatePressure()
         const permission = event.properties as PermissionRequest
         const permissions = data.permission[permission.sessionID]
         if (!permissions) {
@@ -2340,6 +2510,7 @@ export function createServerSession(
         return
       }
       case "permission.replied": {
+        invalidatePressure()
         const props = event.properties as { sessionID: string; requestID: string }
         setData(
           "permission",
@@ -2353,6 +2524,7 @@ export function createServerSession(
         return
       }
       case "question.asked": {
+        invalidatePressure()
         const question = event.properties as QuestionRequest
         const questions = data.question[question.sessionID]
         if (!questions) {
@@ -2371,6 +2543,7 @@ export function createServerSession(
       }
       case "question.replied":
       case "question.rejected": {
+        invalidatePressure()
         const props = event.properties as { sessionID: string; requestID: string }
         setData(
           "question",
@@ -2385,14 +2558,31 @@ export function createServerSession(
     }
   }
 
+  const setCacheStore = ((...args: unknown[]) => {
+    const key = args[0]
+    // External writers (startup/restore hydration) can replace these bounded
+    // stores directly; the next budget decision must not reuse protection from
+    // before the write.
+    if (key === "session_status" || key === "permission" || key === "question") invalidatePressure()
+    return (setData as (...input: unknown[]) => unknown)(...args)
+  }) as unknown as typeof setData
+
   return {
     data,
     inspectMessageParts,
     retryTimelineContent,
     timelineContentStatus,
-    set: setData,
+    set: setCacheStore,
     get: (sessionID: string) => data.info[sessionID],
     peek: (sessionID: string) => data.info[sessionID],
+    cache: {
+      bytes: (sessionID: string) => cacheBytes.get(sessionID) ?? 0,
+      retainedBytes: () => retainedCacheBytes,
+      retainedSessions: () => seen.size,
+      pressurePasses: () => pressurePasses,
+      // Diagnostic copy of the LRU order (oldest first) for cache policy tests.
+      order: () => [...seen],
+    },
     remember,
     resolve,
     lineage: {
@@ -2528,8 +2718,12 @@ export function createServerSession(
     },
     unpin(sessionID: string) {
       const count = pinned.get(sessionID)
-      if (!count || count === 1) pinned.delete(sessionID)
+      if (!count) return
+      if (count === 1) pinned.delete(sessionID)
       if (count && count > 1) pinned.set(sessionID, count - 1)
+      // Releasing the last protection may make this cache reclaimable; run the
+      // budget decision without changing its LRU recency.
+      if (count === 1) enforceCacheBudget(sessionID)
     },
     apply,
     applyV2,

@@ -35,6 +35,7 @@ const PromptFields = {
   ...Base,
   messageID: SessionMessage.ID,
   prompt: Prompt,
+  execution: SessionInput.UserExecution.pipe(optional),
   delivery: Delivery,
   provenance: SessionMessage.Provenance.pipe(optional),
 }

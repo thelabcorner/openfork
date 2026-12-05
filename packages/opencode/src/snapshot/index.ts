@@ -29,6 +29,7 @@ import { Watcher } from "@opencode-ai/core/filesystem/watcher"
 import { Location } from "@opencode-ai/core/location"
 import { LocationServiceMap, locationServiceMapLayer } from "@opencode-ai/core/location-services"
 import { ProjectInventory } from "@opencode-ai/core/project-inventory"
+import { createStageFailureBackoff } from "./stage-failure-backoff"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import * as Utf8 from "@/util/utf8"
 
@@ -71,6 +72,11 @@ export interface Diagnostics {
   readonly captures: number
   readonly cacheHits: number
   readonly invalidations: number
+  /** Failed Git stages never cache a successful tree. These scalar counters
+   * measure retries suppressed while a persistent staging error is cooling. */
+  readonly stageConsecutiveFailures?: number
+  readonly stageSuppressedRetries?: number
+  readonly stageRetryRemainingMs?: number
   /**
    * Whether a completed materialization may currently be served to later
    * callers. False until an invalidation source covers Snapshot's whole
@@ -215,6 +221,10 @@ const layer: Layer.Layer<
           cacheHits: 0,
           invalidations: 0,
         })
+        // Failed shadow Git stages previously caused a full candidate scan and
+        // another Git add on every Session turn. This per-instance gate stores
+        // no tree or file contents; a suppressed attempt returns unavailable.
+        const stageBackoff = createStageFailureBackoff()
 
         // Captures are exclusive writers while project mutations are shared
         // readers. The naming is intentionally inverted: independent sessions
@@ -290,10 +300,9 @@ const layer: Layer.Layer<
           const check = yield* git(
             [
               ...quote,
-              "--git-dir",
-              path.join(state.worktree, ".git"),
-              "--work-tree",
-              state.worktree,
+              // Git discovers both .git directories and linked-worktree .git
+              // pointer files from cwd. Hardcoding <worktree>/.git as a gitdir
+              // fails for linked worktrees and silently skips ignore filtering.
               "check-ignore",
               "--no-index",
               "--stdin",
@@ -304,7 +313,15 @@ const layer: Layer.Layer<
               stdin: encodeNulTerminatedPaths(checkIgnorePaths),
             },
           )
-          if (check.code !== 0 && check.code !== 1) return new Set<string>()
+          // A failed ignore probe is not evidence that every path is safe to
+          // stage. Never silently accept ignored files after an I/O failure.
+          if (check.code !== 0 && check.code !== 1) {
+            yield* Effect.logWarning("failed to resolve snapshot ignore rules", {
+              exitCode: check.code,
+              stderr: check.stderr,
+            })
+            return undefined
+          }
           return new Set(
             check.text
               .split("\0")
@@ -314,21 +331,44 @@ const layer: Layer.Layer<
         })
 
         const drop = Effect.fnUntraced(function* (files: string[]) {
-          if (!files.length) return
-          yield* git(
+          if (!files.length) return true
+          // check-ignore --no-index includes paths absent from the shadow
+          // index. Repeatedly removing thousands of already-absent entries
+          // caused a costly git rm on every turn. Inspect the authoritative
+          // index first, then mutate only entries that are still staged.
+          const listed = yield* git([...quote, ...args(["ls-files", "--cached", "-z"])], {
+            cwd: state.worktree,
+          })
+          if (listed.code !== 0) {
+            yield* Effect.logWarning("failed to inspect snapshot index", {
+              exitCode: listed.code,
+              stderr: listed.stderr,
+            })
+            return false
+          }
+          const indexed = new Set(listed.text.split("\0").filter(Boolean))
+          const staged = files.filter((file) => indexed.has(file))
+          if (!staged.length) return true
+          const result = yield* git(
             [
               ...cfg,
               ...args(["rm", "--cached", "-f", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]),
             ],
             {
               cwd: state.worktree,
-              stdin: encodeTopLevelLiteralPathspecs(files),
+              stdin: encodeTopLevelLiteralPathspecs(staged),
             },
           )
+          if (result.code === 0) return true
+          yield* Effect.logWarning("failed to remove ignored snapshot files", {
+            exitCode: result.code,
+            stderr: result.stderr,
+          })
+          return false
         })
 
         const stage = Effect.fnUntraced(function* (files: string[]) {
-          if (!files.length) return
+          if (!files.length) return true
           const result = yield* git(
             [...cfg, ...args(["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"])],
             {
@@ -336,11 +376,13 @@ const layer: Layer.Layer<
               stdin: encodeTopLevelLiteralPathspecs(files),
             },
           )
-          if (result.code === 0) return
+          if (result.code === 0) return true
+          stageBackoff.failed()
           yield* Effect.logWarning("failed to add snapshot files", {
             exitCode: result.code,
             stderr: result.stderr,
           })
+          return false
         })
 
         const exists = (file: string) => fs.exists(file).pipe(Effect.orDie)
@@ -449,14 +491,14 @@ const layer: Layer.Layer<
         // write makes every later capture fail with `index file corrupt` and
         // `write-tree` return an empty hash forever.
         const healIndex = Effect.fnUntraced(function* () {
-          if (yield* indexValid()) return
+          if (yield* indexValid()) return true
           yield* Effect.logWarning("snapshot git index invalid; rebuilding", {
             directory: state.directory,
             git: state.gitdir,
           })
           yield* remove(path.join(state.gitdir, "index"))
           const source = yield* sourceGitDir()
-          if (source && (yield* seedIndex(source))) return
+          if (source && (yield* seedIndex(source))) return true
           // No reusable source index: rebuild the complete shadow index from the
           // worktree (tracked + untracked, honoring ignores).
           const result = yield* git([...cfg, ...args(["add", "--all", "--sparse", "--", "."])], {
@@ -467,10 +509,15 @@ const layer: Layer.Layer<
               exitCode: result.code,
               stderr: result.stderr,
             })
+            return false
           }
+          return yield* indexValid()
         })
 
         const add = Effect.fnUntraced(function* () {
+          // Applies to track() and legacy patch() callers. Do not let a second
+          // path around track() amplify a deterministic Git stage failure.
+          if (!stageBackoff.allow()) return false
           yield* sync()
           // The untracked set is a project-owned fact. When the canonical
           // inventory proves it covers the watcher domain, consume its
@@ -512,27 +559,28 @@ const layer: Layer.Layer<
               otherCode: other.code,
               otherStderr: other.stderr,
             })
-            return
+            return false
           }
 
           const tracked = diff.text.split("\0").filter(Boolean)
           const untracked = other.text.split("\0").filter(Boolean)
           const all = Array.from(new Set([...tracked, ...untracked]))
-          if (!all.length) return
+          if (!all.length) return true
 
           // Resolve source-repo ignore rules against the exact candidate set.
           // --no-index keeps this pattern-based even when a path is already tracked.
           const ignored = yield* ignore(all)
+          if (!ignored) return false
 
           // Remove newly-ignored files from snapshot index to prevent re-adding
           if (ignored.size > 0) {
             const ignoredFiles = Array.from(ignored)
-            yield* Effect.logInfo("removing gitignored files from snapshot", { count: ignoredFiles.length })
-            yield* drop(ignoredFiles)
+            yield* Effect.logDebug("checking ignored snapshot files against staged index", { count: ignoredFiles.length })
+            if (!(yield* drop(ignoredFiles))) return false
           }
 
           const allow = all.filter((item) => !ignored.has(item))
-          if (!allow.length) return
+          if (!allow.length) return true
 
           const large = new Set(
             (yield* Effect.all(
@@ -554,7 +602,7 @@ const layer: Layer.Layer<
           const block = new Set(untracked.filter((item) => large.has(item)))
           yield* sync(Array.from(block))
           // Stage only the allowed candidate paths so snapshot updates stay scoped.
-          yield* stage(allow.filter((item) => !block.has(item)))
+          return yield* stage(allow.filter((item) => !block.has(item)))
         })
 
         const cleanup = Effect.fnUntraced(function* () {
@@ -562,7 +610,7 @@ const layer: Layer.Layer<
             Effect.gen(function* () {
               if (!(yield* enabled())) return
               if (!(yield* exists(state.gitdir))) return
-              yield* healIndex()
+              if (!(yield* healIndex())) return
               const result = yield* git(args(["gc", `--prune=${prune}`]), { cwd: state.directory })
               if (result.code !== 0) {
                 yield* Effect.logWarning("cleanup failed", {
@@ -581,9 +629,17 @@ const layer: Layer.Layer<
           const existed = yield* exists(state.gitdir)
           yield* fs.ensureDir(state.gitdir).pipe(Effect.orDie)
           if (!existed) {
-            yield* git(["init"], {
+            const initialized = yield* git(["init"], {
               env: { GIT_DIR: state.gitdir, GIT_WORK_TREE: state.worktree },
             })
+            if (initialized.code !== 0) {
+              yield* Effect.logWarning("snapshot repository initialization failed", {
+                exitCode: initialized.code,
+                stderr: initialized.stderr,
+                directory: state.directory,
+              })
+              return undefined
+            }
             yield* git(["--git-dir", state.gitdir, "config", "core.autocrlf", "false"])
             yield* git(["--git-dir", state.gitdir, "config", "core.longpaths", "true"])
             yield* git(["--git-dir", state.gitdir, "config", "core.symlinks", "true"])
@@ -596,12 +652,31 @@ const layer: Layer.Layer<
             yield* seed()
             yield* Effect.logInfo("initialized")
           }
+          // A pre-existing Git index lock means mutation cannot succeed. Do
+          // not enumerate/stat thousands of candidates only to fail staging.
+          // Never unlink it automatically: another process may own it.
+          if (yield* exists(path.join(state.gitdir, "index.lock"))) {
+            yield* Effect.logWarning("snapshot capture blocked by existing index lock", {
+              directory: state.directory,
+              git: state.gitdir,
+            })
+            return undefined
+          }
           // A crashed or raced seed can leave a zeroed index; heal before use so
           // one bad write cannot poison every later capture.
-          yield* healIndex()
-          yield* add()
+          if (!(yield* healIndex())) return undefined
+          if (!(yield* add())) return undefined
           const result = yield* git(args(["write-tree"]), { cwd: state.directory })
           const hash = result.text.trim()
+          if (result.code !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(hash)) {
+            yield* Effect.logWarning("snapshot write-tree failed", {
+              exitCode: result.code,
+              stderr: result.stderr,
+              directory: state.directory,
+            })
+            return undefined
+          }
+          stageBackoff.succeeded()
           yield* Effect.logInfo("tracking", { hash, cwd: state.directory, git: state.gitdir })
           return hash
         })
@@ -621,6 +696,10 @@ const layer: Layer.Layer<
               if (current.cached?.revision === current.revision) {
                 return [current.cached.effect, { ...current, cacheHits: current.cacheHits + 1 }] as const
               }
+              // The failure has not been repaired yet; do not even start Git
+              // initialization or worktree enumeration during the cooldown.
+              // Never reuse a previous successful tree as a fallback.
+              if (!stageBackoff.allow()) return [Effect.succeed(undefined), current] as const
 
               const revision = current.revision
               const token = {}
@@ -716,6 +795,7 @@ const layer: Layer.Layer<
             invalidations: current.invalidations,
             completedReuse: yield* completedReuse(),
             watcherOwnedRoot: watcherOwnedRoot(),
+            ...stageBackoff.diagnostics(),
           } satisfies Diagnostics
         })
 
@@ -725,7 +805,7 @@ const layer: Layer.Layer<
               // `to` came from track(), so immutable tree-to-tree comparison is
               // exact and avoids repeating the worktree/index refresh that just
               // produced that tree.
-              if (!to) yield* add()
+              if (!to && !(yield* add())) return { hash, files: [] }
               const result = yield* git(
                 [
                   ...quote,
@@ -754,6 +834,7 @@ const layer: Layer.Layer<
 
               // Hide ignored-file removals from the user-facing patch output.
               const ignored = yield* ignore(files)
+              if (!ignored) return yield* Effect.die(new Error("snapshot patch ignore-rule validation failed"))
 
               return {
                 hash,
@@ -912,7 +993,7 @@ const layer: Layer.Layer<
         const diff = Effect.fnUntraced(function* (hash: string) {
           return yield* locked(
             Effect.gen(function* () {
-              yield* add()
+              if (!(yield* add())) return ""
               const result = yield* git([...quote, ...args(["diff", "--cached", "--no-ext-diff", hash, "--", "."])], {
                 cwd: state.worktree,
               })
@@ -994,6 +1075,7 @@ const layer: Layer.Layer<
           // Hide ignored-file removals from user-facing checkpoint metadata in
           // exactly the same way as the full patch path.
           const ignored = yield* ignore(rows.map((row) => row.file))
+          if (!ignored) return yield* Effect.die(new Error("snapshot diff ignore-rule validation failed"))
           if (ignored.size === 0) return rows
           return rows.filter((row) => !ignored.has(row.file))
         })

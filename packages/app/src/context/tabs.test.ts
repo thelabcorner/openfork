@@ -328,6 +328,15 @@ describe("tab batch close", () => {
   const sessionIDs = () =>
     tabs.store.flatMap((tab) => (tab.type === "session" ? [tab.sessionId] : []))
 
+  test("adds the exact session identity once without replacing or selecting its parent", async () => {
+    mount({ tabs: [sessionTab("parent")] })
+    tabs.addSessionTab({ server, sessionId: "child" })
+    tabs.addSessionTab({ server, sessionId: "child" })
+    await flush()
+    expect(sessionIDs()).toEqual(["parent", "child"])
+    expect(navigateCalls).toEqual([])
+  })
+
   test("opens application surfaces as singleton tabs and refreshes their route", async () => {
     mount({ tabs: [sessionTab("a")] })
 

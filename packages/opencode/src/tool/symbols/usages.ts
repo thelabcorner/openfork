@@ -143,7 +143,7 @@ export const usages = (
       files++
       const abs = path.join(cwd, ...relFile.split("/"))
       const outline = outlines.get(relFile)
-      if (!outline) continue
+      if (!outline) { skipped++; continue }
 
       const texts = new Map<number, string>()
       for (const match of fileMatches) {

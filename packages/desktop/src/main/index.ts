@@ -62,6 +62,8 @@ import { RendererTrust } from "./browser/renderer-trust"
 import { wireWebviewHardening } from "./windows"
 import { OxpController } from "./oxp/controller"
 import { registerOxpIpc } from "./oxp/ipc"
+import { registerCompletionConfirmationIpc } from "./completion-confirmation-ipc"
+import type { LocalCompletionTarget } from "./completion-confirmation"
 import { OxpCredentials } from "./oxp/credentials"
 const APP_NAMES: Record<string, string> = {
   dev: "OpenFork Dev",
@@ -89,6 +91,7 @@ const rendererHeapLimitMb = 16 * 1024
 let logger: ReturnType<typeof initLogging>
 let server: SidecarListener | null = null
 const sidecarReadiness = createSidecarReadiness<ServerReadyData>()
+let localCompletionTarget: LocalCompletionTarget | undefined
 let sidecarShutdownRequested = false
 let browserEngine: BrowserEngine | null = null
 const pendingDeepLinks: string[] = []
@@ -429,6 +432,9 @@ const main = Effect.gen(function* () {
   })
   registerBrowserIpcHandlers(browserEngine, rendererTrust)
   registerOxpIpc(oxpController, rendererTrust)
+  registerCompletionConfirmationIpc(rendererTrust, () =>
+    !sidecarShutdownRequested && server && localCompletionTarget?.url === sidecarReadiness.get()?.url
+      ? localCompletionTarget : undefined)
   if (updater) {
     void updater.start()
     const updateTimer = setInterval(() => void updater.check(), 10 * 60 * 1000)
@@ -593,9 +599,10 @@ const main = Effect.gen(function* () {
                 writeLog("server", trimmed, undefined, severity)
               }
             },
-            onExit: (code) => {
-              if (!sidecarReadiness.invalidate(sidecarGeneration)) return
-              server = null
+             onExit: (code) => {
+               if (!sidecarReadiness.invalidate(sidecarGeneration)) return
+               localCompletionTarget = undefined
+               server = null
               handshake.revoke()
               if (!sidecarShutdownRequested) {
                 sidecarStatus.set({ state: "stopped", consecutiveFailures: 0, checkedAt: new Date().toISOString() })
@@ -646,7 +653,7 @@ const main = Effect.gen(function* () {
       )
     }
     const url = `http://${hostname}:${port}`
-    const { listener, health, oxp } = spawnResult!
+    const { listener, health, oxp, completion } = spawnResult!
     autopsyMark("sidecar-ready-msg") // STARTUP-AUTOPSY (utility process sent {type:"ready"})
     server = listener
     void oxpController.attachSidecar(oxp).catch(() =>
@@ -656,6 +663,7 @@ const main = Effect.gen(function* () {
     if (!sidecarReadiness.publish(sidecarGeneration, readiness)) {
       throw new Error("The local OpenFork runtime exited before initialization completed")
     }
+    localCompletionTarget = { url, client: completion }
     const sidecarIdentity = spawnResult!.identity
     const sidecarPID = sidecarIdentity.pid
     if (typeof sidecarPID === "number" && Number.isSafeInteger(sidecarPID) && sidecarPID > 0) {

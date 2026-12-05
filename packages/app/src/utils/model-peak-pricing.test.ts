@@ -18,12 +18,20 @@ describe("deepSeekRatePeriod", () => {
     expect(deepSeekRatePeriod(utc(10))).toBe("off-peak")
     expect(deepSeekRatePeriod(utc(23))).toBe("off-peak")
   })
+
+  it("does not apply weekday multipliers on weekends", () => {
+    expect(deepSeekRatePeriod(new Date("2026-01-03T02:00:00Z"))).toBe("off-peak")
+    expect(deepSeekRatePeriod(new Date("2026-01-04T07:00:00Z"))).toBe("off-peak")
+    expect(deepSeekRatePeriod(new Date("2026-01-05T02:00:00Z"))).toBe("peak")
+  })
 })
 
 describe("isDeepSeekPeakPricedModel", () => {
-  it("matches DeepSeek V4 Flash/Pro on OpenCode providers", () => {
-    expect(isDeepSeekPeakPricedModel({ id: "deepseek-v4-flash", provider: { id: "opencode" } })).toBe(true)
+  it("matches current Go-only DeepSeek time-priced identities", () => {
+    expect(isDeepSeekPeakPricedModel({ id: "deepseek-v4.1-flash", provider: { id: "opencode-go" } })).toBe(true)
     expect(isDeepSeekPeakPricedModel({ id: "deepseek-v4-pro", provider: { id: "opencode-go" } })).toBe(true)
+    expect(isDeepSeekPeakPricedModel({ id: "deepseek-v4.1-flash", provider: { id: "opencode" } })).toBe(false)
+    expect(isDeepSeekPeakPricedModel({ id: "deepseek-v4-pro", provider: { id: "opencode" } })).toBe(false)
   })
 
   it("rejects other models and providers", () => {

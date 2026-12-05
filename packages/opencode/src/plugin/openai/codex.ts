@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { createServer } from "http"
 import { OpenAIWebSocketPool } from "./ws-pool"
 import { OauthCallbackPage } from "@opencode-ai/core/oauth/page"
+import { codexModels } from "../../provider/codex-models"
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 const ISSUER = "https://auth.openai.com"
@@ -291,7 +292,7 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
         if (ctx.auth?.type !== "oauth") return provider.models
 
         return Object.fromEntries(
-          Object.entries(provider.models)
+          Object.entries(codexModels(provider.models))
             .filter(([, model]) => {
               if (model.options.reasoningMode === "pro") return false
               if (ALLOWED_MODELS.has(model.api.id)) return true

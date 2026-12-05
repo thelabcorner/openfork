@@ -73,6 +73,35 @@ function isBuiltInEndpointError(name: string) {
 }
 
 describe("PublicApi OpenAPI v2 errors", () => {
+  test("preserves required nullable supervision status and publishes a distinct reviewed-task wake", () => {
+    const spec = OpenApi.fromApi(PublicApi) as OpenApiSpec
+    const deref = (schema: OpenApiSchema | undefined) =>
+      schema?.$ref ? spec.components.schemas[componentName(schema.$ref)] : schema
+    const response = (path: string, method: Method) =>
+      deref(spec.paths[path]?.[method]?.responses?.["200"]?.content?.["application/json"]?.schema)
+    const nullableField = (schema: OpenApiSchema | undefined, field: string) => {
+      expect(schema?.required).toContain(field)
+      expect(schema?.properties?.[field]?.anyOf?.some((option) => option.type === "null")).toBe(true)
+    }
+    const base = "/session/{sessionID}/supervision"
+    const status = response(base, "get")
+    for (const field of ["latestDisposition", "coverage", "blocked", "cursor", "pair"]) nullableField(status, field)
+    const pair = deref(status?.properties?.pair?.anyOf?.find((option) => option.type !== "null"))
+    nullableField(pair, "auditorSessionID")
+    const completion = deref(status?.properties?.completion)
+    expect(status?.required).not.toContain("completion")
+    for (const field of ["rootMessageID", "assistantMessageID", "decisionID", "reason"]) nullableField(completion, field)
+    for (const action of ["enable", "disable"]) nullableField(response(base + "/" + action, "post"), "auditorSessionID")
+    // The repair operation only succeeds after the bound child is present;
+    // unlike an initial enable it cannot return a pending/unbound pairing.
+    expect(response(base + "/repair", "post")?.properties?.auditorSessionID?.type).toBe("string")
+    expect(spec.paths[base + "/repair"]?.post?.operationId).toBe("session.supervision.repair")
+    const wake = spec.paths["/session/{sessionID}/wake-reviewed-task"]?.post
+    expect(wake?.operationId).toBe("session.wakeReviewedTask")
+    expect(wake?.responses?.["204"]).toBeDefined()
+    expect(spec.paths["/session/{sessionID}/resume"]?.post?.operationId).toBe("session.resume")
+  }, 30000)
+
   test("retains the V1 provider list operation after splitting catalog ownership", () => {
     const spec = OpenApi.fromApi(PublicApi) as OpenApiSpec
     const operation = spec.paths["/provider"]?.get

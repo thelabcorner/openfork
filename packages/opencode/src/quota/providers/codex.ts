@@ -4,7 +4,7 @@ import { HttpClient } from "effect/unstable/http"
 import { buildResult, toTimestamp, toUsageWindow } from "../format"
 import type { Adapter } from "../registry"
 import { authKey } from "./key"
-import { createQuotaCache, fetchJson, NEXT_REFRESH_NOW, outcomeError } from "./http"
+import { createQuotaCache, fetchJson, outcomeError } from "./http"
 
 /**
  * Codex / ChatGPT account quota. Ported from OpenChamber (MIT).
@@ -25,6 +25,7 @@ export const codex = (http: HttpClient.HttpClient, auth: Auth.Interface): Adapte
       Effect.gen(function* () {
         const resolved = yield* authKey(auth, ALIASES)
         if (!resolved) {
+          cache.reset()
           return buildResult({ providerId: "codex", providerName: NAME, ok: false, configured: false, error: "Not configured" })
         }
         const access = resolved.key ?? ""
@@ -52,18 +53,24 @@ export const codex = (http: HttpClient.HttpClient, auth: Auth.Interface): Adapte
           (wellKnown && typeof wellKnown.account_id === "string" ? wellKnown.account_id : undefined)
         const outcome = yield* fetchJson(http, USAGE_URL, access, accountId ? { "chatgpt-account-id": accountId } : undefined)
         if (!outcome.ok) {
-          const msg = outcomeError(outcome)
+          // Provider-named 429: the shared outcomeError copy names
+          // Anthropic, which would mislabel an OpenAI throttle on this card.
+          const msg = outcome.error === "status" && outcome.status === 429
+            ? "Rate limited (429) — OpenAI is throttling usage checks"
+            : outcomeError(outcome)
           const reauthMsg = msg.includes("401") || msg.includes("403") ? "Session expired — please re-authenticate with OpenAI" : msg
           const errorResult = buildResult({ providerId: "codex", providerName: NAME, ok: false, configured: true, error: reauthMsg })
           if (outcome.error === "status" && outcome.status === 429) {
             cache.coolDown(errorResult, outcome.retryAfterMs, access)
             return withNextRefresh(errorResult, cache)
           }
-          return { ...errorResult, nextRefreshAt: NEXT_REFRESH_NOW }
+          cache.fail(errorResult, access)
+          return withNextRefresh(errorResult, cache)
         }
         const payload = outcome.body as Record<string, unknown> | null
         const result = parseUsage(payload)
-        cache.store(result, access)
+        if (result.ok) cache.store(result, access)
+        else cache.fail(result, access)
         return withNextRefresh(result, cache)
       }),
   }
@@ -151,5 +158,8 @@ function parseUsage(payload: unknown): ReturnType<typeof buildResult> {
     }
   }
 
+  if (Object.keys(windows).length === 0) {
+    return buildResult({ providerId: "codex", providerName: NAME, ok: false, configured: true, error: "No quota data in response" })
+  }
   return buildResult({ providerId: "codex", providerName: NAME, ok: true, configured: true, usage: { windows }, fetchedAt: Date.now() })
 }

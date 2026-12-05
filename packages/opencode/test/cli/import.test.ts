@@ -1,6 +1,8 @@
 import { test, expect } from "bun:test"
 import {
   importPartProjection,
+  importedMessageUsage,
+  importedUsageTotals,
   formatImportFileError,
   parseShareUrl,
   sanitizeImportedMessage,
@@ -64,8 +66,45 @@ it.effect("import projects exact tool identity and certified facts atomically wi
   }),
 )
 
-test("imported Sessions cannot mint producer-owned aggregate identity", () => {
-  const info = sanitizeImportedSessionInfo({
+test("imported usage reconciles session cost and token aggregates from the transcript", () => {
+  const tokens = (input: number, output: number) => ({
+    input,
+    output,
+    reasoning: 0,
+    cache: { read: 0, write: 0 },
+  })
+  const messages = [
+    {
+      info: { role: "assistant", cost: 5, tokens: tokens(10, 2) },
+      parts: [
+        { type: "step-finish", cost: 3, tokens: tokens(4, 1) },
+        { type: "step-finish", cost: 2, tokens: tokens(6, 1) },
+      ],
+    },
+    {
+      // Legacy cost-only assistant with no step-finish Part.
+      info: { role: "assistant", cost: 2, tokens: tokens(7, 3) },
+      parts: [],
+    },
+    { info: { role: "user" }, parts: [] },
+  ] as unknown as SessionV1.WithParts[]
+  expect(importedUsageTotals(messages)).toEqual({
+    cost: 7,
+    tokens: { input: 17, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+  })
+  expect(importedMessageUsage(messages[0]!)).toEqual({
+    cost: 5,
+    tokens: { input: 10, output: 2, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    parts: 2,
+  })
+  expect(importedMessageUsage(messages[1]!)).toEqual({
+    cost: 2,
+    tokens: { input: 7, output: 3, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    parts: 0,
+  })
+})
+
+test("imported Sessions cannot mint producer-owned aggregate identity", () => {  const info = sanitizeImportedSessionInfo({
     id: "ses_import" as any,
     slug: "import",
     projectID: "project" as any,

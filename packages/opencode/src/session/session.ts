@@ -51,7 +51,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
 import { PROJECT_CONFIG_DIRNAME } from "@opencode-ai/core/storage-identity"
-import { Effect, Layer, Option, Context, Schema, Types, Scope, DateTime } from "effect"
+import { Cause, Effect, Layer, Option, Context, Schema, Types, Scope, DateTime } from "effect"
 import { NonNegativeInt, optional } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -82,6 +82,17 @@ export function isDefaultTitle(title: string) {
 }
 
 type SessionRow = typeof SessionTable.$inferSelect
+
+function isHumanInterjectionEligible(input: {
+  readonly parentID?: string
+  readonly agent?: string
+  readonly metadata?: Readonly<Record<string, unknown>>
+}) {
+  return (
+    SessionMetadataOwnership.isHumanControllableWorker(input.metadata) ||
+    SessionMetadataOwnership.isHumanControllableTaskChildSession(input)
+  )
+}
 
 // Normalize historical persisted routing at the DB read boundary. Never emit
 // the obsolete discriminator through session APIs or carry it into execution.
@@ -141,7 +152,11 @@ export function fromRow(row: SessionRow): Info {
     },
     share,
     metadata: row.metadata ?? undefined,
-    humanInterjection: SessionMetadataOwnership.isHumanControllableWorker(row.metadata ?? undefined),
+    humanInterjection: isHumanInterjectionEligible({
+      parentID: row.parent_id ?? undefined,
+      agent: row.agent ?? undefined,
+      metadata: row.metadata ?? undefined,
+    }),
     revert,
     permission: row.permission ? [...row.permission] : undefined,
     pausedAt: row.paused_at ?? undefined,
@@ -497,6 +512,99 @@ export class BusyError extends Schema.TaggedErrorClass<BusyError>()("SessionBusy
   sessionID: SessionID,
 }) {}
 
+export const PartReadKind = Schema.Literals([
+  "part_data_corrupt",
+  "part_read_busy",
+  "part_read_unavailable",
+  "part_schema_drift",
+  "part_read_internal",
+])
+export type PartReadKind = Schema.Schema.Type<typeof PartReadKind>
+
+const PART_READ_MESSAGES: Record<PartReadKind, string> = {
+  part_data_corrupt: "Session part data is corrupt and could not be decoded",
+  part_read_busy: "Session part could not be read because storage is busy",
+  part_read_unavailable: "Session part could not be read because storage is unavailable",
+  part_schema_drift: "Session part could not be read because the database schema is incomplete",
+  part_read_internal: "Session part could not be read",
+}
+
+export class PartReadError extends Schema.TaggedErrorClass<PartReadError>()("SessionPartReadError", {
+  sessionID: SessionID,
+  messageID: MessageID,
+  partID: PartID,
+  kind: PartReadKind,
+  operation: Schema.Literal("getPart"),
+  code: Schema.optional(Schema.String),
+  errno: Schema.optional(Schema.Number),
+  causeName: Schema.optional(Schema.String),
+  message: Schema.String,
+}) {}
+
+type ErrorFacts = {
+  readonly name?: string
+  readonly message?: string
+  readonly code?: string
+  readonly errno?: number
+}
+
+const errorFacts = (error: unknown): ErrorFacts => {
+  const value = error as ErrorFacts | undefined
+  return {
+    ...(typeof value?.name === "string" ? { name: value.name } : {}),
+    ...(typeof value?.message === "string" ? { message: value.message } : {}),
+    ...(typeof value?.code === "string" ? { code: value.code } : {}),
+    ...(typeof value?.errno === "number" ? { errno: value.errno } : {}),
+  }
+}
+
+const innerCause = (error: unknown): ErrorFacts | undefined => {
+  const cause = (error as { cause?: unknown } | undefined)?.cause
+  if (!cause || typeof cause !== "object") return undefined
+  try {
+    return errorFacts(Cause.squash(cause as Cause.Cause<unknown>))
+  } catch {
+    return undefined
+  }
+}
+
+const classifyPartRead = (error: unknown): { kind: PartReadKind; facts: ErrorFacts } => {
+  const outer = errorFacts(error)
+  const inner = innerCause(error)
+  const name = inner?.name ?? outer.name
+  const message = inner?.message ?? outer.message ?? ""
+  const code = outer.code ?? inner?.code
+  const facts: ErrorFacts = {
+    ...(outer.code ? { code: outer.code } : inner?.code ? { code: inner.code } : {}),
+    ...(typeof outer.errno === "number" ? { errno: outer.errno } : typeof inner?.errno === "number" ? { errno: inner.errno } : {}),
+    ...(name ? { name } : {}),
+  }
+  if (name === "SyntaxError" || /JSON Parse|Unexpected token|Expected '}'|JSON\.parse/i.test(message)) {
+    return { kind: "part_data_corrupt", facts }
+  }
+  if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED") return { kind: "part_read_busy", facts }
+  if (code === "SQLITE_ERROR" && /no such (column|table)/i.test(message)) return { kind: "part_schema_drift", facts }
+  if (name === "RangeError" && /closed/i.test(message)) return { kind: "part_read_unavailable", facts }
+  if (code?.startsWith("SQLITE_")) return { kind: "part_read_unavailable", facts }
+  return { kind: "part_read_internal", facts }
+}
+
+const partReadError = (
+  input: { sessionID: SessionID; messageID: MessageID; partID: PartID },
+  error: unknown,
+) => {
+  const classified = classifyPartRead(error)
+  return new PartReadError({
+    ...input,
+    kind: classified.kind,
+    operation: "getPart",
+    ...(classified.facts.code ? { code: classified.facts.code } : {}),
+    ...(classified.facts.errno !== undefined ? { errno: classified.facts.errno } : {}),
+    ...(classified.facts.name ? { causeName: classified.facts.name } : {}),
+    message: PART_READ_MESSAGES[classified.kind],
+  })
+}
+
 export class ManagedRootConflictError extends Schema.TaggedErrorClass<ManagedRootConflictError>()(
   "Session.ManagedRootConflictError",
   {
@@ -599,17 +707,22 @@ export interface Interface {
   readonly setShare: (input: { sessionID: SessionID; share: Info["share"] }) => Effect.Effect<void>
   readonly setWorkspace: (input: { sessionID: SessionID; workspaceID: Info["workspaceID"] }) => Effect.Effect<void>
   readonly diff: (sessionID: SessionID) => Effect.Effect<Snapshot.FileDiff[]>
+  /** Indexed V1 Message Info only. No Parts or timeline hydration. */
+  readonly messageInfo: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<SessionV1.Info | undefined>
   readonly messages: (input: { sessionID: SessionID; limit?: number }) => Effect.Effect<SessionV1.WithParts[], NotFound>
   readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
   readonly remove: (sessionID: SessionID) => Effect.Effect<void, NotFound>
-  readonly updateMessage: <T extends SessionV1.Info>(msg: T) => Effect.Effect<T>
+  readonly updateMessage: <T extends SessionV1.Info>(
+    msg: T,
+    origin?: { readonly execution: { readonly ownerID: string; readonly generation: number } },
+  ) => Effect.Effect<T>
   readonly removeMessage: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<MessageID>
   readonly removePart: (input: { sessionID: SessionID; messageID: MessageID; partID: PartID }) => Effect.Effect<PartID>
   readonly getPart: (input: {
     sessionID: SessionID
     messageID: MessageID
     partID: PartID
-  }) => Effect.Effect<SessionV1.Part | undefined>
+  }) => Effect.Effect<SessionV1.Part | undefined, PartReadError>
   /**
    * Canonical physical execution scope for trust decisions such as CodeRun
    * replay. Logical project identity is deliberately insufficient because one
@@ -836,7 +949,7 @@ const layer: Layer.Layer<
         agent: input.agent,
         model: input.model,
         metadata: input.metadata,
-        humanInterjection: SessionMetadataOwnership.isHumanControllableWorker(input.metadata),
+        humanInterjection: isHumanInterjectionEligible(input),
         permission: input.permission ? [...input.permission] : undefined,
         cost: 0,
         tokens: EmptyTokens,
@@ -1153,9 +1266,16 @@ const layer: Layer.Layer<
       }
     })
 
-    const updateMessage = <T extends SessionV1.Info>(msg: T): Effect.Effect<T> =>
+    const updateMessage = <T extends SessionV1.Info>(
+      msg: T,
+      origin?: { readonly execution: { readonly ownerID: string; readonly generation: number } },
+    ): Effect.Effect<T> =>
       Effect.gen(function* () {
-        yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID: msg.sessionID, info: msg })
+        yield* events.publish(SessionV1.Event.MessageUpdated, {
+          sessionID: msg.sessionID,
+          info: msg,
+          ...(origin ?? {}),
+        })
         return msg
       }).pipe(Effect.withSpan("Session.updateMessage"))
 
@@ -1171,7 +1291,15 @@ const layer: Layer.Layer<
 
     const getPart: Interface["getPart"] = Effect.fn("Session.getPart")(function* (input) {
       const row = yield* readDb
-        .select()
+        // Read only the canonical identity and raw JSON payload. Selecting all
+        // PartTable columns in JSON mode makes unrelated context/tool/search
+        // column decoding part of every scoped read and hides the real failure.
+        .select({
+          id: PartTable.id,
+          message_id: PartTable.message_id,
+          session_id: PartTable.session_id,
+          data: sql<string>`cast(${PartTable.data} as text)`,
+        })
         .from(PartTable)
         .where(
           and(
@@ -1181,10 +1309,30 @@ const layer: Layer.Layer<
           ),
         )
         .get()
-        .pipe(Effect.orDie)
+        .pipe(Effect.catch((error) => Effect.fail(partReadError(input, error))))
       if (!row) return
+      let data: unknown
+      try {
+        data = JSON.parse(row.data)
+      } catch (error) {
+        return yield* new PartReadError({
+          ...input,
+          kind: "part_data_corrupt",
+          operation: "getPart",
+          ...(error instanceof Error ? { causeName: error.name } : {}),
+          message: PART_READ_MESSAGES.part_data_corrupt,
+        })
+      }
+      if (!data || typeof data !== "object" || Array.isArray(data) || typeof (data as { type?: unknown }).type !== "string") {
+        return yield* new PartReadError({
+          ...input,
+          kind: "part_data_corrupt",
+          operation: "getPart",
+          message: PART_READ_MESSAGES.part_data_corrupt,
+        })
+      }
       return {
-        ...row.data,
+        ...(data as Record<string, unknown>),
         id: row.id,
         sessionID: row.session_id,
         messageID: row.message_id,
@@ -1792,7 +1940,7 @@ const layer: Layer.Layer<
           ...current,
           ...info,
           metadata,
-          humanInterjection: SessionMetadataOwnership.isHumanControllableWorker(metadata),
+          humanInterjection: isHumanInterjectionEligible({ ...current, ...info, metadata }),
           time: info.time ? { ...current.time, ...info.time } : current.time,
           share: info.share === null ? undefined : info.share ? { ...current.share, ...info.share } : current.share,
           summary: info.summary === null ? undefined : (info.summary ?? current.summary),
@@ -1949,9 +2097,13 @@ const layer: Layer.Layer<
       return [] as Snapshot.FileDiff[]
     })
 
+    const messageInfo: Interface["messageInfo"] = Effect.fn("Session.messageInfo")(function* (input) {
+      return yield* MessageV2.getInfo(input).pipe(Effect.provideService(Database.Service, readDatabase))
+    })
+
     const messages: Interface["messages"] = Effect.fn("Session.messages")(function* (input) {
       if (input.limit) {
-        return (yield* MessageV2.page({ sessionID: input.sessionID, limit: input.limit }).pipe(
+        return (yield* MessageV2.historyPage({ sessionID: input.sessionID, limit: input.limit }).pipe(
           Effect.provideService(Database.Service, readDatabase),
         )).items
       }
@@ -1960,7 +2112,7 @@ const layer: Layer.Layer<
       const result = [] as SessionV1.WithParts[]
       let before: string | undefined
       while (true) {
-        const page = yield* MessageV2.page({ sessionID: input.sessionID, limit: size, before }).pipe(
+        const page = yield* MessageV2.historyPage({ sessionID: input.sessionID, limit: size, before }).pipe(
           Effect.provideService(Database.Service, readDatabase),
         )
         if (page.items.length === 0) break
@@ -2014,7 +2166,7 @@ const layer: Layer.Layer<
       const size = 50
       let before: string | undefined
       while (true) {
-        const page = yield* MessageV2.page({ sessionID, limit: size, before }).pipe(
+        const page = yield* MessageV2.historyPage({ sessionID, limit: size, before }).pipe(
           Effect.provideService(Database.Service, readDatabase),
         )
         if (page.items.length === 0) break
@@ -2055,6 +2207,7 @@ const layer: Layer.Layer<
       setShare,
       setWorkspace,
       diff,
+      messageInfo,
       messages,
       children,
       remove,
@@ -2080,8 +2233,9 @@ const cancelBackgroundJobs = Effect.fn("Session.cancelBackgroundJobs")(function*
   yield* Effect.forEach(
     jobs.filter((job) => {
       if (job.status !== "running") return false
-      if (job.id === sessionID) return true
-      if (job.metadata?.sessionId === sessionID) return true
+      if ((job.type === "task" || job.type === "delegated-worker") && job.id === sessionID) return true
+      if (BackgroundJob.executionSessionID(job.metadata) === sessionID) return true
+      if (typeof job.metadata?.ownerSessionID === "string" && job.metadata.ownerSessionID === sessionID) return true
       return job.metadata?.parentSessionId === sessionID
     }),
     (job) => background.cancel(job.id),

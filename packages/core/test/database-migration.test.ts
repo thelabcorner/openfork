@@ -519,6 +519,27 @@ describe("DatabaseMigration", () => {
     )
   })
 
+  test("converges line-ending-only fingerprints without replaying migrations", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* db.run(sql`CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL, checksum TEXT)`)
+        yield* db.run(sql`INSERT INTO migration VALUES ('20260127222353_familiar_lady_ursula', 1, '066d1dfab565e354379456df29aaa90d858e59290c751babc1ca1ceab307d4df')`)
+        const migration: DatabaseMigration.Migration = {
+          id: "20260127222353_familiar_lady_ursula",
+          checksum: "d60ff8adbf3baf88af50d5967e17961d619c409d023f4ac96dde97bff9afc44c",
+          alternateChecksum: "066d1dfab565e354379456df29aaa90d858e59290c751babc1ca1ceab307d4df",
+          up: () => Effect.die("completed migration must not replay"),
+        }
+        yield* DatabaseMigration.applyOnly(db, [migration])
+        expect(yield* db.get(sql`SELECT checksum FROM migration`)).toEqual({ checksum: migration.checksum })
+        const changed = { ...migration, checksum: "changed", alternateChecksum: "changed-too" }
+        const exit = yield* Effect.exit(DatabaseMigration.applyOnly(db, [changed]))
+        expect(exit._tag).toBe("Failure")
+      }),
+    )
+  })
+
   test("repairs only the known stale checksums from the checksum rollout", async () => {
     await run(
       Effect.gen(function* () {

@@ -24,6 +24,18 @@ describe("isOxpPlatform", () => {
     ).toBe(false)
   })
 
+  test("rejects a preload bridge that predates any attachment lifecycle method", () => {
+    for (const method of [
+      "saveAttachment",
+      "clearAttachmentSecret",
+      "deleteAttachment",
+      "connectAttachment",
+      "disconnectAttachment",
+    ]) {
+      expect(isOxpPlatform(completeBridge({ [method]: undefined }))).toBe(false)
+    }
+  })
+
   test("rejects an older partial OXP bridge even when bootstrap methods exist", () => {
     expect(
       isOxpPlatform({

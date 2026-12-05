@@ -1,7 +1,6 @@
 import { describe, test, expect } from "bun:test"
 import {
   buildFuzzyPricingFallbackMap,
-  buildPersonalFallbackMap,
   buildPricingFallbackMap,
   compareByCheapness,
   mergePricingFallbacks,
@@ -138,7 +137,7 @@ describe("model-cost fallback", () => {
     // Without fallback, a is unpriced and sorts last
     expect(compareByCheapness(a as never, b as never)).toBeGreaterThan(0)
     // With fallback, a should be considered priced and outrank expensive
-    expect(compareByCheapness(a as never, b as never, undefined, undefined, undefined, map as never)).toBeLessThan(0)
+    expect(compareByCheapness(a as never, b as never, { pricingFallback: map as never })).toBeLessThan(0)
   })
 
   test("merged fuzzy preparation skips exact-covered IDs without losing any inferred price", () => {
@@ -185,24 +184,22 @@ describe("model-cost fallback", () => {
     }
   })
 
-  test("personal fallback shares usage across providers for same model", () => {
+  test("recorded use never sets a price, it only breaks exact ties", () => {
     const personal = new Map<string, { cost: number; count: number }>([
-      ["anthropic:claude-sonnet", { cost: 0.001, count: 20 }],
+      ["legacy-provider:heavy", { cost: 0.0000001, count: 20 }],
     ])
-    const personalFallback = buildPersonalFallbackMap(personal)
-    expect(personalFallback.get("claude-sonnet")?.cost).toBeCloseTo(0.001)
-    const a = { id: "claude-sonnet", name: "Claude Sonnet", provider: { id: "openrouter" }, cost: { input: 3, output: 15, cache: { read: 0.3, write: 0 } } }
-    const b = { id: "claude-sonnet", name: "Claude Sonnet", provider: { id: "anthropic" }, cost: { input: 3, output: 15, cache: { read: 0.3, write: 0 } } }
-    // Direct personal for openrouter missing, but fallback should make it comparable
-    // Create a cheap vs expensive scenario where personal makes a cheaper than b's corpus
-    const cheap = { id: "cheap-model", name: "Cheap", provider: { id: "openrouter" }, cost: { input: 10, output: 10, cache: { read: 1, write: 0 } } }
-    const expensiveCorpusButCheapPersonal = { id: "claude-sonnet", name: "Claude Sonnet", provider: { id: "openrouter" }, cost: { input: 10, output: 10, cache: { read: 1, write: 0 } } }
-    // Without fallback, cheap-model would be similar, but with personal fallback, claude-sonnet should be cheaper due to personal cheap cost
-    const resultWithoutFallback = compareByCheapness(expensiveCorpusButCheapPersonal as never, cheap as never, undefined, undefined, personal as never)
-    // Both have same corpus cost (10/10/1), so without fallback they'd tie and then sort by name
-    // With fallback, expensiveCorpusButCheapPersonal has personal fallback (0.001) which is cheap, so it should outrank
-    const withFallback = compareByCheapness(expensiveCorpusButCheapPersonal as never, cheap as never, undefined, undefined, personal as never, undefined, personalFallback as never)
-    expect(withFallback).toBeLessThan(0)
+    const heavy = { id: "heavy", name: "Heavy", provider: { id: "legacy-provider" }, cost: { input: 10, output: 10, cache: { read: 1, write: 0 } } }
+    const light = { id: "light", name: "Light", provider: { id: "legacy-provider" }, cost: { input: 1, output: 1, cache: { read: 0.1, write: 0 } } }
+    expect(sortByCheapness([heavy, light] as never, { recorded: personal }).map((m) => m.id)).toEqual(["light", "heavy"])
+    expect(compareByCheapness(heavy as never, light as never, { recorded: personal })).toBeGreaterThan(0)
+  })
+
+  test("legacy personal-blend fixtures no longer change the order", () => {
+    // Equal prices, so only recorded use can decide the order.
+    const recorded = new Map<string, { cost: number; count: number }>([["anthropic:claude-sonnet", { cost: 0.001, count: 20 }]])
+    const used = { id: "claude-sonnet", name: "Claude Sonnet", provider: { id: "anthropic" }, cost: { input: 10, output: 10, cache: { read: 1, write: 0 } } }
+    const unused = { id: "claude-sonnet", name: "Claude Sonnet", provider: { id: "openrouter" }, cost: { input: 10, output: 10, cache: { read: 1, write: 0 } } }
+    expect(sortByCheapness([unused, used] as never, { recorded }).map((m) => m.provider.id)).toEqual(["anthropic", "openrouter"])
   })
 
   test("a free-tier model with fuzzy-inferred pricing ranks by that value within its tier, not just alphabetically", () => {
@@ -233,13 +230,13 @@ describe("model-cost fallback", () => {
     expect(merged?.get("openrouter/hy3:free")?.input).toBe(3)
     expect(merged?.has("openrouter/aaa:free")).toBe(false)
 
-    const sorted = sortByCheapness([otherFree, hy3Free, paidModel], undefined, undefined, undefined, merged)
+    const sorted = sortByCheapness([otherFree, hy3Free, paidModel], { pricingFallback: merged as never })
     expect(sorted.map((m) => m.id)).toEqual(["openrouter/hy3:free", "openrouter/aaa:free", "mid"])
 
     // compareByCheapness (the O(n log n) comparator path) must agree.
-    expect(compareByCheapness(hy3Free as never, otherFree as never, undefined, undefined, undefined, merged as never)).toBeLessThan(0)
+    expect(compareByCheapness(hy3Free as never, otherFree as never, { pricingFallback: merged as never })).toBeLessThan(0)
     // Free tier still always outranks paid regardless of inferred value (§19 intact).
-    expect(compareByCheapness(otherFree as never, paidModel as never, undefined, undefined, undefined, merged as never)).toBeLessThan(0)
+    expect(compareByCheapness(otherFree as never, paidModel as never, { pricingFallback: merged as never })).toBeLessThan(0)
   })
 
   test("indexed fuzzy pricing is exactly equivalent to the exhaustive donor scan", () => {

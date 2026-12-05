@@ -7,6 +7,7 @@ import { Protocol } from "../route/protocol"
 import {
   LLMEvent,
   Usage,
+  UsageEconomics,
   type CacheHint,
   type FinishReason,
   type JsonSchema,
@@ -194,6 +195,8 @@ const AnthropicUsage = Schema.Struct({
   output_tokens: Schema.optional(Schema.Number),
   cache_creation_input_tokens: optionalNull(Schema.Number),
   cache_read_input_tokens: optionalNull(Schema.Number),
+  cost: Schema.optional(Schema.Unknown),
+  opencode: Schema.optional(Schema.Unknown),
 })
 type AnthropicUsage = Schema.Schema.Type<typeof AnthropicUsage>
 
@@ -632,6 +635,7 @@ const mapUsage = (usage: AnthropicUsage | undefined): Usage | undefined => {
   const cacheRead = usage.cache_read_input_tokens ?? undefined
   const cacheWrite = usage.cache_creation_input_tokens ?? undefined
   const inputTokens = ProviderShared.sumTokens(nonCached, cacheRead, cacheWrite)
+  const economics = UsageEconomics.from(usage)
   return new Usage({
     inputTokens,
     outputTokens: usage.output_tokens,
@@ -639,7 +643,8 @@ const mapUsage = (usage: AnthropicUsage | undefined): Usage | undefined => {
     cacheReadInputTokens: cacheRead,
     cacheWriteInputTokens: cacheWrite,
     totalTokens: ProviderShared.totalTokens(inputTokens, usage.output_tokens, undefined),
-    providerMetadata: { anthropic: usage },
+    providerMetadata: { anthropic: ProviderShared.providerUsage(usage) },
+    ...(economics ? { economics } : {}),
   })
 }
 
@@ -669,6 +674,9 @@ const mergeUsage = (left: Usage | undefined, right: Usage | undefined) => {
         ...right.providerMetadata?.["anthropic"],
       },
     },
+    ...((right.economics ?? left.economics)
+      ? { economics: right.economics ?? left.economics }
+      : {}),
   })
 }
 

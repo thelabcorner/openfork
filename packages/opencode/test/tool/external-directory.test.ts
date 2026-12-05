@@ -2,6 +2,7 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { describe, expect } from "bun:test"
 import path from "path"
+import fs from "node:fs/promises"
 import { Effect } from "effect"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import type { Tool } from "@/tool/tool"
@@ -101,6 +102,24 @@ describe("tool.assertExternalDirectory", () => {
       yield* assertExternalDirectoryEffect(ctx, "/tmp/outside/file.txt", { bypass: true })
 
       expect(requests.length).toBe(0)
+    }),
+  )
+
+  it.instance("requires external-directory approval for linked targets and not-yet-created descendants", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const outside = yield* tmpdirScoped()
+      const target = path.join(outside, "fixture.txt")
+      yield* Effect.promise(() => fs.writeFile(target, "harmless outside fixture"))
+      const link = path.join(test.directory, "linked-outside")
+      yield* Effect.promise(() => fs.symlink(outside, link, process.platform === "win32" ? "junction" : "dir"))
+      const { requests, ctx } = makeCtx()
+      yield* assertExternalDirectoryEffect(ctx, path.join(link, "fixture.txt"))
+      yield* assertExternalDirectoryEffect(ctx, path.join(link, "new-dir", "new.txt"))
+      const canonical = yield* Effect.promise(() => fs.realpath(outside))
+      expect(requests.map((req) => req.permission)).toEqual(["external_directory", "external_directory"])
+      expect(requests[0]!.patterns).toEqual([glob(path.join(canonical, "*"))])
+      expect(requests[1]!.patterns).toEqual([glob(path.join(canonical, "new-dir", "*"))])
     }),
   )
 

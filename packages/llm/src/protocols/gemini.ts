@@ -7,6 +7,7 @@ import { Protocol } from "../route/protocol"
 import {
   LLMEvent,
   Usage,
+  UsageEconomics,
   type FinishReason,
   type JsonSchema,
   type LLMRequest,
@@ -128,6 +129,8 @@ const GeminiUsage = Schema.Struct({
   promptTokenCount: Schema.optional(Schema.Number),
   candidatesTokenCount: Schema.optional(Schema.Number),
   totalTokenCount: Schema.optional(Schema.Number),
+  cost: Schema.optional(Schema.Unknown),
+  opencode: Schema.optional(Schema.Unknown),
 })
 type GeminiUsage = Schema.Schema.Type<typeof GeminiUsage>
 
@@ -361,6 +364,7 @@ const mapUsage = (usage: GeminiUsage | undefined) => {
   // inclusive number from a partial breakdown.
   const outputTokens =
     usage.candidatesTokenCount !== undefined ? usage.candidatesTokenCount + (usage.thoughtsTokenCount ?? 0) : undefined
+  const economics = UsageEconomics.from(usage)
   return new Usage({
     inputTokens: usage.promptTokenCount,
     outputTokens,
@@ -368,7 +372,8 @@ const mapUsage = (usage: GeminiUsage | undefined) => {
     cacheReadInputTokens: cached,
     reasoningTokens: usage.thoughtsTokenCount,
     totalTokens: ProviderShared.totalTokens(usage.promptTokenCount, outputTokens, usage.totalTokenCount),
-    providerMetadata: { google: usage },
+    providerMetadata: { google: ProviderShared.providerUsage(usage) },
+    ...(economics ? { economics } : {}),
   })
 }
 

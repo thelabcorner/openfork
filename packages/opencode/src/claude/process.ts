@@ -42,10 +42,18 @@ const MAX_BUFFERED_OUTPUT = 64 * 1024
  * releases. Keep auth/login subprocesses working by routing only those shims
  * through cmd.exe; native .exe paths (including the Agent SDK path) stay direct.
  */
-function spawnSpec(file: string, args: readonly string[], platform = process.platform): { file: string; args: string[] } {
-  if (platform !== "win32" || !/\.(?:cmd|bat)$/i.test(file)) return { file, args: [...args] }
+function spawnSpec(
+  file: string,
+  args: readonly string[],
+  platform = process.platform,
+): { file: string; args: string[]; verbatim: boolean } {
+  if (platform !== "win32" || !/\.(?:cmd|bat)$/i.test(file))
+    return { file, args: [...args], verbatim: false }
   const command = `"${file.replace(/"/g, '""')}" ${args.map((arg) => `"${arg.replace(/"/g, '""')}"`).join(" ")}`
-  return { file: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", `"${command}"`] }
+  // Node quotes each argv element again when crossing the Windows process
+  // boundary, which double-escapes the command string and makes cmd.exe treat
+  // it as one invalid token. Pass the completed command verbatim instead.
+  return { file: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", `"${command}"`], verbatim: true }
 }
 
 export interface SpawnHandle {
@@ -180,6 +188,7 @@ export const nodeProcessPort: ClaudeProcessPort = {
         env: GitRuntime.environment(options?.env === undefined ? process.env : undefined, options?.env as NodeJS.ProcessEnv | undefined),
         cwd: options?.cwd,
         windowsHide: true,
+        windowsVerbatimArguments: invocation.verbatim,
         stdio: ["ignore", "pipe", "pipe"],
       })
       if (result.error) {
@@ -203,6 +212,7 @@ export const nodeProcessPort: ClaudeProcessPort = {
       env: GitRuntime.environment(options?.env === undefined ? process.env : undefined, options?.env as NodeJS.ProcessEnv | undefined),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      windowsVerbatimArguments: invocation.verbatim,
     })
     return new NodeSpawnHandle(child)
   },

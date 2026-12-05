@@ -386,6 +386,85 @@ describe("Session metadata ownership", () => {
     expect(SessionMetadataOwnership.workerDelegation(metadata)).toBeUndefined()
   })
 
+  test("task child capability binds an ordinary child without transferring producer ownership", () => {
+    const metadata = SessionMetadataOwnership.taskChild({
+      parentSessionID: "ses_parent",
+      agent: "build",
+      model: { providerID: "test", modelID: "model" },
+      supervised: false,
+    })
+    expect(SessionMetadataOwnership.taskChildCapability(metadata)).toEqual({
+      parentSessionID: "ses_parent",
+      agent: "build",
+      model: {
+        providerID: "test",
+        modelID: "model",
+        routeIntent: { kind: "strategy" },
+      },
+      supervised: false,
+    })
+    expect(SessionMetadataOwnership.isHumanControllableTaskChild(metadata)).toBe(true)
+    expect(SessionMetadataOwnership.isHumanPromptableChild(metadata)).toBe(true)
+    // An interactive capability is not producer identity.
+    expect(SessionMetadataOwnership.isProducerOwned(metadata)).toBe(false)
+    expect(SessionMetadataOwnership.isHumanControllableWorker(metadata)).toBe(false)
+    expect(SessionMetadataOwnership.hasWorkerDelegationOrigin(metadata)).toBe(false)
+    expect(SessionMetadataOwnership.hasTaskChildCapability(metadata)).toBe(true)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChildSession({
+      parentID: "ses_parent", agent: "build", metadata,
+    })).toBe(true)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChildSession({
+      parentID: "ses_foreign", agent: "build", metadata,
+    })).toBe(false)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChildSession({
+      parentID: "ses_parent", agent: "explore", metadata,
+    })).toBe(false)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChildSession({
+      agent: "build", metadata,
+    })).toBe(false)
+  })
+
+  test("task child capability fails closed for mixed, malformed, or forged envelopes", () => {
+    const valid = SessionMetadataOwnership.taskChild({
+      parentSessionID: "ses_parent",
+      agent: "build",
+      model: { providerID: "test", modelID: "model" },
+      supervised: true,
+    })
+    expect(SessionMetadataOwnership.isHumanControllableTaskChild({ ...valid, specialAgent: "auditor" })).toBe(false)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChild({ ...valid, specialAgent: 12 })).toBe(false)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChild({ ...valid, specialAgentOwnerID: "spoof" })).toBe(false)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChildSession({
+      parentID: "ses_parent", agent: "dreamer", metadata: { ...valid, taskChild: {
+        ...SessionMetadataOwnership.taskChildCapability(valid), agent: "dreamer",
+      } },
+    })).toBe(false)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChild({ ...valid, scheduledTaskID: "stk_1" })).toBe(false)
+    expect(
+      SessionMetadataOwnership.isHumanControllableTaskChild({
+        ...valid,
+        workerDelegation: { producer: "oxp" },
+      }),
+    ).toBe(false)
+    expect(SessionMetadataOwnership.isHumanPromptableChild({ ...valid, workerDelegation: { producer: "oxp" } })).toBe(
+      false,
+    )
+    expect(SessionMetadataOwnership.taskChildCapability({ taskChild: {} })).toBeUndefined()
+    expect(SessionMetadataOwnership.hasTaskChildCapability({ taskChild: {} })).toBe(true)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChild(undefined)).toBe(false)
+    expect(SessionMetadataOwnership.isHumanControllableTaskChild({})).toBe(false)
+  })
+
+  test("task child capability cannot be minted through public creation", () => {
+    const forged = SessionMetadataOwnership.taskChild({
+      parentSessionID: "ses_parent",
+      agent: "build",
+      model: { providerID: "test", modelID: "model" },
+      supervised: false,
+    })
+    expect(SessionMetadataOwnership.forPublicCreate(forged)).toEqual({})
+  })
+
   test("special-agent producer identity wins over extra metadata", () => {
     expect(
       SessionMetadataOwnership.specialAgent({

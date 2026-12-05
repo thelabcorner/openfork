@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenFork Browser Preferences</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 580px; margin: 48px auto; padding: 0 22px; line-height: 1.5; }
+  label { display: flex; align-items: flex-start; gap: 12px; cursor: pointer; }
+  input { margin-top: 6px; width: 17px; height: 17px; }
+  small { display: block; margin-top: 8px; opacity: .75; }
+  #status { min-height: 1.5em; }
+</style>
+</head>
+<body>
+  <h1>Browser preferences</h1>
+  <label>
+    <input id="foreground" type="checkbox">
+    <span><strong>Allow agents to bring new tabs to the foreground</strong>
+      <small>Off by default. When enabled, agents can request foreground activation for important pages. Other tabs continue opening in the background. This does not give agents control of unclaimed tabs.</small>
+    </span>
+  </label>
+  <p id="status" role="status" aria-live="polite"></p>
+  <script src="options.js"></script>
+</body>
+</html>

@@ -58,6 +58,8 @@ memory promotion. The model returns proposed memories as uncommitted text.
 
 ### Historical-read budgets and strict inspection (October 9 continuation)
 
+**November 28 AX correction:** historical INDEX navigation (`session.search`, `session.recall`, `memory.search`) is now per-invocation bounded and no longer spends the Dreamer Session's durable 16 KiB original-source allowance. The originating Dreamer's `session.context`, `session.messages`, and `session.read` still consume that durable allowance, with typed refusal at zero remaining. Querying Memory repeatedly does not restore original source fidelity; see [Session/Memory recovery-budget AX contract](./ax-session-memory-recovery-budget-2026-11-28.md). OXP/OFXP observer reads have their own bounded invocation ceiling and cannot spend the Dreamer's native allowance.
+
 Dreamer's `session.messages` leaf has model-facing **serialized UTF-8** budgets,
 not just a number-of-messages ceiling. Each selected text costs at most 6,000
 JSON-encoded UTF-8 bytes; text in one response costs at most 24,000 such bytes.

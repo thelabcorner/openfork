@@ -2,6 +2,16 @@ import { Cause, Effect, Exit, Layer } from "effect"
 import type { ModelsDev } from "@opencode-ai/core/models-dev"
 import { OxpModelCatalog } from "./model-catalog"
 import { OxpRuntimeV1 } from "./runtime-v1"
+import { buildGoEconomics, GO_PROVIDER_ID } from "@/usage/go-valuation"
+import { GoCapacityPrior } from "@/capacity/go-prior"
+
+// Deterministic tests must not perform the public catalog's network lifecycle.
+// The store already uses the same fail-closed environment markers.
+const deterministicTestRuntime = () =>
+  process.env.NODE_ENV === "test" ||
+  !!process.env.BUN_TEST ||
+  !!process.env.OPENCODE_TEST_HOME ||
+  !!process.env.VITEST
 
 async function providerModule() {
   return import("@/provider/provider")
@@ -116,7 +126,26 @@ const list: OxpModelCatalog.Interface["list"] = (target) => {
         }
 
         models.sort(compareModels)
-        return { models }
+        // Enrich only when this workspace exposes Go models. Explicit catalog
+        // requests participate in the shared refresh/retry gate; peek alone
+        // would allow a busy OXP-only client to retain stale rates indefinitely.
+        const goRequested = models.some((model) => model.providerID === GO_PROVIDER_ID)
+        const goSnapshot = goRequested
+          ? deterministicTestRuntime()
+            ? GoCapacityPrior.cache.peek()
+            : yield* GoCapacityPrior.cache
+                .get()
+                .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          : undefined
+        const go = goSnapshot ? buildGoEconomics(goSnapshot) : undefined
+        const enriched = go
+          ? models.map((model): OxpModelCatalog.Model =>
+              model.providerID === GO_PROVIDER_ID
+                ? { ...model, economics: go.model(model.modelID) }
+                : model,
+            )
+          : models
+        return { models: enriched, ...(go ? { economics: go.provenance } : {}) }
       })
     },
     "Native workspace model catalog failed",

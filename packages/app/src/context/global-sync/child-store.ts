@@ -239,6 +239,11 @@ export function createChildStoreManager(input: {
           // itself to setStore would store its current Map instead of the
           // accessor and make session_children() fail at render time.
           let sessionChildren = () => new Map<string, string[]>()
+          // A _ready=false catalog used to replace a previously resolved
+          // catalog with EMPTY during a directory-scoped reload. Keep the last
+          // authoritative provider snapshot visible until the new query
+          // resolves; the explicit directory key is unchanged.
+          let lastProviderCatalog: NormalizedProviderListResponse | undefined
 
           const pathQuery = useQuery(() => ({ ...input.queryOptions.path(key), enabled: instanceQueriesEnabled() }))
           const mcpQuery = useQuery(() => ({ ...input.queryOptions.mcp(key), enabled: mcpEnabled() }))
@@ -261,7 +266,8 @@ export function createChildStoreManager(input: {
             },
             get provider() {
               const EMPTY = { all: new Map(), connected: [], default: {} }
-              const catalog = safeQueryData(providerQuery, EMPTY)
+              const catalog = safeQueryData(providerQuery, lastProviderCatalog ?? EMPTY)
+              if (!providerQuery.isPending && providerQuery.data !== undefined) lastProviderCatalog = providerQuery.data
               return catalog
             },
             config: {},

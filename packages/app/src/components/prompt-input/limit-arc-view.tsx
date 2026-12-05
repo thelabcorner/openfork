@@ -266,6 +266,12 @@ export function LimitArcCard(props: { model: ArcModel; modelName?: string; now: 
               )
             }}
           </For>
+          <Show when={model().error}>
+            <div class="flex items-start gap-1.5 border-t border-v2-border-border-muted/60 px-2.5 py-1.5 text-[9px] leading-3 text-v2-state-fg-danger">
+              <Icon name="warning" size="small" class="mt-px size-2.5 shrink-0" />
+              <span class="min-w-0 flex-1">{model().error}</span>
+            </div>
+          </Show>
           <Show when={model().worst !== null && model().worst! <= 30 && model().segments.some((s) => s.binding)}>
             <div class="flex items-center gap-1 pt-1 text-[9px] leading-3" style={{ color: colorForTone(worstTone()) }}>
               <Icon name="warning" size="small" class="size-2.5 shrink-0" />

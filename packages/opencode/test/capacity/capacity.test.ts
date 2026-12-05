@@ -314,6 +314,27 @@ describe("Capacity", () => {
     expect(next?.localFractionConsumed).toBeCloseTo(0.01, 12)
   })
 
+  test("joins a legacy decorated transport id to the bare catalog model", () => {
+    const [next] = Capacity.applyLocalDepletion({
+      prior: { models: [prior], fetchedAt: 100, status: "ok" },
+      resources: [resource],
+      settlements: [{
+        messageID: "msg-decorated-model",
+        accountID: "acct-a",
+        // No materialized base id. The pricing identity must still remove the
+        // legacy context alias rather than missing the catalog row entirely.
+        modelID: prior.modelID + "#ctx-200000",
+        completedAt: 120,
+        tokens: { input: 200, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+      }],
+      at: 120,
+    })
+
+    expect(next?.localRequestsApplied).toBe(1)
+    expect(next?.localUnnormalizedRequests).toBe(0)
+    expect(next?.localFractionConsumed).toBeCloseTo(0.01, 12)
+  })
+
   test("uses exact open snapshot/reset boundaries for local depletion", () => {
     const [next] = Capacity.applyLocalDepletion({
       prior: { models: [prior], fetchedAt: 100, status: "ok" },

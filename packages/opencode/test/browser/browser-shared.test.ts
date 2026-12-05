@@ -60,6 +60,7 @@ describe("BrowserShared permissionPattern", () => {
 describe("BrowserShared ERROR_MESSAGE", () => {
   it("covers the base taxonomy and premium tags", () => {
     expect(ERROR_MESSAGE.BrowserHostUnavailable).toBeTruthy()
+    expect(ERROR_MESSAGE.BrowserHostUnavailable).toContain("browser_open cannot repair a missing host registration")
     expect(ERROR_MESSAGE.BrowserStaleRefError).toBeTruthy()
     expect(ERROR_MESSAGE.BrowserNotAReactAppError).toBeTruthy()
     expect(ERROR_MESSAGE.BrowserControlInterrupted).toContain("interrupted")
@@ -103,6 +104,18 @@ describe("BrowserShared per-operation input schemas (premium targeting)", () => 
       condition: { type: "selector", selector: { type: "css", value: "#go" } },
     })
     expect(decoded.condition?.type).toBe("selector")
+  })
+
+  it("scroll output preserves measured scroller offsets", () => {
+    const decoded = decode(OperationOutput.scroll, {
+      scrolled: {
+        viewport: { width: 1280, height: 800, dpr: 1, scrollX: 0, scrollY: 0 },
+        scrollX: 0,
+        scrollY: 8899,
+      },
+    })
+    expect(decoded.scrolled.scrollX).toBe(0)
+    expect(decoded.scrolled.scrollY).toBe(8899)
   })
 
   it("rejects click without any target", () => {

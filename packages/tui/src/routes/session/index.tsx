@@ -26,6 +26,7 @@ import { Spinner } from "../../component/spinner"
 import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
 import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
+import { canComposeSession, isInteractiveChildSession } from "../../util/session-promptability"
 import type {
   AssistantMessage,
   Part,
@@ -234,14 +235,23 @@ export function Session() {
       : [],
   )
   const permissions = createMemo(() => {
-    if (session()?.parentID) return []
+    const current = session()
+    if (current?.parentID) {
+      // Protected children remain read-only. For an ordinary Task child the
+      // user's editor and this child's own pending request share the surface;
+      // never attach a sibling's approval to the active child.
+      return isInteractiveChildSession(current) ? (sync.data.permission[current.id] ?? []) : []
+    }
     return children().flatMap((x) => sync.data.permission[x.id] ?? [])
   })
   const questions = createMemo(() => {
-    if (session()?.parentID) return []
+    const current = session()
+    if (current?.parentID) {
+      return isInteractiveChildSession(current) ? (sync.data.question[current.id] ?? []) : []
+    }
     return children().flatMap((x) => sync.data.question[x.id] ?? [])
   })
-  const visible = createMemo(() => !session()?.parentID && permissions().length === 0 && questions().length === 0)
+  const visible = createMemo(() => canComposeSession(session(), permissions().length > 0 || questions().length > 0))
   const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
 
   const pending = createMemo(() => {

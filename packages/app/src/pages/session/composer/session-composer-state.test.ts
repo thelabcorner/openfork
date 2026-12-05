@@ -118,12 +118,21 @@ describe("todoState", () => {
     expect(todoState({ count: 2, done: true, live: true })).toBe("close")
   })
 
-  test("clears stale todos when the turn ends", () => {
-    expect(todoState({ count: 2, done: false, live: false })).toBe("clear")
+  test("hides ordinary todos when the turn ends without clearing authoritative data", () => {
+    expect(todoState({ count: 2, done: false, live: false })).toBe("hide")
   })
 
-  test("clears completed todos when the session is no longer live", () => {
-    expect(todoState({ count: 2, done: true, live: false })).toBe("clear")
+  test("hides completed todos when the ordinary session is no longer live", () => {
+    expect(todoState({ count: 2, done: true, live: false })).toBe("hide")
+  })
+
+  test("keeps focused nonterminal Goal plans visible independent of worker activity or task completion", () => {
+    for (const live of [true, false]) {
+      for (const done of [true, false]) {
+        expect(todoState({ count: 2, done, live, retainPlan: true })).toBe("open")
+      }
+    }
+    expect(todoState({ count: 0, done: false, live: false, retainPlan: true })).toBe("hide")
   })
 })
 

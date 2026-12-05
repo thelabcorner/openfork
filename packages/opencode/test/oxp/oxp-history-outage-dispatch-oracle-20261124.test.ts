@@ -29,7 +29,7 @@ import { existsSync, readFileSync } from "node:fs"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { Effect, Layer } from "effect"
+import { Deferred, Effect, Fiber, Layer } from "effect"
 import { sql } from "drizzle-orm"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -37,6 +37,8 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Database } from "@opencode-ai/core/database/database"
 import { Global } from "@opencode-ai/core/global"
 import { OxpActivityInspection } from "@opencode-ai/core/oxp-activity/inspection"
+import { OxpActivity } from "@opencode-ai/core/oxp-activity/activity"
+import { OxpHistoryProjector } from "@opencode-ai/core/oxp-activity/projector"
 import { OxpAdmissionDiagnostics } from "@/oxp/admission-diagnostics"
 import { OxpActivityRecorder } from "@/oxp/activity-recorder"
 import { OxpAgentCatalog } from "@/oxp/agent-catalog"
@@ -138,7 +140,16 @@ type Overrides = NonNullable<Parameters<typeof AppNodeBuilder.build>[1]>
 
 function buildLayer(overrides: Overrides = []) {
   return AppNodeBuilder.build(
-    LayerNode.group([CrossSpawnSpawner.node, OxpServer.node, OxpRoot.node, OxpConfig.node, OxpActivityInspection.node, Database.node]),
+    LayerNode.group([
+      CrossSpawnSpawner.node,
+      OxpServer.node,
+      OxpRoot.node,
+      OxpConfig.node,
+      OxpActivity.node,
+      OxpActivityInspection.node,
+      OxpHistoryProjector.node,
+      Database.node,
+    ]),
     [
       [Global.node, Global.layerWith({ config: configDir, state: stateDir })],
       [Database.node, Database.layerFromPath(dbFile)],
@@ -358,6 +369,70 @@ function assertNumericLeaves(value: unknown): void {
 
 describe("OXP history-admission outage oracle", () => {
   it.live(
+    "mandatory admission is independent of a held optional connection permit",
+    () => Effect.gen(function* () {
+      const ctx = yield* setup()
+      const activity = yield* OxpActivity.Service
+      const optional = yield* ctx.database.activityDb!()
+      const mandatory = yield* ctx.database.activityAdmissionDb!()
+      expect(optional).not.toBe(mandatory)
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      // Deferred read transaction owns ONLY the optional connection permit,
+      // not SQLite's WAL writer. This distinguishes lane isolation from a
+      // larger timeout. Mandatory begin must finish while this is held.
+      const blocked = yield* optional.transaction((tx) => Effect.gen(function* () {
+        yield* tx.get("SELECT value FROM oxp_admission_bench_writer WHERE id = 1")
+        yield* Deferred.succeed(entered, undefined)
+        yield* Deferred.await(release)
+      }), { behavior: "deferred" }).pipe(Effect.forkChild)
+      try {
+        yield* Deferred.await(entered)
+        const admitted = yield* activity.beginUnattributed({
+          hostRunID: "optional-lane-isolation-fixture", tool: "read", plane: "augmentation",
+        }).pipe(Effect.timeout("2 seconds"))
+        const row = yield* ctx.database.readDb.get<{ id: string }>(sql`SELECT id FROM oxp_invocation WHERE id = ${admitted.invocationID}`)
+        expect(row?.id).toBe(admitted.invocationID)
+        expect(yield* Deferred.isDone(release)).toBe(false)
+      } finally {
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(blocked)
+      }
+    }),
+    { timeout: 15_000 },
+  )
+
+  it.live(
+    "transient WAL writer contention recovers without losing or replaying admitted operations",
+    () => Effect.gen(function* () {
+      const ctx = yield* setup()
+      const writer = startWriter(ctx.filename, "hold", 1_200)
+      try {
+        yield* Effect.promise(() => writer.waitFor(/LOCKED/))
+        const results = yield* Effect.promise(() => Promise.all([
+          invoke(ctx.server, "transient-read", "read", readArgs(ctx.root.id)),
+          invoke(ctx.server, "transient-write", "write", {
+            rootID: ctx.root.id, path: "transient.txt", content: "exactly one write\n",
+          }),
+        ]))
+        expect(results.map((result) => result.isError)).toEqual([false, false])
+        expect(results[0]!.text).toContain("hello outage oracle")
+        expect(results[1]!.mutation).toMatchObject({ attempted: true, committed: true })
+        expect(yield* Effect.promise(() => fs.readFile(path.join(ctx.rootDir, "transient.txt"), "utf8"))).toBe("exactly one write\n")
+        const rows = yield* ctx.database.readDb.get<{ count: number }>("SELECT COUNT(*) AS count FROM oxp_invocation")
+        expect(rows?.count).toBe(2)
+        const admitted = yield* ctx.database.readDb.get<{ count: number }>("SELECT COUNT(*) AS count FROM event WHERE type LIKE 'oxpHistory.invocation.admitted%'")
+        expect(admitted?.count).toBe(2)
+        const settled = yield* ctx.database.readDb.get<{ count: number }>("SELECT COUNT(*) AS count FROM oxp_history_payload WHERE admitted_seq IS NOT NULL AND settled_seq IS NOT NULL")
+        expect(settled?.count).toBe(2)
+      } finally {
+        yield* Effect.promise(() => stopWriter(writer))
+      }
+    }),
+    { timeout: 30_000 },
+  )
+
+  it.live(
     "held WAL writer fails every admitted OXP operation before dispatch while non-admitted status stays available",
     () =>
       Effect.gen(function* () {
@@ -366,7 +441,7 @@ describe("OXP history-admission outage oracle", () => {
         OxpAdmissionDiagnostics.reset()
         const rssBefore = process.memoryUsage().rss
         const cpuBefore = process.cpuUsage()
-        const writer = startWriter(ctx.filename, "hold", 1_800)
+        const writer = startWriter(ctx.filename, "hold", 8_000)
         try {
           yield* Effect.promise(() => writer.waitFor(/LOCKED/))
           const probes = [
@@ -445,7 +520,7 @@ describe("OXP history-admission outage oracle", () => {
             "settleCalls",
             "settleFailure",
           ])
-          expect(diagnosticsPayload.admissionPhases.deadlines.admissionDeadlineMs).toBe(650)
+          expect(diagnosticsPayload.admissionPhases.deadlines.admissionDeadlineMs).toBe(OxpAdmissionDiagnostics.ADMISSION_DEADLINE_MS)
           const histogramKeys = ["count", "meanMs", "p50UpperMs", "p95UpperMs", "p99UpperMs", "maxMs"]
           for (const value of Object.values(diagnosticsPayload.admissionPhases.phases)) {
             const histogram = value as Record<string, unknown>
@@ -473,6 +548,7 @@ describe("OXP history-admission outage oracle", () => {
             "note",
             "parentToolObservation",
             "retained",
+            "sqlitePermitOwners",
           ].sort()
           expect(Object.keys(JSON.parse(diagnostics.text)).sort()).toEqual(expectedDiagnosticsKeys)
           expect(Object.keys(JSON.parse(directDiagnostics.text)).sort()).toEqual(expectedDiagnosticsKeys)
@@ -517,7 +593,7 @@ describe("OXP history-admission outage oracle", () => {
                 "deadlineExceeded",
                 "lateSuccess",
               ],
-              deadlines: ["admissionDeadlineMs", "lateSuccess", "deadlineExceeded"],
+              deadlines: ["admissionDeadlineMs", "optionalWriteDeadlineMs", "lateSuccess", "deadlineExceeded"],
               cardinality: "fixed",
               forbidden: ["args", "SQL", "paths", "Session/message IDs", "tool names"],
               noNewPermission: true,

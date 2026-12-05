@@ -188,11 +188,19 @@ export class ExtensionHost {
         const entry = this.pending.get(request.requestId)
         if (!entry) return
         this.pending.delete(request.requestId)
+        // A timed-out request may still be sitting in the native-host queue.
+        // Never deliver it after the caller has already observed a timeout.
+        // If already dispatched, propagate an abort to the extension instead.
+        this.abort(request.requestId)
         resolve({
           ok: false,
           requestId: request.requestId,
           elapsedMs: Date.now() - startedAt,
-          error: { tag: "BrowserTimeout", message: `Extension request ${request.requestId} exceeded ${request.timeoutMs}ms`, retryable: true },
+          error: request.operation.name === "webmcp_call"
+            ? { tag: "BrowserControlInterrupted",
+                message: "Chrome WebMCP tool call timed out; the website action may have executed. Inspect before replay.",
+                retryable: false, certainty: "dispatched_unconfirmed" }
+            : { tag: "BrowserTimeout", message: `Extension request ${request.requestId} exceeded ${request.timeoutMs}ms`, retryable: true },
         })
       }, Math.max(1, request.timeoutMs))
       timer.unref?.()
@@ -221,7 +229,11 @@ export class ExtensionHost {
         ok: false,
         requestId,
         elapsedMs: Date.now() - entry.startedAt,
-        error: { tag: "BrowserControlInterrupted", message: "Extension request aborted by caller", retryable: true },
+        error: entry.request.operation.name === "webmcp_call"
+          ? { tag: "BrowserControlInterrupted",
+              message: "Chrome WebMCP tool call aborted; website action may have executed. Inspect before replay.",
+              retryable: false, certainty: "dispatched_unconfirmed" }
+          : { tag: "BrowserControlInterrupted", message: "Extension request aborted by caller", retryable: true },
       })
     }
     // If the request has not reached the native host yet, remove it instead of

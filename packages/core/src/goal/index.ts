@@ -10,6 +10,7 @@ import { ProjectTable } from "../project/sql"
 import { WorkspaceTable } from "../control-plane/workspace.sql"
 import { SessionTable } from "../session/sql"
 import { SessionSchema } from "../session/schema"
+import type { SessionTodoRepository } from "../session/todo-repository"
 import { SessionHostChild } from "../session/host-child"
 import { SessionMetadataOwnership } from "../session/metadata-ownership"
 import { SessionV1 } from "../v1/session"
@@ -22,7 +23,6 @@ import {
   GoalEvidenceTable,
   GoalEventTable,
   GoalFocusTable,
-  GoalStepTable,
   GoalTable,
 } from "./sql"
 
@@ -62,7 +62,6 @@ export interface CreateInput {
   readonly objective: string
   readonly constraints?: ReadonlyArray<string>
   readonly criteria?: ReadonlyArray<string>
-  readonly steps?: ReadonlyArray<{ readonly title: string; readonly description?: string }>
   readonly auditorPolicy?: GoalModel.AuditorPolicy
   readonly sourceMessageID?: string
   readonly actor?: GoalModel.AuditActor
@@ -74,7 +73,6 @@ export interface PrepareForSessionInput {
   readonly objective: string
   readonly constraints?: ReadonlyArray<string>
   readonly criteria?: ReadonlyArray<string>
-  readonly steps?: ReadonlyArray<{ readonly title: string; readonly description?: string }>
   readonly auditorPolicy?: GoalModel.AuditorPolicy
   readonly start?: boolean
   readonly actor?: GoalModel.AuditActor
@@ -98,7 +96,6 @@ export interface UpdateInput {
   readonly objective?: string
   readonly constraints?: ReadonlyArray<string>
   readonly criteria?: ReadonlyArray<string>
-  readonly steps?: ReadonlyArray<{ readonly title: string; readonly description?: string }>
   readonly auditorPolicy?: GoalModel.AuditorPolicy
   readonly actor?: GoalModel.AuditActor
 }
@@ -106,10 +103,10 @@ export interface UpdateInput {
 /**
  * Append-preserving specification mutation for an in-flight Goal.
  *
- * Criteria and steps are additive by design so a user can strengthen an active
- * Goal without replacing durable child IDs (and therefore without orphaning
- * progress, assignments, or evidence). Scalar title/objective fields may be
- * replaced. Exact semantic duplicates are ignored, making retries idempotent.
+ * Criteria are additive by design so a user can strengthen an active Goal
+ * without replacing durable child IDs (and therefore without orphaning
+ * progress or evidence). Scalar title/objective fields may be replaced. Exact
+ * semantic duplicates are ignored, making retries idempotent.
  */
 export interface AmendInput {
   readonly id: ID
@@ -118,7 +115,6 @@ export interface AmendInput {
   readonly objective?: string
   readonly appendConstraints?: ReadonlyArray<string>
   readonly appendCriteria?: ReadonlyArray<string>
-  readonly appendSteps?: ReadonlyArray<{ readonly title: string; readonly description?: string }>
   readonly sourceMessageID?: string
   readonly actor?: GoalModel.AuditActor
 }
@@ -131,28 +127,10 @@ export interface CriterionUpdateInput {
   readonly actor?: GoalModel.AuditActor
 }
 
-export interface StepUpdateInput {
-  readonly goalID: ID
-  readonly stepID: GoalModel.StepID
-  readonly expectedRevision: number
-  readonly status?: GoalModel.StepStatus
-  readonly assignedSessionID?: typeof SessionTable.$inferSelect.id | null
-  readonly actor?: GoalModel.AuditActor
-}
-
-export interface StepClaimInput {
-  readonly goalID: ID
-  readonly stepID: GoalModel.StepID
-  readonly sessionID: typeof SessionTable.$inferSelect.id
-  readonly expectedRevision: number
-  readonly actor?: GoalModel.AuditActor
-}
-
 export interface EvidenceInput {
   readonly goalID: ID
   readonly expectedRevision: number
   readonly criterionID?: GoalModel.CriterionID
-  readonly stepID?: GoalModel.StepID
   readonly type: string
   readonly sessionID?: typeof SessionTable.$inferSelect.id
   readonly messageID?: string
@@ -164,12 +142,23 @@ export interface EvidenceInput {
   readonly actor?: GoalModel.AuditActor
 }
 
+/**
+ * Optional authenticated supervisor's native Session/Goal focus identity.
+ * Checked INSIDE the Goal transition's BEGIN IMMEDIATE writer transaction.
+ * Ordinary user/host transitions retain their established semantics.
+ */
+export type TransitionOwner = SessionTodoRepository.ExpectedOwner & {
+  readonly sessionID: SessionSchema.ID
+}
+
 export interface TransitionInput {
   readonly id: ID
+  readonly expectedOwner?: TransitionOwner
   readonly expectedRevision: number
   readonly action: GoalStateMachine.Action
   readonly blocker?: string
   readonly actor?: GoalModel.AuditActor
+  readonly auditContext?: { readonly source: string; readonly actorRef: string }
 }
 
 export interface FocusInput {
@@ -205,9 +194,6 @@ export interface Interface {
   ) => Effect.Effect<Detail, GoalSchema.NotFoundError | GoalSchema.StaleRevisionError | GoalSchema.ValidationError>
   readonly transition: (input: TransitionInput) => Effect.Effect<Detail, GoalSchema.Error>
   readonly updateCriterion: (input: CriterionUpdateInput) => Effect.Effect<Detail, GoalSchema.Error>
-  readonly updateStep: (input: StepUpdateInput) => Effect.Effect<Detail, GoalSchema.Error>
-  readonly claimStep: (input: StepClaimInput) => Effect.Effect<Detail, GoalSchema.Error>
-  readonly releaseStep: (input: StepClaimInput) => Effect.Effect<Detail, GoalSchema.Error>
   readonly addEvidence: (input: EvidenceInput) => Effect.Effect<GoalModel.Evidence, GoalSchema.Error>
   readonly evidence: (goalID: ID) => Effect.Effect<ReadonlyArray<GoalModel.Evidence>, GoalSchema.NotFoundError>
   readonly focus: (input: FocusInput) => Effect.Effect<Focus, GoalSchema.NotFoundError | GoalSchema.ValidationError>
@@ -264,6 +250,7 @@ export interface Interface {
     verdict: GoalModel.AuditorVerdict
     sessionID?: typeof SessionTable.$inferSelect.id
     model?: import("../model").ModelV2.Ref
+    auditAttemptID?: string
   }) => Effect.Effect<{ detail: Detail; changed: boolean; completed: boolean }, GoalSchema.Error>
 }
 
@@ -282,23 +269,14 @@ const layer = Layer.effect(
       const row = yield* database.select().from(GoalTable).where(eq(GoalTable.id, id)).get().pipe(Effect.orDie)
       if (!row) return yield* new GoalSchema.NotFoundError({ goalID: id })
 
-      const [criteria, steps] = yield* Effect.all([
-        database
-          .select()
-          .from(GoalCriterionTable)
-          .where(eq(GoalCriterionTable.goal_id, id))
-          .orderBy(asc(GoalCriterionTable.position))
-          .all()
-          .pipe(Effect.orDie),
-        database
-          .select()
-          .from(GoalStepTable)
-          .where(eq(GoalStepTable.goal_id, id))
-          .orderBy(asc(GoalStepTable.position))
-          .all()
-          .pipe(Effect.orDie),
-      ])
-      return hydrateDetail(row, criteria, steps)
+      const criteria = yield* database
+        .select()
+        .from(GoalCriterionTable)
+        .where(eq(GoalCriterionTable.goal_id, id))
+        .orderBy(asc(GoalCriterionTable.position))
+        .all()
+        .pipe(Effect.orDie)
+      return hydrateDetail(row, criteria)
     })
 
     const appendAudit = Effect.fnUntraced(function* (
@@ -341,8 +319,6 @@ const layer = Layer.effect(
       if (!constraints.ok) return yield* new GoalSchema.ValidationError({ reason: constraints.reason })
       const criteria = normalizeStrings(input.criteria ?? [])
       if (!criteria.ok) return yield* new GoalSchema.ValidationError({ reason: criteria.reason })
-      const steps = normalizeSteps(input.steps ?? [])
-      if (!steps.ok) return yield* new GoalSchema.ValidationError({ reason: steps.reason })
       const auditorPolicy = normalizeAuditorPolicy(input.auditorPolicy ?? {})
       if (!auditorPolicy.ok) return yield* new GoalSchema.ValidationError({ reason: auditorPolicy.reason })
       const id = GoalModel.ID.create()
@@ -409,21 +385,6 @@ const layer = Layer.effect(
                   .run()
                   .pipe(Effect.orDie)
               }
-              if (steps.value.length > 0) {
-                yield* tx
-                  .insert(GoalStepTable)
-                  .values(
-                    steps.value.map((step, position) => ({
-                      id: GoalModel.StepID.create(),
-                      goal_id: id,
-                      position,
-                      title: step.title,
-                      description: step.description,
-                    })),
-                  )
-                  .run()
-                  .pipe(Effect.orDie)
-              }
               yield* appendAudit(tx, {
                 goalID: id,
                 type: "created",
@@ -452,8 +413,6 @@ const layer = Layer.effect(
       if (!constraints.ok) return yield* new GoalSchema.ValidationError({ reason: constraints.reason })
       const criteria = normalizeStrings(input.criteria ?? [])
       if (!criteria.ok) return yield* new GoalSchema.ValidationError({ reason: criteria.reason })
-      const steps = normalizeSteps(input.steps ?? [])
-      if (!steps.ok) return yield* new GoalSchema.ValidationError({ reason: steps.reason })
       const auditorPolicy = normalizeAuditorPolicy(input.auditorPolicy ?? {})
       if (!auditorPolicy.ok) return yield* new GoalSchema.ValidationError({ reason: auditorPolicy.reason })
       const start = input.start ?? true
@@ -510,9 +469,19 @@ const layer = Layer.effect(
                 }
                 let detail = existing
                 if (start && existing.goal.status === "draft") {
+                  const activeTime = nextActiveTime(
+                    { status: "draft", time_active_ms: 0, time_active_since: null },
+                    "active",
+                    now,
+                  )
                   const updated = yield* tx
                     .update(GoalTable)
-                    .set({ status: "active", revision: sql`${GoalTable.revision} + 1`, time_updated: now })
+                    .set({
+                      status: "active",
+                      revision: sql`${GoalTable.revision} + 1`,
+                      time_updated: now,
+                      ...activeTime,
+                    })
                     .where(eq(GoalTable.id, existing.goal.id))
                     .returning()
                     .get()
@@ -552,6 +521,7 @@ const layer = Layer.effect(
                   auditor_policy: auditorPolicy.value,
                   time_created: now,
                   time_updated: now,
+                  ...(status === "active" ? { time_active_ms: 0, time_active_since: now } : {}),
                 })
                 .run()
                 .pipe(Effect.orDie)
@@ -564,21 +534,6 @@ const layer = Layer.effect(
                       goal_id: id,
                       position,
                       description,
-                    })),
-                  )
-                  .run()
-                  .pipe(Effect.orDie)
-              }
-              if (steps.value.length > 0) {
-                yield* tx
-                  .insert(GoalStepTable)
-                  .values(
-                    steps.value.map((step, position) => ({
-                      id: GoalModel.StepID.create(),
-                      goal_id: id,
-                      position,
-                      title: step.title,
-                      description: step.description,
                     })),
                   )
                   .run()
@@ -661,7 +616,6 @@ const layer = Layer.effect(
         input.objective === undefined &&
         input.constraints === undefined &&
         input.criteria === undefined &&
-        input.steps === undefined &&
         input.auditorPolicy === undefined
       ) {
         return yield* new GoalSchema.ValidationError({ reason: "no Goal fields were supplied to update" })
@@ -674,8 +628,6 @@ const layer = Layer.effect(
       if (constraints && !constraints.ok) return yield* new GoalSchema.ValidationError({ reason: constraints.reason })
       const criteria = input.criteria === undefined ? undefined : normalizeStrings(input.criteria)
       if (criteria && !criteria.ok) return yield* new GoalSchema.ValidationError({ reason: criteria.reason })
-      const steps = input.steps === undefined ? undefined : normalizeSteps(input.steps)
-      if (steps && !steps.ok) return yield* new GoalSchema.ValidationError({ reason: steps.reason })
       const auditorPolicy = input.auditorPolicy === undefined ? undefined : normalizeAuditorPolicy(input.auditorPolicy)
       if (auditorPolicy && !auditorPolicy.ok)
         return yield* new GoalSchema.ValidationError({ reason: auditorPolicy.reason })
@@ -692,9 +644,9 @@ const layer = Layer.effect(
                   reason: `specification cannot change while Goal is ${current.status}`,
                 })
               }
-              if ((criteria !== undefined || steps !== undefined) && current.status !== "draft") {
+              if (criteria !== undefined && current.status !== "draft") {
                 return yield* new GoalSchema.ValidationError({
-                  reason: "acceptance criteria and execution steps can only be replaced while a Goal is draft",
+                  reason: "acceptance criteria can only be replaced while a Goal is draft",
                 })
               }
 
@@ -734,24 +686,6 @@ const layer = Layer.effect(
                     .pipe(Effect.orDie)
                 }
               }
-              if (steps?.ok) {
-                yield* tx.delete(GoalStepTable).where(eq(GoalStepTable.goal_id, input.id)).run().pipe(Effect.orDie)
-                if (steps.value.length > 0) {
-                  yield* tx
-                    .insert(GoalStepTable)
-                    .values(
-                      steps.value.map((step, position) => ({
-                        id: GoalModel.StepID.create(),
-                        goal_id: input.id,
-                        position,
-                        title: step.title,
-                        description: step.description,
-                      })),
-                    )
-                    .run()
-                    .pipe(Effect.orDie)
-                }
-              }
               yield* appendAudit(tx, {
                 goalID: input.id,
                 type: "specification_updated",
@@ -773,8 +707,7 @@ const layer = Layer.effect(
         input.title === undefined &&
         input.objective === undefined &&
         input.appendConstraints === undefined &&
-        input.appendCriteria === undefined &&
-        input.appendSteps === undefined
+        input.appendCriteria === undefined
       ) {
         return yield* new GoalSchema.ValidationError({ reason: "no Goal fields were supplied to amend" })
       }
@@ -786,8 +719,6 @@ const layer = Layer.effect(
       if (constraints && !constraints.ok) return yield* new GoalSchema.ValidationError({ reason: constraints.reason })
       const criteria = input.appendCriteria === undefined ? undefined : normalizeStrings(input.appendCriteria)
       if (criteria && !criteria.ok) return yield* new GoalSchema.ValidationError({ reason: criteria.reason })
-      const steps = input.appendSteps === undefined ? undefined : normalizeSteps(input.appendSteps)
-      if (steps && !steps.ok) return yield* new GoalSchema.ValidationError({ reason: steps.reason })
       const now = Date.now()
 
       const result = yield* db
@@ -822,20 +753,11 @@ const layer = Layer.effect(
                 return true
               })
 
-              const stepKeys = new Set(detail.steps.map((item) => stepIdentity(item)))
-              const appendSteps = (steps?.ok ? steps.value : []).filter((value) => {
-                const key = stepIdentity(value)
-                if (stepKeys.has(key)) return false
-                stepKeys.add(key)
-                return true
-              })
-
               const changed =
                 titleChanged ||
                 objectiveChanged ||
                 appendConstraints.length > 0 ||
-                appendCriteria.length > 0 ||
-                appendSteps.length > 0
+                appendCriteria.length > 0
               if (!changed) return { detail, changed: false as const }
 
               const updated = yield* tx
@@ -870,23 +792,6 @@ const layer = Layer.effect(
                   .run()
                   .pipe(Effect.orDie)
               }
-              if (appendSteps.length > 0) {
-                const startPosition = Math.max(-1, ...detail.steps.map((item) => item.position)) + 1
-                yield* tx
-                  .insert(GoalStepTable)
-                  .values(
-                    appendSteps.map((step, index) => ({
-                      id: GoalModel.StepID.create(),
-                      goal_id: input.id,
-                      position: startPosition + index,
-                      title: step.title,
-                      description: step.description,
-                    })),
-                  )
-                  .run()
-                  .pipe(Effect.orDie)
-              }
-
               yield* appendAudit(tx, {
                 goalID: input.id,
                 type: "specification_updated",
@@ -899,7 +804,6 @@ const layer = Layer.effect(
                   ...(objectiveChanged ? { objectiveChanged: true } : {}),
                   addedConstraints: appendConstraints.length,
                   addedCriteria: appendCriteria.length,
-                  addedSteps: appendSteps.length,
                 },
                 now,
               })
@@ -919,6 +823,37 @@ const layer = Layer.effect(
         .transaction(
           (tx) =>
             Effect.gen(function* () {
+              // OXP's grant/root/commitGuard was checked BEFORE this SQL
+              // transaction. Under concurrency, Session location/parent/
+              // creation epoch or focused Goal may change in that gap. A
+              // previously approved root is not a durable mutation license.
+              // This check and the Goal revision CAS share ONE BEGIN IMMEDIATE
+              // writer slot; another native Session owner cannot rehome or
+              // replace the focus between the check and the Goal mutation.
+              if (input.expectedOwner) {
+                const expected = input.expectedOwner
+                const owner = yield* tx.select({
+                  projectID: SessionTable.project_id,
+                  directory: SessionTable.directory,
+                  workspaceID: SessionTable.workspace_id,
+                  parentID: SessionTable.parent_id,
+                  createdAt: SessionTable.time_created,
+                }).from(SessionTable).where(eq(SessionTable.id, expected.sessionID))
+                  .get().pipe(Effect.orDie)
+                const focus = yield* tx.select({
+                  goalID: GoalFocusTable.goal_id,
+                  role: GoalFocusTable.role,
+                }).from(GoalFocusTable).where(eq(GoalFocusTable.session_id, expected.sessionID))
+                  .get().pipe(Effect.orDie)
+                if (
+                  !owner || !focus || focus.goalID !== input.id || focus.role !== "owner" ||
+                  owner.projectID !== expected.projectID ||
+                  owner.directory !== expected.directory ||
+                  (owner.workspaceID ?? undefined) !== expected.workspaceID ||
+                  (owner.parentID ?? undefined) !== expected.parentID ||
+                  owner.createdAt !== expected.createdAt
+                ) return yield* new GoalSchema.OwnerChangedError({ sessionID: expected.sessionID })
+              }
               const current = yield* requireRow(tx, input.id)
               yield* requireRevision(input.id, current.revision, input.expectedRevision)
               const next = GoalStateMachine.next(current.status, input.action)
@@ -967,6 +902,7 @@ const layer = Layer.effect(
                 }
               }
 
+              const activeTime = nextActiveTime(current, next, now)
               const updated = yield* tx
                 .update(GoalTable)
                 .set({
@@ -976,6 +912,7 @@ const layer = Layer.effect(
                   revision: sql`${GoalTable.revision} + 1`,
                   time_updated: now,
                   time_completed: next === "completed" ? now : current.time_completed,
+                  ...activeTime,
                 })
                 .where(and(eq(GoalTable.id, input.id), eq(GoalTable.revision, input.expectedRevision)))
                 .returning({ revision: GoalTable.revision })
@@ -986,7 +923,13 @@ const layer = Layer.effect(
                 goalID: input.id,
                 type: "transitioned",
                 actor: input.actor ?? "user",
-                payload: { from: current.status, to: next, action: input.action, revision: updated.revision },
+                payload: {
+                  from: current.status,
+                  to: next,
+                  action: input.action,
+                  revision: updated.revision,
+                  ...(input.auditContext ? { source: input.auditContext.source, actorRef: input.auditContext.actorRef } : {}),
+                },
                 now,
               })
               return yield* detailTx(tx, input.id)
@@ -1019,6 +962,7 @@ const layer = Layer.effect(
               )
               if (current.status !== "blocked") return undefined
 
+              const activeTime = nextActiveTime(current, "active", now)
               const updated = yield* tx
                 .update(GoalTable)
                 .set({
@@ -1026,6 +970,7 @@ const layer = Layer.effect(
                   blocker: null,
                   revision: sql`${GoalTable.revision} + 1`,
                   time_updated: now,
+                  ...activeTime,
                 })
                 .where(
                   and(
@@ -1120,236 +1065,6 @@ const layer = Layer.effect(
       return detail
     })
 
-    const updateStep = Effect.fn("Goal.updateStep")(function* (input: StepUpdateInput) {
-      if (input.status === undefined && input.assignedSessionID === undefined) {
-        return yield* new GoalSchema.ValidationError({ reason: "step update requires status and/or assignedSessionID" })
-      }
-      const now = Date.now()
-      const detail = yield* db
-        .transaction(
-          (tx) =>
-            Effect.gen(function* () {
-              const current = yield* requireRow(tx, input.goalID)
-              yield* requireRevision(input.goalID, current.revision, input.expectedRevision)
-              if (GoalStateMachine.isTerminal(current.status)) {
-                return yield* new GoalSchema.InvalidTransitionError({
-                  goalID: input.goalID,
-                  status: current.status,
-                  action: "update step",
-                })
-              }
-              const step = yield* tx
-                .select()
-                .from(GoalStepTable)
-                .where(and(eq(GoalStepTable.id, input.stepID), eq(GoalStepTable.goal_id, input.goalID)))
-                .get()
-                .pipe(Effect.orDie)
-              if (!step)
-                return yield* new GoalSchema.ValidationError({
-                  reason: `step does not belong to Goal: ${input.stepID}`,
-                })
-              const nextStatus = input.status ?? step.status
-              const nextAssignedSessionID =
-                input.assignedSessionID === undefined ? step.assigned_session_id : input.assignedSessionID
-              if (nextStatus === step.status && nextAssignedSessionID === step.assigned_session_id) {
-                return yield* detailTx(tx, input.goalID)
-              }
-              if (input.assignedSessionID) {
-                const session = yield* tx
-                  .select({ projectID: SessionTable.project_id, workspaceID: SessionTable.workspace_id })
-                  .from(SessionTable)
-                  .where(eq(SessionTable.id, input.assignedSessionID))
-                  .get()
-                  .pipe(Effect.orDie)
-                if (!session)
-                  return yield* new GoalSchema.ValidationError({
-                    reason: `session does not exist: ${input.assignedSessionID}`,
-                  })
-                if (
-                  session.projectID !== current.project_id ||
-                  (current.workspace_id && session.workspaceID !== current.workspace_id)
-                ) {
-                  return yield* new GoalSchema.ValidationError({
-                    reason: "step assignment must stay inside the Goal scope",
-                  })
-                }
-              }
-              yield* tx
-                .update(GoalStepTable)
-                .set({
-                  ...(input.status ? { status: input.status } : {}),
-                  ...(input.assignedSessionID !== undefined ? { assigned_session_id: input.assignedSessionID } : {}),
-                  time_started: nextStatus === "active" && step.time_started === null ? now : step.time_started,
-                  time_completed: nextStatus === "completed" ? now : nextStatus === "cancelled" ? now : null,
-                  attempts: nextStatus === "active" && step.status !== "active" ? step.attempts + 1 : step.attempts,
-                })
-                .where(eq(GoalStepTable.id, input.stepID))
-                .run()
-                .pipe(Effect.orDie)
-              const updated = yield* bumpRevision(tx, input.goalID, input.expectedRevision, now)
-              yield* appendAudit(tx, {
-                goalID: input.goalID,
-                type: "step_updated",
-                actor: input.actor ?? "agent",
-                payload: {
-                  stepID: input.stepID,
-                  from: step.status,
-                  to: nextStatus,
-                  assignedSessionID:
-                    input.assignedSessionID === undefined ? step.assigned_session_id : input.assignedSessionID,
-                  revision: updated,
-                },
-                now,
-              })
-              return yield* detailTx(tx, input.goalID)
-            }),
-          { behavior: "immediate" },
-        )
-        .pipe(Effect.catchTag("SqlError", Effect.die))
-      yield* events.publish(Event.Updated, { goalID: input.goalID, info: detail.goal })
-      return detail
-    })
-
-    const claimStep = Effect.fn("Goal.claimStep")(function* (input: StepClaimInput) {
-      const now = Date.now()
-      const detail = yield* db
-        .transaction(
-          (tx) =>
-            Effect.gen(function* () {
-              const current = yield* requireRow(tx, input.goalID)
-              yield* requireRevision(input.goalID, current.revision, input.expectedRevision)
-              if (current.status !== "active") {
-                return yield* new GoalSchema.ValidationError({
-                  reason: `steps can only be claimed while Goal is active`,
-                })
-              }
-              const session = yield* tx
-                .select({ projectID: SessionTable.project_id, workspaceID: SessionTable.workspace_id })
-                .from(SessionTable)
-                .where(eq(SessionTable.id, input.sessionID))
-                .get()
-                .pipe(Effect.orDie)
-              if (!session)
-                return yield* new GoalSchema.ValidationError({ reason: `session does not exist: ${input.sessionID}` })
-              if (
-                session.projectID !== current.project_id ||
-                (current.workspace_id && session.workspaceID !== current.workspace_id)
-              ) {
-                return yield* new GoalSchema.ValidationError({ reason: "step claim must stay inside the Goal scope" })
-              }
-              const step = yield* tx
-                .select()
-                .from(GoalStepTable)
-                .where(and(eq(GoalStepTable.id, input.stepID), eq(GoalStepTable.goal_id, input.goalID)))
-                .get()
-                .pipe(Effect.orDie)
-              if (!step)
-                return yield* new GoalSchema.ValidationError({
-                  reason: `step does not belong to Goal: ${input.stepID}`,
-                })
-              if (step.status === "completed" || step.status === "cancelled") {
-                return yield* new GoalSchema.ValidationError({ reason: `cannot claim a ${step.status} step` })
-              }
-              if (step.assigned_session_id && step.assigned_session_id !== input.sessionID) {
-                return yield* new GoalSchema.ValidationError({
-                  reason: `step is already claimed by session ${step.assigned_session_id}`,
-                })
-              }
-              if (step.assigned_session_id === input.sessionID && step.status === "active")
-                return yield* detailTx(tx, input.goalID)
-              yield* tx
-                .update(GoalStepTable)
-                .set({
-                  assigned_session_id: input.sessionID,
-                  status: "active",
-                  time_started: step.time_started ?? now,
-                  time_completed: null,
-                  attempts: step.status === "active" ? step.attempts : step.attempts + 1,
-                })
-                .where(eq(GoalStepTable.id, input.stepID))
-                .run()
-                .pipe(Effect.orDie)
-              const revision = yield* bumpRevision(tx, input.goalID, input.expectedRevision, now)
-              yield* appendAudit(tx, {
-                goalID: input.goalID,
-                type: "step_updated",
-                actor: input.actor ?? "agent",
-                payload: {
-                  stepID: input.stepID,
-                  from: step.status,
-                  to: "active",
-                  assignedSessionID: input.sessionID,
-                  claim: true,
-                  revision,
-                },
-                now,
-              })
-              return yield* detailTx(tx, input.goalID)
-            }),
-          { behavior: "immediate" },
-        )
-        .pipe(Effect.catchTag("SqlError", Effect.die))
-      yield* events.publish(Event.Updated, { goalID: input.goalID, info: detail.goal })
-      return detail
-    })
-
-    const releaseStep = Effect.fn("Goal.releaseStep")(function* (input: StepClaimInput) {
-      const now = Date.now()
-      const detail = yield* db
-        .transaction(
-          (tx) =>
-            Effect.gen(function* () {
-              const current = yield* requireRow(tx, input.goalID)
-              yield* requireRevision(input.goalID, current.revision, input.expectedRevision)
-              const step = yield* tx
-                .select()
-                .from(GoalStepTable)
-                .where(and(eq(GoalStepTable.id, input.stepID), eq(GoalStepTable.goal_id, input.goalID)))
-                .get()
-                .pipe(Effect.orDie)
-              if (!step)
-                return yield* new GoalSchema.ValidationError({
-                  reason: `step does not belong to Goal: ${input.stepID}`,
-                })
-              // A retry after a successful release is a no-op rather than a fake
-              // ownership error. This mirrors claimStep's existing idempotence.
-              if (step.assigned_session_id === null && step.status === "pending")
-                return yield* detailTx(tx, input.goalID)
-              if (step.assigned_session_id !== input.sessionID) {
-                return yield* new GoalSchema.ValidationError({ reason: "a worker may only release its own step claim" })
-              }
-              if (step.status === "completed" || step.status === "cancelled") {
-                return yield* new GoalSchema.ValidationError({ reason: `cannot release a ${step.status} step` })
-              }
-              yield* tx
-                .update(GoalStepTable)
-                .set({ assigned_session_id: null, status: "pending", time_completed: null })
-                .where(eq(GoalStepTable.id, input.stepID))
-                .run()
-                .pipe(Effect.orDie)
-              const revision = yield* bumpRevision(tx, input.goalID, input.expectedRevision, now)
-              yield* appendAudit(tx, {
-                goalID: input.goalID,
-                type: "step_updated",
-                actor: input.actor ?? "agent",
-                payload: {
-                  stepID: input.stepID,
-                  from: step.status,
-                  to: "pending",
-                  assignedSessionID: null,
-                  release: true,
-                  revision,
-                },
-                now,
-              })
-              return yield* detailTx(tx, input.goalID)
-            }),
-          { behavior: "immediate" },
-        )
-        .pipe(Effect.catchTag("SqlError", Effect.die))
-      yield* events.publish(Event.Updated, { goalID: input.goalID, info: detail.goal })
-      return detail
-    })
 
     const addEvidence = Effect.fn("Goal.addEvidence")(function* (input: EvidenceInput) {
       const type = requiredText(input.type, "evidence type")
@@ -1361,9 +1076,6 @@ const layer = Layer.effect(
           reason:
             "auditor_verification is host-owned evidence and can only be created by independent auditor reconciliation",
         })
-      }
-      if (!input.criterionID && !input.stepID) {
-        return yield* new GoalSchema.ValidationError({ reason: "evidence must reference a criterion and/or step" })
       }
       const now = Date.now()
       const evidence = yield* db
@@ -1386,18 +1098,6 @@ const layer = Layer.effect(
                     reason: `criterion does not belong to Goal: ${input.criterionID}`,
                   })
               }
-              if (input.stepID) {
-                const step = yield* tx
-                  .select({ id: GoalStepTable.id })
-                  .from(GoalStepTable)
-                  .where(and(eq(GoalStepTable.id, input.stepID), eq(GoalStepTable.goal_id, input.goalID)))
-                  .get()
-                  .pipe(Effect.orDie)
-                if (!step)
-                  return yield* new GoalSchema.ValidationError({
-                    reason: `step does not belong to Goal: ${input.stepID}`,
-                  })
-              }
               const id = GoalModel.EvidenceID.create()
               yield* tx
                 .insert(GoalEvidenceTable)
@@ -1405,7 +1105,7 @@ const layer = Layer.effect(
                   id,
                   goal_id: input.goalID,
                   criterion_id: input.criterionID ?? null,
-                  step_id: input.stepID ?? null,
+                  step_id: null,
                   type: type.value,
                   session_id: input.sessionID ?? null,
                   message_id: input.messageID ?? null,
@@ -1423,14 +1123,14 @@ const layer = Layer.effect(
                 goalID: input.goalID,
                 type: "evidence_added",
                 actor: input.actor ?? "agent",
-                payload: { evidenceID: id, criterionID: input.criterionID, stepID: input.stepID, revision },
+                payload: { evidenceID: id, criterionID: input.criterionID, revision },
                 now,
               })
               return hydrateEvidence({
                 id,
                 goal_id: input.goalID,
                 criterion_id: input.criterionID ?? null,
-                step_id: input.stepID ?? null,
+                step_id: null,
                 type: type.value,
                 session_id: input.sessionID ?? null,
                 message_id: input.messageID ?? null,
@@ -1926,6 +1626,8 @@ const layer = Layer.effect(
       verdict: GoalModel.AuditorVerdict
       sessionID?: typeof SessionTable.$inferSelect.id
       model?: import("../model").ModelV2.Ref
+      /** Deduplicate settlement retries of one validated terminal attempt. */
+      auditAttemptID?: string
     }) {
       const now = Date.now()
       const result = yield* db
@@ -1933,6 +1635,27 @@ const layer = Layer.effect(
           (tx) =>
             Effect.gen(function* () {
               const current = yield* requireRow(tx, input.goalID)
+              if (input.auditAttemptID) {
+                const prior = yield* tx.select({ id: GoalEventTable.id })
+                  .from(GoalEventTable)
+                  .where(and(
+                    eq(GoalEventTable.goal_id, input.goalID),
+                    eq(GoalEventTable.type, "audited"),
+                    sql`json_extract(${GoalEventTable.payload}, '$.auditAttemptID') = ${input.auditAttemptID}`,
+                  ))
+                  .limit(1).get().pipe(Effect.orDie)
+                if (prior) {
+                  // Exactly-once settlement does not grant stale Goal-scope
+                  // authority. A specification revision still demands a new
+                  // independent audit even when this attempt was committed.
+                  yield* requireRevision(input.goalID, current.revision, input.expectedRevision)
+                  return {
+                    detail: yield* detailTx(tx, input.goalID),
+                    changed: false,
+                    completed: current.status === "completed",
+                  }
+                }
+              }
               yield* requireRevision(input.goalID, current.revision, input.expectedRevision)
               if (GoalStateMachine.isTerminal(current.status)) {
                 return {
@@ -1998,6 +1721,7 @@ const layer = Layer.effect(
                   decision: input.verdict.decision,
                   rationale: input.verdict.rationale,
                   progressMade: input.verdict.progressMade,
+                  ...(input.auditAttemptID ? { auditAttemptID: input.auditAttemptID } : {}),
                   ...(input.verdict.criteria === undefined ? {} : { criteria: assessments }),
                   ...(input.verdict.confidence === undefined ? {} : { confidence: input.verdict.confidence }),
                   ...(input.verdict.decision === "blocked" ? { blocker: input.verdict.blocker } : {}),
@@ -2167,6 +1891,7 @@ const layer = Layer.effect(
               }
 
               if (changed) {
+                const activeTime = nextActiveTime(current, nextStatus, now)
                 const updated = yield* tx
                   .update(GoalTable)
                   .set({
@@ -2180,6 +1905,7 @@ const layer = Layer.effect(
                     revision: sql`${GoalTable.revision} + 1`,
                     time_updated: now,
                     time_completed: completed ? now : current.time_completed,
+                    ...activeTime,
                   })
                   .where(and(eq(GoalTable.id, input.goalID), eq(GoalTable.revision, input.expectedRevision)))
                   .returning({ revision: GoalTable.revision })
@@ -2208,9 +1934,6 @@ const layer = Layer.effect(
       amend,
       transition,
       updateCriterion,
-      updateStep,
-      claimStep,
-      releaseStep,
       addEvidence,
       evidence,
       focus,
@@ -2283,6 +2006,37 @@ function bumpRevision(database: DatabaseExecutor, id: ID, expectedRevision: numb
     )
 }
 
+/** Statuses where the Goal timer is counting. Verifying keeps counting so audit time is included. */
+function isGoalCountingStatus(status: GoalModel.Status): boolean {
+  return status === "active" || status === "verifying"
+}
+
+/**
+ * Compute durable active-time column updates for a Goal status change.
+ *
+ * - Entering a counting status opens a segment at `now` (draft/paused/blocked → active).
+ * - Leaving a counting status folds the open segment into `time_active_ms`.
+ * - Staying inside counting statuses (active ↔ verifying) leaves both columns alone.
+ * - Staying outside counting statuses is a no-op.
+ */
+function nextActiveTime(
+  current: { status: GoalModel.Status; time_active_ms: number; time_active_since: number | null },
+  next: GoalModel.Status,
+  now: number,
+): { time_active_ms?: number; time_active_since?: number | null } {
+  const wasCounting = isGoalCountingStatus(current.status)
+  const willCount = isGoalCountingStatus(next)
+  if (wasCounting && willCount) return {}
+  if (wasCounting && !willCount) {
+    const open = current.time_active_since == null ? 0 : Math.max(0, now - current.time_active_since)
+    return { time_active_ms: current.time_active_ms + open, time_active_since: null }
+  }
+  if (!wasCounting && willCount) {
+    return { time_active_ms: current.time_active_ms, time_active_since: now }
+  }
+  return {}
+}
+
 function hydrateInfo(row: typeof GoalTable.$inferSelect): Info {
   return {
     id: row.id,
@@ -2300,6 +2054,8 @@ function hydrateInfo(row: typeof GoalTable.$inferSelect): Info {
       created: DateTime.makeUnsafe(row.time_created),
       updated: DateTime.makeUnsafe(row.time_updated),
       completed: row.time_completed === null ? undefined : DateTime.makeUnsafe(row.time_completed),
+      activeMs: row.time_active_ms,
+      ...(row.time_active_since === null ? {} : { activeSince: DateTime.makeUnsafe(row.time_active_since) }),
     },
   }
 }
@@ -2307,7 +2063,6 @@ function hydrateInfo(row: typeof GoalTable.$inferSelect): Info {
 function hydrateDetail(
   row: typeof GoalTable.$inferSelect,
   criteria: ReadonlyArray<typeof GoalCriterionTable.$inferSelect>,
-  steps: ReadonlyArray<typeof GoalStepTable.$inferSelect>,
 ): Detail {
   return {
     goal: hydrateInfo(row),
@@ -2316,19 +2071,6 @@ function hydrateDetail(
       position: criterion.position,
       description: criterion.description,
       status: criterion.status,
-    })),
-    steps: steps.map((step) => ({
-      id: step.id,
-      position: step.position,
-      title: step.title,
-      description: step.description,
-      status: step.status,
-      assignedSessionID: step.assigned_session_id ?? undefined,
-      attempts: step.attempts,
-      time: {
-        started: step.time_started === null ? undefined : DateTime.makeUnsafe(step.time_started),
-        completed: step.time_completed === null ? undefined : DateTime.makeUnsafe(step.time_completed),
-      },
     })),
   }
 }
@@ -2377,24 +2119,8 @@ function normalizeStrings(values: ReadonlyArray<string>): Normalized<string[]> {
   return { ok: true, value: result }
 }
 
-function normalizeSteps(
-  values: ReadonlyArray<{ readonly title: string; readonly description?: string }>,
-): Normalized<Array<{ title: string; description: string }>> {
-  const result: Array<{ title: string; description: string }> = []
-  for (const value of values) {
-    const title = value.title.trim()
-    if (!title) return { ok: false, reason: "Goal step title cannot be empty" }
-    result.push({ title, description: value.description?.trim() ?? "" })
-  }
-  return { ok: true, value: result }
-}
-
 function specIdentity(value: string) {
   return value.replace(/\s+/g, " ").trim().toLowerCase()
-}
-
-function stepIdentity(value: { readonly title: string; readonly description?: string }) {
-  return `${specIdentity(value.title)}\u0000${specIdentity(value.description ?? "")}`
 }
 
 function normalizeAuditorPolicy(value: GoalModel.AuditorPolicy): Normalized<GoalModel.AuditorPolicy> {

@@ -835,6 +835,78 @@ describe("SwarmCommand.delegate", () => {
     }),
   )
 
+  it.effect("preserves staged pasted-mission attachments with exact replay and rejects forged metadata", () =>
+    Effect.gen(function* () {
+      const swarm = yield* setup
+      const initial = yield* SwarmCommand.delegate(swarm, preflightAllowingAgent(profile.agent), {
+        projectID, workspaceID, directory: "/swarm/command", coordinatorSessionID, name: "pasted mission handoff",
+      })
+      const mission = {
+        key: "review-mission",
+        title: "Review pasted mission",
+        attachments: ["upload-1"],
+        metadata: { phase: "review" },
+      }
+      const unauthenticated = yield* SwarmTaskBatch.add(swarm, {
+        swarmID: initial.swarm.id,
+        createdByMemberID: initial.coordinator.id,
+        tasks: [mission, { key: "unrelated", title: "No attachment required" }],
+      })
+      expect(unauthenticated.receipts.map((item) => item.status)).toEqual(["failed", "created"])
+      expect(unauthenticated.receipts[0]?.reason).toContain("authenticated native coordinator")
+
+      const stage = yield* SwarmTaskBatch.add(swarm, {
+        swarmID: initial.swarm.id,
+        createdByMemberID: initial.coordinator.id,
+        attachmentSourceSessionID: coordinatorSessionID,
+        validateAttachmentSelection: () => Effect.succeed(undefined),
+        tasks: [mission],
+      })
+      expect(stage.receipts[0]?.status).toBe("created")
+      const task = (yield* swarm.get(initial.swarm.id)).tasks.find((item) => item.id === stage.receipts[0]?.taskId)!
+      expect(task.metadata).toEqual({
+        phase: "review",
+        attachments: { sourceSessionID: coordinatorSessionID, handles: ["upload-1"] },
+      })
+      const replay = yield* SwarmTaskBatch.add(swarm, {
+        swarmID: initial.swarm.id,
+        createdByMemberID: initial.coordinator.id,
+        attachmentSourceSessionID: coordinatorSessionID,
+        validateAttachmentSelection: () => Effect.succeed(undefined),
+        tasks: [mission],
+      })
+      expect(replay.receipts[0]?.status).toBe("satisfied")
+      const changed = yield* SwarmTaskBatch.add(swarm, {
+        swarmID: initial.swarm.id,
+        createdByMemberID: initial.coordinator.id,
+        attachmentSourceSessionID: coordinatorSessionID,
+        validateAttachmentSelection: () => Effect.succeed(undefined),
+        tasks: [{ ...mission, attachments: ["upload-2"] }],
+      })
+      expect(changed.receipts[0]?.status).toBe("failed")
+      const forged = yield* SwarmTaskBatch.add(swarm, {
+        swarmID: initial.swarm.id,
+        createdByMemberID: initial.coordinator.id,
+        tasks: [{ key: "forged", title: "Untrusted metadata", metadata: {
+          attachments: { sourceSessionID: "ses_other", handles: ["upload-1"] },
+        } }],
+      })
+      expect(forged.receipts[0]?.reason).toContain("reserved host metadata")
+      const invalid = yield* SwarmTaskBatch.add(swarm, {
+        swarmID: initial.swarm.id,
+        createdByMemberID: initial.coordinator.id,
+        attachmentSourceSessionID: coordinatorSessionID,
+        validateAttachmentSelection: () => Effect.succeed("Selected mission was revoked"),
+        tasks: [
+          { key: "missing-brief", title: "Must not run without its brief", attachments: ["upload-999"] },
+          { key: "safe-after-missing", title: "Independent work" },
+        ],
+      })
+      expect(invalid.receipts.map((item) => item.status)).toEqual(["failed", "created"])
+      expect(invalid.receipts[0]?.reason).toContain("revoked")
+    }),
+  )
+
   it.effect("fences task insertion after a lifecycle change and preserves safe receipts", () =>
     Effect.gen(function* () {
       const swarm = yield* setup

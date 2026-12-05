@@ -92,7 +92,7 @@ export const TaskInput = Schema.Struct({
   }),
   attachments: Schema.optional(Schema.Array(Schema.String)).annotate({
     description:
-      "Optional symbolic handles for user uploads to deliver to the assigned member's initial model request. Only handles shown in the coordinator's attachment manifest, returned by an explicit session-index lookup, or already granted are accepted; omitted or empty means no attachments.",
+      "Optional symbolic handles for user uploads (including pasted Markdown) delivered to the assigned member's initial model request. Native task.batch also supports explicit handles from its recorded coordinator Session. Handles must belong to an eligible source; connector-only Swarms cannot borrow unrelated Session uploads. Omitted or empty means no attachments; this does not create an on-disk file.",
   }),
   dependsOn: Schema.optional(Schema.Array(DependencyInput)).annotate({
     description: "Prerequisite task keys. Dependencies may reference tasks declared later in the same request.",

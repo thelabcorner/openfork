@@ -51,9 +51,20 @@ describe("provider-wiring: claude integration", () => {
   })
 
   it("auth methods match plugin labels", async () => {
-    const { buildClaudeAuthMethods } = await import("../../src/plugin/claude")
+    const { buildClaudeAuthMethods, CLAUDE_AUTH_SUCCESS, signedInInstructions } = await import("../../src/plugin/claude")
     expect(buildClaudeAuthMethods(true, ".").map((m) => m.label)).toEqual(["Sign in with Claude Code CLI"])
     expect(buildClaudeAuthMethods(false, ".").map((m) => m.label)).toEqual(["Install Claude Code CLI and sign in"])
+    // CLI-owned success must never carry a credential for ProviderAuth to store.
+    expect(CLAUDE_AUTH_SUCCESS).toEqual({ type: "success", keyless: true })
+    expect("key" in CLAUDE_AUTH_SUCCESS).toBe(false)
+    expect("refresh" in CLAUDE_AUTH_SUCCESS).toBe(false)
+    expect("access" in CLAUDE_AUTH_SUCCESS).toBe(false)
+    // The account-bound sign-in state identifies the current CLI account
+    // without exposing any credential material.
+    expect(signedInInstructions({ email: "user@example.com", orgId: "org_123" })).toContain("user@example.com")
+    expect(signedInInstructions({ orgName: "Example Org" })).toContain("Example Org")
+    expect(signedInInstructions()).toContain("already signed in")
+    expect(signedInInstructions()).not.toContain("undefined")
   })
 
   it("buildPrompt omits OpenCode system and wraps history like the plugin", async () => {

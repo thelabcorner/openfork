@@ -392,6 +392,28 @@ it.effect("rejects a non-code-callable ref with the registration diagnostic and 
   }),
 )
 
+it.effect("a restricted route cannot execute a registered leaf or mutate workspace", () =>
+  Effect.gen(function* () {
+    const reg = {
+      ...registration({ semantic: leaf(0) }),
+      availability: {
+        direct: false, broker: false, code: false,
+        status: "restricted" as const, reason: "Current turn disables this capability.",
+      },
+    }
+    for (const caller of ["code", "broker"] as const) {
+      const run = yield* Gateway.open({ snapshot: inventory(reg), context: rootContext(), caller })
+      const error = yield* Effect.flip(run.invoke({ ref: reg.identity.ref, args: {} }))
+      expect(error).toBeInstanceOf(Gateway.CapabilityRestrictedError)
+      expect((error as Error).message).toContain("Current turn disables")
+      expect((yield* run.trace()).failedCalls).toBe(1)
+    }
+    expect(probe.leaves).toEqual([])
+    expect(probe.hooks).toEqual([])
+    expect(probe.mutationReasons).toEqual([])
+  }),
+)
+
 it.effect("omits the diagnostic detail when the registration carries none", () =>
   Effect.gen(function* () {
     const reg = registration({ codeCallable: false })
@@ -439,6 +461,28 @@ it.effect("preserves the immutable captured snapshot on the opened run", () =>
 )
 
 // ---------------------------------------------------------------------------
+// T10 CSM route safety: a durable unsupported-enforcement decision must be
+// checked before permission, Snapshot mutation tracking, hooks or actual leaf.
+it.effect("CSM nested route refusal preempts authorization and mutation bookkeeping", () =>
+  Effect.gen(function* () {
+    const reg = registration({ mutates: true, semantic: leaf(0) })
+    const context: Tool.Context = {
+      ...rootContext(),
+      ensureSupervisionDispatch: () =>
+        Effect.sync(() => { probe.order.push("host-policy") }).pipe(
+          Effect.andThen(Effect.fail(new Error("enforcement_route_unsupported"))),
+        ),
+    }
+    const run = yield* Gateway.open({ snapshot: inventory(reg), context })
+    const denied = yield* Effect.exit(run.invoke({ ref: reg.identity.ref, args: {} }))
+    expect(Exit.isFailure(denied)).toBe(true)
+    expect(probe.order).toEqual(["host-policy"])
+    expect(probe.hooks).toEqual([])
+    expect(probe.mutationReasons).toEqual([])
+    expect(probe.mutationObserved).toBe(0)
+  }),
+)
+
 // Authorization strictly precedes Snapshot mutation
 // ---------------------------------------------------------------------------
 

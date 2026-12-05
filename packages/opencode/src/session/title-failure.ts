@@ -7,7 +7,7 @@
  * preserved so the toast names the failing model instead of forcing the user
  * to guess which selection broke.
  */
-const MODEL_REF_PATTERN = /\b([a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9._:-]*[a-z0-9])\b/gi
+const MODEL_REF_PATTERN = /\b([a-z0-9][a-z0-9_-]*\/(?:[a-z0-9][a-z0-9._:-]*\/)*[a-z0-9][a-z0-9._:-]*[a-z0-9])\b/gi
 
 function extractModelRef(raw: string): string | undefined {
   const lowered = raw.toLowerCase()
@@ -35,6 +35,8 @@ export function titleFailureMessage(error: unknown): string {
     return "Title generation timed out. Try the model again or choose another one."
   if (/rate.?limit|too many requests|\b429\b|quota|usage limit|insufficient.?credits/.test(message))
     return "The title model hit a rate or usage limit. Wait for the limit to reset or choose another model."
+  if (/no endpoints found|model (?:does not exist|not found)|model.*retir|model.*deprecat|\b404\b.*no endpoint/.test(message))
+    return `The selected title model${modelSuffix} has no available provider endpoint. Select a currently served model in Title settings.`
   if (/invalid.?api.?key|unauthori[sz]ed|authentication|permission denied|\b401\b|\b403\b|credential expired/.test(message))
     return "The title model's provider/account authentication was rejected. Check its connection or choose another model."
   if (/tool.?call|tool_choice|generated_title|function.?call|structured.?output/.test(message))

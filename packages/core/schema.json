@@ -1,9 +1,10 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "5c41ee5a-55b8-4f05-81f1-200ded27170c",
+  "id": "c55478be-c0cd-5094-803a-db88649b5901",
   "prevIds": [
-    "f037d542-4dc5-47c1-ab94-495ab9b617bd"
+    "226e9651-722a-4419-af7f-485e8a182ccc",
+    "e03b69a1-1107-4055-adcf-96cdcd178caa"
   ],
   "ddl": [
     {
@@ -24,6 +25,10 @@
     },
     {
       "name": "directory_maintenance_guard",
+      "entityType": "tables"
+    },
+    {
+      "name": "docker_lifecycle_receipt",
       "entityType": "tables"
     },
     {
@@ -83,6 +88,10 @@
       "entityType": "tables"
     },
     {
+      "name": "session_execution_generation_protocol",
+      "entityType": "tables"
+    },
+    {
       "name": "session_execution_owner",
       "entityType": "tables"
     },
@@ -96,6 +105,18 @@
     },
     {
       "name": "native_tool_settlement",
+      "entityType": "tables"
+    },
+    {
+      "name": "task_feedback_acknowledgment",
+      "entityType": "tables"
+    },
+    {
+      "name": "task_feedback",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_message_usage",
       "entityType": "tables"
     },
     {
@@ -120,6 +141,10 @@
     },
     {
       "name": "event_payload_chunk",
+      "entityType": "tables"
+    },
+    {
+      "name": "event_payload_contract",
       "entityType": "tables"
     },
     {
@@ -212,6 +237,18 @@
     },
     {
       "name": "oxp_correlation_ref",
+      "entityType": "tables"
+    },
+    {
+      "name": "oxp_history_outbox",
+      "entityType": "tables"
+    },
+    {
+      "name": "oxp_history_payload_snapshot",
+      "entityType": "tables"
+    },
+    {
+      "name": "oxp_history_payload",
       "entityType": "tables"
     },
     {
@@ -335,6 +372,14 @@
       "entityType": "tables"
     },
     {
+      "name": "session_recovery_budget_call",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_recovery_budget",
+      "entityType": "tables"
+    },
+    {
       "name": "session",
       "entityType": "tables"
     },
@@ -352,6 +397,14 @@
     },
     {
       "name": "session_tool_recall",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_v1_generation_step",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_v1_recovery_backfill",
       "entityType": "tables"
     },
     {
@@ -805,6 +858,126 @@
       "name": "updated_at",
       "entityType": "columns",
       "table": "directory_maintenance_guard"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "approval_id",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "principal_digest",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "target_digest",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "plan_fingerprint",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operation",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "claim_digest",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "approved_at",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "expires_at",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "started_at",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "settled_at",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "evidence_digest",
+      "entityType": "columns",
+      "table": "docker_lifecycle_receipt"
     },
     {
       "type": "text",
@@ -2098,6 +2271,56 @@
     },
     {
       "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_execution_generation_protocol"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "session_execution_generation_protocol"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "owner_id",
+      "entityType": "columns",
+      "table": "session_execution_generation_protocol"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "writer_protocol",
+      "entityType": "columns",
+      "table": "session_execution_generation_protocol"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "acquired_at",
+      "entityType": "columns",
+      "table": "session_execution_generation_protocol"
+    },
+    {
+      "type": "text",
       "notNull": false,
       "autoincrement": false,
       "default": null,
@@ -2517,6 +2740,246 @@
       "table": "native_tool_settlement"
     },
     {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "receipt_id",
+      "entityType": "columns",
+      "table": "task_feedback_acknowledgment"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "observer_session_id",
+      "entityType": "columns",
+      "table": "task_feedback_acknowledgment"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_message_id",
+      "entityType": "columns",
+      "table": "task_feedback_acknowledgment"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_call_id",
+      "entityType": "columns",
+      "table": "task_feedback_acknowledgment"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_acknowledged",
+      "entityType": "columns",
+      "table": "task_feedback_acknowledgment"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "parent_session_id",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "child_session_id",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "request_key",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "kind",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reply_to_id",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "body",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_message_id",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "source_call_id",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_created",
+      "entityType": "columns",
+      "table": "task_feedback"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "message_id",
+      "entityType": "columns",
+      "table": "session_message_usage"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_message_usage"
+    },
+    {
+      "type": "real",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "cost",
+      "entityType": "columns",
+      "table": "session_message_usage"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "tokens_input",
+      "entityType": "columns",
+      "table": "session_message_usage"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "tokens_output",
+      "entityType": "columns",
+      "table": "session_message_usage"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "tokens_reasoning",
+      "entityType": "columns",
+      "table": "session_message_usage"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "tokens_cache_read",
+      "entityType": "columns",
+      "table": "session_message_usage"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "tokens_cache_write",
+      "entityType": "columns",
+      "table": "session_message_usage"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "parts",
+      "entityType": "columns",
+      "table": "session_message_usage"
+    },
+    {
       "type": "integer",
       "notNull": false,
       "autoincrement": false,
@@ -2922,6 +3385,86 @@
       "autoincrement": false,
       "default": null,
       "generated": null,
+      "name": "stage_token",
+      "entityType": "columns",
+      "table": "event_payload_chunk"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reclaim_token",
+      "entityType": "columns",
+      "table": "event_payload_chunk"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "utf16_units",
+      "entityType": "columns",
+      "table": "event_payload_chunk"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "utf8_bytes",
+      "entityType": "columns",
+      "table": "event_payload_chunk"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "event_payload_contract"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "enabled",
+      "entityType": "columns",
+      "table": "event_payload_contract"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "3",
+      "generated": null,
+      "name": "contract_version",
+      "entityType": "columns",
+      "table": "event_payload_contract"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "activated_at",
+      "entityType": "columns",
+      "table": "event_payload_contract"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
       "name": "payload_id",
       "entityType": "columns",
       "table": "event_payload_meta"
@@ -2953,6 +3496,156 @@
       "default": null,
       "generated": null,
       "name": "time_touched",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "'legacy'",
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "stage_token",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "stage_generation",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "stage_expires_at",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pin_token",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pin_generation",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pin_expires_at",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reclaim_token",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "reclaim_expires_at",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "content_sha256",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "content_bytes",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "ready_at",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "ready_origin",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_claim_token",
+      "entityType": "columns",
+      "table": "event_payload_meta"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_decrement_token",
       "entityType": "columns",
       "table": "event_payload_meta"
     },
@@ -3273,6 +3966,16 @@
       "default": null,
       "generated": null,
       "name": "continuation_prompt",
+      "entityType": "columns",
+      "table": "goal_automation"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "staged_audit",
       "entityType": "columns",
       "table": "goal_automation"
     },
@@ -3813,6 +4516,26 @@
       "default": null,
       "generated": null,
       "name": "time_completed",
+      "entityType": "columns",
+      "table": "goal"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "time_active_ms",
+      "entityType": "columns",
+      "table": "goal"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_active_since",
       "entityType": "columns",
       "table": "goal"
     },
@@ -4915,6 +5638,416 @@
       "name": "last_seen_at",
       "entityType": "columns",
       "table": "oxp_correlation_ref"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": true,
+      "default": null,
+      "generated": null,
+      "name": "seq",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "activity_id",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "invocation_id",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "kind",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "event_id",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "event_type",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "event_version",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "1",
+      "generated": null,
+      "name": "canonical_version",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "'sha256'",
+      "generated": null,
+      "name": "digest_algorithm",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "payload_digest",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "payload_bytes",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "payload_storage",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "blob",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "payload_inline",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "payload_ref",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "'pending'",
+      "generated": null,
+      "name": "status",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "attempts",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "next_attempt_at",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "published_at",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "event_seq",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "quarantined_at",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_failure_code",
+      "entityType": "columns",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "payload_id",
+      "entityType": "columns",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "payload_bytes",
+      "entityType": "columns",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "type": "blob",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "payload",
+      "entityType": "columns",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "refs",
+      "entityType": "columns",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "retired_at",
+      "entityType": "columns",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "last_failure_code",
+      "entityType": "columns",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "invocation_id",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "activity_id",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "admitted_seq",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "settled_seq",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "'original'",
+      "generated": null,
+      "name": "request_provenance",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "'original'",
+      "generated": null,
+      "name": "outcome_provenance",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "'inline'",
+      "generated": null,
+      "name": "request_state",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "'inline'",
+      "generated": null,
+      "name": "outcome_state",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "truncated",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "redacted",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "false",
+      "generated": null,
+      "name": "media_omitted",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "migrated_from",
+      "entityType": "columns",
+      "table": "oxp_history_payload"
     },
     {
       "type": "text",
@@ -6347,6 +7480,16 @@
       "table": "message"
     },
     {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "recovery_state",
+      "entityType": "columns",
+      "table": "message"
+    },
+    {
       "type": "integer",
       "notNull": false,
       "autoincrement": false,
@@ -7538,6 +8681,136 @@
     },
     {
       "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "budget_id",
+      "entityType": "columns",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "fingerprint",
+      "entityType": "columns",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "outcome",
+      "entityType": "columns",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "requested_bytes",
+      "entityType": "columns",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "charged_bytes",
+      "entityType": "columns",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "session_recovery_budget"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_recovery_budget"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "boundary",
+      "entityType": "columns",
+      "table": "session_recovery_budget"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "limit_bytes",
+      "entityType": "columns",
+      "table": "session_recovery_budget"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "used_bytes",
+      "entityType": "columns",
+      "table": "session_recovery_budget"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "table": "session_recovery_budget"
+    },
+    {
+      "type": "text",
       "notNull": false,
       "autoincrement": false,
       "default": null,
@@ -8255,6 +9528,96 @@
       "name": "search_text",
       "entityType": "columns",
       "table": "session_tool_recall"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "message_id",
+      "entityType": "columns",
+      "table": "session_v1_generation_step"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_v1_generation_step"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "generation",
+      "entityType": "columns",
+      "table": "session_v1_generation_step"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "owner_id",
+      "entityType": "columns",
+      "table": "session_v1_generation_step"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "start_event_seq",
+      "entityType": "columns",
+      "table": "session_v1_generation_step"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "finish_event_seq",
+      "entityType": "columns",
+      "table": "session_v1_generation_step"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "state",
+      "entityType": "columns",
+      "table": "session_v1_generation_step"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "session_v1_recovery_backfill"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "0",
+      "generated": null,
+      "name": "watermark_rowid",
+      "entityType": "columns",
+      "table": "session_v1_recovery_backfill"
     },
     {
       "type": "text",
@@ -10832,6 +12195,21 @@
       "onUpdate": "NO ACTION",
       "onDelete": "CASCADE",
       "nameExplicit": false,
+      "name": "fk_session_execution_generation_protocol_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "session_execution_generation_protocol"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
       "name": "fk_session_execution_owner_session_id_session_id_fk",
       "entityType": "fks",
       "table": "session_execution_owner"
@@ -10895,6 +12273,96 @@
       "name": "fk_session_limit_recovery_session_id_session_id_fk",
       "entityType": "fks",
       "table": "session_limit_recovery"
+    },
+    {
+      "columns": [
+        "receipt_id"
+      ],
+      "tableTo": "task_feedback",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_task_feedback_acknowledgment_receipt_id_task_feedback_id_fk",
+      "entityType": "fks",
+      "table": "task_feedback_acknowledgment"
+    },
+    {
+      "columns": [
+        "observer_session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_task_feedback_acknowledgment_observer_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "task_feedback_acknowledgment"
+    },
+    {
+      "columns": [
+        "parent_session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_task_feedback_parent_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "task_feedback"
+    },
+    {
+      "columns": [
+        "child_session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_task_feedback_child_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "task_feedback"
+    },
+    {
+      "columns": [
+        "message_id"
+      ],
+      "tableTo": "message",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_session_message_usage_message_id_message_id_fk",
+      "entityType": "fks",
+      "table": "session_message_usage"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_session_message_usage_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "session_message_usage"
     },
     {
       "columns": [
@@ -11243,6 +12711,66 @@
     },
     {
       "columns": [
+        "activity_id"
+      ],
+      "tableTo": "oxp_parent_activity",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "nameExplicit": false,
+      "name": "fk_oxp_history_outbox_activity_id_oxp_parent_activity_id_fk",
+      "entityType": "fks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        "invocation_id"
+      ],
+      "tableTo": "oxp_invocation",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "nameExplicit": false,
+      "name": "fk_oxp_history_outbox_invocation_id_oxp_invocation_id_fk",
+      "entityType": "fks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        "payload_ref"
+      ],
+      "tableTo": "oxp_history_payload_snapshot",
+      "columnsTo": [
+        "payload_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "RESTRICT",
+      "nameExplicit": false,
+      "name": "fk_oxp_history_outbox_payload_ref_oxp_history_payload_snapshot_payload_id_fk",
+      "entityType": "fks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        "invocation_id"
+      ],
+      "tableTo": "oxp_invocation",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_oxp_history_payload_invocation_id_oxp_invocation_id_fk",
+      "entityType": "fks",
+      "table": "oxp_history_payload"
+    },
+    {
+      "columns": [
         "invocation_id"
       ],
       "tableTo": "oxp_invocation",
@@ -11588,6 +13116,36 @@
     },
     {
       "columns": [
+        "budget_id"
+      ],
+      "tableTo": "session_recovery_budget",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_session_recovery_budget_call_budget_id_session_recovery_budget_id_fk",
+      "entityType": "fks",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_session_recovery_budget_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "session_recovery_budget"
+    },
+    {
+      "columns": [
         "project_id"
       ],
       "tableTo": "project",
@@ -11660,6 +13218,36 @@
       "name": "fk_session_tool_recall_session_id_session_id_fk",
       "entityType": "fks",
       "table": "session_tool_recall"
+    },
+    {
+      "columns": [
+        "message_id"
+      ],
+      "tableTo": "message",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_session_v1_generation_step_message_id_message_id_fk",
+      "entityType": "fks",
+      "table": "session_v1_generation_step"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_session_v1_generation_step_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "session_v1_generation_step"
     },
     {
       "columns": [
@@ -12172,6 +13760,16 @@
     },
     {
       "columns": [
+        "session_id",
+        "generation"
+      ],
+      "nameExplicit": false,
+      "name": "session_execution_generation_protocol_pk",
+      "entityType": "pks",
+      "table": "session_execution_generation_protocol"
+    },
+    {
+      "columns": [
         "email",
         "url"
       ],
@@ -12311,6 +13909,24 @@
     },
     {
       "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "session_recovery_budget_call_pk",
+      "entityType": "pks",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "session_recovery_budget_pk",
+      "entityType": "pks",
+      "table": "session_recovery_budget"
+    },
+    {
+      "columns": [
         "session_id",
         "message_id",
         "tool_call_id",
@@ -12396,6 +14012,15 @@
       "nameExplicit": false,
       "name": "directory_maintenance_guard_pk",
       "table": "directory_maintenance_guard",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "approval_id"
+      ],
+      "nameExplicit": false,
+      "name": "docker_lifecycle_receipt_pk",
+      "table": "docker_lifecycle_receipt",
       "entityType": "pks"
     },
     {
@@ -12508,6 +14133,33 @@
     },
     {
       "columns": [
+        "receipt_id"
+      ],
+      "nameExplicit": false,
+      "name": "task_feedback_acknowledgment_pk",
+      "table": "task_feedback_acknowledgment",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "task_feedback_pk",
+      "table": "task_feedback",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "message_id"
+      ],
+      "nameExplicit": false,
+      "name": "session_message_usage_pk",
+      "table": "session_message_usage",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
         "id"
       ],
       "nameExplicit": false,
@@ -12540,6 +14192,15 @@
       "nameExplicit": false,
       "name": "device_pk",
       "table": "device",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "event_payload_contract_pk",
+      "table": "event_payload_contract",
       "entityType": "pks"
     },
     {
@@ -12711,6 +14372,33 @@
       "nameExplicit": false,
       "name": "ofxp_peer_pk",
       "table": "ofxp_peer",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "seq"
+      ],
+      "nameExplicit": false,
+      "name": "oxp_history_outbox_pk",
+      "table": "oxp_history_outbox",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "payload_id"
+      ],
+      "nameExplicit": false,
+      "name": "oxp_history_payload_snapshot_pk",
+      "table": "oxp_history_payload_snapshot",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "invocation_id"
+      ],
+      "nameExplicit": false,
+      "name": "oxp_history_payload_pk",
+      "table": "oxp_history_payload",
       "entityType": "pks"
     },
     {
@@ -12945,6 +14633,24 @@
       "nameExplicit": false,
       "name": "session_tool_recall_pk",
       "table": "session_tool_recall",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "message_id"
+      ],
+      "nameExplicit": false,
+      "name": "session_v1_generation_step_pk",
+      "table": "session_v1_generation_step",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "session_v1_recovery_backfill_pk",
+      "table": "session_v1_recovery_backfill",
       "entityType": "pks"
     },
     {
@@ -13229,6 +14935,20 @@
       "name": "directory_maintenance_guard_acquisition_idx",
       "entityType": "indexes",
       "table": "directory_maintenance_guard"
+    },
+    {
+      "columns": [
+        {
+          "value": "target_digest",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": "\"docker_lifecycle_receipt\".\"state\" IN ('started', 'ambiguous')",
+      "origin": "manual",
+      "name": "docker_lifecycle_active_target_idx",
+      "entityType": "indexes",
+      "table": "docker_lifecycle_receipt"
     },
     {
       "columns": [
@@ -13610,6 +15330,20 @@
       "isUnique": false,
       "where": null,
       "origin": "manual",
+      "name": "session_execution_generation_protocol_owner_idx",
+      "entityType": "indexes",
+      "table": "session_execution_generation_protocol"
+    },
+    {
+      "columns": [
+        {
+          "value": "owner_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
       "name": "session_execution_owner_owner_idx",
       "entityType": "indexes",
       "table": "session_execution_owner"
@@ -13769,6 +15503,86 @@
     {
       "columns": [
         {
+          "value": "child_session_id",
+          "isExpression": false
+        },
+        {
+          "value": "request_key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "task_feedback_child_request_idx",
+      "entityType": "indexes",
+      "table": "task_feedback"
+    },
+    {
+      "columns": [
+        {
+          "value": "parent_session_id",
+          "isExpression": false
+        },
+        {
+          "value": "time_created",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "task_feedback_parent_time_id_idx",
+      "entityType": "indexes",
+      "table": "task_feedback"
+    },
+    {
+      "columns": [
+        {
+          "value": "child_session_id",
+          "isExpression": false
+        },
+        {
+          "value": "kind",
+          "isExpression": false
+        },
+        {
+          "value": "time_created",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "task_feedback_child_kind_time_idx",
+      "entityType": "indexes",
+      "table": "task_feedback"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_message_usage_session_idx",
+      "entityType": "indexes",
+      "table": "session_message_usage"
+    },
+    {
+      "columns": [
+        {
           "value": "time_created",
           "isExpression": false
         }
@@ -13795,6 +15609,86 @@
       "where": null,
       "origin": "manual",
       "name": "event_payload_meta_orphan_idx",
+      "entityType": "indexes",
+      "table": "event_payload_meta"
+    },
+    {
+      "columns": [
+        {
+          "value": "state",
+          "isExpression": false
+        },
+        {
+          "value": "refs",
+          "isExpression": false
+        },
+        {
+          "value": "time_touched",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "event_payload_meta_state_refs_touched_idx",
+      "entityType": "indexes",
+      "table": "event_payload_meta"
+    },
+    {
+      "columns": [
+        {
+          "value": "state",
+          "isExpression": false
+        },
+        {
+          "value": "reclaim_expires_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "event_payload_meta_state_reclaim_expires_idx",
+      "entityType": "indexes",
+      "table": "event_payload_meta"
+    },
+    {
+      "columns": [
+        {
+          "value": "state",
+          "isExpression": false
+        },
+        {
+          "value": "refs",
+          "isExpression": false
+        },
+        {
+          "value": "pin_expires_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "event_payload_meta_state_refs_pin_expires_idx",
+      "entityType": "indexes",
+      "table": "event_payload_meta"
+    },
+    {
+      "columns": [
+        {
+          "value": "state",
+          "isExpression": false
+        },
+        {
+          "value": "stage_expires_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "event_payload_meta_state_stage_expires_idx",
       "entityType": "indexes",
       "table": "event_payload_meta"
     },
@@ -14545,6 +16439,156 @@
     {
       "columns": [
         {
+          "value": "event_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "oxp_history_outbox_canonical_event_id_idx",
+      "entityType": "indexes",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        {
+          "value": "invocation_id",
+          "isExpression": false
+        },
+        {
+          "value": "kind",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "oxp_history_outbox_canonical_invocation_kind_idx",
+      "entityType": "indexes",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        {
+          "value": "next_attempt_at",
+          "isExpression": false
+        },
+        {
+          "value": "seq",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"oxp_history_outbox\".\"status\" = 'pending'",
+      "origin": "manual",
+      "name": "oxp_history_outbox_canonical_pending_due_idx",
+      "entityType": "indexes",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        {
+          "value": "activity_id",
+          "isExpression": false
+        },
+        {
+          "value": "seq",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"oxp_history_outbox\".\"status\" = 'pending'",
+      "origin": "manual",
+      "name": "oxp_history_outbox_canonical_pending_activity_idx",
+      "entityType": "indexes",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        {
+          "value": "payload_ref",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "oxp_history_outbox_canonical_payload_ref_idx",
+      "entityType": "indexes",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        {
+          "value": "quarantined_at",
+          "isExpression": false
+        },
+        {
+          "value": "seq",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"oxp_history_outbox\".\"status\" = 'quarantined'",
+      "origin": "manual",
+      "name": "oxp_history_outbox_canonical_quarantined_idx",
+      "entityType": "indexes",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        {
+          "value": "status",
+          "isExpression": false
+        },
+        {
+          "value": "published_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "oxp_history_outbox_canonical_status_published_idx",
+      "entityType": "indexes",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "columns": [
+        {
+          "value": "refs",
+          "isExpression": false
+        },
+        {
+          "value": "retired_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "oxp_history_payload_snapshot_refs_retired_idx",
+      "entityType": "indexes",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "columns": [
+        {
+          "value": "activity_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "oxp_history_payload_activity_idx",
+      "entityType": "indexes",
+      "table": "oxp_history_payload"
+    },
+    {
+      "columns": [
+        {
           "value": "kind",
           "isExpression": false
         },
@@ -14929,6 +16973,50 @@
         {
           "value": "session_id",
           "isExpression": false
+        },
+        {
+          "value": "time_created",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"message\".\"recovery_state\" IS NULL OR \"message\".\"recovery_state\" = 'assistant_open'",
+      "origin": "manual",
+      "name": "message_session_recovery_candidate_idx",
+      "entityType": "indexes",
+      "table": "message"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "time_updated",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"message\".\"recovery_state\" IS NULL OR \"message\".\"recovery_state\" = 'assistant_open'",
+      "origin": "manual",
+      "name": "message_session_recovery_updated_idx",
+      "entityType": "indexes",
+      "table": "message"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
         }
       ],
       "isUnique": false,
@@ -14995,6 +17083,20 @@
       "where": "\"part\".\"context_opaque\" = 1",
       "origin": "manual",
       "name": "part_session_opaque_context_probe_idx",
+      "entityType": "indexes",
+      "table": "part"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "\"part\".\"context_compaction\" = 1",
+      "origin": "manual",
+      "name": "part_session_compaction_probe_idx",
       "entityType": "indexes",
       "table": "part"
     },
@@ -15407,6 +17509,34 @@
     {
       "columns": [
         {
+          "value": "budget_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_recovery_budget_call_budget_idx",
+      "entityType": "indexes",
+      "table": "session_recovery_budget_call"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_recovery_budget_session_idx",
+      "entityType": "indexes",
+      "table": "session_recovery_budget"
+    },
+    {
+      "columns": [
+        {
           "value": "project_id",
           "isExpression": false
         }
@@ -15679,6 +17809,32 @@
       "name": "session_tool_recall_session_tool_time_idx",
       "entityType": "indexes",
       "table": "session_tool_recall"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "generation",
+          "isExpression": false
+        },
+        {
+          "value": "state",
+          "isExpression": false
+        },
+        {
+          "value": "message_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_v1_generation_step_generation_state_idx",
+      "entityType": "indexes",
+      "table": "session_v1_generation_step"
     },
     {
       "columns": [
@@ -16731,6 +18887,36 @@
       "table": "directory_maintenance_guard"
     },
     {
+      "value": "\"operation\" IN ('start', 'stop', 'restart')",
+      "name": "docker_lifecycle_operation_check",
+      "entityType": "checks",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "value": "\"state\" IN ('started', 'verified', 'not_dispatched', 'ambiguous')",
+      "name": "docker_lifecycle_state_check",
+      "entityType": "checks",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "value": "\"approved_at\" <= \"started_at\" AND \"started_at\" < \"expires_at\" AND (\"expires_at\" - \"approved_at\") <= 300000",
+      "name": "docker_lifecycle_time_check",
+      "entityType": "checks",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "value": "(\"state\" = 'started' AND \"settled_at\" IS NULL AND \"evidence_digest\" IS NULL) OR (\"state\" <> 'started' AND \"settled_at\" IS NOT NULL AND \"settled_at\" >= \"started_at\" AND \"evidence_digest\" IS NOT NULL)",
+      "name": "docker_lifecycle_settlement_check",
+      "entityType": "checks",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
+      "value": "length(\"approval_id\") = 64 AND length(\"principal_digest\") = 64 AND length(\"target_digest\") = 64 AND length(\"plan_fingerprint\") = 64 AND length(\"claim_digest\") = 64 AND (\"evidence_digest\" IS NULL OR length(\"evidence_digest\") = 64)",
+      "name": "docker_lifecycle_digest_check",
+      "entityType": "checks",
+      "table": "docker_lifecycle_receipt"
+    },
+    {
       "value": "\"binding_state\" in ('handoff_pending', 'active', 'reconcile_required', 'quarantined', 'retired')",
       "name": "managed_worktree_binding_state_check",
       "entityType": "checks",
@@ -16941,6 +19127,30 @@
       "table": "provider_route_policy_cursor"
     },
     {
+      "value": "\"id\" = 1",
+      "name": "event_payload_contract_id_check",
+      "entityType": "checks",
+      "table": "event_payload_contract"
+    },
+    {
+      "value": "\"enabled\" in (0, 1)",
+      "name": "event_payload_contract_enabled_check",
+      "entityType": "checks",
+      "table": "event_payload_contract"
+    },
+    {
+      "value": "\"contract_version\" = 3",
+      "name": "event_payload_contract_version_check",
+      "entityType": "checks",
+      "table": "event_payload_contract"
+    },
+    {
+      "value": "(\"enabled\" = 0 and \"activated_at\" is null) or (\"enabled\" = 1 and \"activated_at\" is not null)",
+      "name": "event_payload_contract_activation_check",
+      "entityType": "checks",
+      "table": "event_payload_contract"
+    },
+    {
       "value": "length(\"operation\") BETWEEN 1 AND 128",
       "name": "ofxp_invocation_operation_len",
       "entityType": "checks",
@@ -16953,10 +19163,913 @@
       "table": "ofxp_peer_grant"
     },
     {
+      "value": "length(\"event_id\") > 0 AND length(\"event_type\") > 0",
+      "name": "oxp_history_outbox_identity_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"kind\" IN ('admitted', 'settled')",
+      "name": "oxp_history_outbox_kind_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"status\" IN ('pending', 'published', 'quarantined')",
+      "name": "oxp_history_outbox_status_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"digest_algorithm\" = 'sha256'",
+      "name": "oxp_history_outbox_algorithm_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"payload_storage\" IN ('inline', 'content_addressed')",
+      "name": "oxp_history_outbox_storage_enum_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"event_version\" > 0 AND \"canonical_version\" > 0",
+      "name": "oxp_history_outbox_versions_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"attempts\" >= 0 AND \"next_attempt_at\" >= 0",
+      "name": "oxp_history_outbox_attempts_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"created_at\" > 0",
+      "name": "oxp_history_outbox_created_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "length(\"payload_digest\") = 64 AND \"payload_digest\" NOT GLOB '*[^0-9a-f]*'",
+      "name": "oxp_history_outbox_digest_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "(\"payload_storage\" = 'inline' AND \"payload_inline\" IS NOT NULL AND \"payload_ref\" IS NULL) OR (\"payload_storage\" = 'content_addressed' AND \"payload_ref\" IS NOT NULL AND \"payload_inline\" IS NULL)",
+      "name": "oxp_history_outbox_storage_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"payload_inline\" IS NULL OR (typeof(\"payload_inline\") = 'blob' AND \"payload_bytes\" = length(\"payload_inline\") AND \"payload_bytes\" BETWEEN 1 AND 65536)",
+      "name": "oxp_history_outbox_inline_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"payload_storage\" <> 'content_addressed' OR (\"payload_bytes\" > 65536 AND \"payload_bytes\" <= 1048576 AND \"payload_ref\" = 'sha256:' || \"payload_digest\")",
+      "name": "oxp_history_outbox_content_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "(\n        (\"status\" = 'pending' AND \"published_at\" IS NULL AND \"event_seq\" IS NULL AND \"quarantined_at\" IS NULL AND (\n          (\"attempts\" = 0 AND \"last_failure_code\" IS NULL AND \"next_attempt_at\" = 0) OR\n          (\"attempts\" > 0 AND \"last_failure_code\" IS NOT NULL AND \"next_attempt_at\" > 0)\n        ))\n        OR (\"status\" = 'published' AND \"published_at\" IS NOT NULL AND \"event_seq\" IS NOT NULL AND \"quarantined_at\" IS NULL AND \"last_failure_code\" IS NULL)\n        OR (\"status\" = 'quarantined' AND \"quarantined_at\" IS NOT NULL AND \"last_failure_code\" IS NOT NULL AND \"published_at\" IS NULL AND \"event_seq\" IS NULL)\n      )",
+      "name": "oxp_history_outbox_status_timestamp_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "\"last_failure_code\" IS NULL OR (length(\"last_failure_code\") BETWEEN 1 AND 64 AND \"last_failure_code\" NOT GLOB '*[^A-Za-z0-9_.:-]*')",
+      "name": "oxp_history_outbox_failure_code_check",
+      "entityType": "checks",
+      "table": "oxp_history_outbox"
+    },
+    {
+      "value": "length(\"payload_id\") = 71 AND substr(\"payload_id\", 1, 7) = 'sha256:' AND substr(\"payload_id\", 8) NOT GLOB '*[^0-9a-f]*'",
+      "name": "oxp_history_payload_snapshot_id_check",
+      "entityType": "checks",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "value": "\"payload_bytes\" > 65536 AND \"payload_bytes\" <= 1048576",
+      "name": "oxp_history_payload_snapshot_bytes_check",
+      "entityType": "checks",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "value": "typeof(\"payload\") = 'blob'",
+      "name": "oxp_history_payload_snapshot_blob_check",
+      "entityType": "checks",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "value": "length(\"payload\") = \"payload_bytes\"",
+      "name": "oxp_history_payload_snapshot_length_check",
+      "entityType": "checks",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "value": "\"refs\" >= 0",
+      "name": "oxp_history_payload_snapshot_refs_check",
+      "entityType": "checks",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "value": "\"retired_at\" IS NULL OR \"refs\" = 0",
+      "name": "oxp_history_payload_snapshot_retired_check",
+      "entityType": "checks",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "value": "\"created_at\" > 0",
+      "name": "oxp_history_payload_snapshot_created_check",
+      "entityType": "checks",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
+      "value": "\"last_failure_code\" IS NULL OR (length(\"last_failure_code\") BETWEEN 1 AND 64 AND \"last_failure_code\" NOT GLOB '*[^A-Za-z0-9_.:-]*')",
+      "name": "oxp_history_payload_snapshot_failure_code_check",
+      "entityType": "checks",
+      "table": "oxp_history_payload_snapshot"
+    },
+    {
       "value": "\"task_id\" != \"depends_on_task_id\"",
       "name": "swarm_task_dependency_no_self_check",
       "entityType": "checks",
       "table": "swarm_task_dependency"
+    },
+    {
+      "name": "supervision_action_claim",
+      "entityType": "tables"
+    },
+    {
+      "name": "supervision_completion_review_claim",
+      "entityType": "tables"
+    },
+    {
+      "name": "supervision_decision",
+      "entityType": "tables"
+    },
+    {
+      "name": "supervision_pair",
+      "entityType": "tables"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "call_key",
+      "entityType": "columns",
+      "table": "supervision_action_claim"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "supervision_id",
+      "entityType": "columns",
+      "table": "supervision_action_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "epoch",
+      "entityType": "columns",
+      "table": "supervision_action_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "objective_revision",
+      "entityType": "columns",
+      "table": "supervision_action_claim"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "decision_id",
+      "entityType": "columns",
+      "table": "supervision_action_claim"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "action_digest",
+      "entityType": "columns",
+      "table": "supervision_action_claim"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "owner_id",
+      "entityType": "columns",
+      "table": "supervision_action_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "execution_generation",
+      "entityType": "columns",
+      "table": "supervision_action_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "supervision_action_claim"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "candidate_key",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "supervision_id",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "epoch",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "objective_revision",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "pair_revision",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "decision_id",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "owner_id",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "execution_generation",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "worker_root_message_id",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "attempt_id",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "canonical_evidence",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "correction_input_id",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "failure_reason",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "operator_ended_at",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "supervision_decision"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "supervision_id",
+      "entityType": "columns",
+      "table": "supervision_decision"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "epoch",
+      "entityType": "columns",
+      "table": "supervision_decision"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "objective_revision",
+      "entityType": "columns",
+      "table": "supervision_decision"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "decision",
+      "entityType": "columns",
+      "table": "supervision_decision"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "disposition",
+      "entityType": "columns",
+      "table": "supervision_decision"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "detail",
+      "entityType": "columns",
+      "table": "supervision_decision"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "supervision_decision"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "table": "supervision_decision"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "worker_session_id",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "supervision_id",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "auditor_session_id",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "scope",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "policy",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "enabled",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "epoch",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "revision",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "activation_revision",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "objective_revision",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "completion_consent",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "created_at",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "updated_at",
+      "entityType": "columns",
+      "table": "supervision_pair"
+    },
+    {
+      "columns": [
+        "supervision_id"
+      ],
+      "tableTo": "supervision_pair",
+      "columnsTo": [
+        "supervision_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_supervision_action_claim_supervision_id_supervision_pair_supervision_id_fk",
+      "entityType": "fks",
+      "table": "supervision_action_claim"
+    },
+    {
+      "columns": [
+        "decision_id"
+      ],
+      "tableTo": "supervision_decision",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_supervision_action_claim_decision_id_supervision_decision_id_fk",
+      "entityType": "fks",
+      "table": "supervision_action_claim"
+    },
+    {
+      "columns": [
+        "supervision_id"
+      ],
+      "tableTo": "supervision_pair",
+      "columnsTo": [
+        "supervision_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_supervision_completion_review_claim_supervision_id_supervision_pair_supervision_id_fk",
+      "entityType": "fks",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "columns": [
+        "supervision_id"
+      ],
+      "tableTo": "supervision_pair",
+      "columnsTo": [
+        "supervision_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_supervision_decision_supervision_id_supervision_pair_supervision_id_fk",
+      "entityType": "fks",
+      "table": "supervision_decision"
+    },
+    {
+      "columns": [
+        "worker_session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_supervision_pair_worker_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "supervision_pair"
+    },
+    {
+      "columns": [
+        "auditor_session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "SET NULL",
+      "nameExplicit": false,
+      "name": "fk_supervision_pair_auditor_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "supervision_pair"
+    },
+    {
+      "columns": [
+        "call_key"
+      ],
+      "nameExplicit": false,
+      "name": "supervision_action_claim_pk",
+      "table": "supervision_action_claim",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "candidate_key"
+      ],
+      "nameExplicit": false,
+      "name": "supervision_completion_review_claim_pk",
+      "table": "supervision_completion_review_claim",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "supervision_decision_pk",
+      "table": "supervision_decision",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "worker_session_id"
+      ],
+      "nameExplicit": false,
+      "name": "supervision_pair_pk",
+      "table": "supervision_pair",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        {
+          "value": "decision_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "supervision_action_claim_decision_idx",
+      "entityType": "indexes",
+      "table": "supervision_action_claim"
+    },
+    {
+      "columns": [
+        {
+          "value": "supervision_id",
+          "isExpression": false
+        },
+        {
+          "value": "epoch",
+          "isExpression": false
+        },
+        {
+          "value": "objective_revision",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "supervision_action_claim_pair_idx",
+      "entityType": "indexes",
+      "table": "supervision_action_claim"
+    },
+    {
+      "columns": [
+        {
+          "value": "decision_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "supervision_completion_review_claim_decision_idx",
+      "entityType": "indexes",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "columns": [
+        {
+          "value": "correction_input_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "supervision_completion_correction_input_idx",
+      "entityType": "indexes",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "columns": [
+        {
+          "value": "supervision_id",
+          "isExpression": false
+        },
+        {
+          "value": "epoch",
+          "isExpression": false
+        },
+        {
+          "value": "objective_revision",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "supervision_completion_review_claim_pair_idx",
+      "entityType": "indexes",
+      "table": "supervision_completion_review_claim"
+    },
+    {
+      "columns": [
+        {
+          "value": "supervision_id",
+          "isExpression": false
+        },
+        {
+          "value": "created_at",
+          "isExpression": false
+        },
+        {
+          "value": "id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "supervision_decision_history_idx",
+      "entityType": "indexes",
+      "table": "supervision_decision"
+    },
+    {
+      "columns": [
+        {
+          "value": "supervision_id",
+          "isExpression": false
+        },
+        {
+          "value": "epoch",
+          "isExpression": false
+        },
+        {
+          "value": "objective_revision",
+          "isExpression": false
+        },
+        {
+          "value": "disposition",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "supervision_decision_pending_idx",
+      "entityType": "indexes",
+      "table": "supervision_decision"
+    },
+    {
+      "columns": [
+        {
+          "value": "auditor_session_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "origin": "manual",
+      "name": "supervision_pair_auditor_idx",
+      "entityType": "indexes",
+      "table": "supervision_pair"
+    },
+    {
+      "columns": [
+        "supervision_id"
+      ],
+      "nameExplicit": false,
+      "name": "supervision_pair_supervision_id_unique",
+      "entityType": "uniques",
+      "table": "supervision_pair"
+    },
+    {
+      "value": "\"disposition\" in ('issued','admitted','applied','acknowledged','superseded','rejected','expired','unknown')",
+      "name": "supervision_decision_disposition_check",
+      "entityType": "checks",
+      "table": "supervision_decision"
+    },
+    {
+      "value": "\"epoch\" > 0 and \"revision\" >= \"activation_revision\" and \"activation_revision\" > 0 and \"objective_revision\" > 0",
+      "name": "supervision_pair_revision_check",
+      "entityType": "checks",
+      "table": "supervision_pair"
     }
   ],
   "renames": []

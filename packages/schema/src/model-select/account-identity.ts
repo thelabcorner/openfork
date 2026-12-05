@@ -1,14 +1,24 @@
 import {
+  barePricingModelID,
   baseModelID,
   isAccountQualified,
   joinAccountModelID,
   splitAccountModelID,
+  stripModelDecorations,
   type AccountModelParts,
+  type ModelIdentityParts,
 } from "../model-account-identity"
 import { MULTI_ACCOUNT_PROVIDERS, type MultiAccountProvider } from "./multi-account-providers"
 
-export { baseModelID, isAccountQualified, joinAccountModelID, splitAccountModelID }
-export type { AccountModelParts }
+export {
+  barePricingModelID,
+  baseModelID,
+  isAccountQualified,
+  joinAccountModelID,
+  splitAccountModelID,
+  stripModelDecorations,
+}
+export type { AccountModelParts, ModelIdentityParts }
 
 const providers = Object.values(MULTI_ACCOUNT_PROVIDERS)
 

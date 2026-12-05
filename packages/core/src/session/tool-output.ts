@@ -45,6 +45,20 @@ export function splitText(value: string, maxCodePoints = CHUNK_CODE_POINTS) {
   return chunks
 }
 
+/** Unicode code-point length without allocating a whole-output Array.from array. */
+function codePointCount(value: string): number {
+  let count = 0
+  for (const _ of value) count++
+  return count
+}
+
+/** Count lines without allocating one regex match entry per newline. */
+function newlineCount(value: string): number {
+  let count = 0
+  for (let index = 0; index < value.length; index++) if (value.charCodeAt(index) === 10) count++
+  return count
+}
+
 function takeCodePoints(value: string, count: number) {
   let end = 0
   let seen = 0
@@ -67,7 +81,7 @@ export function createChunkBuffer(maxCodePoints = CHUNK_CODE_POINTS) {
     },
     push(value: string) {
       pending += value
-      pendingCodePoints += Array.from(value).length
+      pendingCodePoints += codePointCount(value)
       const ready: string[] = []
       while (pendingCodePoints >= maxCodePoints) {
         const taken = takeCodePoints(pending, maxCodePoints)
@@ -165,8 +179,11 @@ export const begin = Effect.fn("SessionToolOutput.begin")(function* (owner: Owne
 export const persist = Effect.fn("SessionToolOutput.persist")(function* (owner: Owner, value: string) {
   const { db } = yield* Database.Service
   const chunks = splitText(value)
-  const lines = (value.match(/\n/g) ?? []).length
-  const totalChars = Array.from(value).length
+  const lines = newlineCount(value)
+  // Reuse splitText's code-point offsets; only the final bounded chunk needs
+  // an additional count, rather than allocating an array for the full output.
+  const lastChunk = chunks.at(-1)
+  const totalChars = lastChunk ? lastChunk.startOffset + codePointCount(lastChunk.text) : 0
   yield* assertDurableToolCall(owner)
   yield* db
     .transaction(
@@ -250,6 +267,10 @@ export const append = Effect.fn("SessionToolOutput.append")(function* (
   value: string,
 ) {
   if (!value) return
+  // Do potentially large text scans before taking the single SQLite writer
+  // permit: tool-output metadata cannot delay unrelated Session statements.
+  const totalChars = startOffset + codePointCount(value)
+  const totalLines = newlineCount(value)
   const { db } = yield* Database.Service
   yield* db
     .transaction(
@@ -281,8 +302,8 @@ export const append = Effect.fn("SessionToolOutput.append")(function* (
           yield* tx
             .update(SessionToolOutputTable)
             .set({
-              total_chars: startOffset + Array.from(value).length,
-              total_lines: sql<number>`coalesce(${SessionToolOutputTable.total_lines}, 0) + ${((value.match(/\n/g) ?? []).length)}`,
+               total_chars: totalChars,
+               total_lines: sql<number>`coalesce(${SessionToolOutputTable.total_lines}, 0) + ${totalLines}`,
             })
             .where(and(ownerWhere(owner), eq(SessionToolOutputTable.chunk_index, -1)))
             .run()
@@ -307,7 +328,20 @@ export const finish = Effect.fn("SessionToolOutput.finish")(function* (owner: Ow
 
 export const page = Effect.fn("SessionToolOutput.page")(function* (input: Owner & { offset: number }) {
   const { readDb } = yield* Database.Service
-  const offset = Math.max(0, Math.floor(input.offset))
+  return yield* pageFrom(readDb, input)
+})
+
+/**
+ * Reader-parameterized variant for callers that already own a read connection
+ * (for example the bounded Session source reader). Same owner identity, same
+ * code-point paging, same completeness semantics as page().
+ */
+export const pageFrom = (readDb: Database.Interface["db"], input: Owner & { offset: number }) =>
+  Effect.gen(function* () {
+  // Cursors are code-point offsets. Invalid offsets must not be coerced into
+  // apparently successful empty pages or non-advancing continuations.
+  if (!Number.isSafeInteger(input.offset) || input.offset < 0) return undefined
+  const offset = input.offset
   const header = yield* readDb
     .select({ totalChars: SessionToolOutputTable.total_chars, totalLines: SessionToolOutputTable.total_lines, complete: SessionToolOutputTable.complete })
     .from(SessionToolOutputTable)
@@ -316,6 +350,7 @@ export const page = Effect.fn("SessionToolOutput.page")(function* (input: Owner 
     .pipe(Effect.orDie)
   if (!header) return undefined
   const totalChars = header.totalChars ?? 0
+  if (!Number.isSafeInteger(totalChars) || totalChars < 0 || offset > totalChars) return undefined
   const end = Math.min(totalChars, offset + PAGE_CODE_POINTS)
   const rows = end <= offset ? [] : yield* readDb
     .select({ text: SessionToolOutputTable.text, startOffset: SessionToolOutputTable.start_offset })
@@ -335,15 +370,35 @@ export const page = Effect.fn("SessionToolOutput.page")(function* (input: Owner 
     .pipe(Effect.orDie)
   let remaining = PAGE_CODE_POINTS
   let text = ""
+  let expected = offset
+  let first = true
   for (const row of rows) {
     if (remaining <= 0) break
-    const value = row.text ?? ""
-    const from = Math.max(0, offset - row.startOffset)
-    const selected = Array.from(value).slice(from, from + remaining)
+    if (typeof row.text !== "string" || row.text.length === 0) return undefined
+    const points = Array.from(row.text)
+    const start = row.startOffset
+    const chunkEnd = start + points.length
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(chunkEnd)) return undefined
+    if (first) {
+      // A page may start inside one valid chunk; that chunk must cover offset.
+      if (start > offset || chunkEnd <= offset) return undefined
+      first = false
+    } else if (start !== expected) {
+      // Reject gaps, overlaps and reordered chunks rather than concatenating
+      // discontiguous data under a misleading complete retention header.
+      return undefined
+    }
+    const from = expected - start
+    const selected = points.slice(from, from + remaining)
+    if (!selected.length) return undefined
     text += selected.join("")
+    expected += selected.length
     remaining -= selected.length
   }
-  const actualEnd = offset + Array.from(text).length
+  // A completed header alone does not prove contiguous chunk coverage.
+  // Missing middle/tail chunks must not produce an empty, looping cursor.
+  if (expected < end) return undefined
+  const actualEnd = expected
   return {
     text,
     offset,

@@ -1,10 +1,24 @@
 import { describe, expect, test } from "bun:test"
 import { promises as fs } from "node:fs"
 import path from "node:path"
+import ts from "typescript"
 
 const oxp = import.meta.dir
 const main = path.resolve(oxp, "..")
 const desktop = path.resolve(oxp, "../../..")
+
+function controllerMethod(source: string, name: string) {
+  const file = ts.createSourceFile("controller.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const declaration = file.statements.find(
+    (node): node is ts.ClassDeclaration => ts.isClassDeclaration(node) && node.name?.text === "OxpController",
+  )
+  const method = declaration?.members.find(
+    (member): member is ts.MethodDeclaration =>
+      ts.isMethodDeclaration(member) && ts.isIdentifier(member.name) && member.name.text === name,
+  )
+  if (!method) throw new Error(`OxpController.${name} not found`)
+  return method.getText(file)
+}
 
 describe("OXP Gate M standalone-replacement boundary", () => {
   test("owns close-to-tray, start-hidden, tray Quit, and platform login startup in Electron main", async () => {
@@ -32,11 +46,22 @@ describe("OXP Gate M standalone-replacement boundary", () => {
       fs.readFile(path.join(oxp, "controller.ts"), "utf8"),
       fs.readFile(path.join(main, "index.ts"), "utf8"),
     ])
-    const shutdown = controller.slice(controller.indexOf("private async shutdownNow()"))
+    const shutdown = controllerMethod(controller, "shutdownNow")
+    const publicShutdown = controllerMethod(controller, "shutdown")
     expect(shutdown.indexOf("this.shuttingDown = true")).toBeGreaterThan(-1)
     expect(shutdown.indexOf("await this.operation.catch")).toBeGreaterThan(shutdown.indexOf("this.shuttingDown = true"))
-    expect(shutdown.indexOf("await this.stopTunnelOnly()")).toBeGreaterThan(shutdown.indexOf("await this.operation.catch"))
-    expect(shutdown.indexOf('sidecar.request({ action: "stop" })')).toBeGreaterThan(shutdown.indexOf("await this.stopTunnelOnly()"))
+    expect(publicShutdown).toContain("shutdownInFlight ??=")
+    const drain = shutdown.indexOf("await this.operation.catch")
+    const retirement = /await this\.(\w+)\(\)/.exec(shutdown.slice(drain))
+    expect(retirement).not.toBeNull()
+    let retirementMethod = controllerMethod(controller, retirement![1])
+    for (let depth = 0; depth < 4 && !retirementMethod.includes(".stop("); depth += 1) {
+      const nested = /await this\.(\w+)\(/.exec(retirementMethod)
+      if (!nested) break
+      retirementMethod = controllerMethod(controller, nested[1])
+    }
+    expect(retirementMethod).toContain(".stop()")
+    expect(shutdown.indexOf('action: "stop"')).toBeGreaterThan(drain + retirement!.index)
     const quit = mainSource.slice(mainSource.indexOf('app.on("before-quit"'), mainSource.indexOf('app.on("will-quit"'))
     expect(quit).toContain("event.preventDefault()")
     expect(quit).toContain("stopSidecars()")
@@ -55,7 +80,12 @@ describe("OXP Gate M standalone-replacement boundary", () => {
     expect(migration).toContain("autoConnect: false")
     expect(controller).toContain("if (!current.migration.canRetire)")
     expect(controller).toContain("Verify a live OXP tunnel connection before disabling")
-    expect(controller).toContain("this.tunnelReport.state === \"connected\"")
+    const projection = controllerMethod(controller, "projectState")
+    const verified = projection.slice(projection.indexOf("const migrationVerified"), projection.indexOf("return {"))
+    expect(verified).toMatch(/endpoint\.state\s*===\s*["']ready["']/)
+    expect(verified).toMatch(/endpointGeneration\.current\(\)/)
+    expect(verified).toMatch(/connected/)
+    expect(verified).toMatch(/HandshakeAt/)
   })
 
   test("packaging carries one pinned tunnel runtime plus license/SBOM verification", async () => {
@@ -70,6 +100,6 @@ describe("OXP Gate M standalone-replacement boundary", () => {
     expect(verifier).toContain('["VERSION", "LICENSE", "NOTICE"]')
     expect(verifier).toContain(".spdx.json")
     expect(verifier).toContain('["--version"]')
-    expect(fetcher).toContain('const VERSION = "v0.0.14"')
+    expect(fetcher).toContain('const VERSION = "v0.0.21"')
   })
 })

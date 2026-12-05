@@ -21,6 +21,7 @@ import { ProjectAvatar } from "@opencode-ai/ui/v2/project-avatar-v2"
 import type { Session } from "@opencode-ai/sdk/v2"
 import type { Info as SessionTelemetryInfo } from "@opencode-ai/schema/session-telemetry"
 import type { ServerCtx } from "@/context/global"
+import type { SessionGroupEntry } from "@/context/session-groups"
 import { useLanguage } from "@/context/language"
 import { getProjectAvatarVariant, type LocalProject } from "@/context/layout"
 import { ServerConnection } from "@/context/server"
@@ -48,6 +49,7 @@ import {
 } from "./session-preview-rows"
 import { previewSparseSummary, samePreviewSummary } from "./session-preview-summary"
 import { previewTelemetryIDs, samePreviewTelemetryIDs } from "./session-preview-telemetry"
+import { buildGroupAggregate, previewScopeOf, sameGroupAggregate } from "./group-aggregate"
 import "./session-preview-card.css"
 
 export const GROUP_PREVIEW_PAGE = 80
@@ -76,6 +78,7 @@ const SPECIAL_AGENT_LABEL_KEYS: Record<string, string> = {
   prompt_revisor: "sessionPreview.specialAgent.promptRevisor",
   session_title: "sessionPreview.specialAgent.sessionTitle",
   spad_auditor: "sessionPreview.specialAgent.spadAuditor",
+  supervision_auditor: "sessionPreview.specialAgent.supervisionAuditor",
 }
 
 function sectionIcon(kind: SessionPreviewSectionKind | "special") {
@@ -134,6 +137,11 @@ export function SessionPreviewCard(props: {
   data: SessionPreviewData
   relationships: () => SessionPreviewRelationships | undefined
   currentSessionID?: string
+  /** Explicit group identity. A group preview NEVER derives its scope from a
+   * representative/selected session; this prop is the only group signal. */
+  groupID?: string
+  /** Authoritative group roster snapshot, supplied by the owning adapter. */
+  group?: () => SessionGroupEntry | undefined
   /** Optional identity for adapters that reuse one physical card across tabs. */
   previewKey?: string
   server?: ServerConnection.Key
@@ -182,7 +190,8 @@ export function SessionPreviewCard(props: {
 
   const serverCtx = () => props.serverCtx?.()
   const relationships = createMemo(() => props.relationships())
-  const isGroupTab = () => !props.currentSessionID
+  const scope = () => previewScopeOf({ groupID: props.groupID, sessionID: props.currentSessionID })
+  const isGroupTab = () => scope()?.kind === "group"
 
   const totalCount = createMemo(() => previewRelationshipCount(relationships()))
   const sessionWeights = createMemo(() => previewSessionWeights(relationships()))
@@ -499,7 +508,7 @@ export function SessionPreviewCard(props: {
   }
 
   // ---- Presentation -----------------------------------------------------
-  const headerSessionID = () => props.currentSessionID
+  const headerSessionID = () => (isGroupTab() ? undefined : props.currentSessionID)
   const headerSession = () => {
     const id = headerSessionID()
     return id ? peek(id) : undefined
@@ -524,6 +533,33 @@ export function SessionPreviewCard(props: {
     const cost = headerSession()?.cost ?? 0
     return cost > 0 ? formatUSD(cost, language.locale()) : undefined
   }
+  // One bounded, O(1)-per-member aggregate from the authoritative roster and
+  // already-materialized session rows. Recomputed only while visible. It is
+  // never derived from the card's visible/virtualized member rows: offscreen
+  // members and archived members still count toward group identity and usage.
+  const groupAggregate = createMemo(
+    () => {
+      if (!isGroupTab() || !props.active()) return undefined
+      const group = props.group?.()
+      const ctx = serverCtx()
+      if (!group || !ctx) return undefined
+      const data = ctx.sync.session.data
+      return buildGroupAggregate({
+        group,
+        peek: (id) => ctx.sync.session.peek(id),
+        statuses: data?.session_status ?? {},
+        paused: data?.paused ?? {},
+        permissions: data?.permission ?? {},
+        questions: data?.question ?? {},
+        telemetry: (id) => ctx.sync.telemetry.get(id),
+      })
+    },
+    undefined,
+    { equals: sameGroupAggregate },
+  )
+  const compactNumber = createMemo(() => new Intl.NumberFormat(language.locale(), { notation: "compact", maximumFractionDigits: 1 }))
+  const groupTokenTotal = (value: NonNullable<ReturnType<typeof buildGroupAggregate>["tokens"]>) =>
+    value.input + value.output + value.reasoning + value.cacheRead + value.cacheWrite
   // "opencode  ~/WebstormProjects" reads better than repeating the project
   // folder at the end of its own path.
   const pathParent = () => {
@@ -575,7 +611,7 @@ export function SessionPreviewCard(props: {
             {props.data.title}
           </span>
           <Show when={isGroupTab() && totalCount() > 0}>
-            <span data-slot="count">{totalCount()}</span>
+            <span data-slot="count" data-scope="group">{groupAggregate()?.memberCount ?? totalCount()}</span>
           </Show>
         </div>
 
@@ -662,6 +698,74 @@ export function SessionPreviewCard(props: {
           </div>
         </Show>
       </div>
+
+      {/* ---- Group scope: aggregate of the GROUP, not its lead session ---- */}
+      <Show when={isGroupTab() && groupAggregate()}>
+        {(aggregate) => (
+          <div data-slot="group-stats" data-preview-scope="group" data-coverage={aggregate().coverage.complete ? "complete" : aggregate().coverage.known > 0 ? "partial" : "unknown"}>
+            <Show when={aggregate().summary.waiting > 0}>
+              <span data-slot="stat" data-tone="warning">
+                {language.plural("sessionPreview.group.waiting", aggregate().summary.waiting)}
+              </span>
+            </Show>
+            <Show when={aggregate().summary.running > 0}>
+              <span data-slot="stat">
+                {language.plural("sessionPreview.group.working", aggregate().summary.running)}
+              </span>
+            </Show>
+            <Show when={aggregate().archivedCount > 0}>
+              <span data-slot="stat" data-tone="faint">
+                {language.plural("sessionPreview.group.archived", aggregate().archivedCount)}
+              </span>
+            </Show>
+            <Show when={aggregate().allocations.length > 0}>
+              <span data-slot="stat" data-grow title={language.t("sessionPreview.group.allocationHint")}>
+                <span class="truncate">{aggregate().allocations.map((item) => item.label).join(", ")}</span>
+                <Show when={aggregate().hiddenAllocations > 0}>
+                  <span data-slot="stat-dim">
+                    {language.t("sessionPreview.group.other", { count: String(aggregate().hiddenAllocations) })}
+                  </span>
+                </Show>
+              </span>
+            </Show>
+            <Show when={aggregate().peakContextPercent !== undefined ? aggregate().peakContextPercent : undefined}>
+              {(percent) => (
+                <span data-slot="stat" data-tone={contextTone(percent())} title={language.t("chats.metric.context")}>
+                  {language.t("sessionPreview.group.peakContext", { percent: String(percent()) })}
+                </span>
+              )}
+            </Show>
+            <Show when={aggregate().coverage.known > 0}>
+              <span
+                data-slot="stat"
+                data-tone={aggregate().coverage.complete ? undefined : "partial"}
+                title={
+                  aggregate().coverage.complete
+                    ? language.t("sessionPreview.group.lifetime")
+                    : language.t("sessionPreview.group.coveragePartial", {
+                        known: String(aggregate().coverage.known),
+                        total: String(aggregate().coverage.total),
+                      })
+                }
+              >
+                {language.t("sessionPreview.group.lifetime")}
+                <Show when={aggregate().cost !== undefined}>
+                  {formatUSD(aggregate().cost ?? 0, language.locale())}
+                </Show>
+                <Show when={aggregate().tokens !== undefined}>
+                  {" · "}
+                  {compactNumber().format(groupTokenTotal(aggregate().tokens!))}
+                </Show>
+              </span>
+            </Show>
+            <Show when={aggregate().coverage.known === 0}>
+              <span data-slot="stat" data-tone="partial" title={language.t("sessionPreview.group.coverageUnknown")}>
+                {language.t("sessionPreview.group.coverageUnknown")}
+              </span>
+            </Show>
+          </div>
+        )}
+      </Show>
 
       {/* ---- Relationships: sessions structurally tied to this one ---- */}
       <Show when={totalCount() > 0}>

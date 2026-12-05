@@ -22,6 +22,8 @@ import {
   loadMcpResourcesQuery,
   seedActiveSessionStatuses,
   sessionIndexDirectory,
+  shouldVerifySessionActivity,
+  STUCK_WORKING_PROOF_MS,
   telemetryStatusTransition,
 } from "./server-sync"
 import { ServerScope } from "@/utils/server-scope"
@@ -196,6 +198,59 @@ describe("active session query", () => {
   })
 })
 
+describe("stuck working verification", () => {
+  test("verifies claimed-live sessions with no live telemetry evidence", () => {
+    // The reported bug: renderer-local busy with no telemetry row while the
+    // server is idle (lost terminal status event, no repair barrier fired).
+    expect(shouldVerifySessionActivity({ working: true, status: { type: "busy" }, telemetry: undefined })).toBe(true)
+    expect(
+      shouldVerifySessionActivity({ working: true, status: { type: "busy" }, telemetry: { phase: "idle", updatedAt: 1_000 } }),
+    ).toBe(true)
+    expect(shouldVerifySessionActivity({ working: true, status: undefined, telemetry: undefined })).toBe(true)
+  })
+
+  test("verifies stale live-phase rows that can never produce a live -> idle edge", () => {
+    // Screenshot state: stuck requesting row with no turn anchor, frozen long
+    // after the server went idle (live-state eviction + stale event residue).
+    expect(
+      shouldVerifySessionActivity({
+        working: true,
+        status: { type: "busy" },
+        telemetry: { phase: "requesting", updatedAt: 1_000 },
+        nowMs: 1_000 + STUCK_WORKING_PROOF_MS + 1,
+      }),
+    ).toBe(true)
+  })
+
+  test("never verifies sessions with fresh live telemetry phases", () => {
+    for (const phase of ["requesting", "generating", "reasoning", "tool", "retrying"] as const) {
+      expect(
+        shouldVerifySessionActivity({ working: true, status: { type: "busy" }, telemetry: { phase, updatedAt: 9_000 }, nowMs: 10_000 }),
+      ).toBe(false)
+    }
+  })
+
+  test("never verifies idle render state", () => {
+    expect(
+      shouldVerifySessionActivity({ working: false, status: { type: "busy" }, telemetry: undefined }),
+    ).toBe(false)
+    expect(shouldVerifySessionActivity({ working: false, status: undefined, telemetry: undefined })).toBe(false)
+  })
+
+  test("exempts proof-backed scheduled retry backoff without hiding overdue retries", () => {
+    const retry = (next: number) =>
+      ({
+        working: true,
+        status: { type: "retry", attempt: 2, message: "retrying", next },
+        telemetry: { phase: "idle", updatedAt: 0 },
+      }) as const
+    // Next attempt still scheduled: the retry executor holds the generation.
+    expect(shouldVerifySessionActivity({ ...retry(9_000), nowMs: 1_000 })).toBe(false)
+    // Deadline passed with no telemetry: the executor likely died, repair it.
+    expect(shouldVerifySessionActivity({ ...retry(1_000), nowMs: 9_000 })).toBe(true)
+  })
+})
+
 describe("pickDirectoriesToEvict", () => {
   test("keeps pinned stores and evicts idle stores", () => {
     const now = 5_000
@@ -271,6 +326,38 @@ describe("loadRootSessions", () => {
     expect(calls).toEqual([{ directory: "dir", limit: "50" }])
     expect(result.data).toEqual([expect.objectContaining({ id: "session-fast", directory: "dir" })])
     expect(result.limited).toBe(true)
+  })
+
+  test("keeps the authoritative project scope on the bootstrap-free surface", async () => {
+    const calls: unknown[] = []
+    const client = new Proxy(
+      {
+        global: {
+          sessionRoots: async (query: unknown) => {
+            calls.push(query)
+            return { data: [sessionInfo("session-scoped")] }
+          },
+        },
+      },
+      {
+        get(target, property) {
+          if (property === "global") return target.global
+          // A project-scoped startup read must not fall back to an
+          // instance-scoped session list or any execution surface.
+          throw new Error(`unexpected startup client surface: ${String(property)}`)
+        },
+      },
+    ) as unknown as OpencodeClient
+
+    const result = await loadRootSessionsFast({
+      client,
+      directory: "dir",
+      projectID: "project-1",
+      limit: 200,
+    })
+
+    expect(calls).toEqual([{ directory: "dir", projectID: "project-1", limit: "200" }])
+    expect(result.data).toHaveLength(1)
   })
 
   test("only treats missing-method responses as fast-path compatibility misses", () => {

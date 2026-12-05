@@ -17,7 +17,7 @@
 import { sql } from "drizzle-orm"
 import { createHash } from "node:crypto"
 import { Effect, Schema } from "effect"
-import { EventV2, rehydrateCacheStats, resetRehydrateCacheStats, REHYDRATE_CACHE_CAP_ENTRIES } from "../src/event"
+import { EventV2, rehydrateCacheStats, resetRehydrateCache, resetRehydrateCacheStats, REHYDRATE_CACHE_CAP_ENTRIES } from "../src/event"
 import { Event } from "@opencode-ai/schema/event"
 import { Database as CoreDatabase } from "../src/database/database"
 import { EventSequenceTable, EventTable, EventValueTable } from "../src/event/sql"
@@ -254,6 +254,27 @@ function bench() {
     console.log(`fused   : ${micro.fusedNs.toFixed(1)} ns/op (decode+parse+sha256 over raw bytes)`)
     console.log(`non-fused: ${micro.nonFusedNs.toFixed(1)} ns/op (decode+parse+sha256 over re-encoded string)`)
     console.log(`speedup : ${micro.speedup.toFixed(2)}x`)
+
+    // E3 residency comparison: retain the same fixture DB and immutable frame
+    // corpus, but discard ONLY the decoded per-DB cache. GC is benchmark-only.
+    // This is a Bun component delta, not a production NodeService retainer map.
+    const sampleMemory = () => {
+      Bun.gc(true)
+      Bun.gc(true)
+      const usage = process.memoryUsage()
+      return { heapUsed: usage.heapUsed, rss: usage.rss, external: usage.external }
+    }
+    const withCache = sampleMemory()
+    resetRehydrateCache(db)
+    const withoutCache = sampleMemory()
+    console.log(`\n=== E3 parsed residency component delta (post-GC; Bun only) ===`)
+    console.log(JSON.stringify({
+      cacheRawChargeBytes: warmStats.chargedBytes,
+      cacheEntries: warmStats.entries,
+      heapDeltaBytes: withCache.heapUsed - withoutCache.heapUsed,
+      rssDeltaBytes: withCache.rss - withoutCache.rss,
+      externalDeltaBytes: withCache.external - withoutCache.external,
+    }))
   }).pipe(Effect.provide(dbLayer))
 }
 

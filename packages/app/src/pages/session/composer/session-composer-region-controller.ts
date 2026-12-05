@@ -126,6 +126,7 @@ export function createSessionComposerRegionController(input: {
     question,
     sessionID: input.sessionID,
     draftText,
+    promptState: input.prompt,
     centered: input.centered,
     todo: input.todo,
     followup: input.followup,

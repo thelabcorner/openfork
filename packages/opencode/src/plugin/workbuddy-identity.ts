@@ -63,16 +63,22 @@ function readJson(path: string): any {
   }
 }
 
-/** The CLI bundle's own version lives under the @tencent-ai/codebuddy-code key. */
-function deepFindCliVersion(node: unknown, depth = 0): string | undefined {
+/** Prefer the installed CLI manifest; the vendor changed from the legacy
+ * @tencent-ai/codebuddy-code package to @genie/agent-cli in newer releases. */
+export function installedCliVersion(node: unknown, depth = 0): string | undefined {
   if (!node || typeof node !== "object" || depth > 6) return undefined
-  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-    if (key === "@tencent-ai/codebuddy-code" && value && typeof value === "object") {
+  const record = node as Record<string, unknown>
+  if (record.name === "@genie/agent-cli" && typeof record.version === "string" && record.version) return record.version
+  if (record.name === "@tencent-ai/codebuddy-code" && typeof record.version === "string" && record.version) return record.version
+  for (const [key, value] of Object.entries(record)) {
+    if ((key === "@genie/agent-cli" || key === "@tencent-ai/codebuddy-code") && value && typeof value === "object") {
       const version = (value as Record<string, unknown>).version
       if (typeof version === "string" && version) return version
     }
-    const found = deepFindCliVersion(value, depth + 1)
-    if (found) return found
+    if (value && typeof value === "object") {
+      const found = installedCliVersion(value, depth + 1)
+      if (found) return found
+    }
   }
   return undefined
 }
@@ -89,7 +95,7 @@ export function resolveWorkBuddyIdentity(): WorkBuddyIdentity {
     const manifest = readJson(join(resources, "install-manifest.json"))
     if (manifest?.appVersion) identity.appVersion = String(manifest.appVersion)
     const cliPkg = readJson(join(resources, "app.asar.unpacked", "cli", "package.json"))
-    const cliVersion = deepFindCliVersion(cliPkg)
+    const cliVersion = installedCliVersion(cliPkg)
     if (cliVersion) identity.cliVersion = cliVersion
     break
   }

@@ -258,4 +258,32 @@ describe("persist localStorage resilience", () => {
       })
     })
   })
+
+  test("a remounted prompt reads a pending write before the physical debounce expires", async () => {
+    const durable = new Map<string, string>()
+    const draftStore = createDraftStore({
+      get: async (key) => durable.get(key) ?? null,
+      set: async (key, value) => { durable.set(key, value) },
+      remove: async (key) => { durable.delete(key) },
+      putBlob: async () => "blob",
+      getBlob: async () => null,
+    })
+    const platform = { platform: "desktop", draftStore } as unknown as NonNullable<Parameters<PersistedType>[2]>
+    const target = Persist.prompt(Persist.draft("revision-remount", "prompt"))
+    const first = createRoot((dispose) => ({ dispose, persisted: persisted(target, createStore({ value: "initial" }), platform) }))
+    const [, setState, , ready] = first.persisted
+    if (ready.promise) await ready.promise
+    setState("value", "latest draft")
+    first.dispose()
+    const second = createRoot((dispose) => ({ dispose, persisted: persisted(target, createStore({ value: "initial" }), platform) }))
+    try {
+      const [state, , , remounted, flush] = second.persisted
+      if (remounted.promise) await remounted.promise
+      expect(state.value).toBe("latest draft")
+      await flush()
+      expect([...durable.values()].map((value) => JSON.parse(value))).toContainEqual({ value: "latest draft" })
+    } finally {
+      second.dispose()
+    }
+  })
 })

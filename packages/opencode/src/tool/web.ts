@@ -23,7 +23,8 @@ export const Parameters = Schema.Struct({
     description: "Fetch timeout in seconds (max 120).",
   }),
   forceWeb: Schema.optional(Schema.Boolean).annotate({
-    description: "On GitHub repo/RAG URLs, bypass the successful guidance-only result and perform a public unauthenticated HTTP fetch. Use only when gh is unavailable or raw HTTP behavior is required.",
+    description:
+      "On GitHub repo/RAG URLs, bypass the successful guidance-only result and perform a public unauthenticated HTTP fetch. Use only when gh is unavailable or raw HTTP behavior is required.",
   }),
   query: Schema.optional(Schema.String).annotate({
     description: "Search query for action=search.",
@@ -82,7 +83,7 @@ export const WebTool = Tool.define<
           "Fetch known URLs or search the web through one compact tool.",
           "SEARCH for current facts, upstream code/API research, provider releases, and external discovery: pass query and omit action, or use action=search.",
           "FETCH when the exact URL is already known: pass url and omit action (or use action=fetch). Follow search hits with fetch when primary-source details matter.",
-          "For GitHub repository files, issues, or PRs, use the authenticated lazy github tool (gh CLI) instead of anonymous fetch. Recognized repository URLs return actionable, non-error routing guidance before any request; forceWeb=true explicitly fetches via public HTTP when needed.",
+           "For GitHub repository source links (including raw.githubusercontent.com), Gist raw links (gist.githubusercontent.com), issues, or PRs, prefer the authenticated lazy github tool (gh CLI) when available. Recognized source/Gist URLs return actionable, non-error routing guidance only if that capability is reachable. Otherwise, ordinary webfetch permission applies. GitHubusercontent asset/CDN links are ordinary HTTP fetches; forceWeb=true explicitly fetches public HTTP when needed.",
           "Use action=providers to inspect configured and keyless backends without a network search.",
           `For current-event searches, include the current year (${year}) when it materially improves freshness.`,
         ].join(" ")

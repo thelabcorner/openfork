@@ -50,6 +50,8 @@ import { MAX_STEPS_PROMPT } from "./max-steps"
 import { Snapshot } from "../../snapshot"
 import { GoalContext } from "../../goal/context"
 import { GoalProjection } from "../../goal/projection"
+import { SessionTodoProjection } from "../todo-projection"
+import { SessionIdentityContext } from "../identity-context"
 import { GoalAutomation } from "../../goal/automation"
 import { GoalAuditor } from "../../goal/auditor"
 import { makeLocationNode } from "../../effect/app-node"
@@ -100,7 +102,29 @@ function assistantText(message: SessionMessage.Message | undefined) {
 }
 
 function toolUserTurn(worker: WorkerTurn | undefined) {
-  if (!worker || !SessionTurnProvenance.isGoalAuthorizationTurn(worker.message)) return undefined
+  if (!worker) return undefined
+  // Agent-originated Goal instructions are a distinct delegated authority:
+  // preserve the synthetic host turn's text as the delegated instruction,
+  // never relabel it as a human user turn.
+  if (SessionTurnProvenance.isAgentGoalInstructionTurn(worker.message)) {
+    const provenance =
+      worker.message.type === "user" || worker.message.type === "synthetic" ? worker.message.provenance : undefined
+    const ref = provenance && provenance.owner === "host" ? provenance.ref : undefined
+    return {
+      userMessageID: worker.message.id,
+      userText: worker.message.text,
+      ...(worker.previousAssistantText ? { previousAssistantText: worker.previousAssistantText } : {}),
+      delegated: {
+        source: {
+          kind: "agent" as const,
+          actorRef: ref ?? "agent-goal-instruction",
+          instructionMessageID: worker.message.id,
+        },
+        instructionText: worker.message.text,
+      },
+    }
+  }
+  if (!SessionTurnProvenance.isGoalAuthorizationTurn(worker.message)) return undefined
   return {
     userMessageID: worker.message.id,
     userText: worker.message.text,
@@ -178,6 +202,7 @@ const layer = Layer.effect(
     const snapshots = yield* Snapshot.Service
     const goalContext = yield* GoalContext.Service
     const goalProjection = yield* GoalProjection.Service
+    const todoProjection = yield* SessionTodoProjection.Service
     const goalAutomation = yield* GoalAutomation.Service
     const goalAuditor = yield* GoalAuditor.Service
     const database = yield* Database.Service
@@ -329,6 +354,16 @@ const layer = Layer.effect(
       })
     })
 
+    const reconcileTodoProjection = Effect.fn("SessionRunner.reconcileTodoProjection")(function* (
+      state: RunState,
+      sessionID: SessionSchema.ID,
+    ) {
+      return yield* todoProjection.reconcile({
+        sessionID,
+        effective: yield* state.history.stateProjections(state.baselineSeq),
+      })
+    })
+
     const resolveWorkerTurn = Effect.fn("SessionRunner.resolveWorkerTurn")(function* (
       state: RunState,
       sessionID: SessionSchema.ID,
@@ -394,16 +429,27 @@ const layer = Layer.effect(
       return worker
     })
 
-    const loadSystemContext = (sessionID: SessionSchema.ID, agent: AgentV2.Selection) =>
+    const loadSystemContext = (session: SessionSchema.Info, agent: AgentV2.Selection) =>
       Effect.all(
-        [systemContext.load(), skillGuidance.load(agent), referenceGuidance.load(), goalContext.forSession(sessionID)],
+        [
+          systemContext.load(),
+          skillGuidance.load(agent),
+          referenceGuidance.load(),
+          goalContext.forSession(session.id),
+          Effect.succeed(
+            SessionIdentityContext.make({
+              sessionID: session.id,
+              ...(session.parentID === undefined ? {} : { parentSessionID: session.parentID }),
+            }),
+          ),
+        ],
         {
           concurrency: "unbounded",
         },
       ).pipe(Effect.map(SystemContext.combine))
 
-    const loadSystemSurface = (sessionID: SessionSchema.ID, agent: AgentV2.Selection) =>
-      loadSystemContext(sessionID, agent).pipe(Effect.flatMap(SystemContext.observeSurface))
+    const loadSystemSurface = (session: SessionSchema.Info, agent: AgentV2.Selection) =>
+      loadSystemContext(session, agent).pipe(Effect.flatMap(SystemContext.observeSurface))
 
     const runTurnAttempt = Effect.fn("SessionRunner.runTurn")(function* (
       state: RunState,
@@ -421,7 +467,7 @@ const layer = Layer.effect(
       const agent = yield* agents.select(session.agent)
       const initialized = yield* SessionContextEpoch.initialize(
         db,
-        loadSystemSurface(session.id, agent),
+        loadSystemSurface(session, agent),
         session.id,
         readDb,
       )
@@ -430,9 +476,12 @@ const layer = Layer.effect(
       let currentStep = step
       // This is the structural conversation boundary: prior assistant/tools are
       // settled before entering this function, while queued human input has not
-      // yet been promoted. Publish current mutable Goal state here so a later
-      // real user steer remains the newer conversational instruction.
+      // yet been promoted. Publish current mutable Goal and native Todo state
+      // here so a later real user steer remains the newer conversational
+      // instruction. Todo state is replaceable planning context, not System
+      // instructions and not a synthetic human turn.
       yield* reconcileGoalProjection(state, session.id)
+      yield* reconcileTodoProjection(state, session.id)
       const pendingRouteEntry = promotion
         ? yield* SessionInput.firstPendingEntry(db, session.id, promotion.lane)
         : undefined
@@ -456,7 +505,7 @@ const layer = Layer.effect(
         (yield* SessionContextEpoch.prepare(
           db,
           events,
-          loadSystemSurface(session.id, agent),
+          loadSystemSurface(session, agent),
           session.id,
           nativeSystemMessageCapability(model),
           readDb,
@@ -478,6 +527,11 @@ const layer = Layer.effect(
       const context = entries.map((entry) => entry.message)
       const workerTurn = yield* resolveWorkerTurn(state, session.id, entries)
       if (!workerTurn) return yield* Effect.die("Provider turn has no provenance-qualified worker root")
+      // A task already promoted by V1 must not be resumed by a runtime that
+      // cannot honor its turn-owned execution selection.
+      const rootInput = yield* SessionInput.findEntry(db, workerTurn.message.id)
+      if (rootInput?.item.type === "user" && rootInput.item.execution)
+        return yield* Effect.die(new SessionInput.InvalidAdmissionPolicy("Queued execution selection requires the V1 runtime"))
       const userTurn = toolUserTurn(workerTurn)
       const isLastStep = agent.info?.steps !== undefined && currentStep >= agent.info.steps
       const toolMaterialization = isLastStep ? undefined : yield* tools.materialize(agent.info?.permissions)
@@ -1279,6 +1333,7 @@ export const node = makeLocationNode({
     Snapshot.node,
     GoalContext.node,
     GoalProjection.node,
+    SessionTodoProjection.node,
     GoalAutomation.node,
     GoalAuditor.node,
     Database.node,

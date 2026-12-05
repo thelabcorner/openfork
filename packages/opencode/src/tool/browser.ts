@@ -8,6 +8,7 @@ import * as Tool from "./tool"
 import { BrowserStatusTool } from "./browser/status"
 import { BrowserOpenTool } from "./browser/open"
 import { BrowserClaimTool } from "./browser/claim"
+import { BrowserReleaseTool } from "./browser/release"
 import { BrowserNavigateTool } from "./browser/navigate"
 import { BrowserResizeTool } from "./browser/resize"
 import { BrowserSetAppearanceTool } from "./browser/set-appearance"
@@ -23,6 +24,8 @@ import { BrowserTypeTool } from "./browser/type"
 import { BrowserPressTool } from "./browser/press"
 import { BrowserScrollTool } from "./browser/scroll"
 import { BrowserEvaluateTool } from "./browser/evaluate"
+import { BrowserWebMcpListTool } from "./browser/webmcp-list"
+import { BrowserWebMcpCallTool } from "./browser/webmcp-call"
 import { BrowserWaitForTool } from "./browser/wait-for"
 import { BrowserRecordingStartTool } from "./browser/recording-start"
 import { BrowserRecordingStopTool } from "./browser/recording-stop"
@@ -35,13 +38,18 @@ import { BrowserProfilerStopTool } from "./browser/profiler-stop"
 import { BrowserReactInspectTool } from "./browser/react-inspect"
 import { BrowserOpenDevtoolsTool } from "./browser/open-devtools"
 import { BrowserExtensionsListTool } from "./browser/extensions-list"
+import { BrowserObserveTool } from "./browser/observe"
+import { BrowserBatchTool } from "./browser/batch"
 import { normalizeBrokerArgs, withContractedBrokerArgsSchema } from "./broker-args"
 import { BrokerContract } from "./broker-contract"
 
 const OPERATIONS = [
+  "observe",
+  "batch",
   "status",
   "open",
   "claim",
+  "release",
   "navigate",
   "resize",
   "set_appearance",
@@ -57,6 +65,8 @@ const OPERATIONS = [
   "press",
   "scroll",
   "evaluate",
+  "webmcp_list",
+  "webmcp_call",
   "wait_for",
   "recording_start",
   "recording_stop",
@@ -98,6 +108,8 @@ type Metadata = {
 }
 
 const OPERATION_GROUPS: ReadonlyArray<readonly [string, readonly Operation[]]> = [
+  ["diagnostics", ["observe"]],
+  ["composable", ["batch"]],
   [
     "read",
     [
@@ -105,6 +117,7 @@ const OPERATION_GROUPS: ReadonlyArray<readonly [string, readonly Operation[]]> =
       "snapshot",
       "screenshot",
       "query",
+      "webmcp_list",
       "profiler_start",
       "profiler_stop",
       "react_inspect",
@@ -112,9 +125,9 @@ const OPERATION_GROUPS: ReadonlyArray<readonly [string, readonly Operation[]]> =
     ],
   ],
   ["visual", ["visual_capture", "visual_diff", "visual_record", "visual_history", "visual_artifact"]],
-  ["navigate", ["open", "claim", "navigate", "close"]],
+  ["navigate", ["open", "claim", "release", "navigate", "close"]],
   ["interact", ["resize", "set_appearance", "click", "type", "press", "scroll", "wait_for", "highlight", "annotate"]],
-  ["evaluate", ["evaluate", "open_devtools"]],
+  ["evaluate", ["evaluate", "webmcp_call", "open_devtools"]],
   ["record", ["recording_start", "recording_stop"]],
 ]
 
@@ -140,9 +153,12 @@ export const BrowserTool = Tool.define<
     // Only this broker is provider-visible; delegated tools retain their own
     // validation, permissions, formatting, attachments, and broker behavior.
     const infos = yield* Effect.all({
+      observe: BrowserObserveTool,
+      batch: BrowserBatchTool,
       status: BrowserStatusTool,
       open: BrowserOpenTool,
       claim: BrowserClaimTool,
+      release: BrowserReleaseTool,
       navigate: BrowserNavigateTool,
       resize: BrowserResizeTool,
       set_appearance: BrowserSetAppearanceTool,
@@ -158,6 +174,8 @@ export const BrowserTool = Tool.define<
       press: BrowserPressTool,
       scroll: BrowserScrollTool,
       evaluate: BrowserEvaluateTool,
+      webmcp_list: BrowserWebMcpListTool,
+      webmcp_call: BrowserWebMcpCallTool,
       wait_for: BrowserWaitForTool,
       recording_start: BrowserRecordingStartTool,
       recording_stop: BrowserRecordingStopTool,
@@ -173,9 +191,12 @@ export const BrowserTool = Tool.define<
     })
 
     const catalog = yield* Effect.all({
+      observe: Tool.init(infos.observe),
+      batch: Tool.init(infos.batch),
       status: Tool.init(infos.status),
       open: Tool.init(infos.open),
       claim: Tool.init(infos.claim),
+      release: Tool.init(infos.release),
       navigate: Tool.init(infos.navigate),
       resize: Tool.init(infos.resize),
       set_appearance: Tool.init(infos.set_appearance),
@@ -191,6 +212,8 @@ export const BrowserTool = Tool.define<
       press: Tool.init(infos.press),
       scroll: Tool.init(infos.scroll),
       evaluate: Tool.init(infos.evaluate),
+      webmcp_list: Tool.init(infos.webmcp_list),
+      webmcp_call: Tool.init(infos.webmcp_call),
       wait_for: Tool.init(infos.wait_for),
       recording_start: Tool.init(infos.recording_start),
       recording_stop: Tool.init(infos.recording_stop),

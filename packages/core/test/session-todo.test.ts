@@ -11,10 +11,12 @@ import { AbsolutePath } from "@opencode-ai/core/schema"
 import { SessionV2 } from "@opencode-ai/core/session"
 import { SessionTable, TodoTable } from "@opencode-ai/core/session/sql"
 import { SessionTodo } from "@opencode-ai/core/session/todo"
+import { SessionTodoRepository } from "@opencode-ai/core/session/todo-repository"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node, EventV2.node, SessionTodo.node])))
 const sessionID = SessionV2.ID.make("ses_todo_test")
+const otherSessionID = SessionV2.ID.make("ses_todo_test_other")
 
 const setup = Effect.gen(function* () {
   const { db } = yield* Database.Service
@@ -25,14 +27,24 @@ const setup = Effect.gen(function* () {
     .pipe(Effect.orDie)
   yield* db
     .insert(SessionTable)
-    .values({
-      id: sessionID,
-      project_id: Project.ID.global,
-      slug: "todo",
-      directory: "/project",
-      title: "todo",
-      version: "test",
-    })
+    .values([
+      {
+        id: sessionID,
+        project_id: Project.ID.global,
+        slug: "todo",
+        directory: "/project",
+        title: "todo",
+        version: "test",
+      },
+      {
+        id: otherSessionID,
+        project_id: Project.ID.global,
+        slug: "todo-other",
+        directory: "/project",
+        title: "todo-other",
+        version: "test",
+      },
+    ])
     .run()
     .pipe(Effect.orDie)
 })
@@ -88,6 +100,43 @@ describe("SessionTodo", () => {
         },
         { sessionID, todos: [{ content: "replacement", status: "completed", priority: "medium" }] },
         { sessionID, todos: [] },
+      ])
+    }),
+  )
+
+  it.effect("isolates Sessions and bounds stored content for non-interactive readers", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const { db } = yield* Database.Service
+      const todos = yield* SessionTodo.Service
+
+      yield* todos.update({
+        sessionID,
+        todos: [{ content: "first session", status: "pending", priority: "high" }],
+      })
+      yield* todos.update({
+        sessionID: otherSessionID,
+        todos: [{ content: "other session", status: "in_progress", priority: "low" }],
+      })
+      expect(yield* todos.get(sessionID)).toEqual([
+        { content: "first session", status: "pending", priority: "high" },
+      ])
+      expect(yield* todos.get(otherSessionID)).toEqual([
+        { content: "other session", status: "in_progress", priority: "low" },
+      ])
+
+      const long = "x".repeat(SessionTodoRepository.BOUNDED_CONTENT_CHARS + 25)
+      yield* SessionTodoRepository.replace(db, {
+        sessionID,
+        todos: [{ content: long, status: "pending", priority: "medium" }],
+      })
+      const bounded = yield* SessionTodoRepository.readBounded(db, sessionID, 5)
+      expect(bounded.total).toBe(1)
+      expect(bounded.todos).toHaveLength(1)
+      expect(bounded.todos[0]?.content.length).toBe(SessionTodoRepository.BOUNDED_CONTENT_CHARS)
+      expect(bounded.todos[0]?.contentTruncated).toBe(true)
+      expect(yield* todos.get(otherSessionID)).toEqual([
+        { content: "other session", status: "in_progress", priority: "low" },
       ])
     }),
   )

@@ -16,7 +16,7 @@ describe("GoalStateMachine", () => {
         fail: "failed",
       },
       paused: { resume: "active", cancel: "cancelled", fail: "failed" },
-      blocked: { resume: "active", cancel: "cancelled", fail: "failed" },
+      blocked: { block: "blocked", resume: "active", cancel: "cancelled", fail: "failed" },
       verifying: { verification_pass: "completed", verification_fail: "active", cancel: "cancelled", fail: "failed" },
       completed: {},
       cancelled: {},

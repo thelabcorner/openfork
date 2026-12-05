@@ -30,6 +30,7 @@ import { downloadSessionExport, fetchSessionExport, sessionExportFilename } from
 import { sessionTelemetryClientNow, sessionTelemetryElapsedMs } from "@/utils/session-telemetry-time"
 import { useLanguage } from "@/context/language"
 import { useLocal } from "@/context/local"
+import { useForkUsage } from "@/context/fork-usage"
 import { usePlatform } from "@/context/platform"
 import { useSDK } from "@/context/sdk"
 import { useServerSDK } from "@/context/server-sdk"
@@ -39,12 +40,14 @@ import { formatPercent } from "@/components/usage/usage-format"
 import { createUsageValuation } from "@/components/usage/use-usage-valuation"
 import { subsidyShare, type SubsidyUsageRow } from "@/utils/usage-subsidy"
 import { projectSessionContextBreakdown, type SessionContextBreakdownKey } from "./session-context-breakdown"
+import { resolveSessionContextAccountLabel } from "./session-context-account"
 import {
   aggregateSessionContextByModel,
   applySessionContextTelemetry,
   projectSessionContextHistory,
   type CostBreakdown,
   type LiveGenerationProgress,
+  type ModelContextAccountMetrics,
   type ModelContextMetrics,
   type ModelCostRate,
 } from "./session-context-model-metrics"
@@ -72,7 +75,7 @@ import {
 import { useQuery } from "@tanstack/solid-query"
 
 const emptyLiveProgress: LiveGenerationProgress = { generatedSeconds: 0, toolSeconds: 0 }
-const SESSION_CONTEXT_QUERY_VERSION = 3
+const SESSION_CONTEXT_QUERY_VERSION = 4
 type SessionProviderList = NonNullable<Parameters<typeof aggregateSessionContextByModel>[2]>
 const emptyProviderList: SessionProviderList = []
 const emptyAggregate = aggregateSessionContextByModel()
@@ -266,6 +269,7 @@ export function SessionContextTab(props: { active?: Accessor<boolean> }) {
   const language = useLanguage()
   const sdk = useSDK()
   const serverSDK = useServerSDK()
+  const forkUsage = useForkUsage()
   const navigate = useNavigate()
   const platform = usePlatform()
   const local = useLocal()
@@ -600,6 +604,42 @@ export function SessionContextTab(props: { active?: Accessor<boolean> }) {
     return c.modelLabel
   })
 
+  const accountLabel = (accountID: string) =>
+    resolveSessionContextAccountLabel(
+      accountID,
+      forkUsage.credentials.latest ?? [],
+      forkUsage.usage.latest,
+    ) ?? accountID
+
+  const liveModel = () => {
+    if (!params.id || !serverSync().session.data.session_working(params.id)) return undefined
+    const telemetry = contextTelemetry()
+    if (!telemetry || telemetry.phase === "idle") return undefined
+    return telemetry.model
+  }
+
+  const latestAccountID = () => {
+    if (params.id && serverSync().session.data.session_working(params.id)) return liveModel()?.accountID
+    return contextSnapshot()?.history.latest?.accountID
+  }
+  const latestAccountLabel = createMemo(() => {
+    const id = latestAccountID()
+    return id ? accountLabel(id) : undefined
+  })
+
+  const accountIDsForModel = (metrics: ModelContextMetrics) => {
+    const ids = new Set(metrics.accountIDs ?? [])
+    const current = liveModel()
+    if (
+      current?.providerID === metrics.providerID &&
+      current.modelID === metrics.modelID &&
+      current.accountID
+    ) {
+      ids.add(current.accountID)
+    }
+    return [...ids].sort()
+  }
+
   const breakdown = createMemo(() => {
     const snapshot = contextSnapshot()
     const total = ctx()?.total
@@ -712,7 +752,10 @@ export function SessionContextTab(props: { active?: Accessor<boolean> }) {
     { label: "context.metric.toolCalls", value: () => settledSession().toolCallCount.toLocaleString(language.intl()) },
   ] satisfies { label: string; value: () => JSX.Element }[]
 
-  const modelMetricStats = (metrics: ModelContextMetrics, live: LiveGenerationProgress) =>
+  const modelMetricStats = (
+    metrics: ModelContextMetrics | ModelContextAccountMetrics,
+    live: LiveGenerationProgress,
+  ) =>
     [
       { label: "context.stats.totalTokens", value: () => formatter().number(metrics.total), live: false },
       { label: "context.stats.totalCost", value: () => formatter().currency(metrics.cost), live: false },
@@ -1117,15 +1160,80 @@ export function SessionContextTab(props: { active?: Accessor<boolean> }) {
     </div>
   )
 
+  const AccountUsageBlock = (props: { metrics: ModelContextAccountMetrics; accountID: string }) => (
+    <div class="flex flex-col gap-4 border-t border-v2-border-border-muted/60 pt-4">
+      <div class="flex items-center gap-1.5">
+        <Tag title={language.t("context.account.used", { account: accountLabel(props.accountID) })}>
+          {accountLabel(props.accountID)}
+        </Tag>
+        <div class="flex shrink-0 items-center gap-2 text-[10px] font-[520] tabular-nums text-v2-text-text-muted">
+          <span class="rounded bg-v2-background-bg-layer-02 px-1.5 py-0.5">
+            {formatter().number(props.metrics.total)}
+          </span>
+          <span class="rounded bg-v2-background-bg-layer-02 px-1.5 py-0.5">
+            {formatter().currency(props.metrics.cost)}
+          </span>
+        </div>
+      </div>
+      <div class="grid grid-cols-2 gap-1.5">
+        <For each={modelMetricStats(props.metrics, emptyLiveProgress)}>
+          {(stat) => (
+            <MetricCell
+              label={language.t(stat.label as Parameters<typeof language.t>[0])}
+              value={stat.value()}
+              live={false}
+            />
+          )}
+        </For>
+        <MetricCell
+          label={language.t("context.metric.cacheHit")}
+          tooltip={language.t("context.tooltip.cacheHit")}
+          value={
+            <div class="flex flex-col gap-1">
+              <span>{percentLabel(props.metrics.cacheHitPercent)}</span>
+              <RatioBar percent={props.metrics.cacheHitPercent} color="var(--syntax-success)" />
+            </div>
+          }
+        />
+        <MetricCell
+          label={language.t("context.metric.tokensPerSecond")}
+          tooltip={language.t("context.tooltip.tokensPerSecond")}
+          value={tokensPerSecondLabel(props.metrics.tokensPerSecond)}
+        />
+      </div>
+      <div class="flex flex-col gap-1.5">
+        <div class="text-[10px] font-[440] leading-3 text-v2-text-text-muted">
+          {language.t("context.tokens.title")}
+        </div>
+        <CategoryBar segments={buildTokenSegments(props.metrics)} />
+      </div>
+      <Show when={props.metrics.costBreakdown}>
+        <div class="flex flex-col gap-1.5">
+          <div class="text-[10px] font-[440] leading-3 text-v2-text-text-muted">
+            {language.t("context.cost.title")}
+          </div>
+          <CategoryBar segments={buildCostSegments(props.metrics.costBreakdown)} />
+        </div>
+      </Show>
+    </div>
+  )
+
   const ModelUsageRow = (props: { metrics: ModelContextMetrics }) => {
     const free = createMemo(() => subsidyByModel().get(props.metrics.key))
+    const accountIDs = createMemo(() => accountIDsForModel(props.metrics))
     return (
       <AccordionV2.Item value={props.metrics.key}>
         <AccordionV2.Header>
           <AccordionV2.Trigger>
-            <div class="flex min-w-0 flex-1 items-center gap-1.5">
+            <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
               <Tag>{props.metrics.providerLabel}</Tag>
               <Tag variant="accent">{props.metrics.modelLabel}</Tag>
+              <For each={accountIDs()}>
+                {(accountID) => {
+                  const label = createMemo(() => accountLabel(accountID))
+                  return <Tag title={language.t("context.account.used", { account: label() })}>{label()}</Tag>
+                }}
+              </For>
             </div>
             <div class="flex shrink-0 items-center gap-2 text-[10px] font-[520] tabular-nums text-v2-text-text-muted">
               <span class="rounded bg-v2-background-bg-layer-02 px-1.5 py-0.5">
@@ -1204,6 +1312,11 @@ export function SessionContextTab(props: { active?: Accessor<boolean> }) {
             </Show>
 
             <Show when={props.metrics.costRate}>{(rate) => <CostRateTable rate={rate()} />}</Show>
+            <Show when={(props.metrics.accountDetails ?? []).length > 0}>
+              <For each={props.metrics.accountDetails ?? []}>
+                {(detail) => <AccountUsageBlock metrics={detail} accountID={detail.accountID} />}
+              </For>
+            </Show>
           </div>
         </AccordionV2.Content>
       </AccordionV2.Item>
@@ -1676,6 +1789,14 @@ export function SessionContextTab(props: { active?: Accessor<boolean> }) {
                   <InfoRow label={language.t(stat.label as Parameters<typeof language.t>[0])} value={stat.value()} />
                 )}
               </For>
+              <Show when={latestAccountID()}>
+                {(accountID) => (
+                  <InfoRow
+                    label={language.t("context.stats.account")}
+                    value={<span title={accountID()}>{latestAccountLabel()}</span>}
+                  />
+                )}
+              </Show>
             </InfoCard>
             <div class="flex flex-col gap-1.5 pt-0.5">
               <div class="flex items-baseline justify-between gap-2">

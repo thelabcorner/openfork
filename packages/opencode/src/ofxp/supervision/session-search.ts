@@ -10,6 +10,9 @@ import { OfxpRoot } from "../root"
 
 export interface Dependencies {
   readonly db: Database.Interface["db"]
+  /** Production keeps FTS recall off the latency-sensitive read and writer lanes. */
+  readonly scanDb?: Database.Interface["scanDb"]
+  readonly withScanDb?: Database.Interface["withScanDb"]
   readonly peers: OfxpPeer.Interface
   readonly roots: OfxpRoot.Interface
 }
@@ -41,12 +44,11 @@ function cancelled(signal?: AbortSignal) {
 }
 
 /**
- * Registration-free OFXP supervision adapter for indexed Session recall.
+ * OFXP supervision adapter for indexed Session recall.
  *
- * This intentionally does not advertise a supervision feature or register a
- * wire method. Central OFXP runtime integration owns that decision. The adapter
- * exists so the eventual dispatcher has one authority-safe executable owner
- * rather than reimplementing search semantics in the transport layer.
+ * The capability dispatcher exposes this through `session.search`; the shared
+ * Exchange query owns recall while this adapter owns peer grants, approved
+ * roots, revocation checks, and safe directory projection.
  */
 export const execute = Effect.fn("OfxpSessionSearch.execute")(function* (
   deps: Dependencies,
@@ -91,45 +93,53 @@ export const execute = Effect.fn("OfxpSessionSearch.execute")(function* (
   )
 
   yield* cancelled(signal)
-  const result = yield* ExchangeSessionSearch.execute(
-    deps.db,
-    {
-      ...input,
-      directoryPrefixes: projectedRoots.map((root) => root.rootPath),
-      scopeLabel: input.rootID ? "root:" + input.rootID : "approved-roots",
-    },
-    {
-      revalidate: () =>
-        Effect.gen(function* () {
-          yield* cancelled(signal)
-          for (const root of admitted) {
-            const authorization = yield* deps.peers.authorize({
-              peerID,
-              capability: "sessionSupervision",
-              rootID: root.rootID,
-              expectedGrantRevision: grantRevision,
-            })
-            yield* deps.roots.verify(authorization)
-          }
-        }),
-      projectDirectory: (directory) => {
-        const root = projectedRoots.find((candidate) => {
-          try {
-            OfxpRoot.toVirtualPath(candidate, directory)
-            return true
-          } catch {
-            return false
-          }
-        })
-        if (!root) {
-          throw new ExchangeError.PathEscape({
-            detail: "Session search result escaped every approved OFXP root",
-          })
-        }
-        return OfxpRoot.toVirtualPath(root, directory)
+  const runSearch = (db: Database.Interface["db"]) =>
+    ExchangeSessionSearch.execute(
+      db,
+      {
+        ...input,
+        limit: Math.min(input.limit ?? 10, 10),
+        directoryPrefixes: projectedRoots.map((root) => root.rootPath),
+        scopeLabel: input.rootID ? "root:" + input.rootID : "approved-roots",
       },
-    },
-  )
+      {
+        budgetSurface: "ofxp",
+        revalidate: () =>
+          Effect.gen(function* () {
+            yield* cancelled(signal)
+            for (const root of admitted) {
+              const authorization = yield* deps.peers.authorize({
+                peerID,
+                capability: "sessionSupervision",
+                rootID: root.rootID,
+                expectedGrantRevision: grantRevision,
+              })
+              yield* deps.roots.verify(authorization)
+            }
+          }),
+        projectDirectory: (directory) => {
+          const root = projectedRoots.find((candidate) => {
+            try {
+              OfxpRoot.toVirtualPath(candidate, directory)
+              return true
+            } catch {
+              return false
+            }
+          })
+          if (!root) {
+            throw new ExchangeError.PathEscape({
+              detail: "Session search result escaped every approved OFXP root",
+            })
+          }
+          return OfxpRoot.toVirtualPath(root, directory)
+        },
+      },
+    )
+  const result = yield* (deps.withScanDb
+    ? deps.withScanDb(runSearch)
+    : deps.scanDb
+      ? Effect.flatMap(deps.scanDb(), runSearch)
+      : runSearch(deps.db))
 
   return {
     ...result,

@@ -9,7 +9,7 @@ import type { ServerCtx } from "@/context/global"
 type TabSessionControl = {
   pause(input: { sessionID: string }): Promise<unknown>
   resume(input: { sessionID: string }): Promise<unknown>
-  regenerateTitle(input: { sessionID: string; model?: { id: string; providerID: string; variant?: string }; prompt?: string }): Promise<unknown>
+  regenerateTitle(input: { sessionID: string; model?: { id: string; providerID: string; variant?: string; accountID?: string; routeIntent?: import("@opencode-ai/schema/model-select/provider-route-intent").Info }; prompt?: string }): Promise<unknown>
 }
 
 export type TabSessionApi = CompatibleApi["session"] & TabSessionControl

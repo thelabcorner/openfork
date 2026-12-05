@@ -52,8 +52,47 @@ export type Context<M extends Metadata = Metadata> = {
   partID?: PartID
   /** Effective current session+agent rules; nested gateways re-evaluate admission live. */
   permissionRuleset?: PermissionV1.Ruleset
+  /**
+   * Required for actual host-owned provider contexts, optional for direct
+   * test/internal invocations. Rechecks durable CSM policy BEFORE nested
+   * capabilities or Code Mode tool effects, not just at root tool creation.
+   */
+  ensureSupervisionDispatch?: (attempt: {
+    readonly source: "provider_tool" | "nested_capability" | "code_mode_child"
+    readonly name: string
+    readonly callID: string
+  }) => Effect.Effect<void, unknown>
   /** Processor-owned observation hook for delegated/nested mutating leaves. */
   markWorkspaceMutation?: () => Effect.Effect<void>
+  /**
+   * Trusted, optional FINAL pre-filesystem-effect CSM hook for a host-owned
+   * write leaf. It executes AFTER the ordinary permission prompt and path
+   * re-stat, while the file lock is held, immediately before the first write.
+   *
+   * This is a dormant integration seam: the host does not supply the hook
+   * unless it owns the exact current attempt, human permission and durable
+   * action claim. The hook itself does not create authorization, serialize a
+   * concurrent operator Stop with the filesystem syscall, or secure Code/MCP.
+   */
+  authorizeBeforeWriteMutation?: (input: {
+    readonly filePath: string
+    readonly relativePath: string
+    readonly content: string
+    readonly bom: boolean
+  }) => Effect.Effect<void, unknown>
+  /**
+   * Trusted, optional FINAL live revocation probe for a host-owned write
+   * leaf. Consulted AFTER `authorizeBeforeWriteMutation` returns (and after
+   * the host abort re-check), immediately before the first `atomicWrite`,
+   * still under the file lock. The probe re-reads live permission/Stop
+   * state at the last instant; a failure refuses before any byte is
+   * externalized. Absent means the ordinary single-hook path is unchanged.
+   * Cooperative only — not linearizable with the syscall itself.
+   */
+  recheckBeforeWriteMutation?: (input: {
+    readonly filePath: string
+    readonly relativePath: string
+  }) => Effect.Effect<void, unknown>
   /**
    * Lazily captures the frozen capability graph for this real provider root.
    * SessionTools owns the registry dependency and caches one snapshot per
@@ -125,6 +164,8 @@ export interface DefWithoutID<
   exposure?: "default" | "lazy"
   execute(args: Schema.Schema.Type<Parameters>, ctx: Context): Effect.Effect<ExecuteResult<M>, Failure>
   formatValidationError?(error: unknown): string
+  /** Optional producer hook for evidence that survives the provider page projection. */
+  observeUnclippedDelivery?(result: ExecuteResult<M>, ctx: Context): void
 }
 
 /**
@@ -264,11 +305,13 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
                 // A producer such as shell may already own a complete durable
                 // timeline stream. Never overwrite that source of truth with the
                 // producer's already-bounded provider result.
-                timelineRetained: ctx.retention !== "none" && result.metadata.timelineOutput === true,
+                 timelineRetained: ctx.retention !== "none" && result.metadata.timelineOutput === true,
+                 producerTruncated: result.metadata.truncated === true,
               },
               undefined,
               timelineOwner(ctx),
             )
+            if (!projected.truncated) toolInfo.observeUnclippedDelivery?.(result, ctx)
             return {
               ...result,
               output: projected.content,

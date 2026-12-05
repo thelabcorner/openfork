@@ -36,6 +36,7 @@ describe("native/OXP parity architecture contract", () => {
       "github",
       "quota",
       "plan_exit",
+      "task_feedback",
     ])
     const ids = OxpToolCoverage.ENTRIES.map((entry) => entry.native)
     expect(new Set(ids).size).toBe(ids.length)

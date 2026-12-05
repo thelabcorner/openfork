@@ -8,7 +8,7 @@
 
 import { spawnSync } from "node:child_process"
 import { ClaudeDisposedError, ClaudeSdkUnavailableError, sanitizeDetail } from "./errors"
-import { decodeTransportEvent, type ResultEvent, type RuntimeEventSink } from "./events"
+import { decodeTransportEvent, type RateLimitTransportEvent, type ResultEvent, type RuntimeEventSink } from "./events"
 import { buildChildEnv, type ChildEnv } from "./env"
 import { defaultSdkLoader, resolveSdkCliPath, sdkCliUsesNode, type ClaudeSdkModuleShape } from "./availability"
 import { isClaudeEffort } from "./models"
@@ -16,6 +16,7 @@ import { refreshClaudeSubscriptionModelsFromHandle } from "./model-discovery"
 import {
   apiRetryDelayMs,
   classifyClaudeFailure,
+  claudeQuotaResetHint,
   overloadedResultText,
   refusalText,
   resultErrorText,
@@ -176,6 +177,10 @@ export interface TurnRequest {
   readonly resumeSessionAt?: string
   readonly permissionMode?: string
   readonly maxTurns?: number
+  /** Claude Code fast mode for a derived `:fast` catalog row. */
+  readonly fastMode?: boolean
+  /** Non-secret account binding observed by OpenFork at turn admission. */
+  readonly accountFingerprint?: string
   /** False for maintenance turns that must never create a resumable Claude transcript. */
   readonly persistSession?: boolean
   readonly signal?: AbortSignal
@@ -212,7 +217,10 @@ export interface TurnOutcome {
   readonly resultText?: string
   readonly isError?: boolean
   readonly sessionID?: string
+  /** Terminal Agent SDK result: cumulative usage across the full turn (billing). */
   readonly usage?: TurnUsage
+  /** Latest individual model response's input usage (live context occupancy). */
+  readonly lastPromptUsage?: Pick<TurnUsage, "input_tokens" | "cache_read_input_tokens" | "cache_creation_input_tokens">
   /** Anthropic/Claude Code stop reason (max_tokens, refusal, end_turn, ...). */
   readonly stopReason?: string
   /** Last Anthropic HTTP status when Claude Code exhausted its own retries. */
@@ -249,6 +257,8 @@ interface PumpResult {
   readonly sawOutput?: boolean
   readonly refusal?: string
   readonly leafUuid?: string
+  readonly lastPromptUsage?: Pick<TurnUsage, "input_tokens" | "cache_read_input_tokens" | "cache_creation_input_tokens">
+  readonly rejectedRateLimit?: RateLimitTransportEvent["rate_limit_info"]
 }
 
 type StopReason = "cancelled" | "timedOut" | "stalled" | "disposed"
@@ -408,7 +418,7 @@ export class ClaudeAgentRuntime {
       // Account-authoritative catalog refresh piggybacks the already-running
       // authenticated query. It is deliberately non-blocking and never runs
       // from passive provider/model listing.
-      void refreshClaudeSubscriptionModelsFromHandle(handle)
+      void refreshClaudeSubscriptionModelsFromHandle(handle, request.accountFingerprint)
 
       const turnTimer = setTimeout(() => requestStop("timedOut"), turnMs)
       timers.push(turnTimer)
@@ -441,6 +451,7 @@ export class ClaudeAgentRuntime {
         stopReason: pumped.result?.stop_reason,
         apiErrorStatus: pumped.result?.api_error_status,
         leafUuid: pumped.leafUuid,
+        lastPromptUsage: pumped.lastPromptUsage,
         usage: pumped.result?.usage
           ? {
               ...(pumped.result.usage.input_tokens !== undefined
@@ -471,12 +482,30 @@ export class ClaudeAgentRuntime {
           message: overloaded,
         }, terminalFields)
       }
+      const httpStatus = pumped.result?.api_error_status
+      if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500 && !pumped.result?.is_error) {
+        // A success-tagged 4xx is still terminal (especially subscription
+        // limit 429). Preserve OpenFork's existing V1 behavior for 5xx after
+        // useful assistant output has already streamed; that partial-response
+        // contract intentionally differs from native OpenCode.
+        const code = httpStatus === 429 ? "rate_limit"
+          : httpStatus === 401 || httpStatus === 403 ? "auth" : "provider-error"
+        const description = httpStatus === 429
+          ? "Claude subscription limit reached."
+          : `Claude Code could not complete its reply (HTTP ${httpStatus}).`
+        return this.settle(turnID, "failed", {
+          category: code,
+          message: description + (httpStatus === 429 ? claudeQuotaResetHint(pumped.rejectedRateLimit) : ""),
+        }, terminalFields)
+      }
       if (pumped.result?.is_error) {
         const message = pumped.refusal ?? resultErrorText(pumped.result)
         const classified = classifyClaudeFailure(message)
+        const rateLimited = classified === "rate_limit" || httpStatus === 429
+        const resetHint = rateLimited ? claudeQuotaResetHint(pumped.rejectedRateLimit) : ""
         return this.settle(turnID, "failed", {
-          category: classified === "unknown" ? "provider-error" : classified,
-          message: sanitizeDetail(message),
+          category: rateLimited ? "rate_limit" : classified === "unknown" ? "provider-error" : classified,
+          message: sanitizeDetail(message + resetHint),
         }, terminalFields)
       }
       return this.settle(turnID, "completed", undefined, {
@@ -514,6 +543,9 @@ export class ClaudeAgentRuntime {
     let refusal: string | undefined
     let leafUuid: string | undefined
     let sessionID: string | undefined
+    let lastPromptID: string | undefined
+    let lastPromptUsage: PumpResult["lastPromptUsage"]
+    let rejectedRateLimit: PumpResult["rejectedRateLimit"]
     try {
       for await (const raw of handle.events) {
         const event = decodeTransportEvent(raw)
@@ -522,6 +554,9 @@ export class ClaudeAgentRuntime {
             ? apiRetryDelayMs(event)
             : 0,
         )
+        if (event.type === "rate_limit_event" && "rate_limit_info" in event) {
+          rejectedRateLimit = event.rate_limit_info?.status === "rejected" ? event.rate_limit_info : undefined
+        }
         if (event.type === "system" && "subtype" in event && event.subtype === "init") {
           sawInit = true
         }
@@ -539,6 +574,33 @@ export class ClaudeAgentRuntime {
           event.isReplay !== true
         ) {
           leafUuid = event.uuid
+        }
+        // SDK result.usage aggregates all API calls in a tool-heavy turn. It
+        // is appropriate for billing, but NOT for the context window. Use
+        // the latest non-replay top-level assistant response's input instead.
+        // Repeated snapshots of one response must not accumulate tokens.
+        if (
+          event.type === "assistant" &&
+          "message" in event &&
+          "isReplay" in event && event.isReplay !== true &&
+          "parent_tool_use_id" in event && !event.parent_tool_use_id
+        ) {
+          const usage = event.message?.usage
+          const hasInput = [usage?.input_tokens, usage?.cache_read_input_tokens, usage?.cache_creation_input_tokens]
+            .some((value) => typeof value === "number" && Number.isFinite(value) && value >= 0)
+          if (usage && hasInput) {
+            const sameResponse = !!event.message?.id && event.message.id === lastPromptID
+            const max = (previous: number | undefined, current: number | undefined) =>
+              sameResponse && previous !== undefined && current !== undefined
+                ? Math.max(previous, current)
+                : current ?? (sameResponse ? previous : undefined)
+            lastPromptUsage = {
+              input_tokens: max(lastPromptUsage?.input_tokens, usage.input_tokens),
+              cache_read_input_tokens: max(lastPromptUsage?.cache_read_input_tokens, usage.cache_read_input_tokens),
+              cache_creation_input_tokens: max(lastPromptUsage?.cache_creation_input_tokens, usage.cache_creation_input_tokens),
+            }
+            lastPromptID = event.message?.id
+          }
         }
         if (event.type === "assistant" && "message" in event && event.message?.content) {
           sawOutput ||= event.message.content.some(
@@ -578,7 +640,7 @@ export class ClaudeAgentRuntime {
           leafUuid,
         }
       }
-      return { result, sessionID, sawOutput, refusal, leafUuid }
+      return { result, sessionID, sawOutput, refusal, leafUuid, lastPromptUsage, rejectedRateLimit }
     } catch (error) {
       if (this.disposed) return { sessionID, leafUuid }
       return {
@@ -620,7 +682,7 @@ export class ClaudeAgentRuntime {
     fields?: Partial<
       Pick<
         TurnOutcome,
-        "resultText" | "isError" | "sessionID" | "usage" | "stopReason" | "apiErrorStatus" | "leafUuid"
+        "resultText" | "isError" | "sessionID" | "usage" | "lastPromptUsage" | "stopReason" | "apiErrorStatus" | "leafUuid"
       >
     >,
   ): TurnOutcome {
@@ -664,8 +726,9 @@ export class ClaudeAgentRuntime {
   }
 
   private buildQueryOptions(request: TurnRequest, sdk: ClaudeSdkModuleShape): Record<string, unknown> {
-    // Mirror @openchamber/opencode-claude query.ts defaults: Claude Code
-    // preset, project/user/local settings, auto-compact, all skills.
+    // Claude Code supplies its preset and selected project instructions, but
+    // OpenFork—not the archived OpenChamber plugin—owns all compaction.
+    // This matches native OpenCode's host-owned compaction boundary.
     const cwd = this.options.cwd
     if (!cwd) {
       // Missing location is toxic. Never silently target the server's cwd.
@@ -676,11 +739,24 @@ export class ClaudeAgentRuntime {
       env: buildChildEnv(this.options.env ?? process.env),
       includePartialMessages: true,
       settingSources: ["user", "project", "local"],
-      autoCompactEnabled: true,
-      skills: "all",
+      // Defense in depth: SDK option and DISABLE_AUTO_COMPACT child env both
+      // prohibit invisible Claude-side summary calls and transcript rewrites.
+      autoCompactEnabled: false,
+      // Host slash-command routing (including /compact) must remain the only
+      // command authority; Claude must treat user messages as literal text.
+      // Native OpenCode uses this SDK option on CLI 2.1.248+.
+      verbatimPrompts: true,
+      // Skills and slash commands belong to OpenFork's advertised tool
+      // registry; Claude Code must not load a second competing skill runtime.
+      skills: [],
+      strictMcpConfig: true,
+      permissionMode: "dontAsk",
       systemPrompt: {
         type: "preset",
         preset: "claude_code",
+        // Native OpenCode uses snapshot:false so a custom OpenFork agent's
+        // updated instructions are not frozen by an older Claude transcript.
+        snapshot: false,
         ...(request.systemPromptAppend ? { append: request.systemPromptAppend } : {}),
       },
       // The host is the tool authority for this provider. Claude's built-in
@@ -731,7 +807,11 @@ export class ClaudeAgentRuntime {
     // on models that think without an explicit effort variant. Match the
     // current opencode-claude/t3code behavior and request streamed summaries
     // whenever this runtime has not explicitly disabled thinking.
-    options.settings = { showThinkingSummaries: true }
+    // Native OpenCode disables CLI user/plugin hooks; otherwise a tool call
+    // could trigger an untracked action outside OpenFork's approval pipeline.
+    const settings: Record<string, unknown> = { disableAllHooks: true, showThinkingSummaries: true }
+    if (request.fastMode === true) settings.fastMode = true
+    options.settings = settings
     options.extraArgs = { "thinking-display": "summarized" }
     if (request.maxTurns && Number.isInteger(request.maxTurns) && request.maxTurns > 0) {
       options.maxTurns = request.maxTurns

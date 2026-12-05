@@ -121,6 +121,48 @@ it.instance(
 )
 
 it.instance(
+  "existing snapshot index lock fails capture without publishing a stale tree",
+  Effect.gen(function* () {
+    yield* bootstrap()
+    const snapshot = yield* Snapshot.Service
+    const ctx = yield* InstanceState.context
+    const gitdir = path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(ctx.worktree))
+    const lock = path.join(gitdir, "index.lock")
+    const before = yield* snapshot.track()
+    expect(before).toMatch(/^[0-9a-f]{40}$/)
+    yield* snapshot.invalidate("test:index-lock")
+    yield* write(lock, "")
+    const blocked = yield* snapshot.track()
+    expect(blocked).toBeUndefined()
+    yield* rm(lock)
+    expect(yield* snapshot.track()).toBe(before)
+  }),
+  { git: true },
+)
+
+it.instance(
+  "source Git failure cannot publish a snapshot with unchecked ignore rules",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    expect(before).toMatch(/^[0-9a-f]{40}$/)
+    const source = path.join(tmp.path, ".git")
+    const displaced = path.join(tmp.path, ".git-temporarily-unavailable")
+    yield* Effect.promise(() => fs.rename(source, displaced))
+    try {
+      yield* snapshot.invalidate("test:missing-source-git")
+      expect(yield* snapshot.track()).toBeUndefined()
+    } finally {
+      yield* Effect.promise(() => fs.rename(displaced, source))
+    }
+    yield* snapshot.invalidate("test:source-git-restored")
+    expect(yield* snapshot.track()).toBe(before)
+  }),
+  { git: true },
+)
+
+it.instance(
   "revert should remove new files",
   withTrackedSnapshot(({ tmp, snapshot, before }) =>
     Effect.gen(function* () {

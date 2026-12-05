@@ -4,6 +4,7 @@ import { Effect, Schema } from "effect"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import { Api } from "../api"
 import { InvalidCursorError, SessionNotFoundError, UnknownError } from "@opencode-ai/protocol/errors"
+import { sessionMessageResponse } from "../session-message-response"
 
 const DefaultMessagesLimit = 50
 
@@ -68,15 +69,16 @@ export const MessageHandler = HttpApiBuilder.group(Api, "server.message", (handl
           )
         const first = page.data[0]
         const last = page.data.at(-1)
-        return {
+        // Validate the same endpoint success schema, without asking the
+        // framework to serialize the entire page a second time.
+        return sessionMessageResponse({
           data: page.data,
           windowed: page.windowed,
-          bytes: page.bytes,
           cursor: {
             previous: first ? cursor.encode(first, order, "previous") : undefined,
             next: last ? cursor.encode(last, order, "next") : undefined,
           },
-        }
+        })
       }),
     )
   }),

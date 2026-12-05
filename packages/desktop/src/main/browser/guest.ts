@@ -134,6 +134,7 @@ export class GuestRegistry {
     if (!this.options.isTrustedHost(host)) throw new Error("Untrusted host window for browser guest")
     const previousWebContents = existing?.webContents
     if (previousWebContents && previousWebContents !== wc) {
+      this.invalidateSnapshotRefs(runtimeTabId)
       const previousBinding = this.bindings.get(previousWebContents)
       if (previousBinding?.runtimeTabId === runtimeTabId) {
         previousBinding.dispose()
@@ -203,7 +204,7 @@ export class GuestRegistry {
       this.bindings.delete(record.webContents)
     }
     this.options.arbiter.reset(runtimeTabId)
-    this.snapshotRefs.delete(runtimeTabId)
+    this.invalidateSnapshotRefs(runtimeTabId)
     record.webContentsId = null
     record.attached = false
     record.loading = false
@@ -277,6 +278,11 @@ export class GuestRegistry {
     record.snapshotVersion += 1
     return record.snapshotVersion
   }
+  /** A navigation/rebind invalidates every historical observation reference. */
+  invalidateSnapshotRefs(runtimeTabId: string): void {
+    this.bumpSnapshotVersion(runtimeTabId)
+    this.snapshotRefs.delete(runtimeTabId)
+  }
   setSnapshotRefs(runtimeTabId: string, refs: Map<string, unknown>): void {
     this.snapshotRefs.set(runtimeTabId, refs)
   }
@@ -320,6 +326,7 @@ export class GuestRegistry {
     }
     const onDidStartLoading = () => {
       if (!current()) return
+      this.invalidateSnapshotRefs(runtimeTabId)
       record.loading = true
       record.readyState = "loading"
       this.sync(runtimeTabId)
@@ -343,16 +350,19 @@ export class GuestRegistry {
     }
     const onDidNavigate = (_event: Electron.Event, url: string) => {
       if (!current()) return
+      this.invalidateSnapshotRefs(runtimeTabId)
       record.url = url
       this.sync(runtimeTabId)
     }
     const onDidNavigateInPage = (_event: Electron.Event, url: string) => {
       if (!current()) return
+      this.invalidateSnapshotRefs(runtimeTabId)
       record.url = url
       this.sync(runtimeTabId)
     }
     const onRenderProcessGone = () => {
       if (!current()) return
+      this.invalidateSnapshotRefs(runtimeTabId)
       record.crashed = true
       record.attached = false
       this.options.logger?.error("browser guest render process gone", {
@@ -386,6 +396,7 @@ export class GuestRegistry {
     }
     const onDestroyed = () => {
       if (!current()) return
+      this.invalidateSnapshotRefs(runtimeTabId)
       record.attached = false
       this.options.onGuestGone(runtimeTabId, wc.id)
       this.sync(runtimeTabId)

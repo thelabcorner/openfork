@@ -2,7 +2,7 @@ import path from "path"
 import z from "node:zlib"
 import { Effect, Option, Stream } from "effect"
 import type { FSUtil } from "@opencode-ai/core/fs-util"
-import type { Ripgrep } from "@opencode-ai/core/ripgrep"
+import { Ripgrep } from "@opencode-ai/core/ripgrep"
 
 export const DEFAULT_READ_LIMIT = 2000
 export const DEFAULT_TAIL = 80
@@ -19,6 +19,15 @@ export class Aborted extends Error {
   override name = "AbortError"
 }
 
+export class InvalidWindow extends Error {}
+
+export interface LineWindow {
+  readonly limit: number
+  readonly offset: number
+  readonly columnOffset?: number
+  readonly signal?: AbortSignal
+}
+
 function checkAbort(signal?: AbortSignal) {
   if (signal?.aborted) throw new Aborted("Read cancelled")
 }
@@ -31,6 +40,78 @@ export interface LineResult {
   readonly offset: number
   readonly clamped?: boolean
   readonly requestedOffset?: number
+  /** Only the first returned line may start in its interior. */
+  readonly columnOffset?: number
+  /** The last returned line is incomplete; resume it before advancing. */
+  readonly partialLine?: { readonly offset: number; readonly columnOffset: number }
+  readonly tailBudgetClipped?: boolean
+}
+
+export function statFingerprint(stat: { readonly mtime: Option.Option<Date>; readonly size: unknown }) {
+  return `${Option.getOrElse(stat.mtime, () => new Date(0)).getTime()}:${Number(stat.size)}`
+}
+
+export function continuation(file: LineResult, fingerprint: string) {
+  return file.partialLine
+    ? { ...file.partialLine, limit: 1, expectedFingerprint: fingerprint }
+    : undefined
+}
+
+function lowSurrogate(value: number) {
+  return value >= 0xdc00 && value <= 0xdfff
+}
+
+function lineSlice(text: string, columnOffset = 1) {
+  const start = columnOffset - 1
+  if (!Number.isSafeInteger(start) || start < 0 || start > text.length ||
+      (start > 0 && start < text.length && lowSurrogate(text.charCodeAt(start)))) {
+    throw new InvalidWindow("columnOffset is outside the selected line or splits a UTF-16 surrogate pair; use the returned continuation")
+  }
+  let end = Math.min(text.length, start + MAX_LINE_LENGTH)
+  if (end < text.length && lowSurrogate(text.charCodeAt(end))) end--
+  return {
+    text: text.slice(start, end) + (end < text.length ? MAX_LINE_SUFFIX : ""),
+    nextColumn: end < text.length ? end + 1 : undefined,
+  }
+}
+
+/** Stop at the first incomplete line: the next line offset must not skip unseen suffix bytes. */
+function lineWindow(opts: LineWindow) {
+  const raw: string[] = []
+  const state = { bytes: 0, count: 0, cut: false, more: false, done: false }
+  let partialLine: LineResult["partialLine"]
+  return {
+    accept(text: string) {
+      checkAbort(opts.signal)
+      if (state.done) throw new ReadStop()
+      state.count++
+      if (state.count < opts.offset) return
+      if (partialLine || raw.length >= opts.limit) {
+        state.more = true
+        return
+      }
+      const slice = lineSlice(text, state.count === opts.offset ? opts.columnOffset : undefined)
+      const size = Buffer.byteLength(slice.text, "utf8") + (raw.length ? 1 : 0)
+      if (state.bytes + size > MAX_BYTES) {
+        state.cut = true
+        state.more = true
+        state.done = true
+        throw new ReadStop()
+      }
+      raw.push(slice.text)
+      state.bytes += size
+      if (slice.nextColumn !== undefined) {
+        partialLine = { offset: state.count, columnOffset: slice.nextColumn }
+        state.more = true
+      }
+    },
+    result(): LineResult {
+      if (opts.columnOffset !== undefined && !raw.length) throw new InvalidWindow("columnOffset requires an existing line; offset will not be clamped")
+      return { raw, count: state.count, cut: state.cut, more: state.more, offset: opts.offset,
+        ...(opts.columnOffset === undefined ? {} : { columnOffset: opts.columnOffset }),
+        ...(partialLine ? { partialLine } : {}) }
+    },
+  }
 }
 
 export const list = Effect.fn("ReadFilesystem.list")(function* (fs: FSUtil.Interface, filepath: string) {
@@ -70,52 +151,33 @@ export const readSample = Effect.fn("ReadFilesystem.readSample")(function* (
 const lines = Effect.fn("ReadFilesystem.lines")(function* (
   fs: FSUtil.Interface,
   filepath: string,
-  opts: { readonly limit: number; readonly offset: number; readonly signal?: AbortSignal },
+  opts: LineWindow,
 ) {
   checkAbort(opts.signal)
-  const start = opts.offset - 1
-  const raw: string[] = []
-  const flags = { bytes: 0, count: 0, cut: false, more: false, done: false }
+  const window = lineWindow(opts)
   const decoder = new TextDecoder("utf-8")
   yield* fs.stream(filepath).pipe(
     Stream.map((bytes) => decoder.decode(bytes, { stream: true })),
     Stream.splitLines,
     Stream.runForEach((text) =>
-      Effect.gen(function* () {
-        if (opts.signal?.aborted) return yield* Effect.fail(new Aborted("Read cancelled"))
-        if (flags.done) return yield* Effect.fail(new ReadStop())
-        flags.count += 1
-        if (flags.count <= start) return
-        if (raw.length >= opts.limit) {
-          flags.more = true
-          return
-        }
-        const line = text.length > MAX_LINE_LENGTH ? text.substring(0, MAX_LINE_LENGTH) + MAX_LINE_SUFFIX : text
-        const size = Buffer.byteLength(line, "utf-8") + (raw.length > 0 ? 1 : 0)
-        if (flags.bytes + size <= MAX_BYTES) {
-          raw.push(line)
-          flags.bytes += size
-          return
-        }
-        flags.cut = true
-        flags.more = true
-        flags.done = true
-        return yield* Effect.fail(new ReadStop())
+      Effect.try({
+        try: () => window.accept(text),
+        catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }),
     ),
     Effect.catchIf((error) => error instanceof ReadStop, () => Effect.void),
   )
-  return { raw, count: flags.count, cut: flags.cut, more: flags.more, offset: opts.offset } satisfies LineResult
+  return yield* Effect.try({ try: () => window.result(), catch: (error) => error instanceof Error ? error : new Error(String(error)) })
 })
 
-const brotliLines = Effect.fn("ReadFilesystem.brotliLines")(function* (
+const brotliText = Effect.fn("ReadFilesystem.brotliText")(function* (
   fs: FSUtil.Interface,
   filepath: string,
-  opts: { readonly limit: number; readonly offset: number; readonly signal?: AbortSignal },
+  signal?: AbortSignal,
 ) {
-  checkAbort(opts.signal)
+  checkAbort(signal)
   const compressed = yield* fs.readFile(filepath)
-  checkAbort(opts.signal)
+  checkAbort(signal)
   let text: string
   try {
     text = z.brotliDecompressSync(Buffer.from(compressed)).toString("utf8")
@@ -128,24 +190,31 @@ const brotliLines = Effect.fn("ReadFilesystem.brotliLines")(function* (
     text = JSON.stringify(JSON.parse(text), null, 2)
   } catch {
   }
-  const all = text.split(/\r?\n/)
-  const start = Math.max(0, opts.offset - 1)
-  const raw = all.slice(start, start + opts.limit).map((line) =>
-    line.length > MAX_LINE_LENGTH ? line.substring(0, MAX_LINE_LENGTH) + MAX_LINE_SUFFIX : line,
-  )
-  return {
-    raw,
-    count: all.length,
-    cut: false,
-    more: start + raw.length < all.length,
-    offset: opts.offset,
-  } satisfies LineResult
+  return text
+})
+
+const brotliLines = Effect.fn("ReadFilesystem.brotliLines")(function* (
+  fs: FSUtil.Interface, filepath: string, opts: LineWindow,
+) {
+  const text = yield* brotliText(fs, filepath, opts.signal)
+  const window = lineWindow(opts)
+  return yield* Effect.try({
+    try: () => {
+      try {
+        for (const line of text.split(/\r?\n/)) window.accept(line)
+      } catch (error) {
+        if (!(error instanceof ReadStop)) throw error
+      }
+      return window.result()
+    },
+    catch: (error) => error instanceof Error ? error : new Error(String(error)),
+  })
 })
 
 export const readLines = Effect.fn("ReadFilesystem.readLines")(function* (
   fs: FSUtil.Interface,
   filepath: string,
-  opts: { readonly limit: number; readonly offset: number; readonly signal?: AbortSignal },
+  opts: LineWindow,
 ) {
   return path.extname(filepath).toLowerCase() === ".br"
     ? yield* brotliLines(fs, filepath, opts)
@@ -155,7 +224,7 @@ export const readLines = Effect.fn("ReadFilesystem.readLines")(function* (
 export const clampRead = Effect.fn("ReadFilesystem.clampRead")(function* (
   fs: FSUtil.Interface,
   filepath: string,
-  opts: { readonly limit: number; readonly offset: number; readonly signal?: AbortSignal },
+  opts: LineWindow,
 ) {
   const file = yield* readLines(fs, filepath, opts)
   if (file.raw.length > 0 || (file.count === 0 && opts.offset <= 1)) return { ...file, clamped: false } satisfies LineResult
@@ -172,24 +241,49 @@ export const tail = Effect.fn("ReadFilesystem.tail")(function* (
   signal?: AbortSignal,
 ) {
   checkAbort(signal)
-  const ring: string[] = []
+  const ring: ReturnType<typeof lineSlice>[] = []
   let count = 0
+  let bytes = 0
+  let budgetClipped = false
+  const accept = (text: string) => {
+    checkAbort(signal)
+    count++
+    const line = lineSlice(text)
+    ring.push(line)
+    bytes += Buffer.byteLength(line.text, "utf8") + 1
+    while (ring.length > Math.max(1, limit)) {
+      bytes -= Buffer.byteLength(ring.shift()!.text, "utf8") + 1
+    }
+    while (bytes > MAX_BYTES && ring.length > 1) {
+      budgetClipped = true
+      bytes -= Buffer.byteLength(ring.shift()!.text, "utf8") + 1
+    }
+  }
   const decoder = new TextDecoder("utf-8")
-  yield* fs.stream(filepath).pipe(
+  if (path.extname(filepath).toLowerCase() === ".br") {
+    const text = yield* brotliText(fs, filepath, signal)
+    yield* Effect.try({
+      try: () => { for (const line of text.split(/\r?\n/)) accept(line) },
+      catch: (error) => error instanceof Error ? error : new Error(String(error)),
+    })
+  } else yield* fs.stream(filepath).pipe(
     Stream.map((bytes) => decoder.decode(bytes, { stream: true })),
     Stream.splitLines,
     Stream.runForEach((text) =>
-      Effect.gen(function* () {
-        if (signal?.aborted) return yield* Effect.fail(new Aborted("Read cancelled"))
-        count += 1
-        const line = text.length > MAX_LINE_LENGTH ? text.substring(0, MAX_LINE_LENGTH) + MAX_LINE_SUFFIX : text
-        if (ring.length === limit) ring.shift()
-        ring.push(line)
+      Effect.try({
+        try: () => accept(text),
+        catch: (error) => error instanceof Error ? error : new Error(String(error)),
       }),
     ),
   )
   const offset = count === 0 ? 1 : Math.max(1, count - ring.length + 1)
-  return { raw: ring, count, cut: false, more: false, offset, clamped: false } satisfies LineResult
+  const partialIndex = ring.findIndex((line) => line.nextColumn !== undefined)
+  const partial = partialIndex >= 0 ? ring[partialIndex] : undefined
+  const raw = (partial ? ring.slice(0, partialIndex + 1) : ring).map((line) => line.text)
+  return { raw, count, cut: false, more: Boolean(partial), offset, clamped: false,
+    tailBudgetClipped: budgetClipped && ring.length < Math.min(count, Math.max(1, limit)),
+    ...(partial ? { partialLine: { offset: offset + partialIndex, columnOffset: partial.nextColumn! } } : {}),
+  } as LineResult
 })
 
 export const grep = Effect.fn("ReadFilesystem.grep")(function* (
@@ -201,36 +295,43 @@ export const grep = Effect.fn("ReadFilesystem.grep")(function* (
 ) {
   checkAbort(signal)
   if (path.extname(filepath).toLowerCase() === ".br") {
-    const file = yield* brotliLines(fs, filepath, { offset: 1, limit: Number.MAX_SAFE_INTEGER, signal })
+    const raw = (yield* brotliText(fs, filepath, signal)).split(/\r?\n/)
     let expression: RegExp
     try {
       expression = new RegExp(pattern)
     } catch {
       expression = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
     }
-    const hits: Array<{ line: number; text: string }> = []
-    for (let index = 0; index < file.raw.length; index++) {
-      if (!expression.test(file.raw[index]!)) continue
-      hits.push({ line: index + 1, text: file.raw[index]! })
-      if (hits.length >= GREP_MAX) break
+    const hits: Array<{ line: number; text: string; previewColumn: number; previewTruncated: boolean }> = []
+    for (let index = 0; index < raw.length; index++) {
+      checkAbort(signal)
+      const match = expression.exec(raw[index]!)
+      if (!match) continue
+      const preview = Ripgrep.matchPreview(raw[index]!, Buffer.byteLength(raw[index]!.slice(0, match.index), "utf8"))
+      hits.push({ line: index + 1, ...preview })
+      if (hits.length > GREP_MAX) break
     }
-    return { hits, truncated: hits.length >= GREP_MAX, count: file.count }
+    return { hits: hits.slice(0, GREP_MAX), truncated: hits.length > GREP_MAX, count: raw.length, coverage: { omittedRecords: 0, processPartial: false } }
   }
-  const result = yield* ripgrep.grep({ cwd: path.dirname(filepath), pattern, file: path.basename(filepath), limit: GREP_MAX, signal }).pipe(
+  let coverage: Ripgrep.Coverage = { omittedRecords: 0, processPartial: false }
+  const onCoverage = (value: Ripgrep.Coverage) => { coverage = value }
+  const result = yield* ripgrep.grep({ cwd: path.dirname(filepath), pattern, file: path.basename(filepath), limit: GREP_MAX + 1, signal, onCoverage }).pipe(
     Effect.catchTag("Ripgrep.InvalidPatternError", () =>
       ripgrep.grep({
         cwd: path.dirname(filepath),
         pattern: pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
         file: path.basename(filepath),
-        limit: GREP_MAX,
+        limit: GREP_MAX + 1,
         signal,
+        onCoverage,
       }),
     ),
   )
   return {
-    hits: result.map((item) => ({ line: item.line, text: item.text.trimEnd() })),
-    truncated: result.length >= GREP_MAX,
+    hits: result.slice(0, GREP_MAX).map((item) => ({ line: item.line, text: item.text, previewColumn: item.previewColumn, previewTruncated: item.previewTruncated })),
+    truncated: result.length > GREP_MAX,
     count: result.length,
+    coverage,
   }
 })
 

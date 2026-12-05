@@ -18,6 +18,61 @@ export function externalNodeRequested(env: NodeJS.ProcessEnv = process.env) {
   return env[SIDECAR_HOST_ENV] === "node"
 }
 
+/**
+ * Windows user-environment updates do not rewrite the environment block of an
+ * already-running launcher (Explorer, terminal, or parent Electron process).
+ * A full app restart can therefore inherit a stale block even though HKCU
+ * already contains the explicit Node opt-in. Read ONLY the three known keys,
+ * without a shell, and never enumerate/log the rest of the user's registry.
+ */
+export function parseWindowsUserSidecarValue(output: string, name: string): string | undefined {
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^\s*([A-Z0-9_]+)\s+REG_SZ\s+(.+?)\s*$/.exec(line)
+    if (match?.[1] !== name) continue
+    const value = match[2]!.trim()
+    return value.length > 0 && value.length <= 2048 ? value : undefined
+  }
+  return undefined
+}
+
+async function readWindowsUserSidecarValue(name: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFile("reg.exe", ["query", "HKCU\\Environment", "/v", name], {
+      timeout: 2_000,
+      windowsHide: true,
+      maxBuffer: 4_096,
+    })
+    return parseWindowsUserSidecarValue(stdout, name)
+  } catch {
+    // Absent registry key, denied registry access or unavailable reg.exe must
+    // not prevent the existing Electron utility host from starting.
+    return undefined
+  }
+}
+
+export async function resolveExternalNodeSelectionEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  readUserValue: (name: string) => Promise<string | undefined> = readWindowsUserSidecarValue,
+): Promise<NodeJS.ProcessEnv> {
+  if (platform !== "win32") return env
+  // Explicit process opt-out always wins over an older HKCU opt-in.
+  if (env[SIDECAR_HOST_ENV] !== undefined && env[SIDECAR_HOST_ENV] !== "node") return env
+  const host = env[SIDECAR_HOST_ENV] ?? await readUserValue(SIDECAR_HOST_ENV).catch(() => undefined)
+  if (host !== "node") return env
+  // Only fill absent fields; never override explicit process-level choices.
+  const [executable, heap] = await Promise.all([
+    env[SIDECAR_NODE_EXE_ENV] ?? readUserValue(SIDECAR_NODE_EXE_ENV).catch(() => undefined),
+    env[EXTERNAL_NODE_OLD_SPACE_ENV] ?? readUserValue(EXTERNAL_NODE_OLD_SPACE_ENV).catch(() => undefined),
+  ])
+  return {
+    ...env,
+    [SIDECAR_HOST_ENV]: host,
+    ...(executable === undefined ? {} : { [SIDECAR_NODE_EXE_ENV]: executable }),
+    ...(heap === undefined ? {} : { [EXTERNAL_NODE_OLD_SPACE_ENV]: heap }),
+  }
+}
+
 export async function resolveExternalNodePlan(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,

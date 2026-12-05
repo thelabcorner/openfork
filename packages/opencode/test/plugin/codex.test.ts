@@ -330,6 +330,20 @@ describe("plugin.codex", () => {
           cost: {},
           options: { reasoningEffort: "high" },
         },
+        "gpt-6-luna-flex": {
+          id: "gpt-6-luna-flex",
+          api: { id: "gpt-6-luna" },
+          limit,
+          cost: {},
+          options: { serviceTier: "flex" },
+        },
+        "gpt-6-luna-fast": {
+          id: "gpt-6-luna-fast",
+          api: { id: "gpt-6-luna" },
+          limit,
+          cost: {},
+          options: { serviceTier: "priority" },
+        },
       },
     }
 
@@ -345,6 +359,8 @@ describe("plugin.codex", () => {
     expect(models["gpt-5.4-pro"]).toBeUndefined()
     expect(models["gpt-5.7-pro"]).toBeDefined()
     expect(models["gpt-5.6-sol-high"]).toBeDefined()
+    expect(models["gpt-6-luna-flex"]).toBeUndefined()
+    expect(models["gpt-6-luna-fast"]).toBeDefined()
     expect(await hooks.provider!.models!(provider as never, { auth: { type: "api" } } as never)).toBe(
       provider.models as never,
     )

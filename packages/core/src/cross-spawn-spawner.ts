@@ -27,6 +27,7 @@ import launch from "cross-spawn"
 import { makeGlobalNode } from "./effect/app-node"
 import { GitRuntime } from "./git-runtime"
 import { filesystem, path } from "./effect/app-node-platform"
+import { windowsGitNativeCandidate } from "./windows-git-native-executable"
 
 const toError = (err: unknown): Error => (err instanceof globalThis.Error ? err : new globalThis.Error(String(err)))
 
@@ -280,25 +281,50 @@ export const make = Effect.gen(function* () {
   const spawn = (command: ChildProcess.StandardCommand, opts: NodeChildProcess.SpawnOptions) =>
     Effect.callback<readonly [NodeChildProcess.ChildProcess, ExitSignal], PlatformError.PlatformError>((resume) => {
       const signal = Deferred.makeUnsafe<readonly [code: number | null, signal: NodeJS.Signals | null]>()
-      const proc = launch(command.command, command.args, opts)
-      let end = false
-      let exit: readonly [code: number | null, signal: NodeJS.Signals | null] | undefined
-      proc.on("error", (err) => {
-        resume(Effect.fail(toPlatformError("spawn", err, command)))
-      })
-      proc.on("exit", (...args) => {
-        exit = args
-      })
-      proc.on("close", (...args) => {
-        if (end) return
-        end = true
-        Deferred.doneUnsafe(signal, Exit.succeed(exit ?? args))
-      })
-      proc.on("spawn", () => {
-        resume(Effect.succeed([proc, signal]))
-      })
+      let cancelled = false
+      let proc: NodeChildProcess.ChildProcess | undefined
+      const run = (gitExe?: string) => {
+        if (cancelled) return
+        // A verified native git.exe needs neither synchronous which.sync
+        // nor cross-spawn's Windows shebang/command-shim rewriting. All other
+        // commands retain the original launcher, including .cmd shims.
+        try {
+          proc = gitExe
+            ? NodeChildProcess.spawn(gitExe, command.args, opts)
+            : launch(command.command, command.args, opts)
+        } catch (error) {
+          resume(Effect.fail(toPlatformError("spawn", toError(error), command)))
+          return
+        }
+        const child = proc
+        let end = false
+        let exit: readonly [code: number | null, signal: NodeJS.Signals | null] | undefined
+        child.on("error", (err) => {
+          resume(Effect.fail(toPlatformError("spawn", err, command)))
+        })
+        child.on("exit", (...args) => {
+          exit = args
+        })
+        child.on("close", (...args) => {
+          if (end) return
+          end = true
+          Deferred.doneUnsafe(signal, Exit.succeed(exit ?? args))
+        })
+        child.on("spawn", () => {
+          resume(Effect.succeed([child, signal]))
+        })
+      }
+      const candidate = windowsGitNativeCandidate(command.command, opts)
+      if (candidate) {
+        // Cancellation can arrive during asynchronous PATH inspection.
+        // Do not launch a process into a scope that no longer owns it.
+        void candidate.then(run, () => run())
+      } else {
+        run()
+      }
       return Effect.sync(() => {
-        proc.kill("SIGTERM")
+        cancelled = true
+        proc?.kill("SIGTERM")
       })
     })
 

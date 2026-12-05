@@ -343,6 +343,8 @@ const layer = Layer.effect(
               return { title: "Swarm member " + lifecycle, value, metadata: { swarmId: swarmID, memberId: value.id, status: value.lifecycle }, mutating: true }
             }
             if (params.action === "task.create") {
+              if (Object.prototype.hasOwnProperty.call(params.metadata ?? {}, "attachments"))
+                return yield* Effect.fail(new Error("task.create metadata.attachments cannot grant user uploads; connector-owned Swarms have no native attachment source Session"))
               const { detail, member } = yield* coordinator(swarmID)
               const dependencies = (params.dependencies ?? []).map((dependency) => ({
                 taskID: SwarmModel.TaskID.make(dependency.taskId),

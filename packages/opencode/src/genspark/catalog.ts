@@ -515,6 +515,43 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/GensparkCatalog") {}
 
+/**
+ * An optional metadata request must fail through Effect's typed failure
+ * channel, not throw a defect. The catalog's fallback handles typed failures;
+ * a defect would propagate out of Provider.defaultModel and unrelated flows
+ * such as Session title regeneration. Never echo the response body or API key.
+ */
+export const fetchConfigPayload = (input: {
+  url: string
+  apiKey: string
+  fetcher?: (url: string, init: RequestInit) => Promise<Response>
+}) =>
+  Effect.gen(function* () {
+    const response = yield* Effect.tryPromise({
+      try: () =>
+        (input.fetcher ?? fetch)(input.url, {
+          headers: {
+            "Content-Type": "application/json",
+            "X-Api-Key": input.apiKey,
+            "X-GSK-CLI-Caps": GSK_CLI_CAPS,
+            "X-GSK-CLI-Version": GSK_CLI_VERSION,
+          },
+          signal: AbortSignal.timeout(10_000),
+        }),
+      catch: () => new Error("Genspark catalog metadata request failed"),
+    })
+    if (!response.ok) return yield* Effect.fail(new Error(`Genspark catalog HTTP ${response.status}`))
+    const text = yield* Effect.tryPromise({
+      try: () => response.text(),
+      catch: () => new Error("Genspark catalog metadata could not be read"),
+    })
+    const body = yield* Effect.try({
+      try: () => JSON.parse(text) as unknown,
+      catch: () => new Error("Genspark catalog metadata is not valid JSON"),
+    })
+    return { text, body }
+  })
+
 const layer: Layer.Layer<Service, never, FSUtil.Service> = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -540,20 +577,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service> = Layer.effect(
     })
 
     const fetchRemote = Effect.fn("GensparkCatalog.fetchRemote")(function* (apiKey: string) {
-      const response = yield* Effect.promise(() =>
-        fetch(`${host()}/api/tool_cli/opencode-config`, {
-          headers: {
-            "Content-Type": "application/json",
-            "X-Api-Key": apiKey,
-            "X-GSK-CLI-Caps": GSK_CLI_CAPS,
-            "X-GSK-CLI-Version": GSK_CLI_VERSION,
-          },
-          signal: AbortSignal.timeout(10_000),
-        }),
-      )
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const text = yield* Effect.promise(() => response.text())
-      const body: unknown = JSON.parse(text)
+      const { text, body } = yield* fetchConfigPayload({
+        url: `${host()}/api/tool_cli/opencode-config`,
+        apiKey,
+      })
       const entries = configModels(body)
       if (!entries) return undefined
       const parsed = modelsFrom(entries)

@@ -17,7 +17,7 @@ import { InstallationChannel } from "../installation/version"
 import { makeGlobalNode } from "../effect/app-node"
 import { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
 import { Flock } from "../util/flock"
-import { makeLeasedReaderPool } from "./scan-read-pool"
+import { makeLeasedReaderPool, type ScanReadOptions } from "./scan-read-pool"
 import { DATABASE_BASENAME, RUNTIME_LOCK_DIRNAME, STORAGE_NAMESPACE } from "../storage-identity"
 
 const makeDatabase = EffectDrizzleSqlite.makeWithDefaults()
@@ -117,6 +117,8 @@ export interface Interface {
    * path and from control-plane lease/heartbeat writes. In-memory aliases db.
    */
   activityDb?: () => Effect.Effect<DatabaseShape>
+  /** Mandatory OXP admission has a separate local permit from optional attribution. */
+  activityAdmissionDb?: () => Effect.Effect<DatabaseShape>
   /**
    * Lazy, lifetime-scoped dedicated writer for the OXP history outbox. Opens
    * the existing WAL database without migrations, bootstrap, or DDL; the
@@ -127,7 +129,7 @@ export interface Interface {
   /** Optional on legacy injectable fixtures; the production Database always implements it. */
   withScanDb?: <A, E, R>(
     read: (connection: DatabaseShape) => Effect.Effect<A, E, R>,
-    options?: { admissionTimeoutMs?: number },
+    options?: ScanReadOptions,
   ) => Effect.Effect<A, E, R>
   filename: string
 }
@@ -323,9 +325,11 @@ const layer = (filename: string, scanReaders: number, asyncReadWorker: boolean) 
                 yield* connection.run("PRAGMA busy_timeout = 20")
                 yield* connection.run("PRAGMA cache_size = -16000")
                 yield* connection.run("PRAGMA foreign_keys = ON")
-                return connection
-              }).pipe(Effect.orDie, Effect.provideService(Scope.Scope, candidate)),
-            ),
+                  return connection
+                }).pipe(Effect.orDie, Effect.provideService(Scope.Scope, candidate)),
+              ),
+        3_000,
+        scanReaders > 1 ? 1 : 0,
       )
       // The process-liveness lane must not compete with foreground SELECTs
       // for the primary connection permit. Reuse one lazy SQLite worker for
@@ -370,14 +374,12 @@ const layer = (filename: string, scanReaders: number, asyncReadWorker: boolean) 
           ),
         )
       })
-      // Unlike a foreground Session transaction, an OXP activity write is
-      // optional observability. Its independent writer has a 350ms BEGIN
-      // retry budget and may drop attribution under sustained WAL contention.
-      // This separation also ensures a stalled activity transaction never
-      // monopolizes the control lane used for leases and interrupts.
-      const activityAdmission = yield* Semaphore.make(1)
-      let activityConnection: DatabaseShape | undefined
-      const activityDb = Effect.fn("Database.activityDb")(function* () {
+      // Optional attribution and mandatory admission own independent local
+      // connection permits. They still share the same SQLite WAL reservation.
+      const makeActivityWriter = (permitLane: "activity" | "activity-admission") => {
+        const activityAdmission = Semaphore.makeUnsafe(1)
+        let activityConnection: DatabaseShape | undefined
+        return Effect.fn("Database.activityWriter")(function* () {
         if (filename === ":memory:") return db
         if (activityConnection) return activityConnection
         return yield* activityAdmission.withPermits(1)(
@@ -392,7 +394,7 @@ const layer = (filename: string, scanReaders: number, asyncReadWorker: boolean) 
                       const context = yield* Layer.buildWithScope(
                         sqliteLayer({
                           filename,
-                          permitLane: "activity",
+                          permitLane,
                           disableWAL: true,
                           checkpointOnClose: false,
                           asyncWorker: true,
@@ -413,7 +415,10 @@ const layer = (filename: string, scanReaders: number, asyncReadWorker: boolean) 
             }),
           ),
         )
-      })
+        })
+      }
+      const activityDb = makeActivityWriter("activity")
+      const activityAdmissionDb = makeActivityWriter("activity-admission")
       // Dedicated low-priority writer for the OXP history outbox. It opens the
       // existing WAL database only: no migration, ensureChunkDB, bootstrap
       // lease, or DDL. The maintenance lane keeps its BEGIN retry bounded at
@@ -593,7 +598,7 @@ const layer = (filename: string, scanReaders: number, asyncReadWorker: boolean) 
         )
       }
 
-      return { db, readDb, scanDb, controlDb, activityDb, historyDb, withScanDb: scanPool.withLease, filename }
+      return { db, readDb, scanDb, controlDb, activityDb, activityAdmissionDb, historyDb, withScanDb: scanPool.withLease, filename }
     }).pipe(Effect.orDie),
   )
 

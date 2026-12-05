@@ -38,13 +38,13 @@ import { resetLocalData } from "@/storage/reset-local-data"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Database, type DatabaseShape } from "@opencode-ai/core/database/database"
 import { decodedValueByteLength, isV5Frame, parseV5Header } from "@opencode-ai/core/database/json-codec"
+import { SessionTable } from "@opencode-ai/core/session/sql"
 import { OxpHistoryPayloadTable, OxpInvocationTable } from "@opencode-ai/core/oxp-activity/sql"
 import { phaseEventID } from "@opencode-ai/core/oxp-activity/history-event-id"
-import { OxpActivity as OxpActivitySchema } from "@opencode-ai/schema/oxp-activity"
 import { EventPayloadMetaTable, EventValueTable } from "@opencode-ai/core/event/sql"
-import { SessionTable } from "@opencode-ai/core/session/sql"
+import { OxpActivity as OxpActivitySchema } from "@opencode-ai/schema/oxp-activity"
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm"
-import { Effect, Schema } from "effect"
+import { Effect, Exit, Schema } from "effect"
 import * as Stream from "effect/Stream"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
@@ -59,6 +59,7 @@ import { SessionStatus } from "@/session/status"
 import { projectSessionStatus } from "./session-status-projection"
 import { OxpActivity } from "@opencode-ai/core/oxp-activity/activity"
 import { OxpActivityInspection } from "@opencode-ai/core/oxp-activity/inspection"
+import { OxpToolTranscript } from "@/oxp/tool-transcript"
 import { OxpAttribution } from "@opencode-ai/core/oxp-attribution/attribution"
 import { OxpWorkload } from "@opencode-ai/core/oxp-attribution/workload"
 import { Project } from "@/project/project"
@@ -83,7 +84,10 @@ import {
 } from "../groups/global"
 import { SemanticCompactionFeature } from "../groups/sync"
 
-function projectOxpActivity(row: OxpActivityInspection.ParentSummary) {
+/** Shared OXP transport projection. Does not select a SQL database or
+ * grant HTTP authorization; private-ledger candidate consumers must use
+ * this exact original projection instead of inventing a parallel schema. */
+export function projectOxpActivity(row: OxpActivityInspection.ParentSummary) {
   return {
     id: row.id,
     ...(row.title ? { title: row.title } : {}),
@@ -101,7 +105,7 @@ function projectOxpActivity(row: OxpActivityInspection.ParentSummary) {
   }
 }
 
-function projectOxpInvocation(
+export function projectOxpInvocation(
   row: OxpActivityInspection.Invocation,
   links: readonly OxpActivityInspection.InvocationLink[],
 ) {
@@ -682,10 +686,77 @@ const historyRefs = (value: unknown) => {
 }
 
 /**
- * Exact OXP history reader, independently testable without a privileged HTTP
- * route, a writable database, or a legacy transcript capture directory.
- * Missing legacy phases over the candidate cap remain explicitly unknown.
+ * The durable invocation is authoritative even if its optional legacy detail
+ * row was never written or has been pruned. Do not return a false 404/null
+ * before reading exact EventV2 history merely because the projection is absent.
+ * The presence check is one indexed invocation-PK read, not instance bootstrap.
  */
+/**
+ * Capture cleanup cannot precede database deletion: a failed or rolled-back
+ * database transaction must not destroy the legacy transcript source.
+ *
+ * The paginated snapshot is deliberately capped before the destructive SQL
+ * action. It never silently treats the first 200 invocations as the full
+ * activity. A later filesystem failure is reported separately from the
+ * already-committed SQL deletion; this is NOT a durable recovery journal.
+ */
+const OXP_DELETE_PAGE_SIZE = 200
+const OXP_DELETE_MAX_INVOCATIONS = 10_000
+
+export const collectOxpHistoryDeletionBatches = Effect.fn("GlobalHttpApi.collectOxpHistoryDeletionBatches")(function* (
+  inspection: Pick<OxpActivityInspection.Interface, "invocations">,
+  activityID: Parameters<OxpActivityInspection.Interface["invocations"]>[0]["activityID"],
+) {
+  const batches: string[][] = []
+  const seen = new Set<string>()
+  let before: Parameters<OxpActivityInspection.Interface["invocations"]>[0]["before"]
+  while (true) {
+    const page = yield* inspection.invocations({
+      activityID,
+      limit: OXP_DELETE_PAGE_SIZE,
+      ...(before ? { before } : {}),
+    })
+    if (seen.size + page.items.length > OXP_DELETE_MAX_INVOCATIONS) {
+      throw new Error("OXP deletion exceeds the bounded transcript cleanup manifest")
+    }
+    const ids: string[] = []
+    for (const item of page.items) {
+      const id = String(item.id)
+      if (seen.has(id)) throw new Error("OXP deletion pagination returned a duplicate invocation")
+      seen.add(id)
+      ids.push(id)
+    }
+    batches.push(ids)
+    if (!page.more) return batches
+    if (ids.length === 0 || !page.before ||
+      (before && page.before.id === before.id && page.before.startedAt === before.startedAt)) {
+      throw new Error("OXP deletion pagination did not advance")
+    }
+    before = page.before
+  }
+})
+
+export const deleteOxpActivityAndTranscripts = Effect.fn("GlobalHttpApi.deleteOxpActivityAndTranscripts")(function* (input: {
+  readonly activityID: Parameters<OxpActivityInspection.Interface["invocations"]>[0]["activityID"]
+  readonly inspection: Pick<OxpActivityInspection.Interface, "invocations">
+  readonly activity: Pick<OxpActivity.Interface, "deleteHistory">
+  readonly deleteCaptured: (ids: readonly string[]) => Promise<void>
+}) {
+  const batches = yield* collectOxpHistoryDeletionBatches(input.inspection, input.activityID)
+  const deleted = yield* input.activity.deleteHistory(input.activityID)
+  if (!deleted) return { deleted: false } as const
+  let cleanupFailed = false
+  for (const ids of batches) {
+    if (ids.length === 0) continue
+    const cleanup = yield* Effect.exit(Effect.promise(() => input.deleteCaptured(ids)))
+    if (Exit.isFailure(cleanup)) {
+      cleanupFailed = true
+      yield* Effect.logWarning("OXP transcript cleanup failed after the durable activity delete")
+    }
+  }
+  return { deleted: true, captureCleanup: cleanupFailed ? "failed" : "complete" } as const
+})
+
 export const resolveOxpInvocationDetailRow = Effect.fn("GlobalHttpApi.resolveOxpInvocationDetailRow")(function* (
   readDb: Pick<DatabaseShape, "select">,
   invocationID: Parameters<OxpActivityInspection.Interface["invocationDetail"]>[0],
@@ -708,11 +779,22 @@ export const resolveOxpInvocationDetailRow = Effect.fn("GlobalHttpApi.resolveOxp
 
 export const projectInvocationDetail = (input: {
   readonly row: OxpActivityInspection.InvocationDetail
-  readonly history?: { readonly request?: unknown; readonly outcome?: unknown }
+  readonly history?: {
+    readonly request?: unknown
+    readonly outcome?: unknown
+    readonly requestCapture?: { readonly truncated?: boolean; readonly redacted?: boolean }
+  }
   readonly legacyRequest?: unknown
   readonly legacyOutcome?: unknown
 }) => {
-  const capturedRequest =
+  const rawHistoryRequest = asHistoryRecord(input.history?.request)
+  // Permanent history stores the submitted argument object, whereas older
+  // transcript/detail viewers consume a capture envelope. Keep stored events
+  // unchanged and adapt original grouped/brokered requests at the detail API.
+  const capturedRequest = rawHistoryRequest && input.history?.requestCapture &&
+    rawHistoryRequest.projection !== "captured-request/v1" && rawHistoryRequest.projection !== "safe-request/v1"
+    ? { projection: "captured-request/v1", args: rawHistoryRequest, capture: input.history.requestCapture }
+    :
     asHistoryRecord(input.history?.request) ?? asHistoryRecord(input.legacyRequest) ?? asHistoryRecord(input.row.request) ?? undefined
   const capturedOutcome =
     asHistoryRecord(input.history?.outcome) ?? asHistoryRecord(input.legacyOutcome) ?? asHistoryRecord(input.row.outcome) ?? undefined
@@ -723,7 +805,11 @@ export const projectInvocationDetail = (input: {
   }
 }
 
-const readHistoryPayloadIn = Effect.fn("GlobalHttpApi.readHistoryPayloadIn")(function* (
+/** Internal reusable original-history decoder. Keep the exact bounded,
+ * pointer-aware EventV2 lookup shared by native and source-only P6 ledger
+ * readers; a second decoder would silently diverge on jumbo/staged values.
+ * This helper does not select a database or authorize a caller. */
+export const readHistoryPayloadIn = Effect.fn("GlobalHttpApi.readHistoryPayloadIn")(function* (
   readDb: Pick<DatabaseShape, "select">,
   invocationID: Parameters<OxpActivityInspection.Interface["invocationDetail"]>[0],
 ) {
@@ -1081,6 +1167,7 @@ const readHistoryPayloadIn = Effect.fn("GlobalHttpApi.readHistoryPayloadIn")(fun
 
   let request: unknown
   let outcome: unknown
+  let requestCapture: { truncated?: boolean; redacted?: boolean } | undefined
   let matched = false
   let admittedMatches = 0
   let settledMatches = 0
@@ -1097,6 +1184,12 @@ const readHistoryPayloadIn = Effect.fn("GlobalHttpApi.readHistoryPayloadIn")(fun
       if (data.request !== undefined) {
         const req = data.request
         request = isCdbRefValue(req) ? yield* resolveCdbValue(req) : req
+        if ((data.tool === "openfork_batch" || data.tool === "capability") && data.requestProvenance === "original") {
+          requestCapture = {
+            ...(typeof data.truncated === "boolean" ? { truncated: data.truncated } : {}),
+            ...(typeof data.redacted === "boolean" ? { redacted: data.redacted } : {}),
+          }
+        }
       }
     }
     if (event.type === settledType) {
@@ -1125,7 +1218,7 @@ const readHistoryPayloadIn = Effect.fn("GlobalHttpApi.readHistoryPayloadIn")(fun
     return undefined
   }
   if (request === undefined && outcome === undefined) return undefined
-  return { request, outcome }
+  return { request, outcome, ...(requestCapture ? { requestCapture } : {}) }
 })
 
 export const readHistoryPayload = Effect.fn("GlobalHttpApi.readHistoryPayload")(function* (
@@ -1284,7 +1377,10 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
             inArray(SessionTable.directory, directories),
             isNull(SessionTable.parent_id),
             sql`${SessionTable.time_archived} IS NOT NULL`,
-            sql`json_extract(${SessionTable.metadata}, '$.workerDelegation.producer') IS NOT 'oxp' OR ${SessionTable.group_id} IS NULL`,
+            // Archived navigation is explicitly expanded and keyset-paged.
+            // Include grouped OXP roots here: unlike active Recent, this view
+            // does not fold SessionGroups, so excluding them makes archived
+            // delegated work impossible to discover or unarchive.
             cursorCondition,
           ),
         )
@@ -1424,17 +1520,34 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
     const oxpInvocationDetail = Effect.fn("GlobalHttpApi.oxpInvocationDetail")(function* (ctx: {
       params: { invocationID: Parameters<typeof oxpInspection.invocationDetail>[0] }
     }) {
-      // An optional short-lived legacy detail projection is not an existence
-      // oracle. The durable invocation PK and exact EventV2 phases are.
       const legacyRow = yield* oxpInspection.invocationDetail(ctx.params.invocationID)
       const database = yield* Database.Service
       const row = yield* resolveOxpInvocationDetailRow(database.readDb, ctx.params.invocationID, legacyRow)
       if (!row) return null
-      // A corrupt exact history event fails the request; no unrelated legacy
-      // detail can silently impersonate it. Existing safe SQLite detail only
-      // fills fields whose durable phase is genuinely unavailable.
-      const history = yield* readHistoryPayload(ctx.params.invocationID)
-      return projectInvocationDetail({ row, history })
+      const global = yield* Global.Service
+      // Prefer permanent ChunkDB-backed event history when durable rows exist;
+      // fall back to legacy gzip then SQLite detail. $cdbRef resolution is
+      // fail-closed: a corrupt/dangling ref throws (never substitute gzip).
+      const historyPayload = yield* readHistoryPayload(ctx.params.invocationID)
+      const dir = OxpToolTranscript.captureDirectory(global.state)
+      const [legacyRequest, legacyOutcome] = yield* Effect.promise(() => Promise.all([
+        OxpToolTranscript.readTranscript(dir, row.invocation_id, "request"),
+        OxpToolTranscript.readTranscript(dir, row.invocation_id, "outcome"),
+      ]))
+      return projectInvocationDetail({ row, history: historyPayload, legacyRequest, legacyOutcome })
+    })
+
+    const oxpCaptureGet = Effect.fn("GlobalHttpApi.oxpCaptureGet")(function* () {
+      const global = yield* Global.Service
+      return yield* Effect.promise(() => OxpToolTranscript.captureState(OxpToolTranscript.captureDirectory(global.state)))
+    })
+
+    const oxpCaptureSet = Effect.fn("GlobalHttpApi.oxpCaptureSet")(function* () {
+      const global = yield* Global.Service
+      const dir = OxpToolTranscript.captureDirectory(global.state)
+      // Compatibility-only PATCH { enabled: true }; schema rejects false.
+      // The recorder is already always on, independent of page/UI state.
+      return yield* Effect.promise(() => OxpToolTranscript.captureState(dir))
     })
 
     const oxpResource = Effect.fn("GlobalHttpApi.oxpResource")(function* (ctx: {
@@ -1469,9 +1582,14 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
     const oxpActivityDelete = Effect.fn("GlobalHttpApi.oxpActivityDelete")(function* (ctx: {
       params: { activityID: Parameters<typeof oxpInspection.get>[0] }
     }) {
-      return {
-        deleted: yield* oxpActivity.deleteHistory(ctx.params.activityID),
-      }
+      const global = yield* Global.Service
+      const dir = OxpToolTranscript.captureDirectory(global.state)
+      return yield* deleteOxpActivityAndTranscripts({
+        activityID: ctx.params.activityID,
+        inspection: oxpInspection,
+        activity: oxpActivity,
+        deleteCaptured: (ids) => OxpToolTranscript.deleteForActivity(dir, ids),
+      })
     })
 
     const projectList = Effect.fn("GlobalHttpApi.projects")(function* () {
@@ -1586,6 +1704,8 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
       .handle("oxpInvocations", oxpInvocations)
       .handle("oxpAttribution", oxpAttributionSnapshot)
       .handle("oxpInvocationDetail", oxpInvocationDetail)
+      .handle("oxpCaptureGet", oxpCaptureGet)
+      .handle("oxpCaptureSet", oxpCaptureSet)
       .handle("oxpResource", oxpResource)
       .handle("oxpActivityUpdate", oxpActivityUpdate)
       .handle("oxpActivityDelete", oxpActivityDelete)

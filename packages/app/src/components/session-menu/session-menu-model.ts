@@ -16,10 +16,20 @@ export type SessionMenuActions = {
   resumeAll?: () => void
   regenerateGroupTitle?: () => void
   changeModelAll?: () => void
+  selectVariantAll?: (variant: string | undefined) => void
   toggleAutoAcceptAll?: () => void
   pokeAll?: () => void
+  regenerateTitlesAll?: () => void
+  togglePinAll?: () => void
+  copyGroupId?: () => void
+  exportAll?: () => void
+  compactAll?: () => void
+  openAll?: () => void
+  openAllInBackground?: () => void
   renameGroup?: () => void
   addSessions?: () => void
+  ungroupAll?: () => void
+  archiveAll?: () => void
   addToGroup?: (groupId: string) => void
   createGroup?: (name: string) => void
   removeFromGroup?: () => void
@@ -86,6 +96,8 @@ export type SessionMenuModelInput = {
     pokeable: number
     allAutoAccepting: boolean
     titlePending: boolean
+    titlesPending: number
+    allPinned: boolean
   }
   currentVariant?: string | undefined
   currentModelLabel?: string | undefined
@@ -334,6 +346,8 @@ export function createSessionMenuModel(input: SessionMenuModelInput): MenuSectio
   // For session rows (home/chats): Add to group submenu + Remove from group
   if (input.isGroup) {
     const groupState = input.groupState
+    const members = groupState?.members ?? 0
+
     const executionItems: MenuSectionDef["items"] = []
     if (input.actions.stopAll) {
       executionItems.push({
@@ -367,30 +381,66 @@ export function createSessionMenuModel(input: SessionMenuModelInput): MenuSectio
     }
     if (executionItems.length > 0) sections.push({ id: "groupExecution", items: executionItems })
 
-    const coordinationItems: MenuSectionDef["items"] = []
+    const retitleItems: MenuSectionDef["items"] = []
+    if (input.actions.regenerateTitlesAll) {
+      retitleItems.push({
+        kind: "item",
+        id: "regenerateTitlesAll",
+        label:
+          (groupState?.titlesPending ?? 0) > 0
+            ? t("sessionGroup.regenerateTitles.pending")
+            : input.language.plural("sessionGroup.regenerateTitles", members),
+        disabled: members === 0 || (groupState?.titlesPending ?? 0) > 0,
+        icon: "outline-reset",
+        onSelect: () => input.actions.regenerateTitlesAll?.(),
+      })
+    }
     if (input.actions.regenerateGroupTitle) {
-      coordinationItems.push({
+      retitleItems.push({
         kind: "item",
         id: "regenerateGroupTitle",
         label: groupState?.titlePending
           ? t("sessionGroup.regenerateGroupTitle.pending")
           : t("sessionGroup.regenerateGroupTitle"),
-        disabled: (groupState?.members ?? 0) === 0 || !!groupState?.titlePending,
+        disabled: members === 0 || !!groupState?.titlePending,
         icon: "outline-reset",
         onSelect: () => input.actions.regenerateGroupTitle?.(),
       })
     }
-    if (input.actions.pokeAll) {
-      coordinationItems.push({
-        kind: "item",
-        id: "pokeAll",
-        label: input.language.plural("sessionGroup.pokeAll", groupState?.pokeable ?? 0),
-        disabled: (groupState?.pokeable ?? 0) === 0,
-        icon: "play",
-        onSelect: () => input.actions.pokeAll?.(),
+    if (retitleItems.length > 0) sections.push({ id: "groupRetitle", items: retitleItems })
+
+    const utilityItems: MenuSectionDef["items"] = []
+    if (input.actions.togglePinAll) {
+      utilityItems.push({
+        kind: "checkbox",
+        id: "togglePinAll",
+        label: groupState?.allPinned ? t("sessionGroup.unpinAll") : t("sessionGroup.pinAll"),
+        checked: !!groupState?.allPinned,
+        disabled: members === 0,
+        icon: groupState?.allPinned ? "pin-filled" : "pin",
+        onSelect: () => input.actions.togglePinAll?.(),
       })
     }
-    if (coordinationItems.length > 0) sections.push({ id: "groupCoordination", items: coordinationItems })
+    if (input.actions.copyGroupId) {
+      utilityItems.push({
+        kind: "item",
+        id: "copyGroupId",
+        label: t("sessionGroup.copyId"),
+        icon: "outline-copy",
+        onSelect: () => input.actions.copyGroupId?.(),
+      })
+    }
+    if (input.actions.exportAll) {
+      utilityItems.push({
+        kind: "item",
+        id: "exportAll",
+        label: t("sessionGroup.exportAll"),
+        disabled: members === 0,
+        icon: "download",
+        onSelect: () => input.actions.exportAll?.(),
+      })
+    }
+    if (utilityItems.length > 0) sections.push({ id: "groupUtilities", items: utilityItems })
 
     const modelItems: MenuSectionDef["items"] = []
     if (input.actions.changeModelAll) {
@@ -398,9 +448,30 @@ export function createSessionMenuModel(input: SessionMenuModelInput): MenuSectio
         kind: "item",
         id: "changeModelAll",
         label: t("sessionGroup.changeModelAll"),
-        disabled: (groupState?.members ?? 0) === 0,
+        disabled: members === 0,
         icon: "outline-sliders",
         onSelect: () => input.actions.changeModelAll?.(),
+      })
+    }
+    if (input.actions.selectVariantAll) {
+      const variants = input.availableVariants ?? ["default", "low", "medium", "high", "xhigh"]
+      const current = input.currentVariant ?? "default"
+      modelItems.push({
+        kind: "submenu",
+        id: "variantAll",
+        label: t("sessionGroup.variantAll"),
+        disabled: members === 0,
+        icon: "outline-sliders",
+        items: variants.map((variant) => {
+          const isDefault = variant === "default"
+          return {
+            kind: "radio" as const,
+            id: `variantAll:${variant}`,
+            label: isDefault ? t("common.default") : variant,
+            checked: current === variant,
+            onSelect: () => input.actions.selectVariantAll?.(isDefault ? undefined : variant),
+          }
+        }),
       })
     }
     if (input.actions.toggleAutoAcceptAll) {
@@ -416,15 +487,61 @@ export function createSessionMenuModel(input: SessionMenuModelInput): MenuSectio
     }
     if (modelItems.length > 0) sections.push({ id: "groupModelPermissions", items: modelItems })
 
+    const coordinationItems: MenuSectionDef["items"] = []
+    if (input.actions.pokeAll) {
+      coordinationItems.push({
+        kind: "item",
+        id: "pokeAll",
+        label: input.language.plural("sessionGroup.pokeAll", groupState?.pokeable ?? 0),
+        disabled: (groupState?.pokeable ?? 0) === 0,
+        icon: "play",
+        onSelect: () => input.actions.pokeAll?.(),
+      })
+    }
+    if (input.actions.compactAll) {
+      coordinationItems.push({
+        kind: "item",
+        id: "compactAll",
+        label: t("sessionGroup.compactAll"),
+        disabled: members === 0,
+        icon: "hourglass",
+        onSelect: () => input.actions.compactAll?.(),
+      })
+    }
+    if (coordinationItems.length > 0) sections.push({ id: "groupCoordination", items: coordinationItems })
+
+    const navigationItems: MenuSectionDef["items"] = []
+    if (input.actions.openAll) {
+      navigationItems.push({
+        kind: "item",
+        id: "openAll",
+        label: t("sessionGroup.openAll"),
+        disabled: members === 0,
+        icon: "outline-square-arrow",
+        onSelect: () => input.actions.openAll?.(),
+      })
+    }
+    if (input.actions.openAllInBackground) {
+      navigationItems.push({
+        kind: "item",
+        id: "openAllInBackground",
+        label: input.language.plural("sessionGroup.openAllInBackground", members),
+        disabled: members === 0,
+        icon: "outline-square-arrow",
+        onSelect: () => input.actions.openAllInBackground?.(),
+      })
+    }
+    if (navigationItems.length > 0) sections.push({ id: "groupNavigation", items: navigationItems })
+
     const groupItems: MenuSectionDef["items"] = [
-        {
-          kind: "item",
-          id: "renameGroup",
-          label: t("sessionGroup.rename"),
-          disabled: !input.actions.renameGroup,
-          icon: "edit",
-          onSelect: () => input.actions.renameGroup?.(),
-        },
+      {
+        kind: "item",
+        id: "renameGroup",
+        label: t("sessionGroup.rename"),
+        disabled: !input.actions.renameGroup,
+        icon: "edit",
+        onSelect: () => input.actions.renameGroup?.(),
+      },
     ]
     if (input.where === "group-tab") {
       groupItems.push({
@@ -436,8 +553,45 @@ export function createSessionMenuModel(input: SessionMenuModelInput): MenuSectio
         onSelect: () => input.actions.addSessions?.(),
       })
     }
+    if (input.actions.ungroupAll) {
+      groupItems.push({
+        kind: "item",
+        id: "ungroupAll",
+        label: t("sessionGroup.ungroup"),
+        disabled: members === 0,
+        icon: "close",
+        onSelect: () => input.actions.ungroupAll?.(),
+      })
+    }
+    if (input.actions.deleteGroup) {
+      groupItems.push({
+        kind: "item",
+        id: "deleteGroup",
+        label: t("sessionGroup.delete"),
+        disabled: !input.actions.deleteGroup,
+        variant: "danger",
+        icon: "close",
+        onSelect: () => input.actions.deleteGroup?.(),
+      })
+    }
     if (groupItems.length > 0) {
       sections.push({ id: "group-tab", items: groupItems })
+    }
+
+    if (input.actions.archiveAll) {
+      sections.push({
+        id: "groupArchive",
+        items: [
+          {
+            kind: "item",
+            id: "archiveAll",
+            label: t("sessionGroup.archiveAll"),
+            disabled: members === 0,
+            icon: "archive",
+            onSelect: () => input.actions.archiveAll?.(),
+          },
+        ],
+      })
     }
   } else if (input.where === "home" || input.where === "chats") {
     // Session row group section — submenu + remove

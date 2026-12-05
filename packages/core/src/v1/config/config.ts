@@ -238,15 +238,27 @@ export const Info = Schema.Struct({
       spad_recovery: Schema.optional(Schema.Boolean).annotate({
         description: "Enable experimental SPAD-R repetitive-output recovery. Disabled unless explicitly true.",
       }),
+      background_compaction: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Prepare compaction summaries speculatively in the background. Disabled unless explicitly true.",
+      }),
       spad_observe_only: Schema.optional(Schema.Boolean),
       spad_auditor: Schema.optional(Schema.Boolean).annotate({
         description:
           "Enable cheap special-agent review of ambiguous SPAD observations. Enabled by default unless explicitly false. Auditor verdicts are telemetry/veto-only and cannot authorize destructive recovery.",
       }),
-      spad_auditor_model: Schema.optional(Schema.String).annotate({
-        description:
-          "Optional provider/model override for the SPAD auditor. If omitted, small_model then the active provider's catalog-selected small model are tried; the active session model is never used as a fallback.",
-      }),
+        spad_auditor_model: Schema.optional(Schema.String).annotate({
+          description:
+            "Optional provider/model override for the SPAD auditor. If omitted, small_model then the active provider's catalog-selected small model are tried; the active session model is never used as a fallback.",
+        }),
+        continuous_supervision: Schema.optional(Schema.Boolean).annotate({
+          description:
+            "Enable experimental continuous supervision globally. Disabled unless explicitly true. Per-session opt-in is still required; see supervision enable.",
+        }),
+        continuous_supervision_model: Schema.optional(Schema.String).annotate({
+          description:
+            "Optional provider/model override for the continuous supervision auditor. If omitted, the worker Session route is inherited; cross-provider routes require explicit data-sharing consent.",
+        }),
     }),
   ),
 }).annotate({ identifier: "Config" })

@@ -109,7 +109,7 @@ describe("useWorkBuddyUsage personalized rate rounding", () => {
     // The regression: this used to be 1.5647058823529412.
     expect(workbuddy.rateFor("hy4-preview")?.rate).toBe(1.56)
     expect(workbuddy.forModel("hy4-preview")?.personalized).toBe(true)
-    expect(String(workbuddy.rateFor("hy4-preview")?.rate)).not.toMatch(/\.\d{3,}/)
+    expect(String(workbuddy.rateFor("hy4-preview")?.rate).split(".")[1]?.length ?? 0).toBeLessThanOrEqual(2)
     expect(String(workbuddy.rateFor("hy4-preview")?.rate)).toBe("1.56")
   })
 

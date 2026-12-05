@@ -34,6 +34,7 @@ import { SessionTelemetry } from "@opencode-ai/core/session/telemetry"
 import { Goal } from "@opencode-ai/core/goal"
 import { SessionError } from "@opencode-ai/schema/session-error"
 import { UsageRecord } from "@opencode-ai/core/usage/record"
+import { recordV1ToolOutputPressure } from "@opencode-ai/core/tool-output-pressure"
 import type { UsageRouteAttribution } from "@opencode-ai/core/usage/route-attribution"
 import { ProviderRouteHealth } from "@opencode-ai/core/provider-route-health"
 import type { ProviderRouteResolution } from "@opencode-ai/core/provider-route-resolution"
@@ -53,10 +54,16 @@ import { consumeWithFlushDeadline } from "./stream-flush-deadline"
 import { ProviderProgressTimeoutError, createProviderStreamProbe, withProviderProgressDeadline } from "./first-content-deadline"
 import { StreamText } from "./stream-text"
 import * as CurrentParts from "@opencode-ai/core/session/current-parts"
+import { beginWorkerAttempt, tapWorkerSessionEvent } from "@/supervision/processor-tap"
+import { createAttemptInterrupt, createAttemptStopSafetyLatch } from "@/supervision/attempt-interrupt"
+import { SupervisionRuntimeGraph, type WorkerSupervisionContext, type SettledCompletionAttempt } from "@/supervision/runtime-graph"
+import { randomUUID } from "node:crypto"
 import { toolMayMutateWorkspace } from "@/tool/registry"
 import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
 import { NativeToolSettlement } from "./native-tool-settlement"
 import { awaitOptionalStepEnrichment } from "./optional-step-enrichment"
+import { OptionalCredentialAttribution } from "./optional-credential-attribution"
+import { createDurableUserSteeringSource } from "./llm/claude-steering"
 
 const DOOM_LOOP_THRESHOLD = 3
 // Snapshot capture/patch is optional step metadata. All enrichment phases
@@ -68,12 +75,14 @@ type HaltSource = "interrupt" | "failure"
 
 export interface Handle {
   readonly message: SessionV1.Assistant
+  /** Host-only witness of a successfully settled physical attempt. Never a review receipt. */
+  readonly completionAttempt?: SettledCompletionAttempt
   /** True when this provider turn emitted at least one host-executed tool call. */
   readonly hasNonProviderToolCalls: boolean
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
-  ) => Effect.Effect<SessionV1.ToolPart | undefined>
+  ) => Effect.Effect<SessionV1.ToolPart | undefined, Session.PartReadError>
   /** Exact durable ToolPart currently owned by a provider tool call, if admitted. */
   readonly toolPartID?: (toolCallID: string) => SessionV1.ToolPart["id"] | undefined
   /** Mark that a nested/delegated leaf attempted a workspace mutation this step. */
@@ -86,11 +95,15 @@ export interface Handle {
       output: string
       attachments?: SessionV1.FilePart[]
     },
-  ) => Effect.Effect<void>
+  ) => Effect.Effect<void, Session.PartReadError>
   readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
   /** Settle at the executor boundary even if the provider drops its result. */
-  readonly failToolCall?: (toolCallID: string, error: unknown) => Effect.Effect<boolean>
-  readonly startToolCall?: (toolCallID: string, name: string, args: Record<string, unknown>) => Effect.Effect<void>
+  readonly failToolCall?: (toolCallID: string, error: unknown) => Effect.Effect<boolean, Session.PartReadError>
+  readonly startToolCall?: (
+    toolCallID: string,
+    name: string,
+    args: Record<string, unknown>,
+  ) => Effect.Effect<void, Session.PartReadError>
   readonly recovery?: { readonly prompt: string }
   /** Host watchdog exhausted after provider progress ceased (not user abort). */
   readonly providerTimedOut: boolean
@@ -115,6 +128,8 @@ type Input = {
    * credential handle/revision; never persist or log this object.
    */
   routeLease?: ProviderRouteResolution.ProviderRouteLease
+  /** Host-authenticated worker root used for CSM. No model-supplied authority. */
+  supervision?: WorkerSupervisionContext
   spad?: SpadSupervisor
   /**
    * Optional pre-stream tree capture already STARTED by the turn owner.
@@ -231,6 +246,7 @@ const layer = Layer.effect(
     const forkCredentials = yield* ForkCredentials.Service
     const quota = yield* Quota.Service
     const goals = yield* Goal.Service
+    const supervisionRuntime = yield* SupervisionRuntimeGraph.Service
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
       // Start (or reuse) the pre-turn capture before the LLM stream, but never
@@ -495,6 +511,10 @@ const layer = Layer.effect(
             attachments: attachments.length ? attachments : undefined,
           },
         })
+        // The per-call mutex and nonterminal-state guard above make this the
+        // one successful settlement, even when the provider delivers the
+        // same result after direct host execution has already persisted it.
+        recordV1ToolOutputPressure(output)
         yield* recordToolSettlement(part, "success")
         yield* settleToolCall(toolCallID)
       })
@@ -809,6 +829,7 @@ const layer = Layer.effect(
             }
             ctx.reasoningContent[ctx.reasoningMap[value.id].id]!.append(value.text)
             if (value.providerMetadata) ctx.reasoningMap[value.id].metadata = value.providerMetadata
+            tapWorkerSessionEvent(ctx.sessionID, { kind: "reasoning_delta", reasoning: value.text, partID: ctx.reasoningMap[value.id].id })
             yield* bufferReasoningDelta(value.id, value.text)
             return
 
@@ -1138,11 +1159,13 @@ const layer = Layer.effect(
             }
             ctx.currentTextContent = new StreamText()
             retainLivePart(ctx.currentText)
+            tapWorkerSessionEvent(ctx.sessionID, { kind: "part_boundary", partID: ctx.currentText.id })
             yield* session.updatePart(ctx.currentText)
             return
 
           case "text-delta":
             if (!ctx.currentText) return
+            tapWorkerSessionEvent(ctx.sessionID, { kind: "text_delta", text: value.text, partID: ctx.currentText.id })
             const action = ctx.spad?.push(value.text)
             yield* spadTelemetry(action)
             if (action?.type === "abort") {
@@ -1208,25 +1231,41 @@ const layer = Layer.effect(
         )
         for (const toolCallID of Object.keys(ctx.toolcalls)) {
           yield* toolAdmissionLocks.withLock(toolCallID)(Effect.gen(function* () {
-          const match = yield* readToolCall(toolCallID)
-          if (!match) return
-          if (match.part.state.status === "pending" || match.part.state.status === "running") {
-            const part = match.part
-            const end = Date.now()
-            const metadata = "metadata" in part.state && isRecord(part.state.metadata) ? part.state.metadata : {}
-            const settled = yield* session.updatePart({
-              ...part,
-              state: {
-                ...part.state,
-                status: "error",
-                error: "Tool execution aborted",
-                metadata: { ...metadata, interrupted: true },
-                time: { start: "time" in part.state ? part.state.time.start : end, end },
-              },
-            })
-            yield* recordToolSettlement(settled, "abort")
-          }
-          yield* settleToolCall(toolCallID)
+            // The finalizer must never replace an original stream outcome with a
+            // secondary part-read defect. A durable tool part that cannot be read
+            // is diagnosed with bounded identity/class fields and then released
+            // from this process's in-memory bookkeeping; it is never replayed,
+            // synthesized, or overwritten as a successful result.
+            const match = yield* readToolCall(toolCallID).pipe(
+              Effect.catchTag("SessionPartReadError", (error) =>
+                Effect.logWarning("tool settlement part read failed", {
+                  sessionID: error.sessionID,
+                  messageID: error.messageID,
+                  partID: error.partID,
+                  kind: error.kind,
+                  ...(error.code ? { code: error.code } : {}),
+                  ...(error.errno !== undefined ? { errno: error.errno } : {}),
+                  ...(error.causeName ? { causeName: error.causeName } : {}),
+                }).pipe(Effect.as(undefined)),
+              ),
+            )
+            if (match && (match.part.state.status === "pending" || match.part.state.status === "running")) {
+              const part = match.part
+              const end = Date.now()
+              const metadata = "metadata" in part.state && isRecord(part.state.metadata) ? part.state.metadata : {}
+              const settled = yield* session.updatePart({
+                ...part,
+                state: {
+                  ...part.state,
+                  status: "error",
+                  error: "Tool execution aborted",
+                  metadata: { ...metadata, interrupted: true },
+                  time: { start: "time" in part.state ? part.state.time.start : end, end },
+                },
+              })
+              yield* recordToolSettlement(settled, "abort")
+            }
+            yield* settleToolCall(toolCallID)
           }))
         }
         ctx.assistantMessage.time.completed = Date.now()
@@ -1330,15 +1369,15 @@ const layer = Layer.effect(
         if ((ctx.model.providerID === "opencode" || ctx.model.providerID === "opencode-go") && accountID) {
           // The fork store read is observability-only: a missing vault/unknown
           // account skips attribution, and storage faults must not fail cleanup.
-          yield* Effect.gen(function* () {
-            const credentials = yield* forkCredentials.list()
+          yield* OptionalCredentialAttribution.settle(Effect.gen(function* () {
+            const credentials = yield* forkCredentials.listForAttribution()
             const match = credentials.find((credential) => stableZenIdentity(credential.key) === accountID)
             if (match)
               yield* forkCredentials.recordUsage({
                 messageID: ctx.assistantMessage.id,
                 credentialID: match.id,
               })
-          }).pipe(Effect.ignore)
+          }), { sessionID: ctx.sessionID, messageID: ctx.assistantMessage.id })
         }
 
         yield* usageRecord.record({
@@ -1405,7 +1444,9 @@ const layer = Layer.effect(
         yield* status.set(ctx.sessionID, { type: "idle" })
       })
 
+      let completionAttempt: SettledCompletionAttempt | undefined
       const process = Effect.fn("SessionProcessor.process")(function* (streamInput: LLM.StreamInput) {
+        completionAttempt = undefined
         yield* Effect.logInfo("process", {
           "session.id": input.sessionID,
           messageID: input.assistantMessage.id,
@@ -1416,9 +1457,38 @@ const layer = Layer.effect(
         ctx.providerTimedOut = false
         ctx.spad?.markGeneration()
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
+        // A verified attempt-local stop must not turn into an ordinary
+        // "continue" or provider retry without a separate authorized
+        // corrective admission. Never re-run uncertain tool effects.
+        let hardStopRequested = false
+        let terminalAuthority: SettledCompletionAttempt | undefined
+
+        // V1 does not expose a live stream for concurrent user prompts, but it
+        // does commit those prompts as durable V1 user messages. Give the
+        // first-party Claude adapter a read-only snapshot-delta source; it
+        // forwards only exact text-only user turns with the same agent/model.
+        const claudeSteering =
+          streamInput.model.providerID === "claude" && streamInput.continuity !== "isolated"
+            ? createDurableUserSteeringSource({
+                db: database.db,
+                sessionID: ctx.sessionID,
+                after: streamInput.user.time.created,
+                agent: streamInput.agent.name,
+                providerID: String(streamInput.user.model.providerID),
+                modelID: String(streamInput.user.model.modelID),
+                seen: new Set([
+                  String(streamInput.user.id),
+                  ...(input.durableHistory ?? []).flatMap((message) =>
+                    message.info.role === "user" ? [String(message.info.id)] : [],
+                  ),
+                ]),
+              })
+            : undefined
 
         return yield* Effect.gen(function* () {
           const runAttempt = Effect.fnUntraced(function* () {
+            // A physical retry never inherits the preceding request's grant.
+            terminalAuthority = undefined
             providerEventsThisAttempt = false
             ctx.currentText = undefined
             ctx.currentTextContent = undefined
@@ -1460,12 +1530,61 @@ const layer = Layer.effect(
             const stream = llm.stream({
               ...streamInput,
               ...(ctx.routeAttribution ? { route: ctx.routeAttribution } : {}),
+              ...(claudeSteering ? { steering: claudeSteering } : {}),
               progress: probe,
             })
+            // Begin AFTER building the lazy stream but BEFORE its first pull.
+            // Every physical retry gets a fresh attempt identity; its finalizer
+            // retires only that attempt and never a later replacement.
+            const supervisionIdentity = {
+              sessionID: ctx.sessionID,
+              assistantMessageID: ctx.assistantMessage.id,
+              attemptID: randomUUID(),
+              requestSentAt: ctx.assistantMessage.time.requestSentAt!,
+              summary: ctx.assistantMessage.summary === true,
+            }
+            const supervisionAttempt = beginWorkerAttempt(supervisionIdentity)
+            // One physically owned stop gate per provider attempt, not one per
+            // logical worker turn. No caller can request it directly from a
+            // model/tool. Conservatively exclude tool proposals/executions,
+            // workspace effects, reasoning and native opaque replay from this
+            // first text-only cancellation primitive.
+            const stopSafety = !input.supervision || supervisionIdentity.summary
+              ? undefined : createAttemptStopSafetyLatch()
+            const attemptStop = !stopSafety ? undefined
+              : yield* createAttemptInterrupt({
+                  attempt: supervisionIdentity,
+                   isSafe: () =>
+                     stopSafety.isSafe() &&
+                     !ctx.workspaceMutationObserved &&
+                    executingHostTools.size === 0 &&
+                    Object.keys(ctx.toolcalls).length === 0 &&
+                    ctx.nonProviderToolCallIDs.size === 0 &&
+                    Object.keys(ctx.reasoningMap).length === 0 &&
+                    !ctx.needsCompaction && !ctx.needsRecovery &&
+                    !ctx.needsSpadAbort && !ctx.blocked &&
+                    !ctx.assistantMessage.error && !ctx.assistantMessage.finish,
+                })
+            // A disabled/unpaired Session incurs no additional work. An enabled
+            // pair is bound before the lazy provider stream is first pulled.
+            // Review errors must never interrupt a guidance-only worker.
+            const supervisionAttachment = !input.supervision ? undefined : yield* supervisionRuntime.startAttempt({
+              attempt: supervisionIdentity,
+              source: input.supervision,
+              ...(attemptStop ? { requestInterrupt: attemptStop.request } : {}),
+            }).pipe(Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("continuous supervisor activation unavailable", {
+                  sessionID: ctx.sessionID, reason: Cause.pretty(cause),
+                }).pipe(Effect.as(undefined)),
+            ))
             // 'finish' is the request's terminal protocol event. The SDK may
             // delay underlying iterable EOF after delivering it; completing a
             // logical request must not depend on that extra transport boundary.
             let providerFinished = false
+            let successfulProviderFinish = false
+            let settledAuthority: SettledCompletionAttempt | undefined
 
             yield* withProviderProgressDeadline((observeResponse, consumer) => consumeWithFlushDeadline(stream, {
               delayMs: DELTA_FLUSH_MS,
@@ -1480,6 +1599,7 @@ const layer = Layer.effect(
                 Effect.andThen(flushAllDeltas()),
                 Effect.ensuring(Effect.sync(() => consumer.end())),
               ),
+              ...(supervisionAttachment && attemptStop ? { stopWake: attemptStop.wake } : {}),
               consume: (event) =>
                 Effect.gen(function* () {
                   // Provider-event observation is the progress proof used by
@@ -1494,21 +1614,34 @@ const layer = Layer.effect(
                       // prompt compiler failure this way rather than throwing
                       // an SDK error. An earlier step/tool/text event still
                       // permanently closes the retry gate for this attempt.
-                      if (event.type !== "provider-error") providerEventsThisAttempt = true
-                      yield* observeResponse(event)
+                       // Latch before any async telemetry / event handler. A
+                       // completed native tool or signed reasoning block must
+                       // NEVER be made interruptible again when its live maps
+                       // are cleared later in this same physical attempt.
+                       stopSafety?.observe(event)
+                       if (event.type !== "provider-error") providerEventsThisAttempt = true
+                       yield* observeResponse(event)
                      consumer.begin(event.type)
                      consumer.phase("telemetry-observe")
                      const accepted = yield* telemetry.observe({ sessionID: ctx.sessionID, event })
-                    if (!accepted) return yield* Effect.interrupt
-                   if (retryingWithoutProgress) {
+                     if (!accepted) return yield* Effect.interrupt
+                     // The host can accept a stop while async telemetry is
+                     // yielding. Do not dispatch a provider tool event that
+                     // became stale before the real event handler starts.
+                     if (supervisionAttachment !== undefined && attemptStop?.shouldStop()) return
+                    if (retryingWithoutProgress) {
                     retryingWithoutProgress = false
                     yield* status.set(ctx.sessionID, { type: "busy" })
                   }
                      consumer.phase("event-handler")
                      yield* handleEvent(event, consumer.phase)
-                     if (event.type === "finish") providerFinished = true
+                      if (event.type === "finish") {
+                        providerFinished = true
+                        successfulProviderFinish = event.reason === "stop"
+                      }
                   }).pipe(Effect.ensuring(Effect.sync(() => consumer.end()))),
-                stop: () => providerFinished || ctx.needsCompaction || ctx.needsRecovery !== undefined || ctx.needsSpadAbort !== undefined,
+                stop: () => providerFinished || ctx.needsCompaction || ctx.needsRecovery !== undefined ||
+                  ctx.needsSpadAbort !== undefined || (supervisionAttachment !== undefined && attemptStop?.shouldStop() === true),
             }), undefined, (id) =>
               executingHostTools.has(id)
                 ? "running"
@@ -1520,7 +1653,18 @@ const layer = Layer.effect(
                    providerID: ctx.model.providerID,
                    modelID: splitAccountModelID(ctx.model.id).baseModelID,
                    routeKind: ctx.routeAttribution?.routeKind,
-                 })
+                  }).pipe(Effect.ensuring(Effect.gen(function* () {
+                     if (attemptStop?.shouldStop()) hardStopRequested = true
+                     if (attemptStop) yield* attemptStop.retire()
+                      supervisionAttempt.finish()
+                      if (successfulProviderFinish && !hardStopRequested)
+                        settledAuthority = supervisionAttachment?.captureCompletion?.()
+                      if (supervisionAttachment) yield* supervisionAttachment.close().pipe(
+                      Effect.catchCause((cause) => Effect.logWarning("continuous supervisor teardown failed", {
+                        sessionID: ctx.sessionID, cause: Cause.pretty(cause),
+                      })),
+                    )
+                  })))
 
             // Response-body boundary for the throughput denominator: the
             // provider stream is exhausted here, before local tool settlement
@@ -1531,6 +1675,7 @@ const layer = Layer.effect(
               yield* session.updateMessage(ctx.assistantMessage)
               yield* telemetry.streamed(ctx.sessionID, ctx.assistantMessage.time.streamedAt)
             }
+            if (successfulProviderFinish) terminalAuthority = settledAuthority
           })
 
           const runWithRetry = () => runAttempt().pipe(
@@ -1547,7 +1692,8 @@ const layer = Layer.effect(
             // fail the generation or trigger provider retries — the loop
             // continues via ctx.needsRecovery instead.
             Effect.catchCauseIf(
-              (cause) => !Cause.hasInterruptsOnly(cause) && ctx.needsRecovery !== undefined,
+              (cause) => !Cause.hasInterruptsOnly(cause) &&
+                (ctx.needsRecovery !== undefined || hardStopRequested),
               () => Effect.void,
             ),
             Effect.catchCauseIf(
@@ -1759,14 +1905,34 @@ const layer = Layer.effect(
             yield* session.updateMessage(ctx.assistantMessage)
             return "stop"
           }
-          if (ctx.blocked || ctx.assistantMessage.error) return "stop"
-          return "continue"
+           if (hardStopRequested) {
+             yield* Effect.logInfo("continuous supervision physical attempt stopped at a safe boundary", {
+               sessionID: ctx.sessionID,
+               messageID: ctx.assistantMessage.id,
+             })
+             // The actual continuation will be admitted durably by the host
+             // broker in T09. Absent that proof, do NOT invent a second worker
+             // generation or treat the partial response as approved completion.
+             return "stop"
+           }
+           if (ctx.blocked || ctx.assistantMessage.error) return "stop"
+           // Publish only after normal provider finish AND local cleanup.
+           // The finalizer must still revalidate authority, ownership, Goal
+           // state, and canonical evidence before any review dispatch.
+           if (!ctx.needsRecovery && !ctx.providerTimedOut &&
+               ctx.assistantMessage.finish === "stop" &&
+               ctx.nonProviderToolCallIDs.size === 0)
+             completionAttempt = terminalAuthority
+           return "continue"
         })
       })
 
       return {
         get message() {
           return ctx.assistantMessage
+        },
+        get completionAttempt() {
+          return completionAttempt
         },
         get hasNonProviderToolCalls() {
           return ctx.nonProviderToolCallIDs.size > 0
@@ -1816,6 +1982,7 @@ export const node = LayerNode.make({
     ForkCredentials.node,
     Quota.node,
     Goal.node,
+    SupervisionRuntimeGraph.node,
   ],
 })
 

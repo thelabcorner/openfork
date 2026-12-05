@@ -11,7 +11,7 @@ export const BrowserRecordingStartTool = Tool.define(
     const broker = yield* BrokerClient.Service
     return {
       description:
-        "Start recording the visible browser guest (format: webm video or gif). Bounded by maxDurationMs/maxBytes. Returns a recordingId to pass to browser_recording_stop. The host must support recording (capability supportsRecording); otherwise BrowserUnsupportedOperation.",
+        "Record the owned embedded browser tab. Specify tabId to pin the exact tab. Default format=jpeg-sequence yields an HTML preview of JPEG frames; explicit format=webm creates playable muted VP8/WebM ONLY when a compatible local FFmpeg/libvpx executable is available, otherwise fails before capture. GIF and audio recording are not implemented. The installed Chrome extension's continuous recording is not implemented. Fixed nominal WebM frame rate is 12 fps, so irregular capture timing is not preserved. Limits: 1-60 seconds, 64KiB-25MiB. Call browser_recording_stop with the same tabId.",
       parameters: Parameters,
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {

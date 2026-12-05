@@ -18,14 +18,14 @@ import { ShellID } from "./shell/id"
 import { catastrophicDeleteReason } from "./shell-safety"
 
 import * as Truncate from "./truncate"
-import { TRUNCATION_DIR } from "./truncation-dir"
 import { Plugin } from "@/plugin"
 import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import { ShellPrompt, type Parameters } from "./shell/prompt"
 import { BashArity } from "@/permission/arity"
 import { BackgroundJob } from "@/background/job"
-import { ShellJobs, jobLogPath, jobMetaPath, jobLogPathLegacy, jobMetaPathLegacy } from "@/background/shell-jobs"
+import { ShellJobs } from "@/background/shell-jobs"
+import { JobArtifacts } from "@/background/job-artifacts"
 import { withBackgroundProcessSlot } from "@/background/process-concurrency"
 import { Snapshot } from "@/snapshot"
 import { Identifier } from "@/id/id"
@@ -33,6 +33,9 @@ import type { SessionPromptOps } from "@/session/prompt-contract"
 import { Scope } from "effect"
 import { ShellLaunch } from "./shell/launch"
 import { ShellHeal } from "./shell/heal"
+import { shellGitGuidance, shellGitRoute } from "./shell/git-guidance"
+import { shellDockerGuidance, shellDockerRoute } from "./shell/docker-guidance"
+import { canRecommendNative } from "./guidance-availability"
 import { withShellSlot } from "./shell-concurrency"
 import { userChildEnvironment } from "@/util/javascript-runtime"
 import { ToolOutputProjection } from "@opencode-ai/core/tool-output-projection"
@@ -850,7 +853,7 @@ export const ShellTool = Tool.define(
       }
 
       const marker = file
-        ? `... shell output truncated (original: ${snapshot.totalLines} lines, ${snapshot.totalBytes} bytes; showing beginning + end). Full output saved to ${file}. Use archive({action:"read", path:"${file}"}) to inspect it. ...`
+         ? `... shell output truncated (original: ${snapshot.totalLines} lines, ${snapshot.totalBytes} bytes; showing beginning + end). Full output saved to ${file}. ${Truncate.archiveRecoveryHint()} ...`
         : timelineOutput
           ? `... shell output truncated (original: ${snapshot.totalLines} lines, ${snapshot.totalBytes} bytes; showing beginning + end). Full output is retained in the durable session timeline; archive recovery is unavailable. ...`
           : `... shell output truncated (original: ${snapshot.totalLines} lines, ${snapshot.totalBytes} bytes; showing beginning + end). Full-output recovery is unavailable. ...`
@@ -928,8 +931,8 @@ export const ShellTool = Tool.define(
         cwd: string
         env: NodeJS.ProcessEnv
         jobId: string
-        logPath: string
-        metaPath: string
+        artifactPaths: JobArtifacts.JobArtifactPaths
+        artifactMetadata: JobArtifacts.JobArtifactMetadata
         notify: boolean
         timeoutMs?: number
       },
@@ -940,6 +943,7 @@ export const ShellTool = Tool.define(
       let last = ""
       let sink: ReturnType<typeof createWriteStream> | undefined
       let timedOut = false
+      let childPid: number | undefined
 
       const closeSink = Effect.fnUntraced(function* () {
         const stream = sink
@@ -966,24 +970,24 @@ export const ShellTool = Tool.define(
         ).pipe(Effect.catch(() => Effect.void))
       })
 
-      const meta: BackgroundMeta = {
-        jobId: input.jobId,
-        command: input.command,
-        logPath: input.logPath,
-        notify: input.notify,
-        timeoutMs: input.timeoutMs,
-      }
+    const meta: BackgroundMeta = {
+      jobId: input.jobId,
+      command: input.command,
+      logPath: input.artifactPaths.logPath,
+      notify: input.notify,
+      timeoutMs: input.timeoutMs,
+    }
 
       const previewText = Effect.fnUntraced(function* () {
         const snapshot = window.snapshot()
-        const marker = `... background output truncated (original: ${snapshot.totalLines} lines, ${snapshot.totalBytes} bytes; showing beginning + end). Full log: ${input.logPath}. Use Read with offset/limit to inspect specific sections. ...`
+        const marker = `... background output truncated (original: ${snapshot.totalLines} lines, ${snapshot.totalBytes} bytes; showing beginning + end). Full log: ${input.artifactPaths.logPath}. Use Read with offset/limit to inspect specific sections. ...`
         return projectChunkWindow(window, limits, marker) || "(no output)"
       })
 
       const code: number | null = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Effect.addFinalizer(closeSink)
-          sink = createWriteStream(input.logPath, { flags: "a" })
+          sink = createWriteStream(input.artifactPaths.logPath, { flags: "a" })
           const handle = yield* spawner.spawn(
             ShellLaunch.command(
               input.shell,
@@ -1006,8 +1010,8 @@ export const ShellTool = Tool.define(
             shell: input.shell,
             cwd: input.cwd,
             env: input.env,
-            logPath: input.logPath,
-            metaPath: input.metaPath,
+            logPath: input.artifactPaths.logPath,
+            metaPath: input.artifactPaths.metaPath,
             notify: input.notify,
             timeoutMs: input.timeoutMs,
             kind: "shell",
@@ -1015,6 +1019,10 @@ export const ShellTool = Tool.define(
             startedAt: Date.now(),
           } as any)
           yield* Effect.addFinalizer(() => jobs.remove(input.jobId).pipe(Effect.ignore))
+          childPid = typeof handle.pid === "number" ? handle.pid : undefined
+          if (childPid !== undefined) {
+            yield* JobArtifacts.writeJobArtifactMetadata(fs, input.artifactPaths, { ...input.artifactMetadata, childPid }).pipe(Effect.ignore)
+          }
 
           yield* Effect.forkScoped(
             Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {
@@ -1038,7 +1046,7 @@ export const ShellTool = Tool.define(
             timedOut = true
             yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
             if (input.notify) {
-                yield* inject(ctx, input.jobId, renderTimeout(meta, yield* previewText()))
+              yield* inject(ctx, input.jobId, renderTimeout(meta, yield* previewText()))
             }
             yield* background.cancel(input.jobId).pipe(Effect.ignore)
           }
@@ -1046,10 +1054,31 @@ export const ShellTool = Tool.define(
         }),
       ).pipe(Effect.orDie)
 
-      if (!timedOut && code !== 0) {
-        return yield* Effect.fail(new Error(`Command exited with code ${code}`))
-      }
-      return yield* previewText()
+      let receiptWritten = false
+      const settleArtifacts = Effect.fn("ShellTool.settleArtifacts")(function* (terminal: { status: "completed" | "error" | "cancelled"; at: number; exitCode?: number }) {
+        receiptWritten = true
+        yield* Effect.acquireUseRelease(
+          JobArtifacts.acquireJobArtifactLease(input.jobId),
+          () => JobArtifacts.finalizeJobArtifacts(fs, input.artifactPaths, input.artifactMetadata, terminal),
+          (lease) => Effect.promise(() => lease.release()).pipe(Effect.ignore),
+        ).pipe(Effect.ignore)
+      })
+
+      return yield* Effect.ensuring(
+        Effect.gen(function* () {
+          if (timedOut) {
+            yield* settleArtifacts({ status: "cancelled", at: Date.now() })
+            return yield* previewText()
+          }
+          if (code !== 0) {
+            yield* settleArtifacts({ status: "error", at: Date.now(), exitCode: code ?? undefined })
+            return yield* Effect.fail(new Error(`Command exited with code ${code}`))
+          }
+          yield* settleArtifacts({ status: "completed", at: Date.now(), exitCode: code ?? 0 })
+          return yield* previewText()
+        }),
+        Effect.suspend(() => (receiptWritten ? Effect.void : settleArtifacts({ status: "cancelled", at: Date.now() }))),
+      )
     })
 
     const pollUntilRegistered = Effect.fn("ShellTool.pollUntilRegistered")(function* (jobId: string) {
@@ -1123,6 +1152,19 @@ export const ShellTool = Tool.define(
           execute: (params: Parameters, ctx: Tool.Context) =>
             Effect.gen(function* () {
               const instanceCtx = yield* InstanceState.context
+              // Guidance is advisory and only for a real model-facing capability
+              // graph. Never translate a script, run a second tool, change cwd,
+              // borrow credentials, or interfere with explicit shell fallback.
+              if (!params.forceShell && !params.background && !params.id &&
+                  (!params.workdir || params.workdir === instanceCtx.directory) &&
+                  ctx.captureCapabilities && ctx.permissionRuleset) {
+                const route = shellGitRoute(params.command, ShellLaunch.profile(shell).dialect, {
+                  atWorktreeRoot: instanceCtx.directory === instanceCtx.worktree && instanceCtx.worktree !== "/",
+                })
+                 if (route && (yield* canRecommendNative(ctx, route.tool))) return shellGitGuidance(route)
+                const dockerRoute = shellDockerRoute(params.command, ShellLaunch.profile(shell).dialect)
+                if (dockerRoute && (yield* canRecommendNative(ctx, dockerRoute.tool))) return shellDockerGuidance(dockerRoute)
+              }
               const cwd = params.workdir
                 ? yield* resolvePath(params.workdir, instanceCtx.directory, shell)
                 : instanceCtx.directory
@@ -1165,97 +1207,95 @@ export const ShellTool = Tool.define(
 
               if (params.background === true) {
                 const jobId = params.id ?? Identifier.ascending("job")
-                if (params.id) {
-                  if (!/^[A-Za-z0-9_-]+$/.test(params.id)) {
-                    throw new Error(
-                      `Invalid job id: ${params.id}. Must match ^[A-Za-z0-9_-]+$ (letters, digits, _ and -).`,
-                    )
-                  }
-                  const registered = yield* background.get(params.id)
-                  if (registered) {
-                    throw new Error(`job id "${params.id}" is already in use`)
-                  }
-                  const logExists = yield* fs.existsSafe(jobLogPath(params.id))
-                  const metaExists = yield* fs.existsSafe(jobMetaPath(params.id))
-                  const legacyLogExists = yield* fs.existsSafe(jobLogPathLegacy(params.id))
-                  const legacyMetaExists = yield* fs.existsSafe(jobMetaPathLegacy(params.id))
-                  if (logExists || metaExists || legacyLogExists || legacyMetaExists) {
-                    throw new Error(
-                      `job id "${params.id}" is already in use (a stale log exists on disk; pick a new id)`,
-                    )
-                  }
+                if (params.id && !/^[A-Za-z0-9_-]+$/.test(params.id)) {
+                  throw new Error(`Invalid job id: ${params.id}. Must match ^[A-Za-z0-9_-]+$ (letters, digits, _ and -).`)
                 }
-
-                const logPath = jobLogPath(jobId)
-                const metaPath = jobMetaPath(jobId)
+                const registered = params.id ? yield* background.get(params.id) : undefined
+                if (registered) {
+                  throw new Error(`job id "${params.id}" is already in use`)
+                }
                 const wantsNotify = params.notify ?? true
                 const timeoutMs = params.timeout
                 const startedAt = Date.now()
                 const metadata: Record<string, unknown> = {
                   background: true,
                   jobId,
-                  logPath,
-                  notify: wantsNotify,
                   kind: "shell",
                   delivery: wantsNotify ? { mode: "completion", ownerSessionID: ctx.sessionID } : { mode: "none" },
                   startedAt,
                   ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                  ownerSessionID: String(ctx.sessionID),
+                  processId: process.pid,
                 }
 
-                yield* fs.ensureDir(path.dirname(logPath))
-                yield* fs.writeFileString(logPath, "")
-                const shellMetaDelivery = wantsNotify
-                  ? { mode: "completion" as const, ownerSessionID: ctx.sessionID as unknown as string }
-                  : { mode: "none" as const }
-                yield* fs.writeJson(metaPath, {
-                  id: jobId,
-                  command: params.command,
-                  shell,
-                  cwd,
-                  startedAt,
+                const artifacts = yield* Effect.acquireUseRelease(
+                  JobArtifacts.acquireJobArtifactLease(jobId),
+                  () =>
+                    JobArtifacts.prepareJobArtifacts(fs, jobId, {
+                        command: params.command,
+                        shell,
+                        cwd,
+                        startedAt,
+                        notify: wantsNotify,
+                        kind: "shell",
+                        delivery: metadata.delivery,
+                        ownerSessionID: metadata.ownerSessionID,
+                        processId: metadata.processId,
+                        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                      }),
+                  (lease) => Effect.promise(() => lease.release()).pipe(Effect.ignore),
+                )
+                const launched: Record<string, unknown> = {
+                  ...metadata,
+                  logPath: artifacts.paths.logPath,
                   notify: wantsNotify,
-                  kind: "shell",
-                  delivery: shellMetaDelivery,
-                  ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-                })
-
-                yield* background.start({
-                  id: jobId,
-                  type: "shell",
-                  title: params.command,
-                  metadata,
-                  run: snapshot.withMutation(
-                    withBackgroundProcessSlot(
-                      runBackground(
-                        {
-                          shell,
-                          command: params.command,
-                          cwd,
-                          env,
-                          jobId,
-                          logPath,
-                          metaPath,
-                          notify: wantsNotify,
-                          timeoutMs,
-                        },
-                        ctx,
+                }
+                let admitted = false
+                try {
+                  yield* background.start({
+                    id: jobId,
+                    type: "shell",
+                    title: params.command,
+                    metadata: launched,
+                    run: snapshot.withMutation(
+                      withBackgroundProcessSlot(
+                        runBackground(
+                          {
+                            shell,
+                            command: params.command,
+                            cwd,
+                            env,
+                            jobId,
+                            artifactPaths: artifacts.paths,
+                            artifactMetadata: artifacts.metadata,
+                            notify: wantsNotify,
+                            timeoutMs,
+                          },
+                          ctx,
+                        ),
                       ),
+                      "tool:shell:background",
                     ),
-                    "tool:shell:background",
-                  ),
-                })
+                  })
+                  admitted = true
+                } finally {
+                  if (!admitted) {
+                    yield* JobArtifacts.finalizeJobArtifacts(fs, artifacts.paths, artifacts.metadata, { status: "cancelled", at: Date.now() }).pipe(Effect.ignore)
+                  }
+                }
+                const prepared = { launched, logPath: artifacts.paths.logPath }
                 // The run effect (forked by start) registers the handle in
                 // ShellJobs; wait briefly so the manager tool's kill/send can
                 // resolve the handle without racing the launch. If the process
                 // dies before registration (spawn failure), settle quickly.
                 yield* pollUntilRegistered(jobId)
                 if (wantsNotify)
-                  yield* notify({ jobId, command: params.command, logPath, notify: wantsNotify, shell }, ctx)
+                  yield* notify({ jobId, command: params.command, logPath: prepared.logPath, notify: wantsNotify, shell }, ctx)
 
                 return {
                   title: params.command,
-                  metadata,
-                  output: renderRunning({ jobId, command: params.command, logPath, notify: wantsNotify, timeoutMs }),
+                  metadata: prepared.launched,
+                  output: renderRunning({ jobId, command: params.command, logPath: prepared.logPath, notify: wantsNotify, timeoutMs }),
                 }
               }
 

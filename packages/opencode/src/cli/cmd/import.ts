@@ -8,6 +8,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import type { SessionSchema } from "@opencode-ai/core/session/schema"
 import { SessionMetadataOwnership } from "@opencode-ai/core/session/metadata-ownership"
 import { SessionTable, MessageTable, PartTable } from "@opencode-ai/core/session/sql"
+import { SessionMessageUsageTable } from "@opencode-ai/core/session/usage-ledger.sql"
 import { partSearchText } from "@opencode-ai/core/session/search-text"
 import { contextPartFacts } from "@opencode-ai/core/session/context-part-facts"
 import { SessionToolRecall } from "@opencode-ai/core/session/tool-recall"
@@ -16,12 +17,73 @@ import { InstanceRef } from "@/effect/instance-ref"
 import { ShareNext } from "@/share/share-next"
 import { EOL } from "os"
 import path from "path"
+import { eq } from "drizzle-orm"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Effect, Schema } from "effect"
 import type { InstanceContext } from "@/project/instance-context"
 
 const decodeMessageInfo = Schema.decodeUnknownSync(SessionV1.Info)
 const decodePart = Schema.decodeUnknownSync(SessionV1.Part)
+
+const finite = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0
+
+const tokenValues = (value: unknown) => {
+  const tokens = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {}
+  const cache =
+    typeof tokens.cache === "object" && tokens.cache !== null ? (tokens.cache as Record<string, unknown>) : {}
+  return {
+    input: finite(tokens.input),
+    output: finite(tokens.output),
+    reasoning: finite(tokens.reasoning),
+    cacheRead: finite(cache.read),
+    cacheWrite: finite(cache.write),
+  }
+}
+
+/** Immutable per-message contribution used by the ledger and its aggregate. */
+export function importedMessageUsage(message: SessionV1.WithParts) {
+  if (message.info.role !== "assistant") return undefined
+  const steps = message.parts.filter((part) => part.type === "step-finish")
+  if (steps.length === 0) {
+    return { cost: finite(message.info.cost), tokens: tokenValues(message.info.tokens), parts: 0 }
+  }
+  const tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
+  let cost = 0
+  for (const part of steps) {
+    cost += finite(part.cost)
+    const value = tokenValues(part.tokens)
+    tokens.input += value.input
+    tokens.output += value.output
+    tokens.reasoning += value.reasoning
+    tokens.cacheRead += value.cacheRead
+    tokens.cacheWrite += value.cacheWrite
+  }
+  return { cost, tokens, parts: steps.length }
+}
+
+/**
+ * Reconcile the imported aggregate with the same contribution rules the live
+ * V1 projector uses: exact assistant cumulative cost, and step-finish token
+ * sums with message-level tokens only for legacy messages that have no
+ * step-finish Parts. Import is a direct table writer and never runs the
+ * projector, so without this the new session could start with a stale cost.
+ */
+export function importedUsageTotals(messages: readonly SessionV1.WithParts[]) {
+  let cost = 0
+  const tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
+  for (const message of messages) {
+    const usage = importedMessageUsage(message)
+    if (!usage) continue
+    cost += usage.cost
+    tokens.input += usage.tokens.input
+    tokens.output += usage.tokens.output
+    tokens.reasoning += usage.tokens.reasoning
+    tokens.cacheRead += usage.tokens.cacheRead
+    tokens.cacheWrite += usage.tokens.cacheWrite
+  }
+  return { cost, tokens }
+}
 
 /**
  * One imported V1 Part plus its search/tool projections commit together.
@@ -273,12 +335,14 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
     .run()
     .pipe(Effect.orDie)
 
+  const imported: SessionV1.WithParts[] = []
   for (const msg of exportData.messages) {
     const decoded = sanitizeImportedMessage({
       info: decodeMessageInfo(msg.info) as SessionV1.Info,
       parts: msg.parts.map((part) => decodePart(part) as SessionV1.Part),
     })
     if (!decoded) continue
+    imported.push(decoded)
     const msgInfo = decoded.info
     const { id, sessionID: _, ...msgData } = msgInfo
     yield* db
@@ -293,6 +357,11 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
           // imported transcript through the historical JSON fallback.
           context_summary: msgInfo.role === "assistant" && msgInfo.summary === true,
           context_opaque: false,
+          recovery_state: msgInfo.role === "user"
+            ? "user"
+            : msgInfo.time.completed === undefined
+              ? "assistant_open"
+              : "assistant_closed",
       })
       .onConflictDoNothing()
       .run()
@@ -301,7 +370,55 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
     for (const partInfo of decoded.parts) {
       yield* importPartProjection(db, partInfo, row.id, msgInfo.time?.created ?? Date.now()).pipe(Effect.orDie)
     }
+
+    const ledger = importedMessageUsage(decoded)
+    if (ledger) {
+      yield* db
+        .insert(SessionMessageUsageTable)
+        .values({
+          message_id: id,
+          session_id: row.id,
+          cost: ledger.cost,
+          tokens_input: ledger.tokens.input,
+          tokens_output: ledger.tokens.output,
+          tokens_reasoning: ledger.tokens.reasoning,
+          tokens_cache_read: ledger.tokens.cacheRead,
+          tokens_cache_write: ledger.tokens.cacheWrite,
+          parts: ledger.parts,
+        })
+        .onConflictDoUpdate({
+          target: SessionMessageUsageTable.message_id,
+          set: {
+            cost: ledger.cost,
+            tokens_input: ledger.tokens.input,
+            tokens_output: ledger.tokens.output,
+            tokens_reasoning: ledger.tokens.reasoning,
+            tokens_cache_read: ledger.tokens.cacheRead,
+            tokens_cache_write: ledger.tokens.cacheWrite,
+            parts: ledger.parts,
+          },
+        })
+        .run()
+        .pipe(Effect.orDie)
+    }
   }
+
+  // Import bypasses the event projector. Re-derive the exact aggregate from
+  // the imported transcript instead of trusting a potentially stale export.
+  const usage = importedUsageTotals(imported)
+  yield* db
+    .update(SessionTable)
+    .set({
+      cost: usage.cost,
+      tokens_input: usage.tokens.input,
+      tokens_output: usage.tokens.output,
+      tokens_reasoning: usage.tokens.reasoning,
+      tokens_cache_read: usage.tokens.cacheRead,
+      tokens_cache_write: usage.tokens.cacheWrite,
+    })
+    .where(eq(SessionTable.id, row.id))
+    .run()
+    .pipe(Effect.orDie)
 
   process.stdout.write(`Imported session: ${exportData.info.id}`)
   process.stdout.write(EOL)

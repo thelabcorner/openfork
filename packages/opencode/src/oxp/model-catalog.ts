@@ -1,6 +1,10 @@
 import { Context, Effect } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Node } from "@opencode-ai/core/effect/app-node"
+import type {
+  GoCatalogEconomics,
+  GoModelEconomics,
+} from "@/usage/go-valuation"
 import type { OxpRuntimeV1 } from "./runtime-v1"
 
 export type Target = OxpRuntimeV1.Target
@@ -13,10 +17,17 @@ export type Model = {
   readonly family?: string
   readonly status: string
   readonly variants: readonly string[]
+  /**
+   * Bounded public OpenCode Go economics. Present only for Go catalog models;
+   * `found: false` means the structured catalog could not represent the model.
+   */
+  readonly economics?: GoModelEconomics
 }
 
 export type Snapshot = {
   readonly models: readonly Model[]
+  /** Public catalog freshness/provenance for Go economics in this snapshot. */
+  readonly economics?: GoCatalogEconomics
   /** Informational fallback only; cached catalog metadata never proves execution eligibility. */
   readonly degraded?: {
     readonly source: "models.dev-cache"

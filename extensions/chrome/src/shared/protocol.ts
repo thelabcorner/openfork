@@ -12,7 +12,7 @@ export const NATIVE_MESSAGE_HEADER_BYTES = 4 // 32-bit LE length prefix
 export const NATIVE_MESSAGE_READ_BUFFER_BYTES = 4096
 
 // Browser protocol alignment — must stay byte-identical to contracts.ts
-export const BROWSER_PROTOCOL_VERSION = 2
+export const BROWSER_PROTOCOL_VERSION = 3
 export const BROKER_REQUEST_PATH = "/v1/browser/request"
 export const BROKER_ABORT_PATH = "/v1/browser/request/:requestId/abort"
 
@@ -39,6 +39,8 @@ export type BrokerOperationName =
   | "press"
   | "scroll"
   | "evaluate"
+  | "webmcp_list"
+  | "webmcp_call"
   | "wait_for"
   | "recording_start"
   | "recording_stop"
@@ -77,13 +79,19 @@ export type BrowserErrorTag =
   | "BrowserStaleRefError"
   | "BrowserNotAReactAppError"
 
+/** Keep external OXP/OFXP principals distinct from native Session ownership.
+ * No fabricated sessionId is required or accepted for an external caller. */
+export type BrowserPrincipal = { kind: "session"; sessionId: string } | { kind: "external"; principalId: string }
+
 export interface BrokerRequest {
   requestId: string
-  sessionId: string
+  sessionId?: string
+  principal?: BrowserPrincipal
+  control?: { kind: "user-assignment" }
   windowId: string
   workspaceId?: string
   directory?: string
-  messageId: string
+  messageId?: string
   toolCallId?: string
   tabId?: string
   operation: { name: BrokerOperationName; input: unknown }
@@ -207,9 +215,26 @@ export const isRecord = (value: unknown): value is Record<string, unknown> =>
 export const isBrokerRequest = (value: unknown): value is BrokerRequest => {
   if (!isRecord(value)) return false
   if (typeof value.requestId !== "string" || value.requestId.length === 0) return false
-  if (typeof value.sessionId !== "string" || value.sessionId.length === 0) return false
+  const internal = isRecord(value.control) && value.control.kind === "user-assignment" &&
+    value.sessionId === undefined && value.principal === undefined &&
+    isRecord(value.operation) && value.operation.name === "set_tab_owner" &&
+    isRecord(value.operation.input) && typeof value.operation.input.tabId === "string" &&
+    value.operation.input.tabId.length > 0 && value.tabId === value.operation.input.tabId
+  if (value.control !== undefined && !internal) return false
+  const sessionId = value.sessionId
+  if (sessionId !== undefined && (typeof sessionId !== "string" || !sessionId)) return false
+  const principal = value.principal
+  if (principal !== undefined) {
+    if (!isRecord(principal)) return false
+    if (principal.kind === "session") {
+      if (typeof principal.sessionId !== "string" || !principal.sessionId) return false
+      if (sessionId !== undefined && sessionId !== principal.sessionId) return false
+    } else if (principal.kind === "external") {
+      if (typeof principal.principalId !== "string" || !principal.principalId || sessionId !== undefined) return false
+    } else return false
+  } else if (!internal && (typeof sessionId !== "string" || !sessionId)) return false
   if (typeof value.windowId !== "string" || value.windowId.length === 0) return false
-  if (typeof value.messageId !== "string" || value.messageId.length === 0) return false
+  if (value.messageId !== undefined && (typeof value.messageId !== "string" || !value.messageId)) return false
   if (value.workspaceId !== undefined && typeof value.workspaceId !== "string") return false
   if (value.directory !== undefined && typeof value.directory !== "string") return false
   if (value.toolCallId !== undefined && typeof value.toolCallId !== "string") return false

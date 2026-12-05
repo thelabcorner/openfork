@@ -409,7 +409,36 @@ describe("code mode execute", () => {
     expect(output.output).toBe("caught: server exploded")
   })
 
-  test("asks permission before each child tool call", async () => {
+   test("CSM Code Mode child refusal precedes MCP permission, plugin hooks and external tool effects", async () => {
+     let effects = 0
+     let permissions = 0
+     const checked: Array<{ source: string; name: string; callID: string }> = []
+     const tool = await build({
+       a_tool: mcpTool("a", () => {
+         effects++
+         return { content: [{ type: "text", text: "should-not-run" }] }
+       }),
+     })
+     const guarded: Tool.Context = {
+       ...ctx,
+       ask: () => Effect.sync(() => { permissions++ }),
+       ensureSupervisionDispatch: (attempt) => Effect.sync(() => {
+         checked.push(attempt)
+         throw new Error("CSM enforced route unsupported")
+       }),
+     }
+     const output = await Effect.runPromise(tool.execute({
+       code: "try { await tools.a.tool({}) } catch (e) { return 'blocked:' + e.message }",
+     }, guarded))
+     expect(output.output).toContain("blocked:")
+     expect(effects).toBe(0)
+     expect(permissions).toBe(0)
+     expect(checked).toEqual([
+       { source: "code_mode_child", name: "a_tool", callID: "call_code_mode/1" },
+     ])
+   })
+
+   test("asks permission before each child tool call", async () => {
     const asked: unknown[] = []
     const permissionCtx: Tool.Context = { ...ctx, ask: (req) => Effect.sync(() => void asked.push(req)) }
     const ok = () => ({ content: [{ type: "text", text: "ok" }] })

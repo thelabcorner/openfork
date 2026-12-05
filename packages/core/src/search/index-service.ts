@@ -12,6 +12,7 @@ import { RUNTIME_LOCK_DIRNAME } from "../storage-identity"
 import { Watcher } from "../filesystem/watcher"
 import { ChunkStore, KIND_DIR, KIND_FILE } from "./chunk-store"
 import { compareBytes, frontDecode } from "./front-code"
+import { ancestorPaths, lineCountWithoutSplit } from "./index-hot-path"
 import type { SymbolEntry } from "./symbols"
 
 export interface PathEntry {
@@ -30,6 +31,9 @@ const METADATA_CHUNK_SIZE = 256
 const LINE_COUNT_MAX_BYTES = 512 * 1024
 const COLD_SEED_LOCK_STALE_MS = 60_000
 const COLD_SEED_LOCK_TIMEOUT_MS = 10 * 60 * 1000
+// TextEncoder carries no per-call state. Reuse it for bulk seals/compaction,
+// which can encode hundreds of thousands of paths in one reconcile.
+const pathEncoder = new TextEncoder()
 // A persisted index younger than this is trusted without a fresh authoritative
 // walk. The value only coalesces near-simultaneous hosts building the same
 // location service; a genuine process restart (branch switch, external move
@@ -150,10 +154,10 @@ const serviceLayer = Layer.effect(
       snapshotLookup = undefined
     }
 
-    const ancestors = (entryPath: string) => {
-      const parts = entryPath.split("/")
-      return parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join("/"))
-    }
+    // Previously this split/slice/join built O(depth^2) temporary path arrays
+    // for each file discovered during a cold 100k+ tree walk. The linear
+    // scanner preserves exactly the same ancestors without intermediate arrays.
+    const ancestors = ancestorPaths
     const record = (entry: PathEntry) => {
       invalidateSnapshot()
       tombstones.delete(entry.path)
@@ -271,7 +275,7 @@ const serviceLayer = Layer.effect(
       const grouped = [KIND_FILE, KIND_DIR].flatMap((kind) => {
         const entries = adds
           .filter((entry) => (entry.isDir ? KIND_DIR : KIND_FILE) === kind)
-          .map((entry) => new TextEncoder().encode(entry.path))
+          .map((entry) => pathEncoder.encode(entry.path))
           .sort(compareBytes)
         return Array.from({ length: Math.ceil(entries.length / CHUNK_SIZE) }, (_, index) => ({
           kind,
@@ -344,7 +348,7 @@ const serviceLayer = Layer.effect(
       const paths = snapshot()
       const files: Uint8Array[] = []
       const dirs: Uint8Array[] = []
-      for (const entry of paths) (entry.isDir ? dirs : files).push(new TextEncoder().encode(entry.path))
+      for (const entry of paths) (entry.isDir ? dirs : files).push(pathEncoder.encode(entry.path))
       files.sort(compareBytes)
       dirs.sort(compareBytes)
       yield* store.clear()
@@ -480,7 +484,7 @@ const serviceLayer = Layer.effect(
                     }
                     return fs.readFileStringSafe(path.join(root, entry.path)).pipe(
                       Effect.map((text) => {
-                        const lineCount = text === undefined ? undefined : text.split("\n").length
+                         const lineCount = text === undefined ? undefined : lineCountWithoutSplit(text)
                         setFileMeta(entry.path, { size, mtime, lineCount })
                       }),
                       Effect.catch(() => {

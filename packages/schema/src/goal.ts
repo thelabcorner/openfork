@@ -49,11 +49,6 @@ export const CriterionStatus = Schema.Literals(["pending", "passed", "failed"]).
 })
 export type CriterionStatus = typeof CriterionStatus.Type
 
-export const StepStatus = Schema.Literals(["pending", "active", "blocked", "completed", "cancelled"]).annotate({
-  identifier: "Goal.StepStatus",
-})
-export type StepStatus = typeof StepStatus.Type
-
 export const FocusRole = Schema.Literals(["owner", "worker", "verifier"]).annotate({ identifier: "Goal.FocusRole" })
 export type FocusRole = typeof FocusRole.Type
 
@@ -174,21 +169,6 @@ export const Criterion = Schema.Struct({
   status: CriterionStatus,
 }).annotate({ identifier: "Goal.Criterion" })
 
-export interface Step extends Schema.Schema.Type<typeof Step> {}
-export const Step = Schema.Struct({
-  id: StepID,
-  position: Schema.Number,
-  title: Schema.String,
-  description: Schema.String,
-  status: StepStatus,
-  assignedSessionID: optional(SessionID),
-  attempts: Schema.Number,
-  time: Schema.Struct({
-    started: optional(DateTimeUtcFromMillis),
-    completed: optional(DateTimeUtcFromMillis),
-  }),
-}).annotate({ identifier: "Goal.Step" })
-
 export interface Info extends Schema.Schema.Type<typeof Info> {}
 export const Info = Schema.Struct({
   id: ID,
@@ -206,6 +186,18 @@ export const Info = Schema.Struct({
     created: DateTimeUtcFromMillis,
     updated: DateTimeUtcFromMillis,
     completed: optional(DateTimeUtcFromMillis),
+    /**
+     * Accumulated active working time in ms. Excludes draft, paused, and
+     * blocked gaps. The current open segment (when `activeSince` is set) is
+     * not yet folded into this total.
+     */
+    activeMs: optional(Schema.Number),
+    /**
+     * Start of the current open active segment. Absent when the Goal is not
+     * counting (draft, paused, blocked, or terminal). Counting continues
+     * through `verifying` so independent audit time is included.
+     */
+    activeSince: optional(DateTimeUtcFromMillis),
   }),
 }).annotate({ identifier: "Goal.Info" })
 
@@ -213,7 +205,6 @@ export interface Detail extends Schema.Schema.Type<typeof Detail> {}
 export const Detail = Schema.Struct({
   goal: Info,
   criteria: Schema.Array(Criterion),
-  steps: Schema.Array(Step),
 }).annotate({ identifier: "Goal.Detail" })
 
 export interface Focus extends Schema.Schema.Type<typeof Focus> {}

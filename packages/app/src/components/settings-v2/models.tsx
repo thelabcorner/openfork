@@ -21,6 +21,7 @@ import {
   type SettingsModelRow,
 } from "./models-view"
 import "./settings-v2.css"
+import { ArtificialAnalysisKeySettings } from "./artificial-analysis"
 
 const PROVIDER_ICON_SIZE = 16
 const GROUP_ROW_HEIGHT = 28
@@ -158,6 +159,7 @@ const SettingsModelsV2Content: Component = () => {
         </div>
       </div>
 
+      <ArtificialAnalysisKeySettings />
       <div ref={setBody} class="settings-v2-tab-body settings-v2-models settings-v2-models-virtual">
         <Show
           when={!catalog.query.isPending}

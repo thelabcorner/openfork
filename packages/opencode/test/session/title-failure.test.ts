@@ -9,6 +9,16 @@ describe("title failure explanations are safe and actionable", () => {
     expect(message).not.toContain("Bearer")
   })
 
+  test("identifies retired model endpoints without falsely blaming account authentication", () => {
+    const result = titleFailureMessage(new Error(
+      "Title model openrouter/thinkingmachines/inkling:free: No endpoints found for thinkingmachines/inkling:free.",
+    ))
+    expect(result).toContain("no available provider endpoint")
+    expect(result).toContain("openrouter/thinkingmachines/inkling:free")
+    expect(result).not.toContain("authentication")
+    expect(result).not.toContain("Bearer")
+  })
+
   test("identifies quotas, timeouts, protocol mismatch, model routing, and transport failures", () => {
     expect(titleFailureMessage(new Error("429 rate limit exceeded"))).toContain("limit")
     expect(titleFailureMessage(new Error("deadline exceeded"))).toContain("timed out")

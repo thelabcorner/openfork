@@ -10,7 +10,10 @@ import { matchesModelSearch } from "../dialog-select-model-search"
 import { useOpenRouterFreeUsage } from "@/hooks/use-openrouter-free-usage"
 import { FreeUsageBar, FreeUsageModelsTable } from "@/components/openrouter-free-usage-bar"
 import { useSDK } from "@/context/sdk"
-import { buildPersonalFallbackMap, buildPricingFallbackMap, compareByCheapness } from "@/utils/model-cost"
+import { compareByCheapness } from "@/utils/model-cost"
+import { rankingWorkloadsFor } from "@/utils/model-ranking"
+import { pricingFallbackForCatalog } from "../dialog-select-model-sorting"
+import { useForkUsage } from "@/context/fork-usage"
 import { usePersonalUsage } from "@/context/personal-usage"
 import { Section } from "@/components/session/insights-primitives"
 import "../settings-v2/settings-v2.css"
@@ -86,52 +89,42 @@ export function ModelsPanelContent() {
   createEffect(() => {
     void personal?.ensure()
   })
-  const personalCosts = createMemo(() => {
-    const map = personal?.personalCosts()
-    if (!map || map.size === 0) return undefined
-    return map
-  })
-  const pricingFallback = createMemo(() => {
-    const map = buildPricingFallbackMap(all() as never)
-    return map.size > 0 ? map : undefined
-  })
-  const personalFallback = createMemo(() => {
-    const p = personalCosts()
-    if (!p) return undefined
-    const map = buildPersonalFallbackMap(p)
-    return map.size > 0 ? map : undefined
-  })
+  // The picker's order: the user's own request mix, recorded use for ties.
+  let forkUsage: ReturnType<typeof useForkUsage> | undefined
+  try {
+    forkUsage = useForkUsage()
+  } catch {
+    forkUsage = undefined
+  }
+  const rankingBasis = createMemo(() => ({
+    workloads: rankingWorkloadsFor(forkUsage?.commonGeneralUsage()?.workload),
+    pricingFallback: pricingFallbackForCatalog(all() as never),
+    recorded: personal?.personalCosts(),
+  }))
 
   const filtered = createMemo(() => {
     const query = search().trim().toLowerCase()
     let list = all()
     if (query) list = list.filter((item) => matchesModelSearch(query, [item.name, item.id, item.provider.name]))
     const key = sortKey()
-    const pCosts = personalCosts()
-    const priceFallback = pricingFallback()
-    const pFallback = personalFallback()
+    const basis = rankingBasis()
     return [...list].sort((a, b) => {
       if (key === "name") return a.name.localeCompare(b.name)
-      if (key === "context")
-        return b.limit.context - a.limit.context || compareByCheapness(a as never, b as never, undefined, undefined, pCosts as never, priceFallback as never, pFallback as never)
-      return compareByCheapness(a as never, b as never, undefined, undefined, pCosts as never, priceFallback as never, pFallback as never)
+      if (key === "context") return b.limit.context - a.limit.context || compareByCheapness(a as never, b as never, basis)
+      return compareByCheapness(a as never, b as never, basis)
     })
   })
 
   // Cheapest provider per distinct model id (the selector can host the same
   // model under several providers; this surfaces the cheapest inference path).
-  // Uses Usage Yield V2 (workload-normalized, §5-6) blended heavily with
-  // personal measured yield (§31) plus cross-provider pricing/usage fallbacks
-  // so the "cheapest" badge reflects your actual usage, not just headline input rates.
+  // Uses the same order as the picker, so the badge agrees with the list.
   const cheapestByModel = createMemo(() => {
     const map = new Map<string, ModelItem[]>()
     for (const item of all()) map.set(item.id, [...(map.get(item.id) ?? []), item])
-    const pCosts = personalCosts()
-    const priceFallback = pricingFallback()
-    const pFallback = personalFallback()
+    const basis = rankingBasis()
     return [...map.values()]
-      .map((group) => [...group].sort((a, b) => compareByCheapness(a as never, b as never, undefined, undefined, pCosts as never, priceFallback as never, pFallback as never)))
-      .sort((a, b) => compareByCheapness(a[0] as never, b[0] as never, undefined, undefined, pCosts as never, priceFallback as never, pFallback as never))
+      .map((group) => [...group].sort((a, b) => compareByCheapness(a as never, b as never, basis)))
+      .sort((a, b) => compareByCheapness(a[0] as never, b[0] as never, basis))
       .slice(0, 6)
   })
 

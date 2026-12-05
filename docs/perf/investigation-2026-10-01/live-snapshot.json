@@ -1,0 +1,1373 @@
+{
+  "at": "2026-10-01T18:23:19.542Z",
+  "version": "1.18.30",
+  "packaged": true,
+  "pid": 1000,
+  "rendererPid": 55784,
+  "page": {
+    "visibility": "hidden",
+    "elements": 1519,
+    "animations": 2,
+    "animationKinds": {
+      "titlebar-tab-fade-left": 1,
+      "titlebar-tab-fade-right": 1
+    },
+    "spinners": 0,
+    "sidebarRows": 12,
+    "timelineRows": 0,
+    "phaseTrace": {
+      "t": 1790878999541,
+      "windows": [],
+      "current": {
+        "t": 1790878442057,
+        "windowSec": 0,
+        "frames": 0,
+        "deltas": 0,
+        "dispatchMs": 0,
+        "applyV2Ms": 0,
+        "applyMs": 0,
+        "projectionMs": 0,
+        "projectionRuns": 0,
+        "projectionTurns": 0,
+        "rowsBuilt": 0,
+        "rowsMs": 0,
+        "slowRows": 0,
+        "estimateCacheResets": 0,
+        "reconnects": 0,
+        "gaps": 0,
+        "frameMaxMs": 0,
+        "frameStalls": 0,
+        "markdown": {
+          "pacedUpdates": 0,
+          "pacedChars": 0,
+          "effects": 0,
+          "effectMs": 0,
+          "effectMaxMs": 0,
+          "blocks": 0,
+          "blockMs": 0,
+          "blockMaxMs": 0,
+          "blockChars": 0,
+          "blockSkips": 0,
+          "sanitizeCalls": 0,
+          "sanitizeMs": 0,
+          "sanitizeMaxMs": 0,
+          "innerHTMLMs": 0,
+          "decorateMs": 0,
+          "morphMs": 0,
+          "codeMs": 0,
+          "codeTokens": 0,
+          "workerRequests": 0,
+          "workerMs": 0,
+          "workerComputeMs": 0,
+          "workerInternalQueueMs": 0,
+          "workerQueueMs": 0,
+          "workerDispatchWaitMs": 0,
+          "workerResponseWaitMs": 0,
+          "workerMaxMs": 0,
+          "workerSuperseded": 0,
+          "workerErrors": 0,
+          "workerByKind": {},
+          "parseIncremental": 0,
+          "parseFull": 0,
+          "parseUnknown": 0
+        }
+      },
+      "kinds": {},
+      "sessions": {},
+      "recent": []
+    },
+    "perfGlobals": [
+      "__opencodePhaseTrace",
+      "__opencodeMarkdownTraceEnabled",
+      "__opencodeMarkdownTrace",
+      "__opencodeStartupPerf",
+      "__opencodeStartupDiagnostics"
+    ],
+    "startup": [],
+    "requests": {
+      "local": {
+        "origin": "http://127.0.0.1:12328",
+        "active": 0,
+        "activeCritical": 0,
+        "activeInteractive": 0,
+        "activeBackground": 0,
+        "maxActive": 5,
+        "maxActiveBackground": 2,
+        "queuedCritical": 0,
+        "queuedInteractive": 0,
+        "queuedBackground": 0,
+        "completed": 56,
+        "maxQueued": 14,
+        "waitTotal": {
+          "critical": 1.9000000953674316,
+          "interactive": 0.09999990463256836,
+          "background": 1183363.9999997616
+        },
+        "waitMax": {
+          "critical": 1.7000000476837158,
+          "interactive": 0.09999990463256836,
+          "background": 96731.39999997616
+        },
+        "serviceTotal": {
+          "critical": 1001.0999999046326,
+          "interactive": 1442.8000000715256,
+          "background": 203730.10000002384
+        },
+        "serviceMax": {
+          "critical": 350.10000002384186,
+          "interactive": 445.7000000476837,
+          "background": 101187.5
+        },
+        "activeByKind": {},
+        "queuedByKind": {},
+        "maxQueuedByKind": {
+          "protocol-detect": 1,
+          "session-active": 1,
+          "project-list": 1,
+          "global-config": 1,
+          "global-path": 1,
+          "session-list": 2,
+          "session-info": 1,
+          "session-messages": 1,
+          "session-telemetry": 3,
+          "stream-interest": 1,
+          "agent-list": 1,
+          "provider-list": 1,
+          "directory-config": 1,
+          "command-list": 3,
+          "mcp-list": 1,
+          "mcp-resources": 1,
+          "reference-list": 1,
+          "session-status": 1,
+          "path-get": 1,
+          "vcs-get": 1,
+          "permission-list": 1,
+          "question-list": 1,
+          "lsp-status": 1
+        },
+        "completedByKind": {
+          "protocol-detect": 1,
+          "global-path": 1,
+          "global-config": 1,
+          "project-list": 1,
+          "session-active": 1,
+          "session-list": 21,
+          "session-info": 1,
+          "session-telemetry": 6,
+          "stream-interest": 2,
+          "session-messages": 2,
+          "agent-list": 1,
+          "directory-config": 1,
+          "command-list": 4,
+          "mcp-list": 1,
+          "mcp-resources": 1,
+          "reference-list": 3,
+          "provider-list": 1,
+          "session-status": 1,
+          "path-get": 2,
+          "vcs-get": 1,
+          "permission-list": 1,
+          "question-list": 1,
+          "lsp-status": 1
+        },
+        "waitByKind": {
+          "protocol-detect": {
+            "count": 1,
+            "totalMs": 0.20000004768371582,
+            "maxMs": 0.20000004768371582
+          },
+          "session-active": {
+            "count": 1,
+            "totalMs": 0,
+            "maxMs": 0
+          },
+          "project-list": {
+            "count": 1,
+            "totalMs": 0,
+            "maxMs": 0
+          },
+          "global-config": {
+            "count": 1,
+            "totalMs": 0,
+            "maxMs": 0
+          },
+          "global-path": {
+            "count": 1,
+            "totalMs": 0,
+            "maxMs": 0
+          },
+          "session-list": {
+            "count": 21,
+            "totalMs": 199597.80000007153,
+            "maxMs": 96629.69999992847
+          },
+          "session-info": {
+            "count": 1,
+            "totalMs": 1.7000000476837158,
+            "maxMs": 1.7000000476837158
+          },
+          "session-messages": {
+            "count": 2,
+            "totalMs": 76895.69999992847,
+            "maxMs": 76895.69999992847
+          },
+          "session-telemetry": {
+            "count": 6,
+            "totalMs": 249993.19999992847,
+            "maxMs": 93302.89999997616
+          },
+          "stream-interest": {
+            "count": 2,
+            "totalMs": 80322.79999995232,
+            "maxMs": 80322.70000004768
+          },
+          "agent-list": {
+            "count": 1,
+            "totalMs": 0,
+            "maxMs": 0
+          },
+          "provider-list": {
+            "count": 1,
+            "totalMs": 239.09999990463257,
+            "maxMs": 239.09999990463257
+          },
+          "directory-config": {
+            "count": 1,
+            "totalMs": 96731.39999997616,
+            "maxMs": 96731.39999997616
+          },
+          "command-list": {
+            "count": 4,
+            "totalMs": 231785,
+            "maxMs": 78389.5
+          },
+          "mcp-list": {
+            "count": 1,
+            "totalMs": 81175,
+            "maxMs": 81175
+          },
+          "mcp-resources": {
+            "count": 1,
+            "totalMs": 81179.29999995232,
+            "maxMs": 81179.29999995232
+          },
+          "reference-list": {
+            "count": 3,
+            "totalMs": 74110.29999995232,
+            "maxMs": 74030.19999992847
+          },
+          "session-status": {
+            "count": 1,
+            "totalMs": 7737.5,
+            "maxMs": 7737.5
+          },
+          "path-get": {
+            "count": 2,
+            "totalMs": 3574.2000000476837,
+            "maxMs": 3574.2000000476837
+          },
+          "vcs-get": {
+            "count": 1,
+            "totalMs": 5.100000023841858,
+            "maxMs": 5.100000023841858
+          },
+          "permission-list": {
+            "count": 1,
+            "totalMs": 8.699999928474426,
+            "maxMs": 8.699999928474426
+          },
+          "question-list": {
+            "count": 1,
+            "totalMs": 5.100000023841858,
+            "maxMs": 5.100000023841858
+          },
+          "lsp-status": {
+            "count": 1,
+            "totalMs": 3.899999976158142,
+            "maxMs": 3.899999976158142
+          }
+        },
+        "serviceByKind": {
+          "protocol-detect": {
+            "count": 1,
+            "totalMs": 86.89999997615814,
+            "maxMs": 86.89999997615814
+          },
+          "global-path": {
+            "count": 1,
+            "totalMs": 252,
+            "maxMs": 252
+          },
+          "global-config": {
+            "count": 1,
+            "totalMs": 258.2000000476837,
+            "maxMs": 258.2000000476837
+          },
+          "project-list": {
+            "count": 1,
+            "totalMs": 350.10000002384186,
+            "maxMs": 350.10000002384186
+          },
+          "session-active": {
+            "count": 1,
+            "totalMs": 445.7000000476837,
+            "maxMs": 445.7000000476837
+          },
+          "session-list": {
+            "count": 21,
+            "totalMs": 3647.9999997615814,
+            "maxMs": 2421.1999999284744
+          },
+          "session-info": {
+            "count": 1,
+            "totalMs": 104.10000002384186,
+            "maxMs": 104.10000002384186
+          },
+          "session-telemetry": {
+            "count": 6,
+            "totalMs": 1856.8999999761581,
+            "maxMs": 1070.5
+          },
+          "stream-interest": {
+            "count": 2,
+            "totalMs": 436.7000000476837,
+            "maxMs": 298.2000000476837
+          },
+          "session-messages": {
+            "count": 2,
+            "totalMs": 182.0000001192093,
+            "maxMs": 176.20000004768372
+          },
+          "agent-list": {
+            "count": 1,
+            "totalMs": 93567,
+            "maxMs": 93567
+          },
+          "directory-config": {
+            "count": 1,
+            "totalMs": 615.9000000953674,
+            "maxMs": 615.9000000953674
+          },
+          "command-list": {
+            "count": 4,
+            "totalMs": 2832.199999809265,
+            "maxMs": 2785.7999999523163
+          },
+          "mcp-list": {
+            "count": 1,
+            "totalMs": 4.299999952316284,
+            "maxMs": 4.299999952316284
+          },
+          "mcp-resources": {
+            "count": 1,
+            "totalMs": 3.5,
+            "maxMs": 3.5
+          },
+          "reference-list": {
+            "count": 3,
+            "totalMs": 17.600000023841858,
+            "maxMs": 7
+          },
+          "provider-list": {
+            "count": 1,
+            "totalMs": 101187.5,
+            "maxMs": 101187.5
+          },
+          "session-status": {
+            "count": 1,
+            "totalMs": 150.60000002384186,
+            "maxMs": 150.60000002384186
+          },
+          "path-get": {
+            "count": 2,
+            "totalMs": 84.29999995231628,
+            "maxMs": 78.79999995231628
+          },
+          "vcs-get": {
+            "count": 1,
+            "totalMs": 4.200000047683716,
+            "maxMs": 4.200000047683716
+          },
+          "permission-list": {
+            "count": 1,
+            "totalMs": 6.800000071525574,
+            "maxMs": 6.800000071525574
+          },
+          "question-list": {
+            "count": 1,
+            "totalMs": 5.5,
+            "maxMs": 5.5
+          },
+          "lsp-status": {
+            "count": 1,
+            "totalMs": 74,
+            "maxMs": 74
+          }
+        }
+      }
+    },
+    "streams": {
+      "local": {
+        "origin": "http://127.0.0.1:12328",
+        "hidden": true,
+        "advertisedSessions": 0,
+        "remoteInterestReady": true,
+        "remoteInterestUnsupported": false,
+        "remoteInterestFailures": 0,
+        "reconnectFailures": 0,
+        "hiddenDirtySessions": 0,
+        "queue": {
+          "size": 0,
+          "bytes": 0,
+          "maxSize": 18,
+          "maxBytes": 2620,
+          "pushed": 112,
+          "coalesced": 0,
+          "droppedContent": 0,
+          "explicitDropped": 0,
+          "globalRepairs": 0,
+          "drained": 112,
+          "pendingDeltas": 0,
+          "maxPendingDeltas": 0,
+          "storageCompactions": 0
+        },
+        "framesRead": 112,
+        "controlFramesSkipped": 0,
+        "interestFramesSkipped": 0,
+        "hiddenFramesSkipped": 0,
+        "legacySyncSkipped": 0,
+        "flushes": 69,
+        "flushEvents": 112,
+        "flushTotalMs": 41.50000023841858,
+        "flushMaxMs": 7.5,
+        "continuedFlushes": 0
+      }
+    },
+    "resources": [
+      {
+        "path": "/global/health",
+        "start": 2520.5999999046326,
+        "duration": 25.800000071525574,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/project",
+        "start": 2613.6999999284744,
+        "duration": 144.20000004768372,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/config",
+        "start": 2613.7999999523163,
+        "duration": 143.89999997615814,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/health",
+        "start": 2613.899999976158,
+        "duration": 143,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/oxp/activity",
+        "start": 2613.899999976158,
+        "duration": 143.69999992847443,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session",
+        "start": 2614.0999999046326,
+        "duration": 142.20000004768372,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/session/active",
+        "start": 2633.1999999284744,
+        "duration": 140.60000002384186,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 2846.0999999046326,
+        "duration": 11.200000047683716,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 2846.899999976158,
+        "duration": 12.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/:session",
+        "start": 2847.899999976158,
+        "duration": 13.899999976158142,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/project/3d2fa720d3be60e504c13af3c3439d436f7f9803",
+        "start": 2869.1999999284744,
+        "duration": 1146.3000000715256,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session-group",
+        "start": 2919.7999999523163,
+        "duration": 86.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/instance/identity",
+        "start": 2950.5,
+        "duration": 15.199999928474426,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 2951.2999999523163,
+        "duration": 29.600000023841858,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session/goal",
+        "start": 3110.5999999046326,
+        "duration": 139.80000007152557,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session/message",
+        "start": 3110.6999999284744,
+        "duration": 149.20000004768372,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/telemetry",
+        "start": 3117,
+        "duration": 137,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/event/interest",
+        "start": 3119.399999976158,
+        "duration": 137.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 3121.1999999284744,
+        "duration": 157.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/ofxp/discovery/server-seeds",
+        "start": 3123.5999999046326,
+        "duration": 150.90000009536743,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session-group/details",
+        "start": 3130.2999999523163,
+        "duration": 148.70000004768372,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/usage/session/:session/context",
+        "start": 3158.399999976158,
+        "duration": 228.29999995231628,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/usage/pricing-catalog",
+        "start": 3158.5,
+        "duration": 289,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/telemetry",
+        "start": 3417.5,
+        "duration": 30.899999976158142,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/agent",
+        "start": 3521.7999999523163,
+        "duration": 93566.10000002384,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/oxp/resource",
+        "start": 3733.6999999284744,
+        "duration": 348.7000000476837,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/oxp/resource",
+        "start": 3733.6999999284744,
+        "duration": 348.8000000715256,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session/context/ledger",
+        "start": 3750.6999999284744,
+        "duration": 1367.3000000715256,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/preferences",
+        "start": 3750.899999976158,
+        "duration": 391.7999999523163,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/preferences",
+        "start": 3751,
+        "duration": 64303.699999928474,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/provider",
+        "start": 3763.2999999523163,
+        "duration": 101086.60000002384,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/skill",
+        "start": 3833.7999999523163,
+        "duration": 93580.89999997616,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/providers",
+        "start": 3833.899999976158,
+        "duration": 5806.600000023842,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/experimental/openrouter-free-usage",
+        "start": 3833.899999976158,
+        "duration": 15761.399999976158,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/fork/credential",
+        "start": 3843,
+        "duration": 6663.299999952316,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/fork/usage",
+        "start": 3843.2999999523163,
+        "duration": 22581,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/fork/credential",
+        "start": 3938.1999999284744,
+        "duration": 26851.899999976158,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/fork/usage",
+        "start": 3938.2999999523163,
+        "duration": 58469,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/preferences",
+        "start": 4147.099999904633,
+        "duration": 92113.70000004768,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/fork/usage",
+        "start": 19941.299999952316,
+        "duration": 53326.700000047684,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/fork/usage",
+        "start": 19941.5,
+        "duration": 76184.09999990463,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/pty/shells",
+        "start": 21380.099999904633,
+        "duration": 47568.60000002384,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/providers",
+        "start": 23617.099999904633,
+        "duration": 70265.80000007153,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session/goal",
+        "start": 23619.099999904633,
+        "duration": 50532,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session",
+        "start": 23619.199999928474,
+        "duration": 70712.20000004768,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/skill",
+        "start": 23619.199999928474,
+        "duration": 73795.80000007153,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session",
+        "start": 27996.199999928474,
+        "duration": 68794.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session",
+        "start": 28111,
+        "duration": 68804.79999995232,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session/goal",
+        "start": 28123.899999976158,
+        "duration": 68547.29999995232,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/skill",
+        "start": 28123.899999976158,
+        "duration": 69291.29999995232,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session",
+        "start": 28124,
+        "duration": 69041.39999997616,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 32790.299999952316,
+        "duration": 30073.799999952316,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/preferences",
+        "start": 68055.89999997616,
+        "duration": 31431.600000023842,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 72853.89999997616,
+        "duration": 24695.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/telemetry",
+        "start": 97088.79999995232,
+        "duration": 1069.6000000238419,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/revision-draft/recover",
+        "start": 97482.39999997616,
+        "duration": 569.3999999761581,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/revision-draft/recover",
+        "start": 97482.5,
+        "duration": 569.8999999761581,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/revision-draft/recover",
+        "start": 97483.29999995232,
+        "duration": 676.3999999761581,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/revision-draft/recover",
+        "start": 97483.39999997616,
+        "duration": 677.1999999284744,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/opencode-go",
+        "start": 97483.79999995232,
+        "duration": 1188.7000000476837,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/opencode-zen",
+        "start": 97483.89999997616,
+        "duration": 1045.3999999761581,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/openrouter",
+        "start": 97483.89999997616,
+        "duration": 1825.2999999523163,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/genspark",
+        "start": 97484,
+        "duration": 2312.7999999523163,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/xai",
+        "start": 97484,
+        "duration": 2766.7999999523163,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/codex",
+        "start": 97484,
+        "duration": 3249.6999999284744,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/nvidia",
+        "start": 97484.19999992847,
+        "duration": 2168.8000000715256,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/oxp/resource",
+        "start": 97484.19999992847,
+        "duration": 2403.600000023842,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/oxp/resource",
+        "start": 97484.19999992847,
+        "duration": 2492.899999976158,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/quota/workbuddy",
+        "start": 97484.19999992847,
+        "duration": 5311.200000047684,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/instance/identity",
+        "start": 97550.29999995232,
+        "duration": 408.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/ofxp/discovery/server-seeds",
+        "start": 97960.59999990463,
+        "duration": 2540.3000000715256,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 98159.89999997616,
+        "duration": 2419.6999999284744,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/preferences",
+        "start": 98864.19999992847,
+        "duration": 3836.600000023842,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/preferences",
+        "start": 98864.39999997616,
+        "duration": 5449.799999952316,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/fork/credential",
+        "start": 98865.09999990463,
+        "duration": 1817.9000000953674,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/fork/usage",
+        "start": 98865.09999990463,
+        "duration": 2168.7000000476837,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 100580.69999992847,
+        "duration": 211,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/config",
+        "start": 100792.5,
+        "duration": 614.8999999761581,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/telemetry",
+        "start": 101412.39999997616,
+        "duration": 289.60000002384186,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/event/interest",
+        "start": 101702.39999997616,
+        "duration": 297.6999999284744,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/command",
+        "start": 102001,
+        "duration": 2783.6999999284744,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/preferences",
+        "start": 102702.79999995232,
+        "duration": 1630.8999999761581,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/preferences",
+        "start": 104315.59999990463,
+        "duration": 468.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/mcp",
+        "start": 104787.09999990463,
+        "duration": 3.100000023841858,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/experimental/resource",
+        "start": 104790.89999997616,
+        "duration": 2.899999976158142,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/:session/message",
+        "start": 104794.59999990463,
+        "duration": 4.900000095367432,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/command",
+        "start": 104800.39999997616,
+        "duration": 11.799999952316284,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/command",
+        "start": 104814.09999990463,
+        "duration": 12.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/reference",
+        "start": 104828.39999997616,
+        "duration": 3.399999976158142,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/telemetry",
+        "start": 104832.29999995232,
+        "duration": 2.899999976158142,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/session/status",
+        "start": 104835.89999997616,
+        "duration": 4.199999928474426,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 104972.39999997616,
+        "duration": 4.199999928474426,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 104986.59999990463,
+        "duration": 4.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/path",
+        "start": 104987.29999995232,
+        "duration": 4.799999952316284,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/vcs",
+        "start": 104992,
+        "duration": 3.5999999046325684,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 104992.59999990463,
+        "duration": 4.400000095367432,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 104996.09999990463,
+        "duration": 3.3000000715255737,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/command",
+        "start": 104997.69999992847,
+        "duration": 15.600000023841858,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/reference",
+        "start": 105000.09999990463,
+        "duration": 6.400000095367432,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105007.09999990463,
+        "duration": 4.300000071525574,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105012.5,
+        "duration": 5.399999976158142,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/permission",
+        "start": 105017.59999990463,
+        "duration": 4.900000095367432,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105018.39999997616,
+        "duration": 5.699999928474426,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/question",
+        "start": 105023.39999997616,
+        "duration": 4.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105025.19999992847,
+        "duration": 7.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105028.79999995232,
+        "duration": 7.299999952316284,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/experimental/tool/catalog",
+        "start": 105193.59999990463,
+        "duration": 71.20000004768372,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/path",
+        "start": 105194,
+        "duration": 70.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/lsp",
+        "start": 105195.59999990463,
+        "duration": 67.90000009536743,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/reference",
+        "start": 105269.59999990463,
+        "duration": 5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105270.69999992847,
+        "duration": 5.300000071525574,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105275.5,
+        "duration": 5.699999928474426,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105277.29999995232,
+        "duration": 5.200000047683716,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105282,
+        "duration": 5.199999928474426,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105283.19999992847,
+        "duration": 4.700000047683716,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105288.19999992847,
+        "duration": 3.8000000715255737,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/roots",
+        "start": 105304.29999995232,
+        "duration": 5.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/global/session/telemetry",
+        "start": 105304.89999997616,
+        "duration": 5.699999928474426,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 168853.09999990463,
+        "duration": 5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/instance/identity",
+        "start": 168859,
+        "duration": 1.7999999523162842,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 228853.39999997616,
+        "duration": 4.600000023841858,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/instance/identity",
+        "start": 228858.69999992847,
+        "duration": 2,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 288857.39999997616,
+        "duration": 6.299999952316284,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/instance/identity",
+        "start": 288864.39999997616,
+        "duration": 1.399999976158142,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 348864.39999997616,
+        "duration": 4.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/instance/identity",
+        "start": 348869.59999990463,
+        "duration": 2.100000023841858,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 408861.6999999285,
+        "duration": 15.899999976158142,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/instance/identity",
+        "start": 408879,
+        "duration": 2.899999976158142,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 468863.5,
+        "duration": 5.299999952316284,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/instance/identity",
+        "start": 468869.5,
+        "duration": 1.2999999523162842,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/api/health",
+        "start": 528860.8999999762,
+        "duration": 4.5,
+        "ttfb": null,
+        "bytes": 0
+      },
+      {
+        "path": "/instance/identity",
+        "start": 528865.8999999762,
+        "duration": 1.2999999523162842,
+        "ttfb": null,
+        "bytes": 0
+      }
+    ]
+  }
+}

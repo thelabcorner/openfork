@@ -326,9 +326,8 @@ export function buildResetAgenda(input: {
         providerName: result.providerName,
         error: result.error ?? "Usage data unavailable",
       })
-      continue
     }
-    addProviderResult(occurrences, result, input.from, input.to)
+    if (result.usage) addProviderResult(occurrences, result, input.from, input.to)
   }
 
   if (input.goSnapshot) addGoSnapshot(occurrences, input.goSnapshot, input.from, input.to, generatedAt)

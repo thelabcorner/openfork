@@ -5,6 +5,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { SessionRecall } from "@opencode-ai/core/session/recall"
 import { SessionSearch } from "@opencode-ai/core/session/search"
 import { ExchangeError } from "./error"
+import { SessionSearchOutputBudget } from "./session-search-output-budget"
 
 const DEFAULT_LIMIT = 20
 const MAX_LIMIT = 100
@@ -23,6 +24,14 @@ export interface Hooks<E = never> {
   readonly repairIndex?: () => Effect.Effect<SessionSearch.RepairProgress, E>
   /** Project a native durable directory into the caller's safe namespace. */
   readonly projectDirectory?: (directory: string) => string
+  /** Explicit external principal identity for the shared invocation ceiling. */
+  readonly budgetSurface?: "native-discovery" | "oxp" | "ofxp"
+  /**
+   * Native-agent discovery may enforce a smaller requested-hit limit.
+   * Include this trusted, presentation-only notice BEFORE the shared byte
+   * projector admits the response. Adapters must not append unmetered JSON.
+   */
+  readonly nativeResultLimitCapped?: number
 }
 
 export interface Metadata {
@@ -37,6 +46,9 @@ export interface Metadata {
   readonly complete: boolean
   readonly repairTimedOut?: boolean
   readonly repairedRows?: number
+  /** The shared Exchange owner reduced returned ranked hits to fit egress. */
+  readonly byteCapped?: boolean
+  readonly effectiveLimit?: number
 }
 
 export interface Result {
@@ -279,6 +291,9 @@ export function execute<E>(
       ...(input.scopeLabel ? { scope: input.scopeLabel } : {}),
       ...(query ? { query } : {}),
       ...(tool ? { tool } : {}),
+      ...(hooks.nativeResultLimitCapped !== undefined
+        ? { limitCapped: true, effectiveLimit: hooks.nativeResultLimitCapped }
+        : {}),
       temporal: {
         ranking,
         retrievedAt,
@@ -319,11 +334,22 @@ export function execute<E>(
           }
         : {}),
     }
+    const bounded = SessionSearchOutputBudget.project(structured, {
+      surface: hooks.budgetSurface ?? "native-discovery",
+    })
     return {
       title: "Search sessions",
-      output: JSON.stringify(structured),
-      structured,
-      metadata,
+      output: bounded.output,
+      structured: bounded.structured,
+      metadata: bounded.byteCapped
+        ? {
+            ...metadata,
+            count: bounded.deliveredSessions,
+            truncated: true,
+            byteCapped: true,
+            effectiveLimit: bounded.effectiveLimit,
+          }
+        : metadata,
       mutation: { attempted: false, committed: false },
     }
   })

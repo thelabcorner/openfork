@@ -107,3 +107,104 @@ test.skipIf(!existsSync(binary))(
   },
   60_000,
 )
+
+test.skipIf(!existsSync(binary))(
+  "pinned runtime accepts v0.0.17+ namespaced tunnel IDs without accessing OpenAI",
+  async () => {
+    const id = `tunnel_ab12_${"z".repeat(32)}`
+    const polls: number[] = []
+    const reports: OxpTunnelReport[] = []
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url)
+        if (url.pathname === `/v1/tunnels/${id}`) return Response.json({ id, name: "namespaced-local-test" })
+        if (url.pathname === `/v1/tunnels/${id}/poll`) {
+          polls.push(Date.now())
+          await Bun.sleep(200)
+          return new Response(null, { status: 204 })
+        }
+        if (url.pathname === "/mcp" && request.method === "POST") {
+          const body = await request.text()
+          if (!body) return new Response(null, { status: 400 })
+          const rpc = JSON.parse(body) as { id?: number; method?: string; params?: { protocolVersion?: string } }
+          if (rpc.id === undefined) return new Response(null, { status: 202 })
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: rpc.method === "initialize"
+              ? { protocolVersion: rpc.params?.protocolVersion ?? "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "namespaced-test", version: "1" } }
+              : { tools: [] },
+          })
+        }
+        return new Response(null, { status: 404 })
+      },
+    })
+    const base = `http://127.0.0.1:${server.port}`
+    const handle = await startTunnelSupervisor({
+      binary,
+      launch: (healthFile) => {
+        const spec = tunnelLaunchSpec({ healthFile, tunnelID: id, apiKey: "fake-secret", localUrl: `${base}/mcp` })
+        return {
+          args: [...spec.args, "--control-plane.base-url", base],
+          env: { ...spec.env, HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", NO_PROXY: "127.0.0.1" },
+        }
+      },
+      secrets: ["fake-secret", `${base}/mcp`],
+      report: (report) => reports.push(report),
+    })
+    try {
+      const deadline = Date.now() + 20_000
+      while (!reports.some((report) => report.state === "connected") && Date.now() < deadline) await Bun.sleep(50)
+      expect(reports.some((report) => report.state === "connected")).toBe(true)
+      expect(polls.length).toBeGreaterThan(0)
+      expect(reports.some((report) => report.state === "auth-failed")).toBe(false)
+    } finally {
+      await handle.stop()
+      server.stop(true)
+    }
+  },
+  25_000,
+)
+
+test.skipIf(!existsSync(binary))(
+  "pinned runtime still classifies genuine control-plane 401 as invalid tunnel credentials",
+  async () => {
+    const id = `tunnel_${"b".repeat(32)}`
+    const reports: OxpTunnelReport[] = []
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url)
+        if (url.pathname === `/v1/tunnels/${id}/poll` || url.pathname === `/v1/tunnels/${id}`)
+          return Response.json({ error: { code: "invalid_api_key", message: "invalid tunnel credential" } }, { status: 401 })
+        return new Response(null, { status: 404 })
+      },
+    })
+    const base = `http://127.0.0.1:${server.port}`
+    const handle = await startTunnelSupervisor({
+      binary,
+      launch: (healthFile) => {
+        const spec = tunnelLaunchSpec({ healthFile, tunnelID: id, apiKey: "fake-secret", localUrl: `${base}/mcp` })
+        return {
+          args: [...spec.args, "--control-plane.base-url", base],
+          env: { ...spec.env, HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", NO_PROXY: "127.0.0.1" },
+        }
+      },
+      secrets: ["fake-secret", `${base}/mcp`],
+      report: (report) => reports.push(report),
+    })
+    try {
+      const deadline = Date.now() + 15_000
+      while (!reports.some((report) => report.state === "auth-failed") && Date.now() < deadline) await Bun.sleep(50)
+      expect(reports.some((report) => report.state === "auth-failed")).toBe(true)
+      expect(reports.some((report) => report.state === "connected")).toBe(false)
+    } finally {
+      await handle.stop()
+      server.stop(true)
+    }
+  },
+  20_000,
+)

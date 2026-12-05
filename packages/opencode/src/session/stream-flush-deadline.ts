@@ -16,18 +16,36 @@ export function consumeWithFlushDeadline<A, E, R, E2, R2>(
     readonly pending: () => boolean
     readonly flush: Effect.Effect<void, never, R2>
     readonly stop: () => boolean
+    /**
+     * One-shot, attempt-local wake independent of provider ingress.
+     * Completion rechecks stop(); the wake itself grants no stop authority.
+     * A real host must fence the exact physical attempt before signaling.
+     */
+    readonly stopWake?: Effect.Effect<void, never, R2>
   },
 ): Effect.Effect<void, E | E2, R | R2> {
   return Effect.scoped(Effect.gen(function* () {
     const alarms = yield* Queue.bounded<{ readonly flush: true }>(1)
     let armed = false
-    const input = Stream.merge(
+    const regular = Stream.merge(
       stream.pipe(Stream.map((event) => ({ event }))),
       Stream.fromQueue(alarms),
       { haltStrategy: "left" },
     )
+    const input = options.stopWake
+      ? Stream.merge(
+          regular,
+          Stream.fromEffect(options.stopWake).pipe(Stream.map(() => ({ wake: true as const }))),
+          { haltStrategy: "left" },
+        )
+      : regular
     yield* input.pipe(
       Stream.tap((item) => Effect.gen(function* () {
+        // takeUntil evaluates stop() AFTER tap. A queued provider event can
+        // otherwise execute its tool/side effects after the host has already
+        // accepted a physical-attempt stop. Recheck BEFORE any event handler.
+        if (options.stop()) return
+        if ("wake" in item) return
         if ("event" in item) yield* options.consume(item.event)
         else {
           armed = false

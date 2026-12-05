@@ -102,6 +102,9 @@
 }
 
 [data-titlebar-tab-slot] {
+  /* Only actual tab hitboxes opt out of native window dragging. The unused
+     remainder of the strip stays draggable, even with a small tab count. */
+  app-region: no-drag;
   --tab-separator: var(--v2-background-bg-layer-03);
   position: relative;
   /* Hard floor: icon (16px) + horizontal padding (2×6px) = 28px.

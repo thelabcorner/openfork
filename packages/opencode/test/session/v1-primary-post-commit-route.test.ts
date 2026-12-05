@@ -8,6 +8,16 @@ import { Database } from "@opencode-ai/core/database/database"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderRoute } from "@opencode-ai/core/provider-route"
+import { EventV2 } from "@opencode-ai/core/event"
+import * as SupervisionRepository from "@opencode-ai/core/supervision/repository"
+import { SupervisionRuntimeGraph } from "@/supervision/runtime-graph"
+import { prepareOperatorControl, applyPreparedOperatorControl } from "@/supervision/operator-control"
+import { ProjectID } from "@opencode-ai/schema/project-id"
+import { WorkspaceID } from "@opencode-ai/schema/workspace-id"
+import { SessionMessage } from "@opencode-ai/schema/session-message"
+import { SessionInputTable } from "@opencode-ai/core/session/sql"
+import { TestInstance } from "../fixture/fixture"
+import path from "path"
 import { OpencodeProviderRoute } from "@opencode-ai/core/plugin/provider/opencode-provider-route"
 import { SessionMetadataOwnership } from "@opencode-ai/core/session/metadata-ownership"
 import { SessionSchema } from "@opencode-ai/core/session/schema"
@@ -227,6 +237,9 @@ const promptRoot = LayerNode.group([
   CrossSpawnSpawner.node,
   RuntimeFlags.node,
   ProviderRoute.node,
+  EventV2.node,
+  SupervisionRepository.node,
+  SupervisionRuntimeGraph.node,
 ])
 
 // Catalog-only stub, identical in shape to post-commit-route-immutability.test.ts:76-95.
@@ -398,6 +411,73 @@ const accountA = stableZenIdentity(KEY_A)
 const accountB = stableZenIdentity(KEY_B)
 const accountC = stableZenIdentity(KEY_C)
 
+for (const selection of ["accountID", "routeIntent", "missing"] as const) {
+  it.instance("T11 confirmed queued worker retains exact account selection after withdrawal: " + selection, () =>
+    Effect.gen(function* () {
+      const requests: Wire[] = []
+      yield* installPoolAndBarrier(requests, mutateAmbientAuthority)
+      const { directory } = yield* TestInstance
+      yield* (yield* FSUtil.Service).writeWithDirs(path.join(directory, "opencode.json"),
+        JSON.stringify({ experimental: { continuous_supervision: true } }))
+      const sessions = yield* Session.Service
+      const prompt = yield* SessionPrompt.Service
+      const repo = yield* SupervisionRepository.Service
+      const { db } = yield* Database.Service
+      const pin = selection === "missing" ? "missing-account" : accountB
+      const model = { providerID: hostedProviderID, id: hostedModelID,
+        ...(selection === "accountID" ? { accountID: pin } :
+          { routeIntent: { kind: "account" as const, accountID: pin, pin: "hard" as const } }) }
+      const chat = yield* sessions.create({ title: "T11 operator account selection", agent: "build", model })
+      const scope = { workerSessionID: chat.id, projectID: ProjectID.make(chat.projectID),
+        workspaceID: chat.workspaceID ? WorkspaceID.make(chat.workspaceID) : null, directory: chat.directory }
+      const pair = yield* repo.enable({ scope, expectedRevision: 0,
+        consent: { experimentalOptIn: true, dataSharing: true },
+        policy: { tier: "guidance", allowCrossRoute: false, model: ModelV2.Ref.make({
+          providerID: hostedProviderID, id: hostedModelID,
+        }) } })
+      const intent = { action: "queue" as const, workerSessionID: chat.id, supervisionID: pair.key.supervisionID,
+        epoch: pair.key.epoch, expectedRevision: pair.revision, task: "Reply with exactly PRIMARY_OK",
+        acceptanceCriteria: ["Report PRIMARY_OK"], allowOneCorrection: false }
+      const prepared = yield* prepareOperatorControl(intent)
+      expect(prepared.kind).toBe("queue")
+      const receipt = yield* applyPreparedOperatorControl(prepared)
+      if (!receipt.queuedRootMessageID) throw new Error("No queued root")
+      const root = SessionMessage.ID.make(receipt.queuedRootMessageID)
+      const before = yield* db.select().from(SessionInputTable).where(eq(SessionInputTable.id, root)).get()
+      expect(before?.input).toMatchObject({ type: "user", execution: { runtime: "v1", agent: "build", model } })
+      // Withdrawal cannot erase the independently authorized user task or its
+      // execution selection. Disable guidance to isolate the ordinary worker.
+      const revoke = yield* prepareOperatorControl({ action: "revoke", workerSessionID: chat.id,
+        supervisionID: pair.key.supervisionID, epoch: pair.key.epoch, expectedRevision: receipt.revision, rootMessageID: root })
+      const revoked = yield* applyPreparedOperatorControl(revoke)
+      yield* repo.disable({ scope, key: pair.key, expectedRevision: revoked.revision })
+      yield* sessions.setAgentModel({ sessionID: chat.id, agent: "plan",
+        model: { providerID: hostedProviderID, id: hostedModelID, accountID: accountA }, time: Date.now() })
+      expect(requests).toHaveLength(0)
+      const result = yield* Effect.exit(prompt.loop({ sessionID: chat.id }))
+      const after = yield* db.select().from(SessionInputTable).where(eq(SessionInputTable.id, root)).get()
+      expect(after?.input).toEqual(before?.input)
+      expect(after?.promoted_seq).not.toBeNull()
+      if (selection === "missing") {
+        expect(result._tag).toBe("Failure")
+        expect(requests).toHaveLength(0)
+        return
+      }
+      expect(result._tag).toBe("Success")
+      const primary = requests.filter(request => !request.isTitle && !request.isSpad)
+      expect(primary.length).toBeGreaterThan(0)
+      for (const request of requests) expect(request.authorization).toBe(`Bearer ${KEY_B}`)
+      const usage = yield* db.select().from(UsageRecordTable).where(eq(UsageRecordTable.session_id, chat.id)).all()
+      expect(usage.some(row => row.route_kind === "account" && row.account_id === accountB)).toBe(true)
+      const history = yield* sessions.messages({ sessionID: chat.id })
+      expect(history.find(message => String(message.info.id) === root)?.info).toMatchObject({
+        role: "user", agent: "build", model: { providerID: hostedProviderID, modelID: hostedModelID,
+          ...(selection === "accountID" ? { accountID: accountB } :
+            { routeIntent: { kind: "account", accountID: accountB, pin: "hard" } }) },
+      })
+    }), { timeout: 60_000 })
+}
+
 it.instance(
   "V1 primary dispatch sends the hard-pinned non-default account B to the physical wire and settles usage_record to B",
   () =>
@@ -516,7 +596,7 @@ it.instance(
 )
 
 it.instance(
-  "V1 primary dispatch re-resolves the same durable B binding after post-commit pool and env mutation",
+  "V1 primary dispatch re-resolves the same explicitly selected B binding after post-commit pool and env mutation",
   () =>
     Effect.gen(function* () {
       const requests: Wire[] = []
@@ -548,13 +628,14 @@ it.instance(
       )
       yield* prompt.loop({ sessionID: chat.id })
 
-      // Ambient authority is now fully mutated: C is the pool default and a live
-      // OPENCODE_API_KEY exists. A fresh V1-shaped resolution for the same Session must
-      // still observe the DURABLE binding, never the mutated default.
+      // Ambient authority is now fully mutated. Re-resolve the same protected
+      // turn selection, not the account-neutral strategy (which deliberately
+      // releases a previous-turn hard pin).
       const reResolved = yield* provider.resolveRoutedModel({
         sessionID: SessionSchema.ID.make(chat.id),
         providerID: hostedProviderID,
         modelID: hostedModelID,
+        routeIntent: origin.model.routeIntent,
       })
       expect(reResolved).toBeDefined()
       if (!reResolved) return
@@ -574,6 +655,22 @@ it.instance(
       for (const request of requests) expect(request.authorization).toBe(`Bearer ${KEY_B}`)
       expect(JSON.stringify(requests)).not.toContain(KEY_C)
       expect(JSON.stringify(requests)).not.toContain(POST_COMMIT_ENV_SECRET)
+
+      // A subsequent explicit strategy is a different selection. This direct
+      // resolver probe exercises generic routing policy, not a delegated
+      // worker's permission to change its protected execution selection.
+      const strategy = yield* provider.resolveRoutedModel({
+        sessionID: SessionSchema.ID.make(chat.id),
+        providerID: hostedProviderID,
+        modelID: hostedModelID,
+        routeIntent: { kind: "strategy" },
+      })
+      expect(strategy?.route.attribution.routeKind).toBe("account")
+      const current = yield* (yield* ProviderRoute.Service).get(
+        SessionSchema.ID.make(chat.id), OpencodeProviderRoute.affinityDomain(hostedProviderID),
+      )
+      expect(current?.routeKind).toBe("account")
+      expect(current?.routeKind === "account" ? current.pin : undefined).not.toBe("hard")
     }),
   { timeout: 60_000 },
 )

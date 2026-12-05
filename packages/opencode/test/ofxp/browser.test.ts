@@ -133,6 +133,34 @@ function broker(requests: BrowserHostBroker.BrokerRequestInput[], options: { esc
           },
         })
       }
+      if (request.operation.name === "release") {
+        return Effect.succeed({
+          ok: true as const,
+          requestId: "release-request",
+          elapsedMs: 2,
+          result: { released: { tabId: "own", owner: { kind: "user" } } },
+        })
+      }
+      if (request.operation.name === "screenshot") {
+        return Effect.succeed({
+          ok: true as const,
+          requestId: "screenshot-request",
+          elapsedMs: 2,
+          result: {
+            screenshot: {
+              tabId: "own",
+              url: "https://own.example",
+              title: "Own",
+              mime: "image/png",
+              data: "aGVsbG8=",
+              width: 800,
+              height: 600,
+              viewport: { width: 800, height: 600, dpr: 1, scrollX: 0, scrollY: 0 },
+              capturedAt: 123,
+            },
+          },
+        })
+      }
       return Effect.die(`unexpected browser operation ${request.operation.name}`)
     },
     abort: () => Effect.void,
@@ -145,6 +173,41 @@ function broker(requests: BrowserHostBroker.BrokerRequestInput[], options: { esc
 }
 
 describe("OFXP browser capability", () => {
+  it.live("delivers screenshots as inline image media instead of truncated base64 text", Effect.gen(function* () {
+    const peers = yield* OfxpPeer.Service
+    const roots = yield* OfxpRoot.Service
+    const invocations = yield* OfxpInvocation.Service
+    const source = identity("screenshot")
+    const trusted = yield* peers.trust({ identity: source.identity })
+    yield* peers.setGrant({
+      peerID: source.key.peerID,
+      expectedRevision: trusted.info.grantRevision,
+      grant: { ...Ofxp.DENY_GRANT, browser: true },
+    })
+    const requests: BrowserHostBroker.BrokerRequestInput[] = []
+    const result = yield* OfxpBrowserCapability.execute(
+      { peers, roots, invocations, broker: broker(requests) },
+      source.certificate,
+      call(source.key.peerID, SessionID.descending(), { operation: "screenshot", args: { format: "png" } }),
+    )
+    expect(result.media).toEqual([{
+      type: "image",
+      mimeType: "image/png",
+      data: "aGVsbG8=",
+      page: 1,
+      citation: "browser",
+    }])
+    const details = JSON.parse(result.output) as { screenshot: { width: number; height: number; data?: string } }
+    expect(details.screenshot.width).toBe(800)
+    expect(details.screenshot.height).toBe(600)
+    expect(details.screenshot.data).toBeUndefined()
+    expect(result.output).not.toContain("aGVsbG8=")
+    expect(JSON.stringify(result.metadata)).not.toContain("aGVsbG8=")
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.operation.name).toBe("screenshot")
+    expect(requests[0]?.principal?.kind).toBe("external")
+  }))
+
   it.live("uses rootless browser authority and isolates status to the remote source Session", Effect.gen(function* () {
     const peers = yield* OfxpPeer.Service
     const roots = yield* OfxpRoot.Service
@@ -240,6 +303,100 @@ describe("OFXP browser capability", () => {
     expect(duplicate.output).toContain("already committed")
     expect(requests.filter((item) => item.operation.name === "navigate")).toHaveLength(1)
     expect((yield* invocations.get(source.key.peerID, invocationID)).state).toBe("committed")
+  }))
+
+  it.live("deduplicates user handoff release under the invoking remote Session principal", Effect.gen(function* () {
+    const peers = yield* OfxpPeer.Service
+    const roots = yield* OfxpRoot.Service
+    const invocations = yield* OfxpInvocation.Service
+    const source = identity("release-peer")
+    const trusted = yield* peers.trust({ identity: source.identity })
+    yield* peers.setGrant({
+      peerID: source.key.peerID, expectedRevision: trusted.info.grantRevision,
+      grant: { ...Ofxp.DENY_GRANT, browser: true },
+    })
+    const requests: BrowserHostBroker.BrokerRequestInput[] = []
+    const request = call(source.key.peerID, SessionID.descending(), {
+      operation: "release", args: { tabId: "own" },
+    })
+    const host = broker(requests)
+    const first = yield* OfxpBrowserCapability.execute(
+      { peers, roots, invocations, broker: host }, source.certificate, request,
+    )
+    expect(first.output).toContain("released")
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.operation.name).toBe("release")
+    expect(requests[0]?.principal?.kind).toBe("external")
+    const repeat = yield* OfxpBrowserCapability.execute(
+      { peers, roots, invocations, broker: host }, source.certificate, request,
+    )
+    expect(repeat.output).toContain("already committed")
+    expect(requests).toHaveLength(1)
+  }))
+
+  it.live("runs OFXP batches with explicit same-principal tab scope and invocation deduplication", Effect.gen(function* () {
+    const peers = yield* OfxpPeer.Service
+    const roots = yield* OfxpRoot.Service
+    const invocations = yield* OfxpInvocation.Service
+    const source = identity("batch-peer")
+    const trusted = yield* peers.trust({ identity: source.identity })
+    yield* peers.setGrant({
+      peerID: source.key.peerID, expectedRevision: trusted.info.grantRevision,
+      grant: { ...Ofxp.DENY_GRANT, browser: true },
+    })
+    const requests: BrowserHostBroker.BrokerRequestInput[] = []
+    const host = broker(requests)
+    const invocationID = Ofxp.InvocationID.create()
+    const request = call(source.key.peerID, SessionID.descending(), {
+      operation: "batch",
+      args: {
+        tabId: "own",
+        steps: [
+          { operation: "status", args: {} },
+          { operation: "status", args: {}, assertTextContains: "intentionally-missing" },
+          { operation: "status", args: {} },
+        ],
+      },
+    }, { invocationID })
+    const result = yield* OfxpBrowserCapability.execute(
+      { peers, roots, invocations, broker: host }, source.certificate, request,
+    )
+    expect(result.output).toContain("batch")
+    expect(result.output).toContain("failed")
+    expect(requests).toHaveLength(2)
+    expect(requests.every((entry) => entry.tabId === "own")).toBe(true)
+    expect(requests[0]?.principal).toEqual(requests[1]?.principal)
+    const duplicate = yield* OfxpBrowserCapability.execute(
+      { peers, roots, invocations, broker: host }, source.certificate, request,
+    )
+    expect(duplicate.output).toContain("already committed")
+    expect(requests).toHaveLength(2)
+  }))
+
+  it.live("rejects OFXP batch cross-tab overrides and JS expression waits before host dispatch", Effect.gen(function* () {
+    const peers = yield* OfxpPeer.Service
+    const roots = yield* OfxpRoot.Service
+    const invocations = yield* OfxpInvocation.Service
+    const source = identity("batch-denials")
+    const trusted = yield* peers.trust({ identity: source.identity })
+    yield* peers.setGrant({
+      peerID: source.key.peerID, expectedRevision: trusted.info.grantRevision,
+      grant: { ...Ofxp.DENY_GRANT, browser: true },
+    })
+    const requests: BrowserHostBroker.BrokerRequestInput[] = []
+    for (const steps of [
+      [{ operation: "status", args: { tabId: "not-owned-by-batch" } }],
+      [{ operation: "wait_for", args: { condition: { type: "expression", script: "document.cookie" } } }],
+    ]) {
+      const failure = yield* OfxpBrowserCapability.execute(
+        { peers, roots, invocations, broker: broker(requests) }, source.certificate,
+        call(source.key.peerID, SessionID.descending(), {
+          operation: "batch", args: { tabId: "own", steps },
+        }),
+      ).pipe(Effect.flip)
+      expect(failure._tag).toBe("Exchange.InvalidArgument")
+      expect(requests).toHaveLength(0)
+    }
   }))
 })
 

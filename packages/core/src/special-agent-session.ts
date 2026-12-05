@@ -50,6 +50,7 @@ export const Kind = Schema.Literals([
   "prompt_revisor",
   "session_title",
   "spad_auditor",
+  "supervision_auditor",
 ]).annotate({ identifier: "SpecialAgentSession.Kind" })
 export type Kind = typeof Kind.Type
 
@@ -59,6 +60,7 @@ export const SourceByKind = {
   prompt_revisor: SessionTurnProvenance.Source.PromptRevisor,
   session_title: SessionTurnProvenance.Source.SessionTitle,
   spad_auditor: SessionTurnProvenance.Source.SpadAuditor,
+  supervision_auditor: SessionTurnProvenance.Source.SupervisionAuditor,
 } as const satisfies Record<Kind, SessionTurnProvenance.Source>
 
 export const METADATA_KEY = SessionMetadataOwnership.Keys.specialAgent

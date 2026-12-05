@@ -145,7 +145,12 @@ describe("tool.grep", () => {
       const grep = yield* info.init()
       const result = yield* grep.execute({ pattern: "needle", path: test.directory, include: "*.txt" }, ctx)
 
-      expect(result.output).toContain("(Results truncated. Consider using a more specific path or pattern.)")
+      expect(result.output).toContain("Use offset=100 with the same query to continue")
+      expect(result.metadata).toMatchObject({ nextOffset: 100, hasMore: true, complete: false })
+      const next = yield* grep.execute({ pattern: "needle", path: test.directory, include: "*.txt", offset: 100 }, ctx)
+      expect(next.metadata).toMatchObject({ matches: 1, hasMore: false, complete: true })
+      const lastFile = (next.data as { matches: { path: string }[] }).matches[0]!.path
+      expect(result.output).not.toContain(lastFile + ":")
       expect(result.output).not.toMatch(/showing \d+ of \d+ matches/)
     }),
   )

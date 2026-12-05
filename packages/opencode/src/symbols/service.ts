@@ -10,6 +10,7 @@ import { findDefinitions, validateQuery, wordPattern } from "@/tool/symbols/sear
 import { usages, identifierAt, MAX_REF_SNIPPET } from "@/tool/symbols/usages"
 import { aroundWindow, AROUND_MAX } from "@/tool/read/inspect"
 import { ReadFilesystem } from "@/read/filesystem"
+import { FileSearch } from "@/search/filesystem"
 
 /**
  * Protocol-neutral symbol intelligence shared by native agent tools and OXP.
@@ -59,6 +60,9 @@ export type Metadata = {
   refs?: number
   unattributed?: number
   truncated?: boolean
+  coverage?: Ripgrep.Coverage
+  coverageIncomplete?: boolean
+  candidateLimited?: boolean
 }
 
 export interface Result {
@@ -223,13 +227,13 @@ const layer = Layer.effect(
       file?: string,
       limit = 2000,
     ) =>
-      ripgrep.grep({
-        cwd,
-        pattern: wordPattern(query),
-        include,
-        file,
-        signal,
-        limit,
+      Effect.gen(function* () {
+        let coverage: Ripgrep.Coverage = { omittedRecords: 0, processPartial: false }
+        const rows = yield* ripgrep.grep({
+          cwd, pattern: wordPattern(query), include, file, signal, limit: limit + 1,
+          onCoverage: (value) => { coverage = value },
+        })
+        return { matches: rows.slice(0, limit), coverage, candidateLimited: rows.length > limit }
       })
 
     const outlineAction = Effect.fn("Symbols.outline")(function* (
@@ -339,14 +343,15 @@ const layer = Layer.effect(
       if (context.authorize) yield* context.authorize(scope, isFile ? "file" : "directory")
       const cwd = isFile ? path.dirname(scope) : scope
       const maxResults = Math.min(Math.max(params.maxResults ?? 50, 1), 500)
-      const matches = yield* grepCandidates(
+      const candidates = yield* grepCandidates(
         cwd,
         query,
         langGlob(params.lang),
         context.abort,
         isFile ? path.basename(scope) : undefined,
       )
-      const result = yield* findDefinitions(fs, cache, cwd, matches, query, params.kind, maxResults)
+      const result = yield* findDefinitions(fs, cache, cwd, candidates.matches, query, params.kind, maxResults)
+      const incomplete = FileSearch.incomplete(candidates.coverage) || candidates.candidateLimited || result.skipped > 0
       const lines: string[] = [
         `<symbols-search query="${escapeXml(query)}" kind="${params.kind ?? "all"}" files="${result.files}" results="${result.hits.length}" capped="${result.capped}"${result.skipped > 0 ? ` skipped="${result.skipped}"` : ""}>`,
       ]
@@ -358,11 +363,13 @@ const layer = Layer.effect(
       }
       if (result.hits.length === 0) {
         lines.push(
-          `  <hint>No declarations found for '${escapeXml(query)}'. Try Find with grep using a looser pattern or substring query.</hint>`,
+          incomplete ? "  <hint>No declarations returned in the inspected candidates. Absence is not established; narrow the path and inspect the suspected file.</hint>" :
+            `  <hint>No declarations found for '${escapeXml(query)}'. Try Find with grep using a looser pattern or substring query.</hint>`,
         )
       } else if (result.capped) {
         lines.push(`  <next>… more results (maxResults=${maxResults}). Narrow with path= or kind=.</next>`)
       }
+      if (incomplete) lines.push("  <note>Incomplete candidate coverage; narrow the path or inspect an exact file. " + escapeXml(FileSearch.coverageNote(candidates.coverage)) + "</note>")
       lines.push("</symbols-search>")
       return {
         title: `search ${query}`,
@@ -371,7 +378,10 @@ const layer = Layer.effect(
           query,
           files: result.files,
           results: result.hits.length,
-          truncated: result.capped,
+          truncated: result.capped || incomplete,
+          coverage: candidates.coverage,
+          coverageIncomplete: incomplete,
+          candidateLimited: candidates.candidateLimited,
         },
         output: lines.join("\n"),
       } satisfies Result
@@ -406,16 +416,17 @@ const layer = Layer.effect(
       yield* requireQuery(query)
 
       const maxResults = Math.min(Math.max(params.maxResults ?? 200, 1), 500)
-      const matches = yield* grepCandidates(
+      const candidates = yield* grepCandidates(
         cwd,
         query,
         langGlob(),
         context.abort,
         isFile ? path.basename(scope) : undefined,
       )
-      const defs = yield* findDefinitions(fs, cache, cwd, matches, query, undefined, 20)
+      const defs = yield* findDefinitions(fs, cache, cwd, candidates.matches, query, undefined, 20)
       const defFiles = defs.hits.map((hit) => hit.file)
-      const result = yield* usages(fs, cache, cwd, matches, query, defFiles)
+      const result = yield* usages(fs, cache, cwd, candidates.matches, query, defFiles)
+      const incomplete = FileSearch.incomplete(candidates.coverage) || candidates.candidateLimited || defs.skipped > 0 || defs.capped || result.skipped > 0
 
       const lines: string[] = [
         `<symbols-usages query="${escapeXml(query)}" defs="${defs.hits.length}" files="${result.files}" refs="${result.refs}" unattributed="${result.unattributedRefs}" capped="false"${result.skipped > 0 ? ` skipped="${result.skipped}"` : ""}>`,
@@ -430,7 +441,7 @@ const layer = Layer.effect(
         }
         lines.push("  </defs>")
       } else {
-        lines.push(`  <defs>no declarations found for '${escapeXml(query)}'</defs>`)
+        lines.push(incomplete ? "  <defs>no declarations returned; candidate coverage incomplete</defs>" : `  <defs>no declarations found for '${escapeXml(query)}'</defs>`)
       }
 
       let totalShown = 0
@@ -467,6 +478,7 @@ const layer = Layer.effect(
           output += `\n  <next>Results exceed maxResults=${maxResults}; narrow path/query or increase maxResults.</next>`
         }
       }
+      if (incomplete) output += "\n  <note>Incomplete candidate or declaration coverage; attribution and reference counts may be incomplete. Narrow the path. " + escapeXml(FileSearch.coverageNote(candidates.coverage)) + "</note>"
       output += "\n</symbols-usages>"
       return {
         title: `usages ${query}`,
@@ -477,7 +489,10 @@ const layer = Layer.effect(
           files: result.files,
           refs: result.refs,
           unattributed: result.unattributedRefs,
-          truncated: capped,
+          truncated: capped || incomplete,
+          coverage: candidates.coverage,
+          coverageIncomplete: incomplete,
+          candidateLimited: candidates.candidateLimited,
         },
         output,
       } satisfies Result

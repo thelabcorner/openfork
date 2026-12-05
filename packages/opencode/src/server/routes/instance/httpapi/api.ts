@@ -12,6 +12,7 @@ import { AgentCatalogApi } from "./groups/agent-catalog"
 import { DirectoryMetadataApi } from "./groups/directory-metadata"
 import { ProviderCatalogApi } from "./groups/provider-catalog"
 import { OpenRouterReferenceApi } from "./groups/openrouter-reference"
+import { ArtificialAnalysisApi } from "./groups/artificial-analysis"
 import { OpenRouterFreeUsageApi } from "./groups/openrouter-free-usage"
 import { SessionCreateApi } from "./groups/session-create"
 import { ControlApi } from "./groups/control"
@@ -44,6 +45,7 @@ import { SessionControlApi } from "./groups/session-control"
 import { SessionContextApi } from "./groups/session-context"
 import { SessionGroupApi } from "./groups/session-group"
 import { SessionLimitRecoveryApi } from "./groups/session-limit-recovery"
+import { SessionSupervisionApi } from "./groups/session-supervision"
 import { SessionAttachmentApi } from "./groups/session-attachment"
 import { GoalApi } from "./groups/goal"
 import { ScheduledTaskApi } from "./groups/scheduled-task"
@@ -149,6 +151,7 @@ export const OpenCodeHttpApi = HttpApi.make("opencode")
   // It must still be included in the public aggregate for SDK/OpenAPI generation.
   .addHttpApi(TelegramApi)
   .addHttpApi(SessionLimitRecoveryApi)
+  .addHttpApi(SessionSupervisionApi)
   .addHttpApi(SessionAttachmentApi)
   .addHttpApi(AgentCatalogApi)
   .addHttpApi(DirectoryMetadataApi)
@@ -157,6 +160,7 @@ export const OpenCodeHttpApi = HttpApi.make("opencode")
   // InstanceHttpApi: narrow root/control test graphs should not acquire an
   // unrelated OpenRouter transport dependency.
   .addHttpApi(OpenRouterReferenceApi)
+  .addHttpApi(ArtificialAnalysisApi)
   // Tier-0 account-global OpenRouter quota report. Runtime mounting alone does
   // not publish an operation to PublicApi/SDK generation, so keep the dedicated
   // group in the same public aggregate as its reference-data sibling.

@@ -223,6 +223,8 @@ export type Migration = {
    * immutable rather than merely identified by filename.
    */
   checksum?: string
+  /** Exact fingerprint of the same source with LF/CRLF line endings converted. */
+  alternateChecksum?: string
   up: (tx: Transaction) => Effect.Effect<void, unknown>
   // Idempotent DDL for objects drizzle-kit cannot express (FTS5 virtual tables,
   // triggers). Fresh databases are built from the generated full schema and
@@ -342,7 +344,7 @@ export function applyOnly(db: Database, input: Migration[]) {
       if (!migration?.checksum) continue
       if (row.checksum && row.checksum !== migration.checksum) {
         const corrected = checksumCorrections.get(row.id)?.get(row.checksum)
-        if (corrected === migration.checksum) {
+        if (corrected === migration.checksum || row.checksum === migration.alternateChecksum) {
           yield* db.run(
             sql`UPDATE ${sql.identifier("migration")} SET checksum = ${migration.checksum} WHERE id = ${row.id} AND checksum = ${row.checksum}`,
           )

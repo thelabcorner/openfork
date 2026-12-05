@@ -106,6 +106,11 @@ function normalizeTransport(input: Input): TransportNormalization {
         detail: "process.start requires an explicit approved root",
       })
     }
+    if (input.argv !== undefined && input.command !== undefined) {
+      throw new OxpError.InvalidArgument({
+        detail: "process.start accepts exactly one executable payload: argv OR command. Remove the other field; no process was started.",
+      })
+    }
 
     const common = {
       action: "start" as const,
@@ -217,13 +222,13 @@ function normalizeTransport(input: Input): TransportNormalization {
  * Some MCP/ChatGPT schema projectors flatten a root anyOf and can silently
  * drop one discriminated branch (notably process.start argv vs command). The
  * public contract therefore advertises the complete superset of fields in one
- * object. Known cross-action fields are normalized away before RuntimeParameters
+ * object. Conflicting executable payloads are rejected before launch. Other known cross-action fields are normalized away before RuntimeParameters
  * validates the canonical action shape; unknown transport fields still fail at
  * the public Parameters boundary.
  */
 export const Parameters = Schema.Struct({
   action: Schema.Literals(["start", "list", "status", "poll", "write", "wait", "kill", "remove"]).annotate({
-    description: "Process operation. OXP normalizes this flat transport envelope into the canonical action shape before execution.",
+    description: "Process operation. OXP normalizes this flat transport envelope into the canonical action shape before execution. Conflicting argv/command are rejected; ignored cross-action fields are reported.",
   }),
   rootID: Schema.optionalKey(OxpSchema.RootID).annotate({
     description: "Required only for start and list; identifies the explicit approved root that owns the process.",
@@ -277,8 +282,26 @@ type Job = {
   endedAt?: number
 }
 
+/** Private P8 only: ownership proven by THIS process service's live registry
+ * or its verified terminal archive, never by an untrusted handle/root pair.
+ * The caller must recheck the exact same identity before durable dispatch. */
+export type ClaimHandleAction = "status" | "poll" | "write" | "wait" | "kill" | "remove"
+export interface ClaimHandleIdentity {
+  readonly handle: string
+  readonly rootID: OxpSchema.RootID
+  readonly connectorID: OxpSchema.ConnectorID
+  readonly startedAt: number
+}
+
 export interface Interface {
   readonly execute: (input: Input, signal?: AbortSignal) => Effect.Effect<OxpResult.CapabilityResult, OxpError.Error>
+  /** SOURCE-ONLY P8 host boundary. Resolves opaque handle ownership before
+   * the private ledger's irreversible CLAIM, without executing the action.
+   * The real process leaf independently reauthorizes on dispatch. */
+  readonly attestHandleClaim: (
+    action: ClaimHandleAction,
+    handle: string,
+  ) => Effect.Effect<ClaimHandleIdentity, OxpError.Error>
   /**
    * Internal exact-argv execution seam for specialized OXP capabilities.
    * It deliberately shares this service's connector ownership, revocation
@@ -735,8 +758,67 @@ const layer = Layer.effect(
         operation,
         phase: "control",
         rootID: row.rootID,
-      })
+      }).pipe(
+        Effect.catchIf(
+          (error) => error._tag === "OXP_ROOT_CHANGED",
+          (error) => archive.remove(row.handle).pipe(
+            Effect.andThen(archive.get(row.handle)),
+            Effect.flatMap((remaining) => Effect.fail(remaining
+              ? error
+              : new OxpError.HandleStale({ detail: "Archived process handle retired because its approved root changed" }))),
+          ),
+        ),
+      )
       return { row, admission } as const
+    })
+
+    const attestHandleClaim: Interface["attestHandleClaim"] = Effect.fnUntraced(function* (action, handle) {
+      if (!/^(proc_[A-Za-z0-9_-]+)$/.test(handle) || handle.length > 80) {
+        return yield* new OxpError.InvalidArgument({ detail: "Invalid OXP process handle" })
+      }
+      const job = jobs.get(handle)
+      if (job) {
+        // Reuse the exact live leaf's connector-generation and approved-root
+        // checks. Recheck the action-specific permit's RETURNED identity too:
+        // a connector/root can rotate while the first async check is pending.
+        yield* owned(handle)
+        const permit = yield* authority.authorize({
+          plane: "augmentation",
+          operation: action === "kill" ? "process.kill" : action === "remove" ? "process.remove" : "process.control",
+          phase: "control",
+          rootID: job.rootID,
+        })
+        if (permit.connectorID !== job.connectorID || permit.root?.root.id !== job.rootID) {
+          return yield* new OxpError.HandleStale({
+            detail: "OXP process owner changed while claim authority was being verified",
+          })
+        }
+        return Object.freeze({
+          handle: job.handle,
+          rootID: job.rootID,
+          connectorID: job.connectorID,
+          startedAt: job.startedAt,
+        })
+      }
+      // Finished process archives have no child control: never spend a durable
+      // claim for stdin or kill on a terminal history row.
+      if (action === "write" || action === "kill") {
+        return yield* new OxpError.Conflict({
+          detail: "Recovered OXP process history has no live process owner",
+        })
+      }
+      const { row, admission } = yield* recovered(handle, action === "remove" ? "process.remove" : "process.control")
+      if (admission.connectorID !== row.connectorID || admission.root?.root.id !== row.rootID) {
+        return yield* new OxpError.HandleStale({
+          detail: "OXP archived process owner changed while claim authority was being verified",
+        })
+      }
+      return Object.freeze({
+        handle: row.handle,
+        rootID: row.rootID,
+        connectorID: row.connectorID,
+        startedAt: row.startedAt,
+      })
     })
 
     const view = (job: Job) => ({
@@ -1023,7 +1105,7 @@ const layer = Layer.effect(
           ChildProcess.make(bin, args, {
             cwd: canonicalWorkdir,
             env: OxpProcessEnvironment.childEnvironment(input.env ?? process.env),
-            stdin: "pipe",
+            stdin: { stream: "pipe", endOnDone: false },
             detached: process.platform !== "win32",
             forceKillAfter: "3 seconds",
           }),
@@ -1191,8 +1273,8 @@ const layer = Layer.effect(
             }),
           )
           return {
-            output: `wrote ${Buffer.byteLength(input.chars)} bytes to ${job.handle}`,
-            metadata: view(job),
+            output: `wrote ${Buffer.byteLength(input.chars)} bytes to ${job.handle} stdin transport; child consumption is not confirmed`,
+            metadata: { ...view(job), stdinBytesAccepted: Buffer.byteLength(input.chars), childConsumptionConfirmed: false },
             mutation: { attempted: true, committed: true },
           }
         }
@@ -1385,6 +1467,7 @@ const layer = Layer.effect(
                     metadata: {
                       ...result.metadata,
                       transportIgnored: ignored,
+                      transportWarning: `process.${runtime.action} did not apply these fields: ${ignored.join(", ")}. ${runtime.action === "start" && ignored.includes("timeoutMs") ? "timeoutMs only bounds wait/write; it does not terminate the process. " : ""}Use only the fields for this action; handle operations use the handle's owning root.`,
                     },
                   },
             ),
@@ -1447,7 +1530,7 @@ const layer = Layer.effect(
         },
       )
 
-    return Service.of({ execute, startArgv, runArgv })
+    return Service.of({ execute, attestHandleClaim, startArgv, runArgv })
   }),
 )
 

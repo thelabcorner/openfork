@@ -18,7 +18,7 @@ export interface Input {
   readonly glob?: string
   readonly grep?: string
   readonly include?: string
-  /** Zero-based result offset for stable bounded pagination within one live search. */
+  /** Zero-based result offset for encounter-order pagination of one completed live search. */
   readonly offset?: number
   readonly limit?: number
   /** Literal by default; regex is an explicit opt-in for model-facing search. */
@@ -93,7 +93,8 @@ function mapSearchError(error: FileSearch.InvalidInput | Ripgrep.Error | Ripgrep
   if (error.cause instanceof globalThis.Error && error.cause.name === "AbortError") {
     return new ExchangeError.Cancelled({ detail: "File search was cancelled" })
   }
-  return new ExchangeError.DependencyUnavailable({ detail: "File search is unavailable" })
+  const detail = error.message?.slice(0, 1024) || "File search is unavailable"
+  return new ExchangeError.DependencyUnavailable({ detail })
 }
 
 export function execute<E>(
@@ -145,6 +146,7 @@ export function execute<E>(
     let output: string
     let count = 0
     let pageTruncated = false
+    const coverageIncomplete = FileSearch.incomplete(result.coverage)
     if (result.kind === "glob") {
       const rows = yield* Effect.forEach(result.rows, display)
       const emitted: string[] = []
@@ -162,13 +164,13 @@ export function execute<E>(
       output = emitted.length
         ? emitted.join("\n") +
           (hasMore ? `\n\n(More files available. Use offset=${offset + count} to continue.)` : "")
-        : "No files found"
+        : coverageIncomplete ? "No files returned in the scanned portion" : offset > 0 ? "No further files found at this offset" : "No files found"
     } else {
       const rows = yield* Effect.forEach(result.rows, (row) =>
         display(row.path).pipe(Effect.map((path) => ({ ...row, path }))),
       )
       if (rows.length === 0) {
-        output = "No files found"
+        output = coverageIncomplete ? "No matches returned in the scanned portion" : offset > 0 ? "No further matches found at this offset" : "No files found"
       } else {
         const body: string[] = []
         let current = ""
@@ -179,7 +181,7 @@ export function execute<E>(
             if (current) pieces.push("")
             pieces.push(`${row.path}:`)
           }
-          pieces.push(`  Line ${row.line}: ${row.text}`)
+          pieces.push(`  Line ${row.line}: ${FileSearch.previewText(row)}`)
           const addition = (body.length === 0 ? "" : "\n") + pieces.join("\n")
           const nextLines = body.length + pieces.length
           const nextBytes = bytes + Buffer.byteLength(addition, "utf8")
@@ -198,6 +200,7 @@ export function execute<E>(
     }
 
     const hasMore = result.truncated || pageTruncated
+    if (coverageIncomplete) output += "\n\n" + FileSearch.coverageNote(result.coverage)
     const projected = ToolOutputProjection.project(output, {
       maxLines: OUTPUT_LINES,
       maxBytes: OUTPUT_BYTES,
@@ -220,12 +223,15 @@ export function execute<E>(
         offset,
         limit,
         hasMore,
-        ...(hasMore && count > 0 ? { nextOffset: offset + count } : {}),
+        ...(hasMore && count > 0 && !projected.truncated ? { nextOffset: offset + count } : {}),
+        ...(projected.truncated ? { retryOffset: offset, recommendedLimit: Math.max(1, Math.floor(count / 2)) } : {}),
+        coverage: result.coverage,
+        coverageIncomplete,
         producerTruncated: result.truncated,
         pageTruncated,
         projectionTruncated: projected.truncated,
-        truncated: hasMore || projected.truncated,
-        complete: !hasMore && !projected.truncated,
+        truncated: hasMore || projected.truncated || coverageIncomplete,
+        complete: !hasMore && !projected.truncated && !coverageIncomplete,
         pagination: "live" as const,
       },
     }

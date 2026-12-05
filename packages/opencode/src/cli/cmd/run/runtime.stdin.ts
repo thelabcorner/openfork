@@ -3,6 +3,27 @@ import * as tty from "node:tty"
 
 export const INTERACTIVE_INPUT_ERROR = "--mini requires a controlling terminal for input"
 
+export type PipedInput = {
+  readonly text: string
+  readonly error?: unknown
+}
+
+export async function readPipedStdin(
+  stdin: NodeJS.ReadStream = process.stdin,
+  read: () => Promise<string> = () => Bun.stdin.text(),
+): Promise<PipedInput> {
+  if (stdin.isTTY) return { text: "" }
+
+  try {
+    return { text: await read() }
+  } catch (error) {
+    // Windows can surface EUNKNOWN/UV_UNKNOWN read failures for non-console
+    // stdin handles (closed IDE pipes, MSYS ptys). Piped input is optional, so
+    // keep the command usable with its argv message instead of failing startup.
+    return { text: "", error }
+  }
+}
+
 type InteractiveStdin = {
   stdin: NodeJS.ReadStream
   cleanup?: () => void

@@ -571,7 +571,7 @@ export function TitlebarTabStrip(props: {
     <div data-slot="titlebar-tabs" class="relative min-w-0 flex-1 overflow-hidden">
       <div
         data-slot="titlebar-tabs-scroll"
-        class="flex min-w-0 h-full flex-row items-center gap-1.5 overflow-x-auto no-scrollbar [app-region:no-drag]"
+        class="flex min-w-0 h-full flex-row items-center gap-1.5 overflow-x-auto no-scrollbar [app-region:drag]"
         ref={scrollRef}
         onScroll={() => preview.close(true)}
         onPointerOver={hoverTab}

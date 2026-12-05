@@ -87,6 +87,7 @@ export const CapabilityClass = Schema.Literals([
   "automation",
   "messaging",
   "sessionSupervision",
+  "sessionControl",
   "requestSupervision",
   "delegation",
   "nestedDelegation",
@@ -143,6 +144,7 @@ export const Grant = Schema.Struct({
   automation: Schema.Boolean,
   messaging: Schema.Boolean,
   sessionSupervision: SessionSupervision,
+  sessionControl: Schema.Boolean,
   requestSupervision: Schema.Boolean,
   delegation: Delegation,
   nestedDelegation: Schema.Boolean,
@@ -161,6 +163,7 @@ export const DENY_GRANT: Grant = Object.freeze({
   automation: false,
   messaging: false,
   sessionSupervision: "none",
+  sessionControl: false,
   requestSupervision: false,
   delegation: "disabled",
   nestedDelegation: false,
@@ -316,11 +319,21 @@ export const CapabilityAttachment = Schema.Struct({
   name: optional(Schema.String.check(Schema.isMaxLength(512))),
   bytes: optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 }).annotate({ identifier: "Ofxp.CapabilityAttachment" })
+/** Inline, explicitly bounded visual evidence for a remote read-only PDF
+ * render. OFXP frames are capped at 2MiB; these are NOT file handles. */
+export const CapabilityImage = Schema.Struct({
+  type: Schema.Literal("image"),
+  mimeType: Schema.Literals(["image/png", "image/jpeg"]),
+  data: Schema.String.check(Schema.isMaxLength(1_300_000)),
+  page: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  citation: Schema.String.check(Schema.isMaxLength(128)),
+}).annotate({ identifier: "Ofxp.CapabilityImage" })
 
 export const CapabilityResult = Schema.Struct({
   title: Schema.String.check(Schema.isMaxLength(512)),
   output: Schema.String.check(Schema.isMaxLength(128 * 1024)),
   attachments: optional(Schema.Array(CapabilityAttachment).check(Schema.isMaxLength(16))),
+  media: optional(Schema.Array(CapabilityImage).check(Schema.isMaxLength(1))),
   metadata: Schema.optional(Schema.Unknown),
 }).annotate({ identifier: "Ofxp.CapabilityResult" })
 

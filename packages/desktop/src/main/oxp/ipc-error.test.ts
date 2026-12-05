@@ -24,4 +24,14 @@ describe("OXP renderer error projection", () => {
   test("collapses structural validation failures to a stable public message", () => {
     expect(projectOxpIpcError(new Error("Invalid OXP grant patch")).message).toBe("Invalid OpenAI Exchange input.")
   })
+
+  test("preserves only known attachment validation codes for renderer localization", () => {
+    expect(projectOxpIpcError(new Error("OXP_ATTACHMENT_DUPLICATE_TUNNEL_ID")).message).toBe(
+      "OXP_ATTACHMENT_DUPLICATE_TUNNEL_ID",
+    )
+    expect(projectOxpIpcError(new Error("OXP_ATTACHMENTS_LIMIT")).message).toBe("OXP_ATTACHMENTS_LIMIT")
+    expect(projectOxpIpcError(new Error("OXP_ATTACHMENT_SECRET_TOKEN=sk-private")).message).toMatch(
+      /No privileged error details/,
+    )
+  })
 })

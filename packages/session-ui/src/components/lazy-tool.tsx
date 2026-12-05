@@ -50,6 +50,8 @@ export function lazyToolIcon(target: string | undefined, action: string): IconPr
       return "folder"
     case "symbols":
       return "file-tree"
+    case "docker":
+      return "server"
     default:
       return "mcp"
   }

@@ -118,6 +118,27 @@ export interface ProviderResult {
   nextRefreshAt?: number
 }
 
+export function retainLastGoodUsage(result: ProviderResult, previous: ProviderResult | undefined): ProviderResult {
+  if (
+    result.ok ||
+    !result.configured ||
+    result.usage ||
+    !previous?.usage ||
+    previous.providerId !== result.providerId ||
+    !previous.configured
+  ) return result
+  const { error: _previousError, ...lastGood } = previous
+  return {
+    ...lastGood,
+    providerId: result.providerId,
+    providerName: result.providerName,
+    ok: false,
+    configured: result.configured,
+    ...(result.error !== undefined ? { error: result.error } : {}),
+    nextRefreshAt: result.nextRefreshAt ?? previous.nextRefreshAt,
+  }
+}
+
 /**
  * Pure formatting helpers for the limits/usage system.
  * No SolidJS/reactive dependencies — safe for server, tests, and hooks.

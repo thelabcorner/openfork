@@ -35,6 +35,25 @@ export interface SupervisorRegistry {
   readonly adopt: (input: SupervisorRegistration) => Effect.Effect<void>
   /** Relinquish supervision while leaving the worker detached. */
   readonly relinquish: (input: SupervisorRelinquish) => Effect.Effect<void>
+  /**
+   * Optional host-only notice after a durable Task question is FIRST accepted.
+   * The caller passes identity derived from the Core receipt, never from the
+   * model. Only an already registered child of that exact supervisor can wake.
+   * Implementations without live supervision remain valid (no second owner).
+   */
+  readonly notifyTaskQuestion?: (input: {
+    readonly parentSessionID: string
+    readonly childSessionID: string
+  }) => Effect.Effect<void>
+  /**
+   * Optional content-free attention after a NEW durable child finding
+   * revision. Shares the registered supervisor's existing coalescing path;
+   * this is NOT a user alert, automatic model turn, or durable delivery proof.
+   */
+  readonly notifyTaskRevision?: (input: {
+    readonly parentSessionID: string
+    readonly childSessionID: string
+  }) => Effect.Effect<void>
 }
 
 /**

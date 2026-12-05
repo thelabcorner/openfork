@@ -19,6 +19,7 @@ function setup(
     revisionDraft?: unknown
     revisionProgress?: unknown
     revisionRunStatus?: unknown
+    revisionRunError?: Response | Error
     cancelResult?: unknown
     abortAccepted?: boolean
     session?: unknown
@@ -78,6 +79,8 @@ function setup(
         return new Response(undefined, { status: 404 })
       }
       if (request.method === "GET" && new URL(request.url).pathname === "/prompt/revise/run") {
+        if (responses?.revisionRunError instanceof Error) throw responses.revisionRunError
+        if (responses?.revisionRunError) return responses.revisionRunError
         if (responses && "revisionRunStatus" in responses) return Response.json(responses.revisionRunStatus)
         return new Response(undefined, { status: 404 })
       }
@@ -353,12 +356,29 @@ describe("createCompatibleApi", () => {
     }
   })
 
-  test("treats a missing or malformed run status as no run info", async () => {
+  test("reads exact completion receipts rather than inferring completion from absence", async () => {
+    const status: CompatibleRevisionRunStatus = {
+      state: "completed", sourceFingerprint: "fp", operationID: "op-1", artifactID: "revision-draft:one", at: 42,
+    }
+    for (const protocol of ["v1", "v2"] as const) {
+      const { api, requests } = setup(protocol, { revisionRunStatus: status })
+      expect(await api.promptRevisor.runStatus({ kind: "prompt", key: "session:ses_1", operationID: "op-1" })).toEqual(status)
+      expect(new URL(requests.at(-1)!.url).searchParams.get("operationID")).toBe("op-1")
+    }
+  })
+
+  test("distinguishes missing status from transport and malformed-response failures", async () => {
     const missing = setup("v2")
     expect(await missing.api.promptRevisor.runStatus({ kind: "prompt", key: "session:ses_1" })).toBeNull()
 
     const malformed = setup("v2", { revisionRunStatus: { state: "running" } })
-    expect(await malformed.api.promptRevisor.runStatus({ kind: "prompt", key: "session:ses_1" })).toBeNull()
+    await expect(malformed.api.promptRevisor.runStatus({ kind: "prompt", key: "session:ses_1" })).rejects.toThrow()
+    for (const protocol of ["v1", "v2"] as const) {
+      const locator = { kind: "prompt" as const, key: "session:ses_1" }
+      expect(await setup(protocol, { revisionRunStatus: null }).api.promptRevisor.runStatus(locator)).toBeNull()
+      await expect(setup(protocol, { revisionRunError: new Error("disconnected") }).api.promptRevisor.runStatus(locator)).rejects.toThrow()
+      await expect(setup(protocol, { revisionRunError: new Response("busy", { status: 503 }) }).api.promptRevisor.runStatus(locator)).rejects.toThrow()
+    }
 
     const failed = setup("v2", {
       revisionRunStatus: { state: "failed", sourceFingerprint: "fp", message: "boom", at: 5 },
@@ -559,6 +579,18 @@ describe("createCompatibleApi", () => {
     })
   })
 
+  test("forwards one-shot title model route intent without changing a chat model preference", async () => {
+    const { api, requests } = setup("v1")
+    const model = {
+      providerID: "opencode-go",
+      id: "deepseek-v4.1-flash",
+      routeIntent: { kind: "account" as const, accountID: "zen-selected", pin: "hard" as const },
+    }
+    await api.session.regenerateTitle({ sessionID: "ses_original", model })
+    expect(new URL(requests[0]!.url).pathname).toBe("/session/ses_original/title/regenerate")
+    expect(await requests[0]!.json()).toEqual({ model })
+  })
+
   test("keeps tab control actions available on the current protocol shape", async () => {
     const { api, requests } = setup("v2")
 
@@ -652,5 +684,22 @@ describe("createCompatibleApi", () => {
     ])
     expect(requests[1]!.headers.get("x-opencode-directory")).toBe("%2Frepo")
     expect(requests[2]!.headers.get("x-opencode-directory")).toBeNull()
+  })
+
+  test("polls a V1 CLI sign-in attempt through the callback route", async () => {
+    const { api, requests } = setup("v1")
+
+    const status = await api.integration.oauth.status({
+      integrationID: "claude",
+      attemptID: "claude:0",
+      location: { directory: "/repo" },
+    })
+
+    expect(status.data.status).toBe("complete")
+    expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
+      "/provider/claude/oauth/callback",
+      "/instance/dispose",
+      "/instance/dispose",
+    ])
   })
 })

@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test"
-import { resolvePluginProviders } from "../../src/cli/cmd/providers"
+import { isNativeClaudeLogoutTarget, resolvePluginProviders } from "../../src/cli/cmd/providers"
 import type { Hooks } from "@opencode-ai/plugin"
 
 function hookWithAuth(provider: string): Hooks {
@@ -116,5 +116,21 @@ describe("resolvePluginProviders", () => {
       providerNames: {},
     })
     expect(result).toEqual([])
+  })
+})
+
+describe("native Claude logout identity", () => {
+  test("only the exact native subscription id relays CLI logout", () => {
+    expect(isNativeClaudeLogoutTarget("claude")).toBe(true)
+    expect(isNativeClaudeLogoutTarget("CLAUDE")).toBe(true)
+    expect(isNativeClaudeLogoutTarget(" claude ")).toBe(true)
+  })
+
+  test("sibling Claude identities and unrelated names stay distinct", () => {
+    expect(isNativeClaudeLogoutTarget("Claude Subscription")).toBe(false)
+    expect(isNativeClaudeLogoutTarget("claude-api")).toBe(false)
+    expect(isNativeClaudeLogoutTarget("claude-code")).toBe(false)
+    expect(isNativeClaudeLogoutTarget("anthropic")).toBe(false)
+    expect(isNativeClaudeLogoutTarget(undefined)).toBe(false)
   })
 })

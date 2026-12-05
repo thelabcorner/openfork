@@ -30,6 +30,7 @@ export const PromptRevisorRunPaths = {
 export const PromptRevisorRunQuery = Schema.Struct({
   kind: RevisionDraft.Kind,
   key: Schema.String,
+  operationID: Schema.optional(Schema.String),
 })
 
 export const PromptRevisorRunCancelPayload = Schema.Struct({
@@ -48,7 +49,21 @@ export const PromptRevisorRunStatus = Schema.Union([
   Schema.Struct({
     state: Schema.Literal("failed"),
     sourceFingerprint: Schema.String,
+    operationID: Schema.optional(Schema.String),
     message: Schema.String,
+    at: Schema.Number,
+  }),
+  Schema.Struct({
+    state: Schema.Literal("completed"),
+    sourceFingerprint: Schema.String,
+    operationID: Schema.String,
+    artifactID: Schema.optional(Schema.String),
+    at: Schema.Number,
+  }),
+  Schema.Struct({
+    state: Schema.Literal("cancelled"),
+    sourceFingerprint: Schema.String,
+    operationID: Schema.String,
     at: Schema.Number,
   }),
 ])
@@ -60,27 +75,27 @@ export const PromptRevisorRunsApi = HttpApi.make("promptRevisorRuns").add(
         query: PromptRevisorRunQuery,
         success: described(
           Schema.NullOr(PromptRevisorRunStatus),
-          "In-flight or recently failed revision run, or null when untracked",
+          "In-flight or recently failed revision run; exact operation lookup also returns bounded terminal receipts",
         ),
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "prompt.revisionRunStatus",
           summary: "Read a detached revision run's lifecycle state",
           description:
-            "Process-global running/failed lookup for one stable revision target. Null when no run is in flight and no bounded-TTL failure is retained. Never materializes a workspace Instance.",
+            "Process-global lookup for a stable revision target. Supplying an operation ID returns only that operation, including bounded terminal receipts. Never materializes a workspace Instance.",
         }),
       ),
     )
     .add(
       HttpApiEndpoint.post("cancel", PromptRevisorRunPaths.cancel, {
         payload: PromptRevisorRunCancelPayload,
-        success: described(Schema.Boolean, "Whether an in-flight run was cancelled"),
+        success: described(Schema.Boolean, "Whether an in-flight run was cancelled or an exact operation fenced before admission"),
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "prompt.cancelRevision",
           summary: "Cancel an in-flight revision run",
           description:
-            "Explicit first-class cancellation for a detached Prompt Revisor run. A client disconnect only abandons a waiter; this endpoint actually ends the run. When both sides know the correlation id, a mismatched cancel is refused. Never materializes a workspace Instance.",
+            "Explicit first-class cancellation for a detached Prompt Revisor run. A client disconnect only abandons a waiter. A valid correlation id fences that exact operation even before admission; a mismatched id never cancels a different running operation. Never materializes a workspace Instance.",
         }),
       ),
     )

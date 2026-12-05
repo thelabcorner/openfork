@@ -83,6 +83,7 @@ export function make(input: {
 }): Interface {
   const session = input.session ?? makeSessionService()
   const directoryService = input.directory ?? makeDirectoryService(input.sdk)
+  const usage = input.usage ?? makeUsageService(input.sdk)
   const registeredMcp = new Map<string, Set<string>>()
   const sessionSnapshots = new Map<string, Directory.Snapshot>()
   const events = input.connection
@@ -584,7 +585,7 @@ export function make(input: {
             ),
           "session",
         )
-        yield* sendUsageUpdate(input.usage, input.sdk, input.connection, current.id, current.cwd)
+        yield* sendUsageUpdate(usage, input.connection, current.id, current.cwd, snapshot)
         return yield* promptResponse(response.info, params.messageId)
       }
 
@@ -608,7 +609,7 @@ export function make(input: {
             ),
           "session",
         )
-        yield* sendUsageUpdate(input.usage, input.sdk, input.connection, current.id, current.cwd)
+        yield* sendUsageUpdate(usage, input.connection, current.id, current.cwd, snapshot)
         return yield* promptResponse(response.info, params.messageId)
       }
 
@@ -630,7 +631,7 @@ export function make(input: {
         )
       }
 
-      yield* sendUsageUpdate(input.usage, input.sdk, input.connection, current.id, current.cwd)
+      yield* sendUsageUpdate(usage, input.connection, current.id, current.cwd, snapshot)
       return yield* promptResponse(undefined, params.messageId)
     }),
     cancel,
@@ -660,77 +661,19 @@ function makeDirectoryService(sdk: OpencodeClient) {
 }
 
 function makeUsageService(sdk: OpencodeClient) {
-  const limits = new Map<string, Promise<number | undefined>>()
-  const contextLimit: UsageService.Interface["contextLimit"] = Effect.fn("ACP.promptUsage.contextLimit")(
-    function* (params) {
-      const key = `${params.directory}\u0000${params.providerID}\u0000${params.modelID}`
-      const current = limits.get(key)
-      if (current) return yield* Effect.promise(() => current)
-
-      const next = sdk.config
-        .providers({ directory: params.directory }, { throwOnError: true })
-        .then((response) => {
-          const providers = Object.fromEntries(
-            (response.data?.providers ?? []).map((provider) => [provider.id, provider]),
-          ) as Record<ProviderV2.ID, Provider.Info>
-          return UsageService.findContextLimit(providers, params.providerID, params.modelID)
-        })
-        .catch(() => undefined)
-      limits.set(key, next)
-      return yield* Effect.promise(() => next)
-    },
-  )
-
-  const sendUpdate: UsageService.Interface["sendUpdate"] = Effect.fn("ACP.promptUsage.sendUpdate")(function* (params) {
-    const messages = yield* request(
-      () =>
-        sdk.session.messages(
-          {
-            sessionID: params.sessionID,
-            directory: params.directory,
-          },
-          { throwOnError: true },
-        ),
-      "session",
-    ).pipe(
-      Effect.map((messages) => messages as readonly UsageService.SessionMessage[]),
-      Effect.catch((error) =>
-        Effect.logError("failed to fetch messages for usage update", { error: error }).pipe(Effect.as(undefined)),
-      ),
-    )
-    if (!messages) return
-
-    const message = UsageService.latestAssistantMessage(messages)
-    if (!message?.providerID || !message.modelID) return
-
-    const size = yield* contextLimit({
-      directory: params.directory,
-      providerID: ProviderV2.ID.make(message.providerID),
-      modelID: ModelV2.ID.make(message.modelID),
-    })
-    if (!size) return
-
-    yield* Effect.promise(() =>
-      params.connection
-        .sessionUpdate({
-          sessionId: params.sessionID,
-          update: {
-            sessionUpdate: "usage_update",
-            used: UsageService.contextTokens(message),
-            size,
-            cost: { amount: UsageService.totalSessionCost(messages), currency: "USD" },
-          },
-        })
-        .catch(() => {}),
-    )
-  })
-
-  return UsageService.Service.of({
-    buildUsage: UsageService.buildUsage,
-    latestAssistantMessage: UsageService.latestAssistantMessage,
-    totalSessionCost: UsageService.totalSessionCost,
-    contextLimit,
-    sendUpdate,
+  return UsageService.make({
+    projection: UsageService.projectionLoaderFromSDK(sdk),
+    // The preferred limit comes from the already-loaded Directory snapshot.
+    // This provider lookup is the bounded fallback and is cached only by an
+    // explicit catalog revision inside makeContextLimit.
+    contextLimit: UsageService.makeContextLimit((directory) =>
+      Effect.promise(async () => {
+        const response = await sdk.config.providers({ directory }, { throwOnError: true })
+        return Object.fromEntries(
+          (response.data?.providers ?? []).map((provider) => [provider.id, provider]),
+        ) as Record<ProviderV2.ID, Provider.Info>
+      }),
+    ),
   })
 }
 
@@ -788,6 +731,27 @@ function profiledRequest<T>(name: string, fn: () => Promise<T | SdkResponse<T>>,
 
 async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
   return ACPProfile.measure("acp.directory.load", async () => {
+    // Real unified clients expose the Tier-2 directory metadata route. Fake
+    // SDKs used by protocol tests do not, so retain the legacy five-call path
+    // strictly as a compatibility fallback for those clients.
+    if (typeof sdk.directory?.metadata !== "function") {
+      return legacyLoadDirectorySnapshot(sdk, directory)
+    }
+    const response = await ACPProfile.measure("acp.directory.metadata", () =>
+      sdk.directory.metadata({ directory }, { throwOnError: false }),
+    )
+    // A newer client against an older server has no metadata route. Fall back
+    // explicitly for that compatibility case rather than treating 404 as data.
+    const status = (response as { response?: { status?: number } }).response?.status
+    if (status === 404) return legacyLoadDirectorySnapshot(sdk, directory)
+    if (response.error) throw response.error
+    if (response.data === undefined) throw new Error("directory metadata response was empty")
+    return Directory.fromSnapshot(response.data)
+  })
+}
+
+async function legacyLoadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
+  return ACPProfile.measure("acp.directory.legacyLoad", async () => {
     const [providersResponse, agentsResponse, commandsResponse, skillsResponse, configResponse] = await Promise.all([
       ACPProfile.measure("acp.directory.provider.list", () =>
         sdk.config.providers({ directory }, { throwOnError: true }),
@@ -946,17 +910,24 @@ function promptErrorMessage(error: AssistantError) {
 }
 
 function sendUsageUpdate(
-  usage: UsageService.Interface | undefined,
-  sdk: OpencodeClient,
+  usage: UsageService.Interface,
   connection: ServiceConnection | undefined,
   sessionID: string,
   directory: string,
+  snapshot?: Directory.Snapshot,
 ) {
   if (!connection) return Effect.void
-  return (usage ?? makeUsageService(sdk)).sendUpdate({
+  return usage.sendUpdate({
     connection,
     sessionID,
     directory,
+    ...(snapshot?.revision !== undefined ? { revision: snapshot.revision } : {}),
+    ...(snapshot
+      ? {
+          contextLimit: ({ providerID, modelID }: { providerID: ProviderV2.ID; modelID: ModelV2.ID }) =>
+            UsageService.snapshotContextLimit(snapshot.providers, providerID, modelID),
+        }
+      : {}),
   })
 }
 

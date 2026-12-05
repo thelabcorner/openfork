@@ -1,7 +1,23 @@
 import { describe, expect, test } from "bun:test"
-import { resumeHasUnfinishedTurn } from "@/session/resume-recovery"
+import { resumeHasUnfinishedTurn, SessionResumeBlockedError } from "@/session/resume-recovery"
 
 describe("explicit Session Resume demand", () => {
+  test("distinguishes unresolved execution from retryable ownership contention", () => {
+    expect(new SessionResumeBlockedError("uncontained")).toMatchObject({
+      name: "SessionResumeBlockedError",
+      reason: "uncontained",
+      message: expect.stringContaining("cannot prove"),
+    })
+    expect(new SessionResumeBlockedError("ownership_race")).toMatchObject({
+      reason: "ownership_race",
+      message: expect.stringContaining("changed"),
+    })
+    expect(new SessionResumeBlockedError("recovery_owned_elsewhere")).toMatchObject({
+      reason: "recovery_owned_elsewhere",
+      message: expect.stringContaining("Another runtime"),
+    })
+  })
+
   test("does not invent provider work for empty or settled sessions", () => {
     expect(resumeHasUnfinishedTurn(undefined)).toBe(false)
     expect(resumeHasUnfinishedTurn({ role: "assistant", time: { completed: 100 }, finish: "stop" })).toBe(false)

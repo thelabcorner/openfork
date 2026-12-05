@@ -1,7 +1,33 @@
 import { describe, expect, test } from "bun:test"
-import { resumeSession } from "./session-resume"
+import { resumeSession, explainResumeError } from "./session-resume"
 
 describe("Session Resume request ownership", () => {
+  test("converts typed recovery conflicts into an actionable pause-safe message", async () => {
+    const response = {
+      data: {
+        error: {
+          code: "SESSION_RECOVERY_UNCONTAINED",
+          message: "Session recovery cannot prove the interrupted generation safe",
+        },
+      },
+    }
+    const error = explainResumeError(response)
+    expect(error.message).toContain("No work resumed")
+    expect(error.message).toContain("cannot be proven safe")
+    expect(error.cause).toBe(response)
+    const api = { resume: async () => { throw response } }
+    await expect(resumeSession(api, "ses_fenced")).rejects.toThrow("No work resumed")
+  })
+
+  test("distinguishes ownership races from unresolved transcript evidence", () => {
+    expect(explainResumeError({ code: "SESSION_RECOVERY_RACE" }).message)
+      .toContain("ownership changed")
+    expect(explainResumeError({ error: { code: "SESSION_RECOVERY_OWNED_ELSEWHERE" } }).message)
+      .toContain("Another OpenFork runtime")
+    const unknown = new Error("permission denied")
+    expect(explainResumeError(unknown)).toBe(unknown)
+  })
+
   test("same API and Session coalesce concurrent clicks but not subsequent explicit resumes", async () => {
     let calls = 0
     let release!: () => void

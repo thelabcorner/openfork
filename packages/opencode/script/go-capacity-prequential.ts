@@ -10,7 +10,8 @@ import {
   type YieldObservation,
   type YieldStatisticState,
 } from "@opencode-ai/core/usage/yield-statistics"
-import { splitAccountModelID } from "@opencode-ai/schema/model-account-identity"
+import { stripModelDecorations, barePricingModelID } from "@opencode-ai/schema/model-account-identity"
+import { Effect } from "effect"
 import { dirname, join } from "node:path"
 import { GO_CAPACITY_CALIBRATION } from "../src/capacity/capacity"
 import { GoCapacityPrior } from "../src/capacity/go-prior"
@@ -99,9 +100,12 @@ type Ranked = {
   readonly test: ReturnType<typeof summarize>
 }
 
-const response = await fetch(GoCapacityPrior.SOURCE_URL)
-if (!response.ok) throw new Error("Could not fetch current Go docs: " + response.status)
-const priors = GoCapacityPrior.parse(await response.text())
+// The retired go.mdx document is no longer the economics source. Replay the
+// same bounded, validated public catalog the live Capacity service consumes.
+// This replay is isolated: it must not mutate the installed catalog cache.
+const snapshot = await Effect.runPromise(GoCapacityPrior.createCache().get())
+if (snapshot.status !== "ok") throw new Error("Could not fetch current Go catalog")
+const priors = snapshot.models
 const byModel = new Map(priors.map((prior) => [prior.modelID, prior]))
 
 const dbPath = join(dirname(CoreDatabase.path()), "openfork-main.db")
@@ -111,15 +115,16 @@ const rows = db.query<Row, []>(`
          input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens
   FROM usage_record
   WHERE provider_id = 'opencode-go'
-    AND NOT (mode = 'compaction' OR agent = 'compaction' OR agent = 'summary')
+    AND COALESCE(mode, '') <> 'compaction'
+    AND COALESCE(agent, '') NOT IN ('compaction', 'summary')
   ORDER BY completed_at ASC, message_id ASC
 `).all()
 db.close()
 
 const usable: Item[] = []
 for (const row of rows) {
-  const parsed = splitAccountModelID(row.model_id)
-  const modelID = row.base_model_id ?? parsed.baseModelID
+  const parsed = stripModelDecorations(row.model_id)
+  const modelID = row.base_model_id ? barePricingModelID(row.base_model_id) : parsed.baseModelID
   const accountID = row.account_id ?? parsed.accountID
   const prior = byModel.get(modelID)
   if (!prior) continue
@@ -209,10 +214,22 @@ function accountKey(modelID: string, accountID: string) {
   return `${modelID}\u0000${accountID}`
 }
 
+// Each replay vector is immutable and reused by the rolling statistics. Price
+// it once per catalog prior instead of re-evaluating all UTC pricing segments
+// for every candidate, half-life, and account view. Weak keys avoid retaining
+// evicted vectors; the replay catalog is frozen for the entire run.
+const repricedVectors = new WeakMap<GoCapacityPrior.ModelPrior, WeakMap<readonly number[], number | undefined>>()
+
 function pricedMultiplier(
   prior: GoCapacityPrior.ModelPrior,
   tokens: readonly number[],
 ) {
+  let cached = repricedVectors.get(prior)
+  if (!cached) {
+    cached = new WeakMap()
+    repricedVectors.set(prior, cached)
+  }
+  if (cached.has(tokens)) return cached.get(tokens)
   const typical = GoCapacityPrior.priceTypical(prior)
   if (!(typical !== undefined && typical > 0)) return undefined
   const cost = GoCapacityPrior.priceTokens(prior, {
@@ -222,7 +239,9 @@ function pricedMultiplier(
     output: tokens[3] ?? 0,
     reasoning: tokens[4] ?? 0,
   })
-  return cost !== undefined && cost > 0 ? cost / typical : undefined
+  const multiplier = cost !== undefined && cost > 0 ? cost / typical : undefined
+  cached.set(tokens, multiplier)
+  return multiplier
 }
 
 function metric(
@@ -848,7 +867,8 @@ const constrainedDiagnostics = [
 console.log(JSON.stringify({
   corpus: {
     dbPath,
-    docsModels: priors.length,
+    catalogModels: priors.length,
+    catalogFetchedAt: snapshot.fetchedAt,
     sourceRows: rows.length,
     usableRows: usable.length,
     attributedRows: usable.filter((item) => item.accountID !== undefined).length,

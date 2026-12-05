@@ -32,6 +32,7 @@ import { markCanonicalFindToolMap } from "./llm/tool-call-heal"
 import { Snapshot } from "@/snapshot"
 import * as CapabilityInvocationGateway from "@/session/capability-invocation-gateway"
 import { createToolMetadataThrottle } from "./tool-metadata-throttle"
+import type { makeSupervisionDispatchFence } from "@/supervision/dispatch-fence"
 
 const MCP_RESOURCE_TOOLS = McpResourceTools.IDs
 const MCP_RESOURCE_TOOL_DESCRIPTIONS = McpResourceTools.DESCRIPTIONS
@@ -124,22 +125,62 @@ export function explicitToolMentions(
 }
 
 /**
+ * Tool ids already invoked in provider-visible history at or after the turn
+ * root. Broker (`tool`) call parts resolve to their lazy target so a delegated
+ * invocation satisfies a mention, not only a direct provider-visible call.
+ * When the root is no longer present (compaction), the whole visible window is
+ * scanned: anything the model can still see counts as already done.
+ */
+export function invokedToolIds(
+  messages: ReadonlyArray<{ readonly info: { readonly id: string }; readonly parts?: readonly unknown[] }>,
+  rootID?: string,
+): Set<string> {
+  const invoked = new Set<string>()
+  let start = 0
+  if (rootID !== undefined) {
+    const rootIndex = messages.findLastIndex((message) => message.info.id === rootID)
+    if (rootIndex >= 0) start = rootIndex + 1
+  }
+  for (let index = start; index < messages.length; index++) {
+    for (const part of messages[index].parts ?? []) {
+      if (!isRecord(part) || part.type !== "tool" || typeof part.tool !== "string") continue
+      invoked.add(part.tool)
+      const state = isRecord(part.state) ? part.state : undefined
+      const input = state && isRecord(state.input) ? state.input : undefined
+      if (part.tool === TOOL_ACCESS_ID && input?.action === "call" && typeof input.tool === "string") {
+        invoked.add(input.tool)
+      }
+    }
+  }
+  return invoked
+}
+
+/**
  * Resolve explicit @tool mentions against the actual provider-visible manifest
  * and the lazy registry. Direct tools need only a compact routing hint: their
  * exact schemas are already supplied to the provider. Lazy tools get their
  * contracted schema so the model can skip redundant broker discovery without
  * changing the cache-sensitive manifest. Neither path grants execution rights.
+ *
+ * Mentions listed in `invoked` are omitted so a resumed cycle never re-asks
+ * the model to use a tool it already called; when every mention is satisfied
+ * the registry is not hydrated at all.
  */
 export const explicitToolMentionContext = Effect.fn("SessionTools.explicitToolMentionContext")(function* (input: {
   agent: Agent.Info
   text: string
   permission?: PermissionV1.Ruleset
   providerTools?: Readonly<Record<string, { description?: string }>>
+  turnTools?: Record<string, boolean>
   excludedMentions?: readonly StructuredMentionSpan[]
+  /** Tools already invoked since the turn root; their mentions are dropped. */
+  invoked?: ReadonlySet<string>
 }) {
   // Avoid inventory hydration on ordinary provider steps without tool mentions.
   if (!input.text.includes("@")) return undefined
-  if (explicitToolMentions(input.text, { exclude: input.excludedMentions }).length === 0) return undefined
+  const pending = (id: string) => !input.invoked?.has(id)
+  if (explicitToolMentions(input.text, { exclude: input.excludedMentions }).filter(pending).length === 0)
+    return undefined
   const registry = yield* ToolRegistry.Service
   const lazy = new Map((yield* registry.all()).filter(isLazyTool).map((item) => [item.id, item] as const))
   const direct = input.providerTools ?? {}
@@ -147,7 +188,7 @@ export const explicitToolMentionContext = Effect.fn("SessionTools.explicitToolMe
   const mentions = explicitToolMentions(input.text, {
     known: new Set([...lazy.keys(), ...Object.keys(direct)]),
     exclude: input.excludedMentions,
-  })
+  }).filter(pending)
   if (mentions.length === 0) return undefined
 
   const ruleset = Permission.merge(input.agent.permission, input.permission ?? [])
@@ -158,7 +199,8 @@ export const explicitToolMentionContext = Effect.fn("SessionTools.explicitToolMe
   let lazyCount = 0
   for (const id of mentions) {
     if (blocks.length >= MAX_EXPLICIT_TOOL_MENTIONS) break
-    if (disabled.has(id)) continue
+    if (!lazy.has(id) && !Object.hasOwn(direct, id)) continue
+    if (disabled.has(id) || ToolRegistry.nativeAvailability(id, lazy.has(id), false, ruleset, input.turnTools).status === "restricted") continue
 
     // Exact ids from SessionTools.resolve are the authority for which tools
     // the selected model can call directly. Never infer an alias from text.
@@ -177,7 +219,10 @@ export const explicitToolMentionContext = Effect.fn("SessionTools.explicitToolMe
       continue
     }
 
-    if (disabled.has(TOOL_ACCESS_ID) || lazyCount >= MAX_EXPLICIT_LAZY_TOOL_MENTIONS) continue
+    if (disabled.has(TOOL_ACCESS_ID) ||
+        (input.providerTools && !Object.hasOwn(direct, TOOL_ACCESS_ID)) ||
+        !ToolRegistry.nativeAvailability(id, true, false, ruleset, input.turnTools).broker ||
+        lazyCount >= MAX_EXPLICIT_LAZY_TOOL_MENTIONS) continue
     const target = lazy.get(id)
     if (!target) continue
 
@@ -251,6 +296,7 @@ export const catalog = Effect.fn("SessionTools.catalog")(function* (input: {
     providerID: input.providerID,
     modelID: input.modelID,
     agent: input.agent,
+    permission: input.permission,
   })
   for (const item of direct) {
     if (item.id === "invalid") continue
@@ -297,7 +343,12 @@ export const catalog = Effect.fn("SessionTools.catalog")(function* (input: {
   const disabled = Permission.disabled([...items.keys()], ruleset)
   const lazyBrokerAvailable = items.has(TOOL_ACCESS_ID) && !disabled.has(TOOL_ACCESS_ID)
   return [...items.values()]
-    .filter((item) => !disabled.has(item.id) && (item.exposure !== "lazy" || lazyBrokerAvailable))
+    .filter((item) => {
+      if (disabled.has(item.id)) return false
+      if (item.source !== "registry") return true
+      const access = ToolRegistry.nativeAvailability(item.id, item.exposure === "lazy", false, ruleset)
+      return item.exposure === "lazy" ? lazyBrokerAvailable && access.broker : access.direct
+    })
     .sort((a, b) => a.id.localeCompare(b.id))
 })
 
@@ -305,6 +356,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
   model: Provider.Model
   session: Session.Info
+  turnTools?: Record<string, boolean>
+  taskRestriction?: string | null
   processor: Pick<
     SessionProcessor.Handle,
     "message" | "updateToolCall" | "completeToolCall" | "failToolCall" | "startToolCall" | "toolPartID" | "markWorkspaceMutation"
@@ -313,7 +366,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   workerRootMessageID?: MessageID
   messages: SessionV1.WithParts[]
   promptOps: SessionPromptOps
+  /** Required host-owned fence; never derived from provider tool arguments. */
+  dispatchFence: ReturnType<typeof makeSupervisionDispatchFence>
 }) {
+  // Reject a stale/forged enforced pair BEFORE exposing a provider tool manifest.
+  // No production route has a full authoritative pre-effect gate yet.
+  yield* input.dispatchFence.preflight
   const tools: Record<string, AITool> = {}
   const run = yield* EffectBridge.make()
   const plugin = yield* Plugin.Service
@@ -346,6 +404,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           providerID: input.model.providerID,
           agent: input.agent,
           permission: input.session.permission,
+          turnTools: input.turnTools,
+          taskRestriction: input.taskRestriction,
           sessionID: input.session.id,
         }),
       )
@@ -361,6 +421,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     partID: options.toolCallId ? input.processor.toolPartID?.(options.toolCallId) : undefined,
     permissionRuleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
     markWorkspaceMutation: input.processor.markWorkspaceMutation,
+    ensureSupervisionDispatch: input.dispatchFence.allow,
     captureCapabilities: () =>
       capabilitySnapshotFor(options).pipe(
         Effect.map((snapshot) => ({ generation: snapshot.generation, entries: snapshot.entries })),
@@ -375,19 +436,38 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     messages: input.messages,
     metadata: (val) => {
       if (!acceptMetadata(options.toolCallId, val.metadata)) return Effect.void
-      return input.processor.updateToolCall(options.toolCallId, (match) => {
-        if (!["running", "pending"].includes(match.state.status)) return match
-        return {
-          ...match,
-          state: {
-            title: val.title,
-            metadata: val.metadata,
-            status: "running",
-            input: args,
-            time: match.state.status === "running" ? match.state.time : { start: Date.now() },
-          },
-        }
-      })
+      return input.processor
+        .updateToolCall(options.toolCallId, (match) => {
+          if (!["running", "pending"].includes(match.state.status)) return match
+          return {
+            ...match,
+            state: {
+              title: val.title,
+              metadata: val.metadata,
+              status: "running",
+              input: args,
+              time: match.state.status === "running" ? match.state.time : { start: Date.now() },
+            },
+          }
+        })
+        .pipe(
+          // Tool.Context.metadata is a no-error progress channel. A durable part
+          // read failure is diagnosed in the processor/finalizer and must not
+          // abort the tool payload that is already executing; it is never
+          // replayed or turned into a synthetic result.
+          Effect.asVoid,
+          Effect.catchTag("SessionPartReadError", (error) =>
+            Effect.logWarning("tool progress part read failed", {
+              sessionID: error.sessionID,
+              messageID: error.messageID,
+              partID: error.partID,
+              kind: error.kind,
+              ...(error.code ? { code: error.code } : {}),
+              ...(error.errno !== undefined ? { errno: error.errno } : {}),
+              ...(error.causeName ? { causeName: error.causeName } : {}),
+            }),
+          ),
+        )
     },
     semanticAsk: (req) => {
       const wait = permission.ask({
@@ -452,6 +532,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       : undefined
     try {
       const execution = Effect.gen(function* () {
+        // Fresh authoritative durable policy at the last provider-visible
+        // dispatch boundary; a stale manifest can never grant execution.
+        yield* input.dispatchFence.allow({ source: "provider_tool", name, callID: options.toolCallId })
         if (options.toolCallId)
           yield* (input.processor.startToolCall?.(options.toolCallId, name, args) ?? Effect.void)
         return yield* invoke(context(args, options, killable))
@@ -477,6 +560,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     agent: input.agent,
     permission: input.session.permission,
   })) {
+    if (item.id !== "invalid" && !ToolRegistry.nativeAvailability(
+      item.id, false, false,
+      Permission.merge(input.agent.permission, input.session.permission ?? []),
+      input.turnTools,
+      item.id === "task" ? input.taskRestriction ?? undefined : undefined,
+    ).direct) continue
     const schema = finalFunctionParametersSchema(
       ProviderTransform.schema(input.model, ToolJsonSchema.fromTool(item)),
     )
@@ -531,13 +620,13 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 { args },
               )
               const semantic = yield* definition.invoke(mcp, args, ctx)
-              const truncated = yield* truncate.output(semantic.output, {}, input.agent, Tool.timelineOwner(ctx))
+               const truncated = yield* truncate.output(semantic.output, {
+                 producerTruncated: semantic.metadata.truncated === true,
+                 timelineRetained: ctx.retention !== "none" && semantic.metadata.timelineOutput === true,
+               }, input.agent, Tool.timelineOwner(ctx))
               const output = {
                 title: semantic.title,
-                metadata: {
-                  ...semantic.metadata,
-                  ...Truncate.mergeMetadata({}, truncated),
-                },
+                 metadata: Truncate.mergeMetadata(semantic.metadata, truncated),
                 output: truncated.content,
                 attachments: semantic.attachments?.map((attachment) => ({
                   ...attachment,

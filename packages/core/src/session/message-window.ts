@@ -13,6 +13,8 @@ export interface WindowedMessage {
 export interface TimelineMessagePage {
   readonly data: SessionMessage.Message[]
   readonly windowed: WindowedMessage[]
+  /** Legacy runtime JSON metric, evaluated only by callers that request it.
+   * HTTP owns its encoded wire byte count independently. */
   readonly bytes: number
 }
 
@@ -28,9 +30,12 @@ export function projectTimelineMessagePage(
   _maxBytes?: number,
 ): TimelineMessagePage {
   const data = [...messages]
+  let bytes: number | undefined
   return {
     data,
     windowed: [],
-    bytes: Buffer.byteLength(JSON.stringify(data)),
+    get bytes() {
+      return bytes ??= Buffer.byteLength(JSON.stringify(data))
+    },
   }
 }

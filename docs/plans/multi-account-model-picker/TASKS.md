@@ -4,8 +4,8 @@
 
 Active acceptance criteria:
 
-1. Exactly Adaptive and Round Robin are shown for hosted account-routing choice.
-2. Adaptive prioritizes eligible account quota pressure and actual usage; Round Robin rotates without utilization preference.
+1. Exactly Adaptive and Round Robin are shown for account-routing choice on hosted Zen/Go and WorkBuddy rosters above one account.
+2. Adaptive uses each provider's authoritative ranking (Zen/Go quota pressure and usage; WorkBuddy governor health, credit headroom and load); Round Robin rotates without Adaptive's preference.
 3. Explicit account selection persists a pin and cannot silently change to another credential.
 4. Old saved unpinned selections decode to Adaptive; new writes encode the canonical strategy type.
 5. Zero-account and stale-roster cases do not fabricate credentials; all connected account rows remain selectable independent of exhaustion/cooldown.

@@ -44,16 +44,21 @@ export const use = serviceUse(Service)
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const { db } = yield* Database.Service
+    // Account lookups participate in cold project config/bootstrap and provider
+    // resolution. They must not queue behind high-volume Session.updatePart
+    // transactions on the primary writer's single-connection semaphore.
+    // WAL's separate query-only reader observes committed account changes
+    // without depending on the writer permit.
+    const { db, readDb } = yield* Database.Service
     const decode = Schema.decodeUnknownSync(Info)
 
     const query = <A, E>(effect: Effect.Effect<A, E>) =>
       effect.pipe(Effect.mapError((cause) => new AccountRepoError({ message: "Database operation failed", cause })))
 
     const current = Effect.fnUntraced(function* () {
-      const state = yield* db.select().from(AccountStateTable).where(eq(AccountStateTable.id, ACCOUNT_STATE_ID)).get()
+      const state = yield* readDb.select().from(AccountStateTable).where(eq(AccountStateTable.id, ACCOUNT_STATE_ID)).get()
       if (!state?.active_account_id) return
-      const account = yield* db.select().from(AccountTable).where(eq(AccountTable.id, state.active_account_id)).get()
+      const account = yield* readDb.select().from(AccountTable).where(eq(AccountTable.id, state.active_account_id)).get()
       if (!account) return
       return { ...account, active_org_id: state.active_org_id ?? null }
     })
@@ -76,7 +81,7 @@ const layer = Layer.effect(
 
     const list = Effect.fn("AccountRepo.list")(() =>
       query(
-        db
+        readDb
           .select()
           .from(AccountTable)
           .all()
@@ -104,7 +109,7 @@ const layer = Layer.effect(
     )
 
     const getRow = Effect.fn("AccountRepo.getRow")((accountID: AccountID) =>
-      query(db.select().from(AccountTable).where(eq(AccountTable.id, accountID)).get()).pipe(
+      query(readDb.select().from(AccountTable).where(eq(AccountTable.id, accountID)).get()).pipe(
         Effect.map(Option.fromNullishOr),
       ),
     )

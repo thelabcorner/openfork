@@ -2,11 +2,15 @@ import { describe, expect, test } from "bun:test"
 import { visualToolPresentation } from "./tool-visual-media-model"
 
 describe("visualToolPresentation", () => {
-  test("projects browser screenshots from embedded image metadata", () => {
+  test("projects browser screenshots from the tool part's image attachment", () => {
+    // Current contract: the producer moved pixels out of metadata.data into a
+    // data: URL file attachment. The UI must read the attachment or the image
+    // silently disappears from the tool card.
     const result = visualToolPresentation(
-      "browser",
-      { action: "call", operation: "screenshot", args: {} },
-      { operation: "screenshot", op: "screenshot", mime: "image/png", data: "AAAA", width: 1440, height: 900 },
+      "browser_screenshot",
+      {},
+      { op: "screenshot", mime: "image/png", width: 1440, height: 900 },
+      [{ type: "file", mime: "image/png", url: "data:image/png;base64,AAAA", filename: "browser-screenshot.png" }],
     )
     expect(result).toMatchObject({
       kind: "screenshot",
@@ -14,8 +18,38 @@ describe("visualToolPresentation", () => {
       width: 1440,
       height: 900,
       initialSource: "screenshot",
+      sources: [{ kind: "screenshot", inline: { mime: "image/png", url: "data:image/png;base64,AAAA" } }],
+    })
+  })
+
+  test("projects browser screenshots from the lazy browser gateway attachment", () => {
+    const result = visualToolPresentation(
+      "browser",
+      { action: "call", operation: "screenshot", args: {} },
+      { operation: "screenshot", op: "screenshot", mime: "image/jpeg", width: 800, height: 600 },
+      [{ type: "file", mime: "image/jpeg", url: "data:image/jpeg;base64,AAAA" }],
+    )
+    expect(result?.sources).toEqual([
+      { key: "screenshot", kind: "screenshot", inline: { mime: "image/jpeg", url: "data:image/jpeg;base64,AAAA" } },
+    ])
+  })
+
+  test("still projects legacy screenshots that embed raw base64 in metadata", () => {
+    const result = visualToolPresentation(
+      "browser",
+      { action: "call", operation: "screenshot", args: {} },
+      { operation: "screenshot", op: "screenshot", mime: "image/png", data: "AAAA", width: 1440, height: 900 },
+    )
+    expect(result).toMatchObject({
+      kind: "screenshot",
       sources: [{ kind: "screenshot", inline: { mime: "image/png", data: "AAAA" } }],
     })
+  })
+
+  test("does not render a screenshot when neither attachment nor metadata has pixels", () => {
+    expect(
+      visualToolPresentation("browser_screenshot", {}, { op: "screenshot", mime: "image/png", width: 1, height: 1 }),
+    ).toBeUndefined()
   })
 
   test("projects a SnapEye diff into lazy baseline/current/diff requests", () => {

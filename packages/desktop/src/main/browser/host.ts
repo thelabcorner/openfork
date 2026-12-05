@@ -17,7 +17,7 @@
 import { createServer } from "node:http"
 import type { Server, IncomingMessage, ServerResponse } from "node:http"
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto"
-import { mkdirSync, writeFileSync, unlinkSync } from "node:fs"
+import { mkdirSync, writeFileSync, unlinkSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -96,6 +96,9 @@ export interface BrowserHostOptions {
    * backoff schedule (production uses HELLO_PROBE/HELLO_TIMEOUT and HELLO_BACKOFF). */
   helloTimeoutMs?: number
   helloBackoffMs?: readonly number[]
+  /** Isolated discovery paths for tests. An empty list disables global host
+   * discovery writes; tests must never overwrite a running Desktop host. */
+  hostConfigPaths?: readonly string[]
   logger?: {
     log: (message: string, meta?: Record<string, unknown>) => void
     error: (message: string, meta?: Record<string, unknown>) => void
@@ -276,7 +279,11 @@ export class BrowserHost {
           respondJson(res, 503, { ok: false, error: "Extension relay unavailable" })
           return
         }
-        const body = await readJson(req)
+        // Native Messaging permits at most 64MiB extension→host frames.
+        // Do not aggregate an unbounded authenticated HTTP body in Desktop;
+        // Chrome screencast frames are additionally limited to 25MiB in the
+        // extension producer before reaching this boundary.
+        const body = await readJson(req, 64 * 1024 * 1024)
         const response = isRecord(body) && isRecord(body.response) ? body.response : body
         if (!isBrokerResponseLike(response)) {
           respondJson(res, 400, { ok: false, error: "Invalid BrokerResponse envelope" })
@@ -359,7 +366,10 @@ export class BrowserHost {
     }
     const request = body as BrokerRequest
     const principal = browserPrincipalFromRequest(request)
-    if (!principal) {
+    const humanControl = request.control?.kind === "user-assignment" &&
+      request.operation.name === "set_tab_owner" &&
+      request.sessionId === undefined && request.principal === undefined
+    if (!principal && !humanControl) {
       respondJson(res, 200, responseError(request.requestId, 0, new BrowserOperationFailedError("Invalid browser control principal")))
       return
     }
@@ -402,8 +412,9 @@ export class BrowserHost {
     try {
       const context: BrowserDispatchContext = {
         requestId: request.requestId,
-        principal,
-        ...(principal.kind === "session" ? { sessionId: principal.sessionId } : {}),
+        ...(principal ? { principal } : {}),
+        ...(humanControl ? { control: { kind: "user-assignment" as const } } : {}),
+        ...(principal?.kind === "session" ? { sessionId: principal.sessionId } : {}),
         windowId: request.windowId,
         ...(request.workspaceId !== undefined ? { workspaceId: request.workspaceId } : {}),
         ...(request.directory !== undefined ? { directory: request.directory } : {}),
@@ -438,6 +449,10 @@ export class BrowserHost {
 
   private registerHello(attempt: number, reason: HelloReason): void {
     if (this.stopping || this.server === null) return
+    // Another Desktop instance or a test may have stopped and removed an
+    // earlier global discovery file. Repair only ABSENT aliases, atomically;
+    // never steal a different live owner's config during a heartbeat.
+    if (reason === "heartbeat" || reason === "manual") this.writeHostConfig(true)
     // One serialized registration chain at a time. While a hello is in flight
     // or a retry is scheduled, further entries are merged — never started —
     // so the attempt counter stays monotonic and chains cannot overlap. The
@@ -593,19 +608,30 @@ export class BrowserHost {
     this.options.onConnectedChange?.(connected)
   }
 
-  private writeHostConfig(): void {
+  private writeHostConfig(missingOnly = false): void {
     const config = { callbackUrl: this.callbackUrl, callbackToken: this.callbackToken }
-    for (const p of getHostConfigPaths()) {
+    for (const p of this.options.hostConfigPaths ?? getHostConfigPaths()) {
       try {
         mkdirSync(join(p, ".."), { recursive: true })
-        writeFileSync(p, JSON.stringify(config, null, 2), "utf8")
+        writeFileSync(p, JSON.stringify(config, null, 2), {
+          encoding: "utf8",
+          // O_EXCL prevents a periodic repair from replacing another owner.
+          flag: missingOnly ? "wx" : "w",
+        })
       } catch {}
     }
   }
 
   private removeHostConfig(): void {
-    for (const p of getHostConfigPaths()) {
+    for (const p of this.options.hostConfigPaths ?? getHostConfigPaths()) {
       try {
+        // Shared discovery aliases are not owned by any particular test or
+        // historical Desktop instance. Only the writer may remove its file.
+        const value = JSON.parse(readFileSync(p, "utf8")) as Partial<{
+          callbackUrl: string
+          callbackToken: string
+        }>
+        if (value.callbackUrl !== this.callbackUrl || value.callbackToken !== this.callbackToken) continue
         unlinkSync(p)
       } catch {}
     }

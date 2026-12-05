@@ -256,6 +256,36 @@ describe("OxpRead", () => {
     }),
   )
 
+  it.live("recovers a clipped Unicode line before advancing and rejects a stale continuation", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const read = yield* OxpRead.Service
+    const rootDir = path.join(suite, "workspace")
+    yield* Effect.promise(() => fs.mkdir(rootDir))
+    const filename = path.join(rootDir, "long.txt")
+    const line = "a".repeat(1999) + "😀" + "b".repeat(2300)
+    yield* Effect.promise(() => fs.writeFile(filename, line + "\nAFTER\n"))
+    const root = yield* roots.approve(rootDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ read: true })
+    const args = { rootID: root.id, path: "long.txt" }
+    const first = yield* read.execute(args)
+    expect(first.metadata).toMatchObject({ truncated: true, continuation: { offset: 1, columnOffset: 2000, limit: 1 } })
+    expect(first.metadata).not.toHaveProperty("nextOffset")
+    expect(first.output).not.toContain("AFTER")
+    expect(first.output).not.toContain("�")
+    const continuation = first.metadata!.continuation as { offset: number; columnOffset: number; limit: number; expectedFingerprint: string }
+    const second = yield* read.execute({ ...args, ...continuation })
+    expect(second.output).toContain("😀" + "b".repeat(1998))
+    const third = yield* read.execute({ ...args, ...second.metadata!.continuation as typeof continuation })
+    expect(third.metadata).toMatchObject({ nextOffset: 2, truncated: true })
+    const after = yield* read.execute({ ...args, offset: 2 })
+    expect(after.output).toContain("2: AFTER")
+    yield* Effect.promise(() => fs.appendFile(filename, "changed\n"))
+    const stale = yield* read.execute({ ...args, ...continuation }).pipe(Effect.flip)
+    expect(stale._tag).toBe("OXP_CONFLICT")
+  }))
+
   it.live(
     "returns typed attachment handles for supported binary media without embedding native paths",
     Effect.gen(function* () {
@@ -682,6 +712,9 @@ describe("OxpRead", () => {
         retryOffset: 1,
       })
       expect(items[0]).not.toHaveProperty("nextOffset")
+      expect(result.output).not.toContain("use this item's nextOffset")
+      expect(result.output).toContain("retryOffset")
+      expect(result.output).toContain("recommendedLimit")
       expect(items[2]).toMatchObject({
         index: 2,
         status: "ok",

@@ -1,10 +1,95 @@
 import { describe, expect, test } from "bun:test"
 import { promises as fs } from "node:fs"
 import path from "node:path"
+import ts from "typescript"
+import {
+  OXP_ATTACHMENTS_VERSION,
+  OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID,
+  OXP_OPENAI_PRIMARY_ATTACHMENT_ID,
+  OxpAttachmentValidationError,
+  oxpAttachmentsFromSeed,
+  parseOxpAttachmentFile,
+  primaryOxpAttachment,
+  validateOxpAttachments,
+} from "./attachments"
 
 const main = path.resolve(import.meta.dir, "..")
 const preload = path.resolve(import.meta.dir, "../../preload")
 const desktop = path.resolve(import.meta.dir, "../../..")
+
+function controllerMethods(source: string) {
+  const file = ts.createSourceFile("controller.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const declaration = file.statements.find(
+    (node): node is ts.ClassDeclaration => ts.isClassDeclaration(node) && node.name?.text === "OxpController",
+  )
+  if (!declaration) throw new Error("OxpController declaration not found")
+  const methods = new Map<string, string>()
+  for (const member of declaration.members) {
+    if (!ts.isMethodDeclaration(member) || !ts.isIdentifier(member.name)) continue
+    methods.set(member.name.text, member.getText(file))
+  }
+  return methods
+}
+
+function methodFixture(source: string) {
+  return ts.createSourceFile("method.ts", `class Fixture { ${source} }`, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+}
+
+function thisCalls(source: string) {
+  const calls: string[] = []
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+    ) {
+      calls.push(node.expression.name.text)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(methodFixture(source))
+  return calls
+}
+
+function catchClauses(source: string) {
+  const clauses: string[] = []
+  const file = methodFixture(source)
+  const visit = (node: ts.Node) => {
+    if (ts.isCatchClause(node)) clauses.push(node.getText(file))
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  return clauses
+}
+
+function reachableMethods(methods: Map<string, string>, roots: readonly string[]) {
+  const reached = new Map<string, string>()
+  const visit = (name: string) => {
+    if (reached.has(name)) return
+    const source = methods.get(name)
+    if (!source) return
+    reached.set(name, source)
+    for (const call of thisCalls(source)) visit(call)
+  }
+  for (const root of roots) visit(root)
+  return reached
+}
+
+function requireMethod(methods: Map<string, string>, name: string) {
+  const source = methods.get(name)
+  if (!source) throw new Error(`OxpController.${name} not found`)
+  return source
+}
+
+function attachmentValidationCode(run: () => unknown) {
+  try {
+    run()
+  } catch (error) {
+    if (error instanceof OxpAttachmentValidationError) return error.code
+    throw error
+  }
+  throw new Error("Expected attachment validation to fail")
+}
 
 describe("OXP Gate D/E/F boundaries", () => {
   test("renderer API never exposes secret endpoint or credential getters", async () => {
@@ -14,7 +99,7 @@ describe("OXP Gate D/E/F boundaries", () => {
     ])
     expect(types).not.toMatch(/get(?:OpenAi)?ApiKey/i)
     expect(types).not.toMatch(/(?:get|read|resolve)(?:Oxp)?Credential/i)
-    expect(types).not.toMatch(/metadataUrl|endpointUrl|localMcpUrl/i)
+    expect(types).not.toMatch(/metadataUrl|localMcpUrl|mcpServerUrl/i)
     expect(preloadSource).not.toMatch(/oxp-get-secret|oxp-get-endpoint/i)
     expect(preloadSource).not.toMatch(/oxp-runtime-(?:trial|accept)/i)
     expect(preloadSource).not.toMatch(/oxp-(?:get|read|resolve)-credential/i)
@@ -47,22 +132,143 @@ describe("OXP Gate D/E/F boundaries", () => {
     expect(source).not.toMatch(/argv:\s*string\[\]/)
   })
 
+  test("same-kind attachments coexist only with distinct upstream transport identities", () => {
+    const openAI = [
+      {
+        id: "openai-00000000-0000-4000-8000-000000000001",
+        kind: "openai",
+        label: "OpenAI primary",
+        tunnelID: `tunnel_${"a".repeat(32)}`,
+        autoConnect: true,
+      },
+      {
+        id: "openai-00000000-0000-4000-8000-000000000002",
+        kind: "openai",
+        label: "OpenAI secondary",
+        tunnelID: `tunnel_${"b".repeat(32)}`,
+        autoConnect: false,
+      },
+    ] as const
+    const cloudflare = [
+      {
+        id: "cloudflare-00000000-0000-4000-8000-000000000001",
+        kind: "cloudflare",
+        label: "Cloudflare primary",
+        hostname: "primary.example.com",
+        autoConnect: true,
+      },
+      {
+        id: "cloudflare-00000000-0000-4000-8000-000000000002",
+        kind: "cloudflare",
+        label: "Cloudflare secondary",
+        hostname: "secondary.example.com",
+        autoConnect: false,
+      },
+    ] as const
+
+    expect(validateOxpAttachments([...openAI, ...cloudflare])).toHaveLength(4)
+    expect(
+      attachmentValidationCode(() =>
+        validateOxpAttachments([openAI[0], { ...openAI[1], tunnelID: openAI[0].tunnelID }]),
+      ),
+    ).toBe("OXP_ATTACHMENT_DUPLICATE_TUNNEL_ID")
+    expect(
+      attachmentValidationCode(() =>
+        validateOxpAttachments([cloudflare[0], { ...cloudflare[1], hostname: cloudflare[0].hostname }]),
+      ),
+    ).toBe("OXP_ATTACHMENT_DUPLICATE_HOSTNAME")
+  })
+
+  test("legacy singleton seeds retain stable primary identity and normalized records omit transport-only secrets", () => {
+    expect(oxpAttachmentsFromSeed()).toEqual([])
+    expect(oxpAttachmentsFromSeed({ lifecycle: { autoConnect: true } }).map((attachment) => attachment.id)).toEqual([
+      OXP_OPENAI_PRIMARY_ATTACHMENT_ID,
+    ])
+    const seeded = oxpAttachmentsFromSeed({
+      tunnelID: `tunnel_${"c".repeat(32)}`,
+      cloudflareHostname: "legacy.example.com",
+      cloudflareAutoConnect: true,
+      lifecycle: { autoConnect: true },
+    })
+    expect(seeded.map((attachment) => attachment.id)).toEqual([
+      OXP_OPENAI_PRIMARY_ATTACHMENT_ID,
+      OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID,
+    ])
+    expect(seeded.every((attachment) => attachment.autoConnect)).toBe(true)
+
+    const additional = validateOxpAttachments([
+      ...seeded,
+      {
+        id: "openai-00000000-0000-4000-8000-000000000003",
+        kind: "openai",
+        label: "OpenAI fallback",
+        tunnelID: `tunnel_${"d".repeat(32)}`,
+        autoConnect: false,
+      },
+      {
+        id: "cloudflare-00000000-0000-4000-8000-000000000003",
+        kind: "cloudflare",
+        label: "Cloudflare fallback",
+        hostname: "fallback.example.com",
+        autoConnect: false,
+      },
+    ])
+    const withoutPrimaries = additional.filter(
+      (attachment) =>
+        attachment.id !== OXP_OPENAI_PRIMARY_ATTACHMENT_ID && attachment.id !== OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID,
+    )
+    expect(primaryOxpAttachment(withoutPrimaries, "openai")?.id).toBe("openai-00000000-0000-4000-8000-000000000003")
+    expect(primaryOxpAttachment(withoutPrimaries, "cloudflare")?.id).toBe(
+      "cloudflare-00000000-0000-4000-8000-000000000003",
+    )
+
+    const parsed = parseOxpAttachmentFile({
+      version: OXP_ATTACHMENTS_VERSION,
+      attachments: [{ ...seeded[0], tunnelToken: "transport-only-secret", apiKey: "never-durable" }],
+    })
+    expect(parsed.attachments[0]).not.toHaveProperty("tunnelToken")
+    expect(parsed.attachments[0]).not.toHaveProperty("apiKey")
+  })
+
   test("desktop controller strips privileged endpoint URLs from the renderer projection", async () => {
-    const source = await fs.readFile(path.join(import.meta.dir, "controller.ts"), "utf8")
+    const [source, generation, contracts] = await Promise.all([
+      fs.readFile(path.join(import.meta.dir, "controller.ts"), "utf8"),
+      fs.readFile(path.join(import.meta.dir, "generation.ts"), "utf8"),
+      fs.readFile(path.join(import.meta.dir, "contracts.ts"), "utf8"),
+    ])
+    const state = contracts.slice(
+      contracts.indexOf("export type OxpDesktopState"),
+      contracts.indexOf("export type OxpSaveAttachmentInput"),
+    )
+    const endpoint = contracts.slice(contracts.indexOf("endpoint: {"), contracts.indexOf("tunnel:"))
+    expect(state).toContain("version: 2")
+    expect(state).toContain("attachments: OxpAttachmentView[]")
+    expect(state).not.toMatch(/\btunnelToken\s*[?:]/)
+    expect(state).not.toMatch(/\brouteToken\s*[?:]/)
     expect(source).toContain("schemaFingerprint")
     expect(source).not.toMatch(/endpoint:\s*sidecar\.endpoint/)
-    expect(source).toContain("const endpointUrl = started.endpoint.url")
+    expect(source).toMatch(/endpoint\.url/)
+    expect(endpoint).not.toMatch(/\burl\b|metadataUrl/i)
     expect(source).toContain("OxpEndpointGenerationTracker")
     expect(source).toContain("this.sidecarEpoch !== epoch")
+    expect(generation).toContain("schemaFingerprint")
   })
 
   test("disconnect is transport-only and proven tunnel retirement is required before ownership is forgotten", async () => {
     const source = await fs.readFile(path.join(import.meta.dir, "controller.ts"), "utf8")
-    const disconnect = source.slice(source.indexOf("disconnect()"), source.indexOf("private async stopTunnelOnly"))
-    expect(disconnect).not.toContain('action: "stop"')
-    expect(source).toContain("await tunnel.stop()")
-    expect(source).toContain("if (this.tunnel === tunnel) this.tunnel = undefined")
-    expect(source).not.toMatch(/tunnel\.stop\(\)\.catch/)
+    const methods = controllerMethods(source)
+    const reached = reachableMethods(methods, ["disconnect"])
+    const reachableSource = [...reached.values()].join("\n")
+    expect(reachableSource).not.toMatch(/action:\s*["']stop["']/)
+    const retirement = [...reached].filter(([, method]) => method.includes(".stop("))
+    expect(retirement.length).toBeGreaterThan(0)
+    expect(retirement.map(([, method]) => method).join("\n")).toMatch(/await[\s\S]{0,300}\.stop\(\)/)
+    for (const [, method] of retirement) {
+      expect(method).not.toMatch(/\.stop\(\)\s*\.catch/)
+      expect(method).not.toMatch(/\bvoid\s+[^;\n]*\.stop\(/)
+      const releases = [...method.matchAll(/this\.\w+\s*=\s*undefined|this\.\w+\.delete\(/g)]
+      if (releases.length) expect(releases.at(-1)!.index).toBeGreaterThan(method.indexOf(".stop("))
+    }
   })
 
   test("live endpoint or schema identity changes invalidate and reconverge the bound tunnel", async () => {
@@ -70,28 +276,53 @@ describe("OXP Gate D/E/F boundaries", () => {
       fs.readFile(path.join(import.meta.dir, "controller.ts"), "utf8"),
       fs.readFile(path.join(import.meta.dir, "generation.ts"), "utf8"),
     ])
+    const methods = controllerMethods(source)
+    const attach = requireMethod(methods, "attachSidecarNow")
+    const changed = attach.slice(attach.indexOf("observed.endpointChanged"))
+    expect(changed).toContain("this.invalidateOpenAi(id)")
+    const reconciliationCalls = thisCalls(changed).filter((name) =>
+      /stop|retire|connect|reconnect|reconcile|invalidate/i.test(name),
+    )
+    expect(reconciliationCalls.length).toBeGreaterThan(0)
+    const reconciliation = [...reachableMethods(methods, reconciliationCalls).values()].join("\n")
+    expect(reconciliation).toMatch(/await[\s\S]{0,300}\.stop\(\)/)
+    expect(reconciliation).toMatch(/startOpenAiTunnel|connectAttachment|reconnect/i)
     expect(generation).toContain("endpoint.schemaFingerprint")
     expect(generation).toMatch(/identity\s*=.*schemaFingerprint/s)
-    expect(source).toContain("observed.endpointChanged && (this.tunnel !== undefined || activeTunnel(this.tunnelReport.state))")
-    expect(source).toContain("this.connectionGeneration += 1")
-    expect(source).toContain("await this.stopTunnelOnly()")
-    expect(source).toContain("await this.connectNow()")
     expect(source).toContain("endpointGeneration !== this.endpointGeneration.current()")
-    expect(source).toContain("Keep ownership of an unproven stale tree")
+    const starters = [...methods].filter(([, method]) => method.includes("startOpenAiTunnel"))
+    expect(starters.length).toBeGreaterThan(0)
+    for (const [, method] of starters) {
+      const start = method.indexOf("startOpenAiTunnel")
+      const staleGuard = method.indexOf("connectionGeneration !== this.connectionGeneration", start)
+      expect(method).toContain("endpointGeneration !== this.endpointGeneration.current()")
+      expect(staleGuard).toBeGreaterThan(start)
+      const stop = method.indexOf(".stop()", staleGuard)
+      expect(stop).toBeGreaterThan(staleGuard)
+      expect(method.slice(stop)).toContain("throw error")
+    }
   })
 
   test("shutdown closes OXP admission before draining prior controller work", async () => {
     const source = await fs.readFile(path.join(import.meta.dir, "controller.ts"), "utf8")
-    expect(source).toContain("private shuttingDown = false")
+    const methods = controllerMethods(source)
     expect(source).toContain("if (this.shuttingDown) return Promise.reject")
     expect(source).toContain("return this.enqueue(() => this.attachSidecarNow(sidecar))")
-    const shutdown = source.slice(source.indexOf("private async shutdownNow()"), source.lastIndexOf("}"))
+    const shutdown = requireMethod(methods, "shutdownNow")
     const fence = shutdown.indexOf("this.shuttingDown = true")
     const drain = shutdown.indexOf("await this.operation.catch")
-    const tunnelStop = shutdown.indexOf("await this.stopTunnelOnly()")
+    const retirementNames = thisCalls(shutdown).filter((name) =>
+      [...reachableMethods(methods, [name]).values()].some((method) => method.includes(".stop(")),
+    )
+    const retirement = Math.min(
+      ...retirementNames.map((name) => shutdown.indexOf(`this.${name}(`)).filter((at) => at !== -1),
+    )
+    const tunnelStop = shutdown.indexOf('action: "stop"')
     expect(fence).toBeGreaterThan(-1)
     expect(drain).toBeGreaterThan(fence)
-    expect(tunnelStop).toBeGreaterThan(drain)
+    expect(retirementNames.length).toBeGreaterThan(0)
+    expect(retirement).toBeGreaterThan(drain)
+    expect(tunnelStop).toBeGreaterThan(retirement)
   })
 
   test("privileged OXP startup/control failures are not reflected verbatim into logs", async () => {
@@ -105,11 +336,23 @@ describe("OXP Gate D/E/F boundaries", () => {
   })
 
   test("diagnostic export strips native approved-root paths and the tunnel identifier", async () => {
-    const source = await fs.readFile(path.join(import.meta.dir, "controller.ts"), "utf8")
-    const diagnostics = source.slice(source.indexOf("async exportDiagnostics()"), source.indexOf("async shutdown()"))
+    const [source, contracts] = await Promise.all([
+      fs.readFile(path.join(import.meta.dir, "controller.ts"), "utf8"),
+      fs.readFile(path.join(import.meta.dir, "contracts.ts"), "utf8"),
+    ])
+    const diagnostics = requireMethod(controllerMethods(source), "exportDiagnostics")
     expect(diagnostics).toContain("roots: state.roots.map(({ path: _path, ...root }) => root)")
-    expect(diagnostics).toContain('tunnelID: state.tunnel.tunnelID ? "[configured]" : ""')
     expect(diagnostics).not.toContain("endpoint.url")
+    expect(diagnostics).not.toMatch(/tunnelID:\s*[A-Za-z_$][\w$]*(?:\.[\w$]+)*\s*[,}]/)
+    expect(diagnostics).not.toMatch(/endpointUrl:\s*[A-Za-z_$][\w$]*(?:\.[\w$]+)*\s*[,}]/)
+    if (/tunnelID:|endpointUrl:/.test(diagnostics)) {
+      expect(diagnostics.indexOf('"[configured]"')).toBeLessThan(diagnostics.indexOf("JSON.stringify(payload"))
+    }
+    if (contracts.includes("attachments:")) {
+      expect(diagnostics).toContain("state.attachments")
+      expect(diagnostics).not.toMatch(/attachments:\s*state\.attachments\s*[,}]/)
+      expect(diagnostics).not.toMatch(/return\s*\{\s*\.\.\.attachment\s*\}/)
+    }
     expect(diagnostics).toContain("shell.showItemInFolder(file)")
     expect(diagnostics).toContain("return true")
     expect(diagnostics).not.toContain("return file")
@@ -121,8 +364,21 @@ describe("OXP Gate D/E/F boundaries", () => {
       fs.readFile(path.join(appRoot, "components/settings-v2/oxp.tsx"), "utf8"),
       fs.readFile(path.join(appRoot, "i18n/en-desktop-network-settings.ts"), "utf8"),
     ])
-    const active = surface.slice(surface.indexOf("const activeAugmentationRows"), surface.indexOf("const lifecycleRows"))
-    for (const key of ["read", "automation", "write", "process", "git", "integrations", "browser", "filesReceive", "filesSend"]) {
+    const active = surface.slice(
+      surface.indexOf("const activeAugmentationRows"),
+      surface.indexOf("const lifecycleRows"),
+    )
+    for (const key of [
+      "read",
+      "automation",
+      "write",
+      "process",
+      "git",
+      "integrations",
+      "browser",
+      "filesReceive",
+      "filesSend",
+    ]) {
       expect(active).toContain(`"${key}"`)
     }
     expect(surface).not.toContain("const plannedAugmentationRows")
@@ -139,29 +395,19 @@ describe("OXP Gate D/E/F boundaries", () => {
   test("scheduled automation grant is one default-off authority from OXP schema through desktop Settings", async () => {
     const opencode = path.resolve(desktop, "../opencode/src/oxp")
     const app = path.resolve(desktop, "../app/src")
-    const [
-      schema,
-      config,
-      server,
-      protocol,
-      contracts,
-      ipc,
-      preloadTypes,
-      preloadSource,
-      platform,
-      settings,
-    ] = await Promise.all([
-      fs.readFile(path.join(opencode, "schema.ts"), "utf8"),
-      fs.readFile(path.join(opencode, "config.ts"), "utf8"),
-      fs.readFile(path.join(opencode, "server.ts"), "utf8"),
-      fs.readFile(path.join(main, "sidecar-protocol.ts"), "utf8"),
-      fs.readFile(path.join(import.meta.dir, "contracts.ts"), "utf8"),
-      fs.readFile(path.join(import.meta.dir, "ipc.ts"), "utf8"),
-      fs.readFile(path.join(preload, "types.ts"), "utf8"),
-      fs.readFile(path.join(preload, "index.ts"), "utf8"),
-      fs.readFile(path.join(app, "oxp/platform.ts"), "utf8"),
-      fs.readFile(path.join(app, "components/settings-v2/oxp.tsx"), "utf8"),
-    ])
+    const [schema, config, server, protocol, contracts, ipc, preloadTypes, preloadSource, platform, settings] =
+      await Promise.all([
+        fs.readFile(path.join(opencode, "schema.ts"), "utf8"),
+        fs.readFile(path.join(opencode, "config.ts"), "utf8"),
+        fs.readFile(path.join(opencode, "server.ts"), "utf8"),
+        fs.readFile(path.join(main, "sidecar-protocol.ts"), "utf8"),
+        fs.readFile(path.join(import.meta.dir, "contracts.ts"), "utf8"),
+        fs.readFile(path.join(import.meta.dir, "ipc.ts"), "utf8"),
+        fs.readFile(path.join(preload, "types.ts"), "utf8"),
+        fs.readFile(path.join(preload, "index.ts"), "utf8"),
+        fs.readFile(path.join(app, "oxp/platform.ts"), "utf8"),
+        fs.readFile(path.join(app, "components/settings-v2/oxp.tsx"), "utf8"),
+      ])
 
     expect(schema).toContain("automation: false")
     expect(schema).toContain("automation: Schema.optional(Schema.Boolean)")
@@ -184,30 +430,52 @@ describe("OXP Gate D/E/F boundaries", () => {
 
   test("failed live tunnel-setting mutations restore the previous desired connection rather than projecting a dead tunnel as connected", async () => {
     const source = await fs.readFile(path.join(import.meta.dir, "controller.ts"), "utf8")
-    const id = source.slice(source.indexOf("async setTunnelID"), source.indexOf("async setOpenAiApiKey"))
-    const key = source.slice(source.indexOf("async setOpenAiApiKey"), source.indexOf("async clearOpenAiApiKey"))
-    expect(id).toContain("await this.connectNow().catch")
-    expect(key).toContain("await this.connectNow().catch")
+    const methods = controllerMethods(source)
+    for (const [name, write] of [
+      ["setTunnelID", /this\.config\.(?:update|create)Attachment/],
+      ["setOpenAiApiKey", "this.credentials.setOpenAiApiKey"],
+    ] as const) {
+      const writers = [...reachableMethods(methods, [name])].filter(([, method]) =>
+        typeof write === "string" ? method.includes(write) : write.test(method),
+      )
+      expect(writers.length).toBeGreaterThan(0)
+      for (const [, method] of writers) {
+        const failures = catchClauses(method)
+        expect(failures.length).toBeGreaterThan(0)
+        expect(thisCalls(failures.join("\n")).some((call) => /connect|reconnect|reconcile|restore/i.test(call))).toBe(
+          true,
+        )
+        expect(failures.join("\n")).not.toContain('state: "connected"')
+      }
+    }
   })
 
   test("startup auto-connect is scheduled as soon as enabled state is known and survives later sync failures", async () => {
     const source = await fs.readFile(path.join(import.meta.dir, "controller.ts"), "utf8")
-    const attach = source.slice(source.indexOf("async attachSidecar"), source.indexOf("private enqueue"))
-    expect(attach).toContain("let retirementBlocked = false")
-    expect(attach).toContain("retirementBlocked = true")
+    const methods = controllerMethods(source)
+    const attach = requireMethod(methods, "attachSidecarNow")
+    const schedule = requireMethod(methods, "scheduleAttachmentConnect")
     expect(attach).toContain("this.sidecarSubscription = sidecar.subscribe")
-    expect(attach).toContain("retirementBlocked || !this.config.get().lifecycle.autoConnect")
     expect(attach.indexOf("if (accepted.enabled) scheduleAutoConnect()")).toBeLessThan(
       attach.indexOf('action: "set-openai-api-key"'),
     )
-    expect(attach).toContain("if (!initialStateRead) scheduleAutoConnect()")
+    expect(attach).toContain("if (!initialStateRead) scheduleAutoConnect(true)")
+    expect(attach).toContain("if (attachment.autoConnect) this.scheduleAttachmentConnect(attachment.id, allowUnknown)")
+    expect(schedule).toContain("this.scheduledConnections.add(id)")
+    expect(schedule).toContain("this.connectAttachment(id)")
   })
 
   test("sidecar request publication cleans pending ownership on synchronous IPC failure", async () => {
     const source = await fs.readFile(path.join(main, "server.ts"), "utf8")
     const request = source.slice(source.indexOf("request(request)"), source.indexOf("subscribe(listener)"))
+    const publication = source.slice(
+      source.indexOf("function postSidecarMessage"),
+      source.indexOf("async function awaitExit"),
+    )
     expect(request).toContain("try {")
-    expect(request).toContain("child.postMessage")
+    expect(request).toContain("postSidecarMessage(child")
+    expect(publication).toContain("utility.postMessage(message)")
+    expect(publication).toContain("node.send(message")
     expect(request).toContain("clearTimeout(timer)")
     expect(request).toContain("pending.delete(id)")
   })
@@ -229,7 +497,10 @@ describe("OXP Gate D/E/F boundaries", () => {
     expect(windows).toContain("if (appQuitting || !closeToTray) return")
     expect(windows).toContain("event.preventDefault()")
     expect(windows).toContain("win.hide()")
-    const quit = lifecycle.slice(lifecycle.indexOf('label: nativeT("desktop.oxp.tray.quit")'), lifecycle.indexOf("],", lifecycle.indexOf('label: nativeT("desktop.oxp.tray.quit")')))
+    const quit = lifecycle.slice(
+      lifecycle.indexOf('label: nativeT("desktop.oxp.tray.quit")'),
+      lifecycle.indexOf("],", lifecycle.indexOf('label: nativeT("desktop.oxp.tray.quit")')),
+    )
     expect(quit).toContain("setAppQuitting()")
     expect(quit).toContain("app.quit()")
   })
@@ -305,7 +576,7 @@ describe("OXP Gate D/E/F boundaries", () => {
     ])
     expect(builder).toContain('"!resources/tunnel/**/*"')
     expect(builder).toContain('from: "resources/tunnel/"')
-    expect(fetcher).toContain('const VERSION = "v0.0.14"')
+    expect(fetcher).toContain('const VERSION = "v0.0.21"')
     expect(fetcher).toContain("sha256")
     expect(fetcher).toContain('["--version"]')
   })

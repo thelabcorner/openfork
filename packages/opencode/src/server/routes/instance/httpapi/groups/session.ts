@@ -20,6 +20,7 @@ import {
 } from "../middleware/workspace-routing"
 import {
   ApiNotFoundError,
+  ConflictError,
   InvalidRequestError,
   PermissionNotFoundError,
   ServiceUnavailableError,
@@ -30,6 +31,8 @@ import { described } from "./metadata"
 import { QueryBoolean } from "./query"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { Supervision } from "@opencode-ai/schema/supervision"
+import { SessionMessage } from "@opencode-ai/schema/session-message"
 
 const root = "/session"
 export const ListQuery = Schema.Struct({
@@ -95,6 +98,12 @@ export const SummarizePayload = Schema.Struct({
   auto: Schema.optional(Schema.Boolean),
 })
 export const PromptPayload = Schema.Struct(Struct.omit(SessionPrompt.PromptInput.fields, ["sessionID"]))
+export const WakeReviewedTaskPayload = Schema.Struct({
+  rootMessageID: SessionMessage.ID,
+  supervisionID: Supervision.ID,
+  epoch: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+})
 export const ModelSwitchPayload = Schema.Struct({
   assistantMessageID: MessageID,
   requestSentAt: Schema.Number.check(Schema.isFinite()),
@@ -129,6 +138,7 @@ export const SessionPaths = {
   abort: `${root}/:sessionID/abort`,
   pause: `${root}/:sessionID/pause`,
   resume: `${root}/:sessionID/resume`,
+  wakeReviewedTask: `${root}/:sessionID/wake-reviewed-task`,
   regenerateTitle: `${root}/:sessionID/title/regenerate`,
   share: `${root}/:sessionID/share`,
   init: `${root}/:sessionID/init`,
@@ -226,12 +236,25 @@ export const SessionApi = HttpApi.make("session")
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
           success: described(HttpApiSchema.NoContent, "Resumed session"),
-          error: [HttpApiError.BadRequest, SessionNotFoundError],
+          error: [HttpApiError.BadRequest, ConflictError, SessionNotFoundError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.resume",
             summary: "Resume session",
             description: "Resume a paused session: clear the pause and wake it so held inputs drain.",
+          }),
+        ),
+        HttpApiEndpoint.post("wakeReviewedTask", SessionPaths.wakeReviewedTask, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: WakeReviewedTaskPayload,
+          success: described(HttpApiSchema.NoContent, "Queued task wake accepted"),
+          error: [HttpApiError.BadRequest, SessionNotFoundError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.wakeReviewedTask",
+            summary: "Wake a confirmed reviewed task",
+            description: "Wake already admitted reviewed work only while its exact root and supervision revision remain current. Never grants review consent or clears a durable pause.",
           }),
         ),
         HttpApiEndpoint.post("regenerateTitle", SessionPaths.regenerateTitle, {

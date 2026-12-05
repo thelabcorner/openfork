@@ -1,4 +1,5 @@
 import { Cause, Duration, Effect, Exit } from "effect"
+import { SqlError } from "effect/unstable/sql/SqlError"
 
 /**
  * Bounded SQLite contention classification. Drizzle/Effect can wrap the
@@ -56,6 +57,60 @@ export function sqliteBusyCode(error: unknown): "SQLITE_BUSY" | "SQLITE_BUSY_SNA
   return undefined
 }
 
+/**
+ * A SQLite connection-permit failure is NOT a native SQLite WAL busy code.
+ * The permit tracker emits a genuine SqlError(reason.operation="acquire"):
+ * distinguish its deadline from reentrant acquisition without parsing arbitrary
+ * user text or treating either as a safely retryable SQL statement.
+ *
+ * The Error can be wrapped by Effect's FiberFailure at a V1 runPromise boundary
+ * or promoted to a defect by an orDie caller. Traverse only bounded,
+ * error-shaped causes (including non-enumerable symbol-keyed Effect causes).
+ */
+export function sqlitePermitFailureKind(error: unknown): "timeout" | "reentrant" | undefined {
+  const seen = new Set<object>()
+  const stack: unknown[] = [error]
+  let checked = 0
+  while (stack.length > 0 && checked++ < 96) {
+    const value = stack.pop()
+    if (!value || typeof value !== "object" || seen.has(value)) continue
+    seen.add(value)
+    try {
+      if (value instanceof SqlError && value.reason.operation === "acquire") {
+        const message = value.reason.message
+        if (/^SQLite connection permit unavailable after [1-9]\d{0,5}ms; possible transaction dependency cycle(?: \[permit\b[^\n]*\])?$/.test(message)) {
+          return "timeout"
+        }
+        if (message.startsWith("SQLite connection already owned by current fiber; possible nested connection dependency")) {
+          return "reentrant"
+        }
+      }
+    } catch {
+      // Classification itself must not create another failure.
+    }
+    const read = (key: PropertyKey): unknown => {
+      try { return Reflect.get(value, key) } catch { return undefined }
+    }
+    if (Array.isArray(value)) {
+      for (let index = 0; index < Math.min(value.length, 32); index++) {
+        const child = read(index)
+        if (child && typeof child === "object") stack.push(child)
+      }
+    }
+    const keys: PropertyKey[] = ["cause", "reason", "defect", "failure", "error", "errors"]
+    try {
+      for (const key of Reflect.ownKeys(value)) {
+        if (typeof key === "symbol") keys.push(key)
+      }
+    } catch {}
+    for (const key of keys) {
+      const child = read(key)
+      if (child && typeof child === "object") stack.push(child)
+    }
+  }
+  return undefined
+}
+
 export function isSqliteBusy(error: unknown): boolean {
   return sqliteBusyCode(error) !== undefined
 }
@@ -72,12 +127,13 @@ export function sqliteRetryableBegin(query: string): boolean {
 /** SQLite has one WAL writer across ALL connections and host processes.
  * A low-priority maintenance worker must stop attempting BEGIN quickly,
  * rather than form a 15-second writer-wait stampede when 6+ hosts backfill.
- * Critical Session ownership/control gets a bounded intermediate window;
+ * Critical Session ownership/control and mandatory OXP invocation admission
+ * get a bounded intermediate window;
  * foreground durable user work retains the established full admission budget.
  * Only native BEGIN is repeated, never an admitted transaction body. */
 export function sqliteBeginRetryElapsedMs(lane?: string): number {
   if (lane === "maintenance" || lane === "activity") return 350
-  if (lane === "control") return 3_000
+  if (lane === "control" || lane === "activity-admission") return 3_000
   return 15_000
 }
 

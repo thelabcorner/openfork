@@ -23,9 +23,22 @@ import {
   BrowserError,
   type BrowserError as BrowserErrorType,
 } from "../errors"
-import type { Appearance, BrowserDispatchContext, BrowserOperation, BrokerRequest, HostCapabilities, HostOwner, WireGuestTabState, SessionTabInfo, VisualCaptureInput, VisualDiffInput, VisualRecordInput } from "../contracts"
-import { BROWSER_PROTOCOL_VERSION, canDispatchTab } from "../contracts"
+import type {
+  Appearance,
+  BrowserDispatchContext,
+  BrowserOperation,
+  BrokerRequest,
+  HostCapabilities,
+  HostOwner,
+  WireGuestTabState,
+  SessionTabInfo,
+  VisualCaptureInput,
+  VisualDiffInput,
+  VisualRecordInput,
+} from "../contracts"
+import { BROWSER_PROTOCOL_VERSION, canDispatchTab, canClaimTab, ownerForBrowserPrincipal } from "../contracts"
 import type { ExtensionHost } from "./extension-host"
+import { supportsOptionalWebM } from "../browser-webm"
 import type { VisualObservationCoordinator } from "../visual/coordinator"
 
 // ---------------------------------------------------------------------------
@@ -71,24 +84,51 @@ export interface ExtensionBridgeOptions {
 
 export function mapChromeErrorToTag(message: string): InstanceType<typeof BrowserError> | null {
   const normalized = message.toLowerCase()
-  if (normalized.includes("target_closed") || normalized.includes("target closed") || normalized.includes("no tab with id") || normalized.includes("tab was closed") || normalized.includes("target does not exist")) {
+  if (
+    normalized.includes("target_closed") ||
+    normalized.includes("target closed") ||
+    normalized.includes("no tab with id") ||
+    normalized.includes("tab was closed") ||
+    normalized.includes("target does not exist")
+  ) {
     // Cheap synthetic tabId recovery: look for numeric/string id in context, else "unknown"
     const idMatch = /tab[^0-9a-z]*([0-9a-z\-_]+)/i.exec(message)
     return new BrowserGuestCrashedError(idMatch?.[1] ?? "unknown")
   }
-  if (normalized.includes("already attached") || normalized.includes("debugger is already attached") || normalized.includes("isdevtoolsopened") || normalized.includes("another debugger is attached") || normalized.includes("cannot attach to this target")) {
+  if (
+    normalized.includes("already attached") ||
+    normalized.includes("debugger is already attached") ||
+    normalized.includes("isdevtoolsopened") ||
+    normalized.includes("another debugger is attached") ||
+    normalized.includes("cannot attach to this target")
+  ) {
     return new BrowserDebuggerConflictError(message)
   }
-  if (normalized.includes("canceled_by_user") || normalized.includes("cancelled") || normalized.includes("infobar") || normalized.includes("user canceled") || normalized.includes("detached while handling")) {
+  if (
+    normalized.includes("canceled_by_user") ||
+    normalized.includes("cancelled") ||
+    normalized.includes("infobar") ||
+    normalized.includes("user canceled") ||
+    normalized.includes("detached while handling")
+  ) {
     return new BrowserControlInterruptedError(message)
   }
   if (normalized.includes("stale") && normalized.includes("snapshot")) {
     const refMatch = /ref\s+"([^"]+)"/i.exec(message)
     const expectedMatch = /current snapshot\s+(\d+)/i.exec(message)
     const boundMatch = /bound to snapshot\s+(\d+)/i.exec(message)
-    return new BrowserStaleRefError(refMatch?.[1] ?? "unknown", expectedMatch ? Number(expectedMatch[1]) : 0, boundMatch ? Number(boundMatch[1]) : 0)
+    return new BrowserStaleRefError(
+      refMatch?.[1] ?? "unknown",
+      expectedMatch ? Number(expectedMatch[1]) : 0,
+      boundMatch ? Number(boundMatch[1]) : 0,
+    )
   }
-  if (normalized.includes("no react") || normalized.includes("not a react") || normalized.includes("no react renderer") || normalized.includes("react is not detected")) {
+  if (
+    normalized.includes("no react") ||
+    normalized.includes("not a react") ||
+    normalized.includes("no react renderer") ||
+    normalized.includes("react is not detected")
+  ) {
     return new BrowserNotAReactAppError(message)
   }
   return null
@@ -170,7 +210,11 @@ export class ExtensionBridge {
   // -------------------------------------------------------------------------
   // Dispatch — single responder contract
   // -------------------------------------------------------------------------
-  async dispatch(tabId: string | undefined, operation: BrowserOperation, context: BrowserDispatchContext): Promise<Record<string, unknown>> {
+  async dispatch(
+    tabId: string | undefined,
+    operation: BrowserOperation,
+    context: BrowserDispatchContext,
+  ): Promise<Record<string, unknown>> {
     if (operation.name === "visual_history") {
       return { history: await this.options.visual.history(context, operation.input) }
     }
@@ -182,18 +226,36 @@ export class ExtensionBridge {
     // Status always succeeds and merges both lanes
     if (operation.name === "status") return this.dispatchStatus(context, tabId)
 
+    if (operation.name === "open" && operation.input.lane && operation.input.lane !== "auto") {
+      const requested = operation.input.lane === "chrome" ? "extension" : "webview"
+      if (requested === "extension" && !this.isAvailable) {
+        throw new BrowserError(
+          "BrowserHostUnavailable",
+          "Chrome extension is not connected; explicit lane=chrome cannot fall back to the embedded browser",
+          true,
+        )
+      }
+      if (tabId !== undefined && lane !== requested) {
+        throw new BrowserError(
+          "BrowserUnsupportedOperation",
+          `Requested browser lane ${operation.input.lane} does not own tab ${tabId}`,
+          false,
+        )
+      }
+    }
+
     // Create-path for `open` without tabId goes to the preferred creation lane
     if (operation.name === "open" && tabId === undefined) {
-      const createLane = context.principal?.kind === "external" ? "webview" : this.isAvailable ? "extension" : "webview"
+      // OXP/OFXP are real browser principals, not fake native Sessions. If
+      // Chrome is paired, new tabs should open in the actual Chrome profile.
+      const createLane = operation.input.lane === "webview" ? "webview" : this.isAvailable ? "extension" : "webview"
       // If createLane is extension but extension unavailable for creation, let it fall through to webview
       if (createLane === "extension") {
         try {
           return await this.dispatchExtension(undefined, operation, context)
         } catch (error) {
-          // If extension creation fails with unavailable, fall back to webview
-          if (isUnavailable(error)) {
-            return this.dispatchWebview(tabId, operation, context)
-          }
+          // The Chrome request may already have created a tab when its
+          // transport failed. Never manufacture a second Electron tab.
           throw this.normalizeChromeError(error)
         }
       }
@@ -205,35 +267,76 @@ export class ExtensionBridge {
     throw new BrowserTabNotFoundError(tabId)
   }
 
-  private async dispatchWebview(tabId: string | undefined, operation: BrowserOperation, context: BrowserDispatchContext): Promise<Record<string, unknown>> {
+  private async dispatchWebview(
+    tabId: string | undefined,
+    operation: BrowserOperation,
+    context: BrowserDispatchContext,
+  ): Promise<Record<string, unknown>> {
     try {
-      return await this.options.operations.dispatch(tabId, operation, context)
+      const result = await this.options.operations.dispatch(tabId, operation, context)
+      return operation.name === "open" ? withOpenedLane(result, "webview") : result
     } catch (error) {
       throw this.normalizeChromeError(error)
     }
   }
 
-  private async dispatchExtension(tabId: string | undefined, operation: BrowserOperation, context: BrowserDispatchContext): Promise<Record<string, unknown>> {
+  private async dispatchExtension(
+    tabId: string | undefined,
+    operation: BrowserOperation,
+    context: BrowserDispatchContext,
+  ): Promise<Record<string, unknown>> {
     if (context.signal?.aborted) throw new BrowserControlInterruptedError("Browser request was already aborted")
-    if (context.principal?.kind !== "session") {
-      throw new BrowserError("BrowserUnsupportedOperation", "The Chrome extension lane currently requires a native OpenFork Session browser principal", false)
+    const humanControl = context.control?.kind === "user-assignment" &&
+      operation.name === "set_tab_owner" && context.principal === undefined
+    if (!context.principal && !humanControl) throw new BrowserPermissionDeniedError()
+    const principal = context.principal
+    const sessionId = principal?.kind === "session" ? principal.sessionId : undefined
+    // The broker already authorizes the effective tab before forwarding; this
+    // is a second fail-closed gate at the Desktop→Chrome carrier boundary.
+    // Chrome's service worker must not trust an arbitrary request-supplied ID.
+    if (principal?.kind === "external" && operation.name !== "status") {
+      const tab =
+        tabId === undefined
+          ? undefined
+          : (this.options.getExtensionTab?.(tabId) ??
+            this.options.getExtensionTabs().find((item) => item.tabId === tabId))
+      if (operation.name === "open" && tabId === undefined) {
+        // Create a new Chrome tab owned by this external principal.
+      } else if (!tab) {
+        throw new BrowserTabNotFoundError(tabId)
+      } else if (operation.name === "claim" || (operation.name === "open" && operation.input.claim === true)) {
+        if (canClaimTab(tab.owner ?? { kind: "user" }, principal) === "denied") throw new BrowserPermissionDeniedError()
+      } else if (canDispatchTab(tab.owner ?? { kind: "user" }, principal) !== "ok") {
+        throw new BrowserPermissionDeniedError()
+      }
     }
-    const sessionId = context.principal.sessionId
+    if (operation.name === "recording_start") {
+      const { format, includeAudio } = operation.input
+      if (includeAudio || format === "gif")
+        throw new BrowserError("BrowserUnsupportedOperation", "Chrome GIF/audio recording is not supported", false)
+      if (format === "webm" && !await supportsOptionalWebM())
+        throw new BrowserError("BrowserUnsupportedOperation",
+          "Playable Chrome WebM needs an optional local FFmpeg/libvpx executable", false)
+    }
     // Preserve the ORIGINAL broker identity and project provenance across the
     // Chrome lane. There is no second logical request here; native messaging is
     // merely another carrier for the same request.
     let extensionOperation: BrowserOperation = operation
     let visualCapability: string | undefined
     if (operation.name === "visual_capture" || operation.name === "visual_diff" || operation.name === "visual_record") {
+      if (!principal) throw new BrowserPermissionDeniedError()
       const visualInput = operation.input as VisualCaptureInput | VisualDiffInput | VisualRecordInput
       const extensionTab = tabId ? this.options.getExtensionTab?.(tabId) : this.getActiveExtensionTab()
-      if (!extensionTab) throw new BrowserError("BrowserTabNotFound", "Chrome tab is not available for visual capture", true)
-      if (canDispatchTab(extensionTab.owner ?? { kind: "user" }, context.principal) !== "ok") throw new BrowserPermissionDeniedError()
+      if (!extensionTab)
+        throw new BrowserError("BrowserTabNotFound", "Chrome tab is not available for visual capture", true)
+      if (canDispatchTab(extensionTab.owner ?? { kind: "user" }, principal) !== "ok")
+        throw new BrowserPermissionDeniedError()
       const grant = await this.options.visual.begin({
         context,
         lane: "extension",
         tabId: extensionTab.tabId,
-        operation: operation.name === "visual_capture" ? "capture" : operation.name === "visual_diff" ? "diff" : "record",
+        operation:
+          operation.name === "visual_capture" ? "capture" : operation.name === "visual_diff" ? "diff" : "record",
         name: visualInput.name,
         ...(visualInput.runId ? { runId: visualInput.runId } : {}),
         ...(visualInput.redact ? { redaction: visualInput.redact } : {}),
@@ -245,21 +348,22 @@ export class ExtensionBridge {
       })
       visualCapability = grant.capability
       const privateInput = {
-          ...visualInput,
-          __opencodeVisual: {
-            capability: grant.capability,
-            runId: grant.runId,
-            maxChunkBytes: grant.maxChunkBytes,
-            redaction: grant.redaction,
-          },
+        ...visualInput,
+        __opencodeVisual: {
+          capability: grant.capability,
+          runId: grant.runId,
+          maxChunkBytes: grant.maxChunkBytes,
+          redaction: grant.redaction,
+        },
       } as unknown as VisualCaptureInput | VisualDiffInput | VisualRecordInput
       extensionOperation = { name: operation.name, input: privateInput } as BrowserOperation
     }
 
     const envelope: BrokerRequest = {
       requestId: context.requestId,
-      sessionId,
-      principal: context.principal,
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(principal ? { principal } : {}),
+      ...(humanControl ? { control: { kind: "user-assignment" as const } } : {}),
       windowId: context.windowId,
       ...(context.workspaceId !== undefined ? { workspaceId: context.workspaceId } : {}),
       ...(context.directory !== undefined ? { directory: context.directory } : {}),
@@ -282,19 +386,49 @@ export class ExtensionBridge {
       const response = await this.options.extensionHost.send(envelope)
       if (!response.ok) {
         // Error body already has canonical tag if the extension mapped it; else map chrome strings.
-        const mapped = mapChromeErrorToTag(response.error.message)
-        if (mapped) throw mapped
-        // Re-throw as typed error preserving tag
-        const { tag, message, retryable, details } = response.error
-        throw new BrowserError(tag, message, retryable, details as Record<string, unknown>)
+        // Prefer canonical extension error with explicit execution certainty;
+        // text heuristics must never discard the non-replayable WebMCP receipt.
+        const { tag, message, retryable, details, certainty } = response.error
+        if (certainty === undefined) {
+          const mapped = mapChromeErrorToTag(response.error.message)
+          if (mapped) throw mapped
+        }
+        throw new BrowserError(tag, message, retryable, details as Record<string, unknown>, certainty)
       }
       const result = response.result as Record<string, unknown>
-      this.captureExtensionState(operation, result, sessionId)
-      return result
+      if (operation.name === "recording_stop") {
+        if (!principal) throw new BrowserPermissionDeniedError()
+        // The extension is only a bounded JPEG producer. Raw frames must never
+        // cross the Desktop→broker/model boundary.
+        const capture = result["__openforkScreencast"]
+        if (!capture || !tabId)
+          throw new BrowserError("BrowserOperationFailed",
+            "Chrome returned no bounded screencast frames for its owned tab", false)
+        const stillOwned = () => {
+          const current = this.options.getExtensionTab?.(tabId) ??
+            this.options.getExtensionTabs().find((item) => item.tabId === tabId)
+          return !!current && canDispatchTab(current.owner ?? { kind: "user" }, principal) === "ok"
+        }
+        try {
+          return await this.options.operations.finalizeChromeRecording(
+            capture, tabId, stillOwned, context.signal,
+          )
+        } finally {
+          const frames = (capture as { frames?: unknown })?.frames
+          if (Array.isArray(frames)) frames.length = 0
+        }
+      }
+      this.captureExtensionState(operation, result, principal)
+      return operation.name === "open" ? withOpenedLane(result, "chrome") : result
     } catch (error) {
       // Native host transport down → BrowserHostUnavailable so caller can retry via webview or fail fast
       if (isHostTransportError(error)) {
-        throw new BrowserError("BrowserHostUnavailable", `Extension host transport failed: ${(error as Error).message}`, true, { lane: "extension" })
+        throw new BrowserError(
+          "BrowserHostUnavailable",
+          `Extension host transport failed: ${(error as Error).message}`,
+          true,
+          { lane: "extension" },
+        )
       }
       throw this.normalizeChromeError(error)
     } finally {
@@ -304,18 +438,50 @@ export class ExtensionBridge {
   }
 
   private async dispatchStatus(context: BrowserDispatchContext, _tabId?: string): Promise<Record<string, unknown>> {
-    // The two status lanes are independent. Refresh them concurrently instead
-    // of serializing one complete desktop status traversal ahead of Chrome.
+    // Chrome can be transport-connected (its long poll is alive) while its
+    // native request/response path is stalled. Browser status MUST NOT wait
+    // until the outer broker deadline just to refresh optional Chrome tabs.
+    // Keep a bounded refresh, then report the cached extension mirror.
+    const refreshChrome = async () => {
+      if (!this.isAvailable || !context.principal) return
+      const budget = Math.max(1, Math.min(700, context.timeoutMs - 100))
+      const controller = new AbortController()
+      const parentAbort = () => controller.abort()
+      context.signal?.addEventListener("abort", parentAbort, { once: true })
+      if (context.signal?.aborted) controller.abort()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          this.dispatchExtension(undefined, { name: "status", input: {} }, {
+            ...context,
+            signal: controller.signal,
+            timeoutMs: budget,
+          }).catch((error) => {
+            if (!controller.signal.aborted) this.log("extension status refresh failed", { error: String(error) })
+          }),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              controller.abort() // clear pending/queued Chrome request as well
+              resolve()
+            }, budget)
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+        context.signal?.removeEventListener("abort", parentAbort)
+      }
+    }
+    // The webview and bounded Chrome refresh remain concurrent.
     const [webviewStatus] = await Promise.all([
-      this.options.operations.dispatch(undefined, { name: "status", input: {} }, context).catch(() => null) as Promise<{ status?: unknown; tabs?: SessionTabInfo[] } | null>,
-      this.isAvailable && context.principal?.kind !== "external"
-        ? this.dispatchExtension(undefined, { name: "status", input: {} }, context).catch((error) => {
-            this.log("extension status refresh failed", { error: String(error) })
-            return null
-          })
-        : Promise.resolve(null),
+      this.options.operations.dispatch(undefined, { name: "status", input: {} }, context).catch(() => null) as Promise<{
+        status?: unknown
+        tabs?: SessionTabInfo[]
+      } | null>,
+      refreshChrome(),
     ])
-    const extensionTabs: WireGuestTabState[] = this.options.getExtensionTabs().map((t) => toExtensionWireTab(t, t.active ?? false))
+    const extensionTabs: WireGuestTabState[] = this.options
+      .getExtensionTabs()
+      .map((t) => toExtensionWireTab(t, t.active ?? false))
     const webviewTabs: WireGuestTabState[] = (webviewStatus?.tabs ?? []) as unknown as WireGuestTabState[]
     // De-duplicate by tabId (extension wins on collision — same URL opened in both lanes)
     const seen = new Set<string>()
@@ -332,7 +498,7 @@ export class ExtensionBridge {
     const activeExtensionTab = this.getActiveExtensionTab()
     // Include chrome state optional so old sidecars ignore it (protocol v2 stable)
     return {
-      status: (webviewStatus?.status ?? { connected: true, appearance: "system", recording: { active: false } }),
+      status: webviewStatus?.status ?? { connected: true, appearance: "system", recording: { active: false } },
       tabs: merged,
       chrome: {
         attached: this.isAvailable,
@@ -362,7 +528,11 @@ export class ExtensionBridge {
     return { ...base, chrome: true as const }
   }
 
-  private captureExtensionState(operation: BrowserOperation, result: Record<string, unknown>, sessionId: string): void {
+  private captureExtensionState(
+    operation: BrowserOperation,
+    result: Record<string, unknown>,
+    principal: BrowserDispatchContext["principal"],
+  ): void {
     const publish = this.options.onExtensionSnapshot
     if (!publish) return
 
@@ -375,8 +545,10 @@ export class ExtensionBridge {
       operation.name !== "navigate" &&
       operation.name !== "close" &&
       operation.name !== "claim" &&
+      operation.name !== "release" &&
       operation.name !== "set_tab_owner"
-    ) return
+    )
+      return
 
     if (operation.name === "status") {
       const previous = new Map(this.options.getExtensionTabs().map((tab) => [tab.tabId, tab]))
@@ -385,21 +557,33 @@ export class ExtensionBridge {
         if (typeof value !== "object" || value === null) return []
         const tab = value as Record<string, unknown>
         if (typeof tab.tabId !== "string") return []
-        return [{
-          tabId: tab.tabId,
-          url: typeof tab.url === "string" ? tab.url : "",
-          title: typeof tab.title === "string" ? tab.title : "",
-          windowId: typeof tab.windowId === "string" ? tab.windowId : undefined,
-          active: tab.active === true,
-          muted: tab.muted === true,
-          // Chrome itself does not know opencode session ownership. Preserve
-          // Desktop's owner for known tabs; genuinely new Chrome tabs are users'.
-          owner: previous.get(tab.tabId)?.owner ?? (isOwner(tab.owner) ? tab.owner : { kind: "user" }),
-          readyState: tab.readyState === "Idle" || tab.readyState === "Loading" || tab.readyState === "LoadFailed" || tab.readyState === "Success" ? tab.readyState : "Success",
-        }]
+        return [
+          {
+            tabId: tab.tabId,
+            url: typeof tab.url === "string" ? tab.url : "",
+            title: typeof tab.title === "string" ? tab.title : "",
+            windowId: typeof tab.windowId === "string" ? tab.windowId : undefined,
+            active: tab.active === true,
+            muted: tab.muted === true,
+            // Chrome itself does not know opencode session ownership. Preserve
+            // Desktop's owner for known tabs; genuinely new Chrome tabs are users'.
+            owner: previous.get(tab.tabId)?.owner ?? (isOwner(tab.owner) ? tab.owner : { kind: "user" }),
+            readyState:
+              tab.readyState === "Idle" ||
+              tab.readyState === "Loading" ||
+              tab.readyState === "LoadFailed" ||
+              tab.readyState === "Success"
+                ? tab.readyState
+                : "Success",
+          },
+        ]
       })
-      const nestedActive = (((result.status as Record<string, unknown> | undefined)?.guest as Record<string, unknown> | undefined)?.activeTab as Record<string, unknown> | undefined)?.tabId
-      const activeTabId = typeof nestedActive === "string" ? nestedActive : tabs.find((tab) => tab.active)?.tabId ?? null
+      const nestedActive = (
+        ((result.status as Record<string, unknown> | undefined)?.guest as Record<string, unknown> | undefined)
+          ?.activeTab as Record<string, unknown> | undefined
+      )?.tabId
+      const activeTabId =
+        typeof nestedActive === "string" ? nestedActive : (tabs.find((tab) => tab.active)?.tabId ?? null)
       publish(tabs, activeTabId)
       return
     }
@@ -417,7 +601,11 @@ export class ExtensionBridge {
           url: typeof opened?.url === "string" ? opened.url : "",
           title: typeof opened?.title === "string" ? opened.title : "",
           active: true,
-          owner: isOwner(openedOwner) ? openedOwner : { kind: "agent", sessionId },
+          owner: isOwner(openedOwner)
+            ? openedOwner
+            : principal
+              ? ownerForBrowserPrincipal(principal)
+              : { kind: "user" },
           readyState: "Loading",
         }
         const index = current.findIndex((tab) => tab.tabId === tabId)
@@ -445,12 +633,15 @@ export class ExtensionBridge {
         if (index >= 0) current.splice(index, 1)
         if (activeTabId === tabId) activeTabId = current.find((tab) => tab.active)?.tabId ?? current[0]?.tabId ?? null
       }
-    } else if (operation.name === "claim" || operation.name === "set_tab_owner") {
-      const resultKey = operation.name === "claim" ? "claimed" : "assigned"
+    } else if (operation.name === "claim" || operation.name === "release" ||
+      operation.name === "set_tab_owner") {
+      const resultKey = operation.name === "claim" ? "claimed" :
+        operation.name === "release" ? "released" : "assigned"
       const changed = asRecord(result[resultKey])
       const tabId = typeof changed?.tabId === "string" ? changed.tabId : null
       const owner = changed?.owner
-      if (tabId && isOwner(owner)) {
+      if (tabId && owner !== undefined && isOwner(owner)) {
+        if (operation.name === "release" && owner.kind !== "user") return
         const tab = current.find((entry) => entry.tabId === tabId)
         if (tab) tab.owner = owner
       }
@@ -487,23 +678,33 @@ function toExtensionWireTab(record: ExtensionTabRecord, active: boolean): WireGu
   }
 }
 
-function isUnavailable(error: unknown): boolean {
-  return error instanceof BrowserError && (error.tag === "BrowserNotAttached" || error.tag === "BrowserHostUnavailable" || error.tag === "BrowserTabNotFound")
+function withOpenedLane(result: Record<string, unknown>, lane: "chrome" | "webview"): Record<string, unknown> {
+  const opened = asRecord(result.opened)
+  return opened ? { ...result, opened: { ...opened, lane } } : result
 }
 
 function isHostTransportError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
   const msg = error.message.toLowerCase()
-  return msg.includes("extension host not started") || msg.includes("host stopping") || msg.includes("transport") || msg.includes("pipe") || msg.includes("spawn")
+  return (
+    msg.includes("extension host not started") ||
+    msg.includes("host stopping") ||
+    msg.includes("transport") ||
+    msg.includes("pipe") ||
+    msg.includes("spawn")
+  )
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null ? value as Record<string, unknown> : undefined
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined
 }
 
 function isOwner(value: unknown): value is ExtensionTabRecord["owner"] {
   const owner = asRecord(value)
   if (!owner) return false
   if (owner.kind === "user") return true
-  return owner.kind === "agent" && typeof owner.sessionId === "string"
+  return (
+    (owner.kind === "agent" && typeof owner.sessionId === "string") ||
+    (owner.kind === "external" && typeof owner.principalId === "string")
+  )
 }

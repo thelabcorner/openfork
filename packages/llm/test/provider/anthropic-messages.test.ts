@@ -1215,3 +1215,58 @@ describe("Anthropic Messages route", () => {
     }),
   )
 })
+
+describe("Anthropic Messages Console economics witness", () => {
+  it.effect("captures final message_delta usage.opencode and strips it from anthropic metadata", () =>
+    Effect.gen(function* () {
+      const body = sseEvents(
+        { type: "message_start", message: { usage: { input_tokens: 5 } } },
+        {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn" },
+          usage: {
+            output_tokens: 2,
+            cost: 0,
+            opencode: { allowance: 2, list_cost: 0.5, billing_source: "go", estimated: true },
+          },
+        },
+      )
+      const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(body)))
+
+      expect(response.usage?.economics).toMatchObject({
+        allowance: 2,
+        listCost: 0.5,
+        cost: 0,
+        billingSource: "go",
+        estimated: true,
+      })
+      expect(response.usage?.providerMetadata?.anthropic).not.toHaveProperty("cost")
+      expect(response.usage?.providerMetadata?.anthropic).not.toHaveProperty("opencode")
+    }),
+  )
+
+  it.effect("preserves the witness across the message_start/message_delta merge", () =>
+    Effect.gen(function* () {
+      const body = sseEvents(
+        {
+          type: "message_start",
+          message: {
+            usage: {
+              input_tokens: 5,
+              cost: 0,
+              opencode: { allowance: 0, billing_source: "go-plus" },
+            },
+          },
+        },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+      )
+      const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(body)))
+
+      expect(response.usage?.economics).toMatchObject({
+        allowance: 0,
+        cost: 0,
+        billingSource: "go-plus",
+      })
+    }),
+  )
+})

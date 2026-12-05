@@ -110,6 +110,7 @@ const usageLayer = Layer.succeed(
     modelProfile: () => Effect.die("unused"),
     pricingCatalog: () => Effect.die("unused"),
     sessionContext: () => Effect.die("unused"),
+    sessionUsage: (sessionID) => Effect.die("agent generate fixture must not read session usage (" + sessionID + ")"),
     recordMaintenance: (input) =>
       Effect.sync(() => {
         maintenance.push(input)

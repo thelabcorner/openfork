@@ -27,6 +27,9 @@ export const MODEL_OPUS = "claude-opus-4-6"
 export const MODEL_HAIKU = "claude-haiku-4-5-20251001"
 export const MODEL_CODEX = "claude-codex-4-5"
 
+/** Suffix of a fast-mode catalog entry; the SDK receives the plain model id. */
+export const FAST_MODEL_SUFFIX = ":fast"
+
 // Legacy moving aliases retained only for reference migration. They are NOT
 // members of the first-party subscription catalog; that catalog is derived
 // from Agent SDK supportedModels() below.
@@ -146,6 +149,10 @@ export interface ClaudeModelInfo {
   readonly releaseDate: string
   readonly contextLimit: number
   readonly outputLimit: number
+  /** Concrete SDK model id for a derived catalog row such as fast mode. */
+  readonly resolvedId?: string
+  /** Runs in Claude Code fast mode; `resolvedId` is the plain catalog row. */
+  readonly fast?: boolean
 }
 
 export const MODEL_METADATA: Record<string, ClaudeModelInfo> = {
@@ -342,8 +349,9 @@ export const MODEL_METADATA: Record<string, ClaudeModelInfo> = {
     capabilities: CLAUDE_CAPABILITIES,
     variants: effortVariants(ADAPTIVE_EFFORTS),
     releaseDate: "",
-    contextLimit: LIMIT_200K.context,
-    outputLimit: LIMIT_200K.output,
+    // Sonnet 5 and 5.5 run with their full 1M window (openchamber v1.4.2).
+    contextLimit: LIMIT_1M.context,
+    outputLimit: LIMIT_1M.output,
   },
   [MODEL_HAIKU_5_5]: {
     id: MODEL_HAIKU_5_5,
@@ -375,10 +383,14 @@ export interface ClaudeSdkModelRow {
   readonly displayName?: string
   readonly resolvedModel?: string
   readonly supportedEffortLevels?: readonly string[]
+  readonly supportsFastMode?: boolean
+  /** Observed via SDK getContextUsage({ detail: "summary" }); raw context capacity. */
+  readonly contextWindow?: number
 }
 
-// Invalidate v1 rows: older Haiku 5.5 snapshots advertised a false 200K window.
-const SUBSCRIPTION_CACHE_VERSION = 2
+// Invalidate older rows: v1.4.2 corrected Haiku/Sonnet 1M windows;
+// v1.7.0 moved Opus/Fable 5.x from legacy [1m] IDs to plain 1M IDs.
+const SUBSCRIPTION_CACHE_VERSION = 4
 export const CLAUDE_SUBSCRIPTION_MODEL_REFRESH_MS = 10 * 60_000
 const SUBSCRIPTION_CACHE_MAX_MODELS = 64
 const SUBSCRIPTION_CACHE_FILE = "claude-subscription-models.json"
@@ -386,12 +398,56 @@ const SUBSCRIPTION_CACHE_FILE = "claude-subscription-models.json"
 interface SubscriptionCache {
   readonly version: typeof SUBSCRIPTION_CACHE_VERSION
   readonly fetchedAt: number
+  /** Non-secret account binding for this catalog. Never credentials. */
+  readonly accountFingerprint?: string
   readonly models: Record<string, ClaudeModelInfo>
 }
+
+export type SubscriptionAccountBinding =
+  | { readonly state: "unknown" }
+  | { readonly state: "signed-out" }
+  | { readonly state: "account"; readonly fingerprint: string }
 
 let subscriptionCacheLoaded = false
 let subscriptionCache: SubscriptionCache | undefined
 let subscriptionCatalogRevision = 0
+let subscriptionAccountBinding: SubscriptionAccountBinding = { state: "unknown" }
+
+/**
+ * Record which CLI account an explicit auth-status observation applies to.
+ * This is a non-secret binding, not a credential. `unknown` means no explicit
+ * observation has happened yet; `signed-out` invalidates every cached catalog.
+ */
+export function bindClaudeSubscriptionAccount(input: {
+  readonly loggedIn: boolean
+  readonly fingerprint?: string
+}): void {
+  const next: SubscriptionAccountBinding = !input.loggedIn
+    ? { state: "signed-out" }
+    : input.fingerprint
+      ? { state: "account", fingerprint: input.fingerprint }
+      : { state: "unknown" }
+  const unchanged =
+    next.state === subscriptionAccountBinding.state &&
+    (next.state !== "account" ||
+      next.fingerprint === (subscriptionAccountBinding as { fingerprint?: string }).fingerprint)
+  if (unchanged) return
+  subscriptionAccountBinding = next
+  // Provider materialization observes this revision to drop a catalog that no
+  // longer belongs to the current account.
+  subscriptionCatalogRevision += 1
+}
+
+export function claudeSubscriptionAccountBinding(): SubscriptionAccountBinding {
+  return subscriptionAccountBinding
+}
+
+function cacheMatchesAccountBinding(cache: SubscriptionCache): boolean {
+  const binding = subscriptionAccountBinding
+  if (binding.state === "unknown") return true
+  if (binding.state === "signed-out") return false
+  return cache.accountFingerprint === binding.fingerprint
+}
 
 function isTestEnv() {
   return process.env.NODE_ENV === "test" || !!process.env.BUN_TEST || !!process.env.OPENCODE_TEST_HOME || !!process.env.VITEST
@@ -417,7 +473,9 @@ function validCachedModel(value: unknown): value is ClaudeModelInfo {
     Number.isFinite(model.outputLimit) &&
     model.outputLimit > 0 &&
     !!model.capabilities &&
-    typeof model.variants === "object"
+    typeof model.variants === "object" &&
+    (model.fast === undefined || typeof model.fast === "boolean") &&
+    (model.resolvedId === undefined || validModelID(model.resolvedId))
   )
 }
 
@@ -437,7 +495,12 @@ function loadSubscriptionCache() {
       return
     if (entries.length === 0 || entries.length > SUBSCRIPTION_CACHE_MAX_MODELS) return
     if (!entries.every(([id, model]) => id === model.id && validCachedModel(model))) return
-    subscriptionCache = parsed
+    const accountFingerprint =
+      typeof parsed.accountFingerprint === "string" && /^[a-f0-9]{24}$/.test(parsed.accountFingerprint)
+        ? parsed.accountFingerprint
+        : undefined
+    if (parsed.accountFingerprint !== undefined && !accountFingerprint) return
+    subscriptionCache = accountFingerprint ? { ...parsed, accountFingerprint } : parsed
     // Process-local change detector for Provider's per-instance materialization.
     // The exact persisted timestamp is irrelevant; non-zero means "loaded".
     subscriptionCatalogRevision = 1
@@ -469,7 +532,11 @@ function persistSubscriptionCache(cache: SubscriptionCache) {
 
 export function claudeSubscriptionCatalogNeedsRefresh(now = Date.now()): boolean {
   loadSubscriptionCache()
-  return !subscriptionCache || now - subscriptionCache.fetchedAt >= CLAUDE_SUBSCRIPTION_MODEL_REFRESH_MS
+  return (
+    !subscriptionCache ||
+    !cacheMatchesAccountBinding(subscriptionCache) ||
+    now - subscriptionCache.fetchedAt >= CLAUDE_SUBSCRIPTION_MODEL_REFRESH_MS
+  )
 }
 
 /** Process-local revision of the account-authoritative subscription catalog. */
@@ -504,12 +571,16 @@ export function claudeFallbackCatalogID(fallback: string, original: string): str
   return normalized
 }
 
+// Verified against OpenChamber opencode-claude v1.7.0 (2026-10-30).
+// Opus/Fable 5.x are 1M under their plain IDs; Opus 4.6 offers an
+// optional [1m] variant. Sonnet 4.6's paid-only 1M variant must not
+// be exposed through the subscription picker.
 const ONE_M_FAMILIES: ReadonlyArray<{ match: RegExp; mode: "default" | "optional" | "fixed" }> = [
-  { match: /^claude-fable-5/, mode: "default" },
-  { match: /^claude-opus-5/, mode: "default" },
-  { match: /^claude-opus-4-6/, mode: "default" },
+  { match: /^claude-fable-5/, mode: "fixed" },
+  { match: /^claude-opus-5/, mode: "fixed" },
+  { match: /^claude-opus-4-6/, mode: "optional" },
   { match: /^claude-opus-4-[78]/, mode: "fixed" },
-  { match: /^claude-sonnet-(5|4-6)/, mode: "optional" },
+  { match: /^claude-sonnet-5/, mode: "fixed" },
   { match: /^claude-haiku-5/, mode: "fixed" },
 ]
 
@@ -591,23 +662,49 @@ export function claudeSubscriptionModelsFromSdk(
     if (!/^claude-/i.test(base)) continue
     const efforts = (row.supportedEffortLevels ?? []).filter(isClaudeEffort)
     const name = modelNameFromId(base) ?? row.displayName?.trim() ?? base
+    // Native OpenCode probes the CLI's actual raw context capacity. Prefer
+    // measured limits over historical, potentially outdated family heuristics.
+    const observedContext = Number.isSafeInteger(row.contextWindow) && row.contextWindow! >= 8_192 && row.contextWindow! <= 10_000_000
+      ? row.contextWindow
+      : undefined
     const explicitOneM = /\[1m\]$/i.test(value) || /\[1m\]$/i.test(resolved)
     const rule = explicitOneM ? { mode: "default" as const } : ONE_M_FAMILIES.find((item) => item.match.test(base))
 
     if (rule?.mode === "default") {
-      add(`${base}[1m]`, name, LIMIT_1M.context, LIMIT_1M.output, efforts)
+      add(`${base}[1m]`, name, observedContext ?? LIMIT_1M.context, LIMIT_1M.output, efforts)
       continue
     }
     if (rule?.mode === "fixed") {
-      add(base, name, LIMIT_1M.context, LIMIT_1M.output, efforts)
+      add(base, name, observedContext ?? LIMIT_1M.context, LIMIT_1M.output, efforts)
       continue
     }
     if (rule?.mode === "optional") {
-      add(base, name, LIMIT_200K.context, LIMIT_200K.output, efforts)
+      add(base, name, observedContext ?? LIMIT_200K.context, LIMIT_200K.output, efforts)
       add(`${base}[1m]`, `${name} (1M)`, LIMIT_1M.context, LIMIT_1M.output, efforts)
       continue
     }
-    add(base, name, LIMIT_200K.context, LIMIT_200K.output, efforts)
+    add(base, name, observedContext ?? LIMIT_200K.context, LIMIT_200K.output, efforts)
+  }
+
+  // Fast mode is a separate picker entry, not a different transcript model.
+  // The SDK still receives `resolvedId`; only the settings flag changes.
+  const fastFamilies = new Set(
+    rows
+      .filter((row) => row?.supportsFastMode === true)
+      .map((row) => normalizeClaudeModelID((row.resolvedModel || row.value || "").trim().replace(/\[1m\]$/i, "")))
+      .filter((id) => id && id !== "default" && /^claude-/i.test(id)),
+  )
+  for (const model of Object.values(out)) {
+    if (!fastFamilies.has(model.id.replace(/\[1m\]$/i, ""))) continue
+    const id = `${model.id}${FAST_MODEL_SUFFIX}`
+    if (out[id]) continue
+    out[id] = {
+      ...model,
+      id,
+      name: `${model.name} Fast`,
+      resolvedId: model.id,
+      fast: true,
+    }
   }
   return out
 }
@@ -657,7 +754,7 @@ function emergencySubscriptionModels(modelsDev?: ModelsDev.Provider): Record<str
 
 export function getClaudeSubscriptionModelMetadata(modelsDev?: ModelsDev.Provider): Record<string, ClaudeModelInfo> {
   loadSubscriptionCache()
-  if (subscriptionCache && Object.keys(subscriptionCache.models).length) {
+  if (subscriptionCache && cacheMatchesAccountBinding(subscriptionCache) && Object.keys(subscriptionCache.models).length) {
     return Object.fromEntries(
       Object.entries(subscriptionCache.models).map(([id, cached]) => {
         const source = modelDevEntry(modelsDev, id)
@@ -679,13 +776,28 @@ export function getClaudeSubscriptionModelMetadata(modelsDev?: ModelsDev.Provide
   return emergencySubscriptionModels(modelsDev)
 }
 
-export function recordClaudeSubscriptionModels(rows: readonly ClaudeSdkModelRow[], now = Date.now()): boolean {
+export function recordClaudeSubscriptionModels(
+  rows: readonly ClaudeSdkModelRow[],
+  now = Date.now(),
+  accountFingerprint?: string,
+): boolean {
   const models = claudeSubscriptionModelsFromSdk(rows)
   const size = Object.keys(models).length
   if (size === 0 || size > SUBSCRIPTION_CACHE_MAX_MODELS) return false
   loadSubscriptionCache()
-  const changed = JSON.stringify(subscriptionCache?.models ?? {}) !== JSON.stringify(models)
-  subscriptionCache = { version: SUBSCRIPTION_CACHE_VERSION, fetchedAt: now, models }
+  if (accountFingerprint) bindClaudeSubscriptionAccount({ loggedIn: true, fingerprint: accountFingerprint })
+  const bindingFingerprint =
+    accountFingerprint ??
+    (subscriptionAccountBinding.state === "account" ? subscriptionAccountBinding.fingerprint : undefined)
+  const changed =
+    JSON.stringify(subscriptionCache?.models ?? {}) !== JSON.stringify(models) ||
+    subscriptionCache?.accountFingerprint !== bindingFingerprint
+  subscriptionCache = {
+    version: SUBSCRIPTION_CACHE_VERSION,
+    fetchedAt: now,
+    ...(bindingFingerprint ? { accountFingerprint: bindingFingerprint } : {}),
+    models,
+  }
   persistSubscriptionCache(subscriptionCache)
   if (changed) subscriptionCatalogRevision += 1
   return changed
@@ -694,6 +806,7 @@ export function recordClaudeSubscriptionModels(rows: readonly ClaudeSdkModelRow[
 export function resetClaudeSubscriptionModelCacheForTest() {
   subscriptionCacheLoaded = true
   subscriptionCache = undefined
+  subscriptionAccountBinding = { state: "unknown" }
   subscriptionCatalogRevision += 1
 }
 
@@ -702,6 +815,10 @@ export function resolveAlias(alias: string): string | undefined {
   const normalized = alias.trim()
   const subscription = getClaudeSubscriptionModelMetadata()
   if (subscription[normalized]) return normalized
+  // Migrate saved selections from pre-v1.7 catalogs only when the canonical
+  // plain/fast row is present. Never strip a genuinely optional [1m] choice.
+  const legacyOneM = normalized.replace(/\[1m\](?=:fast$|$)/i, "")
+  if (legacyOneM !== normalized && subscription[legacyOneM]) return legacyOneM
 
   const family =
     normalized === "sonnet" || normalized === "claude/sonnet"
@@ -715,10 +832,17 @@ export function resolveAlias(alias: string): string | undefined {
             : undefined
   if (family) {
     const candidates = Object.values(subscription)
-      .filter((model) => model.family === family)
+      .filter((model) => model.family === family && model.fast !== true)
       .sort((a, b) => {
         const aOneM = /\[1m\]$/i.test(a.id)
         const bOneM = /\[1m\]$/i.test(b.id)
+        // Choose the newest advertised model generation first. A base-window
+        // preference applies only within the same generation; otherwise an
+        // older base row would incorrectly outrank a newer 1M-only model.
+        const aBase = a.id.replace(/\[1m\]$/i, "")
+        const bBase = b.id.replace(/\[1m\]$/i, "")
+        const versionOrder = bBase.localeCompare(aBase, undefined, { numeric: true })
+        if (versionOrder !== 0) return versionOrder
         if (aOneM !== bOneM) return aOneM ? 1 : -1
         return b.id.localeCompare(a.id, undefined, { numeric: true })
       })
@@ -728,6 +852,20 @@ export function resolveAlias(alias: string): string | undefined {
 
   if (MODEL_IDS.includes(normalized)) return normalized
   return ALIASES[normalized] ?? undefined
+}
+
+/**
+ * Resolve a picker row to the concrete Agent SDK model plus its speed mode.
+ * Fast rows keep their own catalog identity but must never be sent to the SDK
+ * as a model id: the CLI expects the plain model and `settings.fastMode`.
+ */
+export function claudeRuntimeModelSelection(modelID: string): { modelID: string; fast: boolean } {
+  const canonical = resolveAlias(modelID) ?? modelID
+  const meta = getClaudeSubscriptionModelMetadata()[canonical] ?? MODEL_METADATA[canonical]
+  const suffixFast = canonical.endsWith(FAST_MODEL_SUFFIX)
+  const fast = meta?.fast === true || suffixFast
+  const resolved = meta?.resolvedId ?? (suffixFast ? canonical.slice(0, -FAST_MODEL_SUFFIX.length) : canonical)
+  return { modelID: resolved || canonical, fast }
 }
 
 // Return true if the model ID is a Claude-family model.

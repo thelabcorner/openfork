@@ -88,6 +88,10 @@ export interface CohortSnapshot {
   readonly supervisionGroupID: string
   readonly workers: ReadonlyArray<WorkerSnapshot>
   readonly bounded: true
+  /** Ambiguous unscoped group label: provide supervisorSessionID to view workers. */
+  readonly scopeAmbiguous?: true
+  /** Parent overview spans several cohorts; supervisionGroupID is intentionally blank. */
+  readonly multipleGroups?: true
 }
 
 export type SupervisionTrigger =
@@ -96,12 +100,18 @@ export type SupervisionTrigger =
   | "worker_cancelled"
   | "worker_blocked_permission"
   | "worker_blocked_question"
+  | "worker_task_question"
+  | "worker_task_revision"
   | "worker_tool_failure"
   | "worker_status_changed"
   | "worker_terminal_evidence"
   | "worker_stalled"
 
 export interface Interface extends SupervisorRegistry {
+  /** Host-only durable Task question; not the human Question blocker. */
+  readonly notifyTaskQuestion: NonNullable<SupervisorRegistry["notifyTaskQuestion"]>
+  /** Host-only material Task finding correction, never child-authored body. */
+  readonly notifyTaskRevision: NonNullable<SupervisorRegistry["notifyTaskRevision"]>
   /** Adopt an already-running detached worker into active supervision (plan §22.1). */
   readonly adopt: (input: import("./subagent-supervision-contract").SupervisorRegistration) => Effect.Effect<void>
   /** Drop active supervision while leaving the worker detached (plan §22.2). */
@@ -164,6 +174,9 @@ type ChildActivity = {
 }
 
 type CohortState = {
+  /** Coalescing identity is the exact parent Session PLUS group label. */
+  readonly supervisorSessionID: string
+  readonly supervisionGroupID: string
   debounceFiber: Fiber.Fiber<void> | undefined
   readonly pendingTriggers: Set<SupervisionTrigger>
   wakes: number
@@ -177,6 +190,11 @@ type State = {
   readonly scope: Scope.Scope
 }
 
+/** Parent+group is the coalescing authority; display group labels alone are not. */
+function cohortKey(input: Pick<LiveRegistration, "supervisorSessionID" | "supervisionGroupID">): string {
+  return JSON.stringify([input.supervisorSessionID, input.supervisionGroupID])
+}
+
 /** Triggers that warrant waking the supervisor. All of these are meaningful. */
 const MEANINGFUL_TRIGGERS: ReadonlySet<SupervisionTrigger> = new Set([
   "worker_completed",
@@ -184,6 +202,8 @@ const MEANINGFUL_TRIGGERS: ReadonlySet<SupervisionTrigger> = new Set([
   "worker_cancelled",
   "worker_blocked_permission",
   "worker_blocked_question",
+  "worker_task_question",
+  "worker_task_revision",
   "worker_tool_failure",
   "worker_status_changed",
   "worker_terminal_evidence",
@@ -473,6 +493,9 @@ const make = Effect.gen(function* () {
       const registrations = new Map<string, LiveRegistration>()
 
       for (const registration of s.byChild.values()) {
+        // Parent-scoped inspection must not include another supervisor\'s live
+        // registrations, even when cohorts share a display/group identifier.
+        if (input.supervisorSessionID && registration.supervisorSessionID !== input.supervisorSessionID) continue
         if (input.supervisionGroupID && registration.supervisionGroupID !== input.supervisionGroupID) continue
         registrations.set(registration.childSessionID, registration)
       }
@@ -481,11 +504,17 @@ const make = Effect.gen(function* () {
         const children = yield* sessions.children(SessionID.make(input.supervisorSessionID)).pipe(
           Effect.catchCause(() => Effect.succeed([] as const)),
         )
-        for (const child of children.slice(0, MAX_COHORT_WORKERS)) {
+        for (const child of children) {
           const envelope = SubagentSupervisionMetadata.taskDelegation(child.metadata)
           if (!envelope) continue
+          // taskDelegation is caller-replaceable presentation metadata, not
+          // producer authority: accept only a parent-consistent relationship.
+          if (envelope.supervisorSessionID !== input.supervisorSessionID) continue
           if (input.supervisionGroupID && envelope.supervisionGroupID !== input.supervisionGroupID) continue
           if (registrations.has(child.id)) continue
+          // Presentation cap applies after the cohort/owner filter, otherwise
+          // 64 unrelated siblings can hide every worker in the target cohort.
+          if (registrations.size >= MAX_COHORT_WORKERS) break
           registrations.set(child.id, {
             supervisorSessionID: envelope.supervisorSessionID,
             childSessionID: child.id,
@@ -502,14 +531,34 @@ const make = Effect.gen(function* () {
 
     const snapshot: Interface["snapshot"] = Effect.fn("SubagentSupervision.snapshot")(function* (input) {
       const { liveByChild, registrations } = yield* reconstruct(input ?? {})
+      // A group label is not a parent authority. Avoid presenting children of
+      // multiple parents as if they were one parent-owned Task cohort. No
+      // worker details are projected until the caller supplies an exact parent.
+      if (!input?.supervisorSessionID &&
+        new Set(Array.from(registrations.values(), (item) => item.supervisorSessionID)).size > 1) {
+        return {
+          supervisorSessionID: "",
+          supervisionGroupID: input?.supervisionGroupID ?? "",
+          workers: [],
+          bounded: true,
+          scopeAmbiguous: true,
+        }
+      }
       const workers: WorkerSnapshot[] = []
-      let group = input?.supervisionGroupID ?? ""
-      for (const registration of Array.from(registrations.values()).slice(0, MAX_COHORT_WORKERS)) {
-        if (!group) group = registration.supervisionGroupID
+      const records = Array.from(registrations.values())
+      const cohortNames = new Set(records.map((row) => row.supervisionGroupID))
+      const group = input?.supervisionGroupID ?? (cohortNames.size === 1 ? records[0]!.supervisionGroupID : "")
+      for (const registration of records.slice(0, MAX_COHORT_WORKERS)) {
         workers.push(yield* workerSnapshot(registration, liveByChild.has(registration.childSessionID) ? "live" : "unknown_runtime"))
       }
       const supervisorSessionID = input?.supervisorSessionID ?? workers[0]?.supervisorSessionID ?? ""
-      return { supervisorSessionID, supervisionGroupID: group, workers, bounded: true }
+      return {
+        supervisorSessionID,
+        supervisionGroupID: group,
+        workers,
+        bounded: true,
+        ...(cohortNames.size > 1 ? { multipleGroups: true as const } : {}),
+      }
     })
 
     const registrations: Interface["registrations"] = Effect.fn("SubagentSupervision.registrations")(function* () {
@@ -526,12 +575,15 @@ const make = Effect.gen(function* () {
     // -----------------------------------------------------------------------
 
     const registerLive = (s: State, registration: LiveRegistration) => {
+      const key = cohortKey(registration)
       s.byChild.set(registration.childSessionID, registration)
-      const index = s.childIndexByGroup.get(registration.supervisionGroupID) ?? new Set<string>()
+      const index = s.childIndexByGroup.get(key) ?? new Set<string>()
       index.add(registration.childSessionID)
-      s.childIndexByGroup.set(registration.supervisionGroupID, index)
-      if (!s.cohorts.has(registration.supervisionGroupID)) {
-        s.cohorts.set(registration.supervisionGroupID, {
+      s.childIndexByGroup.set(key, index)
+      if (!s.cohorts.has(key)) {
+        s.cohorts.set(key, {
+          supervisorSessionID: registration.supervisorSessionID,
+          supervisionGroupID: registration.supervisionGroupID,
           debounceFiber: undefined,
           pendingTriggers: new Set(),
           wakes: 0,
@@ -540,7 +592,10 @@ const make = Effect.gen(function* () {
     }
 
     const register: Interface["register"] = Effect.fn("SubagentSupervision.register")(function* (input) {
-      registerLive(yield* data(), {
+      const s = yield* data()
+      const prior = s.byChild.get(input.childSessionID)
+      if (prior && cohortKey(prior) !== cohortKey(input)) yield* dropLive(s, input.childSessionID)
+      registerLive(s, {
         supervisorSessionID: input.supervisorSessionID,
         childSessionID: input.childSessionID,
         supervisionGroupID: input.supervisionGroupID,
@@ -554,7 +609,10 @@ const make = Effect.gen(function* () {
     // already exists; we only establish active oversight. It never restarts the
     // child (plan §22.1).
     const adopt: Interface["adopt"] = Effect.fn("SubagentSupervision.adopt")(function* (input) {
-      registerLive(yield* data(), {
+      const s = yield* data()
+      const prior = s.byChild.get(input.childSessionID)
+      if (prior && cohortKey(prior) !== cohortKey(input)) yield* dropLive(s, input.childSessionID)
+      registerLive(s, {
         supervisorSessionID: input.supervisorSessionID,
         childSessionID: input.childSessionID,
         supervisionGroupID: input.supervisionGroupID,
@@ -569,17 +627,18 @@ const make = Effect.gen(function* () {
       s.byChild.delete(childSessionID)
       s.activity.delete(childSessionID)
       if (!registration) return
-      const index = s.childIndexByGroup.get(registration.supervisionGroupID)
+      const key = cohortKey(registration)
+      const index = s.childIndexByGroup.get(key)
       index?.delete(childSessionID)
       if (index && index.size === 0) {
-        s.childIndexByGroup.delete(registration.supervisionGroupID)
-        const cohort = s.cohorts.get(registration.supervisionGroupID)
+        s.childIndexByGroup.delete(key)
+        const cohort = s.cohorts.get(key)
         if (cohort?.debounceFiber) {
           const fiber = cohort.debounceFiber
           cohort.debounceFiber = undefined
           yield* Fiber.interrupt(fiber).pipe(Effect.ignore)
         }
-        s.cohorts.delete(registration.supervisionGroupID)
+        s.cohorts.delete(key)
       }
     })
 
@@ -619,36 +678,35 @@ const make = Effect.gen(function* () {
       })
     })
 
-    const flushCohort = Effect.fn("SubagentSupervision.flushCohort")(function* (supervisionGroupID: string) {
+    const flushCohort = Effect.fn("SubagentSupervision.flushCohort")(function* (key: string) {
       const s = yield* data()
-      const cohort = s.cohorts.get(supervisionGroupID)
-      if (!cohort) return
+      const cohort = s.cohorts.get(key)
+      if (!cohort || !s.childIndexByGroup.get(key)?.size) return
       const triggers = Array.from(cohort.pendingTriggers)
       cohort.pendingTriggers.clear()
       cohort.debounceFiber = undefined
       if (triggers.length === 0) return
-      const registration = Array.from(s.byChild.values()).find(
-        (item) => item.supervisionGroupID === supervisionGroupID,
-      )
-      if (!registration) return
+      // Never infer the wake target from "first worker with this group label".
+      // A different supervisor may use the same display identifier.
       cohort.wakes++
       yield* wakeSupervisor({
-        supervisorSessionID: registration.supervisorSessionID,
-        supervisionGroupID,
+        supervisorSessionID: cohort.supervisorSessionID,
+        supervisionGroupID: cohort.supervisionGroupID,
         triggers,
       })
       yield* Effect.logInfo("supervision wake emitted", {
-        group: supervisionGroupID,
+        supervisorSessionID: cohort.supervisorSessionID,
+        group: cohort.supervisionGroupID,
         triggers,
       })
     })
 
-    const scheduleFlush = Effect.fn("SubagentSupervision.scheduleFlush")(function* (supervisionGroupID: string) {
+    const scheduleFlush = Effect.fn("SubagentSupervision.scheduleFlush")(function* (key: string) {
       const s = yield* data()
-      const cohort = s.cohorts.get(supervisionGroupID)
+      const cohort = s.cohorts.get(key)
       if (!cohort || cohort.debounceFiber) return
       cohort.debounceFiber = yield* Effect.sleep(`${DEBOUNCE_MS} millis`).pipe(
-        Effect.andThen(flushCohort(supervisionGroupID)),
+        Effect.andThen(flushCohort(key)),
         Effect.forkIn(s.scope, { startImmediately: true }),
       )
     })
@@ -670,17 +728,58 @@ const make = Effect.gen(function* () {
       // read/grep/read produces ZERO wakes (plan §17.1, §41).
       if (!isMeaningfulTrigger(input.trigger)) return
 
-      const cohort = s.cohorts.get(registration.supervisionGroupID)
+      const key = cohortKey(registration)
+      const cohort = s.cohorts.get(key)
       if (!cohort) return
       cohort.pendingTriggers.add(input.trigger)
-      yield* scheduleFlush(registration.supervisionGroupID)
+      yield* scheduleFlush(key)
+    })
+
+    /** Only the previously admitted Core Task receipt may request this wake. */
+    const notifyTaskQuestion: Interface["notifyTaskQuestion"] = Effect.fn(
+      "SubagentSupervision.notifyTaskQuestion",
+    )(function* (input) {
+      const s = yield* data()
+      const registration = s.byChild.get(input.childSessionID)
+      // A guessed child ID or an outdated group label is never wake authority.
+      // Direct Task feedback already validated parent/child in the Core writer;
+      // re-check the exact registered parent before routing the notification.
+      if (!registration ||
+        registration.mode !== "supervisor" ||
+        registration.supervisorSessionID !== input.parentSessionID) return
+      yield* childChanged({
+        childSessionID: input.childSessionID,
+        trigger: "worker_task_question",
+      })
+    })
+
+    /** A corrected finding is important to the original supervisor, but
+     * must not create an independent wake owner or copy the untrusted body. */
+    const notifyTaskRevision: Interface["notifyTaskRevision"] = Effect.fn(
+      "SubagentSupervision.notifyTaskRevision",
+    )(function* (input) {
+      const s = yield* data()
+      const registration = s.byChild.get(input.childSessionID)
+      if (!registration ||
+        registration.mode !== "supervisor" ||
+        registration.supervisorSessionID !== input.parentSessionID) return
+      yield* childChanged({
+        childSessionID: input.childSessionID,
+        trigger: "worker_task_revision",
+      })
     })
 
     const wakeCount: Interface["wakeCount"] = Effect.fn("SubagentSupervision.wakeCount")(function* (
       supervisionGroupID,
     ) {
       const s = yield* data()
-      return s.cohorts.get(supervisionGroupID)?.wakes ?? 0
+      // Group-only diagnostics aggregate wake counts; actual wake routing
+      // always uses the composite (supervisorSessionID, groupID) identity.
+      let wakes = 0
+      for (const cohort of s.cohorts.values()) {
+        if (cohort.supervisionGroupID === supervisionGroupID) wakes += cohort.wakes
+      }
+      return wakes
     })
 
     // -----------------------------------------------------------------------
@@ -732,6 +831,8 @@ const make = Effect.gen(function* () {
       snapshot,
       registrations,
       childChanged,
+      notifyTaskQuestion,
+      notifyTaskRevision,
       wakeSupervisor,
       wakeCount,
     } satisfies Interface

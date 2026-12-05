@@ -6,14 +6,21 @@ do not all persist the same type of selection.
 
 ## Authoritative path
 
-Hosted Zen/Go account policy lives in the provider-route intent and durable
-session routing domain. The selector consumes the model catalog plus existing
-quota/account projections; it does not decide which account executes a turn.
-The selection path is:
+Account policy lives in the provider-route intent and durable session routing
+domain. The selector consumes the model catalog plus existing quota/account
+projections; it does not decide which account executes a turn. The selection
+path is:
 
 `ProviderRouteIntent` (Schema) → persisted session/composer selection →
 provider-route resolver (Core / V1 bridge) → account binding/lease →
 selector's model state capability → account submenu.
+
+WorkBuddy has one additional provider-owned hop: its bare model selection and
+strategy intent reach `packages/opencode/src/plugin/workbuddy.ts`, whose
+`AccountRouter` owns the live WorkBuddy account roster and execution binding.
+The loopback transport receives the strategy through an internal
+`x-workbuddy-routing-strategy` header projected from the persisted Session
+message; it is not part of the upstream Tencent body or a public wire contract.
 
 The presentation boundary is `model-hosted-account-selection.ts`. Its
 `hostedAccountRoutingStrategies` and `showAccountSubmenu` predicates must be
@@ -21,22 +28,22 @@ used consistently for submenu rendering **and** pooled-tooltip suppression.
 
 ## Invariants
 
-- Hosted `opencode` / `opencode-go` with persistent `routeIntent` and more than
-  one live account: offer exactly **Adaptive** and **Round Robin** as strategies,
-  and offer independent explicit account pinning. Account routes remain sticky across ordinary
-  healthy Session steps, but an explicit change of strategy triggers a fresh
-  transactional policy selection and updates the binding mode. Explicitly
-  switching from a manual pin to a strategy releases that pin and selects
-  under the chosen strategy. A missing unqualified catalog entry does **not**
-  change which strategies are available.
-- Hosted strategy choices (Adaptive / Round Robin) are offered only when the
-  live account roster has **more than one** account. With zero or one
-  account/key there is nothing to route across, so the Routing section is
-  omitted (the submenu falls back to the Provider default row). Account *pins*
-  follow the submenu gate, not the strategy gate. Rendering must not fabricate
-  accounts or credential identities. Direct-provider and model-only pickers
-  retain their existing capability gates.
-- **Only Adaptive and Round Robin exist as hosted automatic account-selection
+- Account-routing providers (`opencode`, `opencode-go`, and `workbuddy`) with a
+  persistent `routeIntent` and more than one live account: offer exactly
+  **Adaptive** and **Round Robin** as strategies, and offer independent explicit
+  account pinning. Account routes remain sticky across ordinary healthy Session
+  steps, but an explicit change of strategy triggers a fresh account selection
+  and updates the binding mode. Explicitly switching from a manual pin to a
+  strategy releases that pin and selects under the chosen strategy. A missing
+  unqualified catalog entry does **not** change which strategies are available.
+- Strategy choices (Adaptive / Round Robin) are offered only when the live
+  account roster has **more than one** account. With zero or one account/key
+  there is nothing to route across, so the Routing section is omitted. This rule
+  applies to hosted Zen/Go and WorkBuddy alike. Account *pins* follow the submenu
+  gate, not the strategy gate. Rendering must not fabricate accounts or
+  credential identities. Direct-provider and model-only pickers retain their
+  existing capability gates.
+- **Only Adaptive and Round Robin exist as automatic account-selection
   policies.** Their common wire intent is `routeIntent.kind: "strategy"`;
   its `strategy` field selects `adaptive` or `round-robin`, and omission
   defaults to Adaptive. Shared Schema `ProviderRouteIntent.effectiveStrategy`
@@ -48,20 +55,64 @@ used consistently for submenu rendering **and** pooled-tooltip suppression.
   is upstream Public transport selection. Neither is an account-routing
   strategy. Internal Core routing modes (`concentrate`,
   `session-round-robin`, `round-robin`) are implementation mechanisms, not
-  additional model-picker policies. Hosted Adaptive maps to `concentrate`,
-  prioritizing eligible accounts by time-adjusted allowance urgency and usage;
+  additional model-picker policies. Hosted Zen/Go Adaptive maps to `concentrate`,
+  concentrating new assignments on already-used eligible accounts;
   Round Robin maps to `round-robin` and ignores quota-ranking bias.
-- The shared runtime ignores hosted routing-strategy hints for unrelated
+  Fresh OpenCode Go quota observations rank used percentage, monthly first,
+  weekly second, and five-hour third. Only windows observed across the entire
+  suitable candidate pool are compared. Adaptive avoids assigning new work to
+  accounts with under 5% headroom in any observed window while another account
+  has sufficient headroom; this is a soft buffer, not a hard cap.
+  A materially imminent expiry can override concentration, with monthly
+  (within 24h), weekly (within 6h), then five-hour (within 30m) priority;
+  the remaining-fraction-times-proximity score must reach 0.15 and the
+  competing reset must be over twice as soon as the concentrated account's.
+  An already-material expiry on that account is protected before shorter
+  windows are considered. Missing or stale windows remain unknown rather than
+  being treated as unused or exhausted.
+  Fresh observed exhaustion makes a Go compatibility key ineligible; normal
+  healthy Session bindings remain sticky unless the existing route health
+  machinery requires failover. No demand forecasting or request-cost safety
+  guarantee is implied.
+- WorkBuddy executes the same two intents inside its provider-owned router.
+  Adaptive ranks eligible accounts by governor health first, then known credit
+  headroom, then live active/queued load, with the stable account id as the final
+  deterministic tiebreak. Round Robin advances a process-durable cursor across
+  the stable account-id order of eligible accounts. Both strategies keep a
+  healthy Session binding sticky; the cursor is only consulted when a fresh
+  binding or genuine failover is needed. A manual account pin wins over either
+  strategy and is never rewritten into a strategy intent.
+- The shared runtime ignores account-routing-strategy hints for unrelated
   providers even if a legacy/stale or external client sends one. A provider
   switch cannot silently turn a third-party route into a round-robin pool.
-- Model-only settings, scheduled-task, and Goal-agent selectors: no hosted
-  routing choices or account pins. Their existing storage contract is
-  provider/model identity, not a persistent route intent. Never offer an action
-  that will throw, be dropped, or silently turn into an unqualified model.
-- Catalog-variant providers (currently WorkBuddy) retain qualified model IDs.
-  Their unqualified entry is **Provider default** under **Account choice**,
-  not a simulated Adaptive/Round-robin strategy. Do not change transport
-  behavior by relabeling a catalog alias.
+- Model-only settings, scheduled-task, and Goal-agent selectors: no routing-strategy
+  choices and no hosted Zen/Go route-intent pins. Their existing storage contract
+  is provider/model identity, not a persistent route intent. WorkBuddy's
+  catalog-qualified account models remain ordinary real model IDs there. Never
+  offer an action that will throw, be dropped, or silently turn into an
+  unqualified model.
+- WorkBuddy retains catalog-qualified account model IDs for explicit pins. Its
+  unqualified entry remains **Provider default** and is shown alongside the
+  Routing choices, so selecting the provider default is distinct from choosing
+  an explicit strategy. Selecting Provider default clears a previously persisted
+  strategy instead of silently inheriting it. Do not change transport behavior by
+  relabeling a catalog alias, and do not synthesize `@...auto:*` model identities
+  for strategies.
+- Explicit `kind: "account"` pins use the same ownership gate as hosted
+  strategies. Core `resolveIfApplicable` returns no OpenCode account route when
+  the Console candidate source has no ownership evidence for the requested
+  provider/model (zero candidates for that provider, or every known Console
+  account reports `model-unsupported`), no issue implicates the exact pinned
+  account, and the model is not Public-eligible. The pin then resolves through
+  the provider's own direct/plugin path (`Provider.getModel`); catalog-variant
+  providers serve their account-qualified ids through their plugin account
+  router. The decision is candidate-evidence based, not a provider allowlist,
+  so a Console-served non-hosted provider with a real core candidate keeps
+  routing through the Console account. A concrete issue for the pinned
+  account, or a Public-eligible hosted model, still fails closed instead of
+  falling through. For a catalog-variant provider an unknown account id
+  therefore fails closed as `Provider.ModelNotFoundError` from the direct
+  path and is never substituted with another account.
 - The pooled tooltip must be present when there is no usable account submenu,
   including model-only pickers; it is suppressed only for a rendered account
   submenu. No extra per-row quota requests, account projections, or timers.
@@ -69,9 +120,11 @@ used consistently for submenu rendering **and** pooled-tooltip suppression.
   not churn submenu state or reshuffle click targets. Explicit account clicks
   are revalidated against the latest displayed roster before changing local
   model selection. Final account eligibility remains server-owned.
-- Hosted submenu account rows are built exclusively from the live Zen/Go roster,
-  even when that roster is empty. Cached account-qualified catalog variants
-  must never resurrect a revoked account. A search hit on an old
+- Hosted Zen/Go submenu account rows are built exclusively from the live Zen/Go
+  roster, even when that roster is empty. WorkBuddy account rows come from its
+  provider-owned catalog variants and live account projection. Cached
+  account-qualified catalog variants must never resurrect a revoked account. A
+  search hit on an old
   `model@account` alias uses a compatible account-neutral catalog group,
   strips the legacy suffix and keeps the newly selected routing strategy or
   account pin separate from the model identity. Mismatched catalog groups are
@@ -117,6 +170,13 @@ by these tests; this is not a production external-service acceptance receipt.
   epochs, binding cardinality, policy assignment counts, and two-session-per-
   account caps under concurrent assignment. They are unit/integration receipts,
   not a claim of live remote-provider certification.
+- WorkBuddy strategy receipts: `src/plugin/tests/workbuddy-accounts.test.ts`
+  covers parsing, Adaptive ranking/tiebreaks, Round Robin cursor rotation and
+  fail-closed ineligibility; `test/plugin/workbuddy-routing-strategy.test.ts`
+  runs the real plugin loopback proxy with two enrolled accounts and a mocked
+  upstream to prove the persisted strategy reaches `AccountRouter`, round-robin
+  spreads fresh Sessions, healthy bindings stay sticky, pins win, and strategy
+  headers never alter the upstream body. No live Tencent service is used.
 
 Routing semantics must be added at the domain owner first if a model-only
 configuration field ever needs a persistent account policy. Do not solve that

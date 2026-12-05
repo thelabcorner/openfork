@@ -1,5 +1,6 @@
-Git operations bound to the current worktree. Read-only by default; writes require
-an explicit in-tool confirm token in addition to the permission prompt.
+Git operations bound to the current worktree. Read-only by default; broad or
+destructive writes require an explicit in-tool confirm token in addition to
+the permission prompt. Scoped stage/unstage need permission but no confirm token.
 
 Modes:
   help       — usage summary
@@ -12,10 +13,10 @@ Modes:
   unstage    — unstage paths (or all with confirm:"UNSTAGE_ALL")
   restore    — discard worktree changes to paths (confirm:"RESTORE_WORKTREE"/"RESTORE_BOTH"; all → "RESTORE_ALL")
   commit     — commit staged changes (dry-run by default; confirm:"COMMIT" to apply)
-  shell      — restricted read-only git command fallback (allowlisted subcommands only)
+  shell      — restricted read-only Git argv fallback (known inspection forms only; no arbitrary Git flags)
 
 Safety:
 - All paths are resolved inside the worktree; absolute/escaping/`-`-leading paths are rejected.
 - Commands are argv arrays, never shell strings; GIT_TERMINAL_PROMPT=0, no pager, no optional locks.
-- Every write echoes a fresh `status` afterwards; commit echoes `git log -1`.
-- `-C`/`--git-dir`/`--work-tree` are blocked in shell mode.
+- Successful writes attempt a fresh status (commit also attempts log -1). Check verification independently; do not repeat an applied operation merely because verification was unavailable.
+- Shell mode rejects write forms, output-file options, unknown/abbreviated options and repository-switching flags. Use a typed mode first, or a separately authorized shell for unsupported operations; never bypass a denial.

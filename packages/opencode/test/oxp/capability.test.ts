@@ -14,6 +14,8 @@ import { OfxpPairing } from "@opencode-ai/core/ofxp-peer/pairing"
 import { OfxpDiscovery } from "@/ofxp/discovery"
 import { OfxpRuntime } from "@/ofxp/runtime"
 import { OxpCapability } from "@/oxp/capability"
+import { DockerProcess } from "@/docker/process"
+import type { DockerTyped } from "@/docker/typed"
 import { SWARM_FOCUSED_ACTIONS } from "@/oxp/swarm-focus"
 import { OxpConfig } from "@/oxp/config"
 import { OxpRoot } from "@/oxp/root"
@@ -248,6 +250,29 @@ const fakeOfxpRuntime = Layer.succeed(
       }),
   }),
 )
+const dockerCalls: DockerTyped.RunInput[] = []
+let surfaceFixture: ((input: DockerTyped.RunInput) => DockerTyped.RunResult) | undefined
+let afterDockerCommand: ((input: DockerTyped.RunInput) => Effect.Effect<void>) | undefined
+const fakeDocker = Layer.succeed(DockerProcess.Service, DockerProcess.Service.of({
+  run: (input) => Effect.sync(() => {
+    dockerCalls.push(input)
+    if (surfaceFixture) return surfaceFixture(input)
+    const args = input.argv
+    const payload = args.includes("inspect") && args.includes("context")
+      ? JSON.stringify({ Name: "fixture-local", Endpoints: { docker: { Host: "unix:///var/run/docker.sock" } } })
+      : args.includes("context") && args.includes("show")
+        ? "fixture-local"
+        : args.includes("compose") && args.includes("version")
+          ? JSON.stringify({ version: "fixture-compose" })
+          : args.includes("compose") && args.includes("ls")
+            ? "[]"
+            : args.includes("version")
+              ? JSON.stringify({ Client: { Version: "fixture-client" }, Server: { Version: "fixture-server" } })
+              : undefined
+    if (payload === undefined) throw new Error("Unexpected Docker fixture command")
+    return { exitCode: 0, stdout: payload, stderr: "" }
+  }).pipe(Effect.tap(() => afterDockerCommand?.(input) ?? Effect.void)),
+}))
 const layer = AppNodeBuilder.build(
   LayerNode.group([CrossSpawnSpawner.node, OxpCapability.node, OxpRoot.node, OxpConfig.node]),
   [
@@ -258,6 +283,7 @@ const layer = AppNodeBuilder.build(
     [OxpWorkerControl.node, fakeWorkerControl],
     [OxpAgentCatalog.node, fakeAgentCatalog],
     [OfxpRuntime.node, fakeOfxpRuntime],
+    [DockerProcess.node, fakeDocker],
   ],
 )
 const it = testEffect(layer)
@@ -276,6 +302,9 @@ beforeEach(async () => {
   ofxpPairCalls = []
   ofxpPreviews = []
   ofxpCancelCalls = []
+  dockerCalls.length = 0
+  surfaceFixture = undefined
+  afterDockerCommand = undefined
 })
 afterAll(async () => fs.rm(suite, { recursive: true, force: true }))
 
@@ -291,13 +320,13 @@ describe("OxpCapability", () => {
       const complete = yield* capability.describe("browser")
       const focused = yield* capability.describe("browser", "navigate")
       expect(JSON.stringify(focused.inputSchema).length).toBeLessThan(JSON.stringify(complete.inputSchema).length / 6)
-      expect((focused.inputSchema as { properties: { operation: { enum: string[] } } }).properties.operation.enum)
-        .toEqual(["navigate"])
+      expect(
+        (focused.inputSchema as { properties: { operation: { enum: string[] } } }).properties.operation.enum,
+      ).toEqual(["navigate"])
       expect(focused.contract).not.toBe(complete.contract)
       // On-demand guidance must never bloat the always-advertised direct MCP
       // manifest: richer schemas belong to the lazy capability descriptor.
-      expect(JSON.stringify(OxpSurface.TOOLS.map((tool) => tool.inputSchema)))
-        .not.toContain('"description":"')
+      expect(JSON.stringify(OxpSurface.TOOLS.map((tool) => tool.inputSchema))).not.toContain('"description":"')
       const swarmCompact = yield* capability.describe("openfork_swarm", undefined, "compact")
       const swarmBalanced = yield* capability.describe("openfork_swarm")
       const swarmFull = yield* capability.describe("openfork_swarm", undefined, "full")
@@ -308,16 +337,22 @@ describe("OxpCapability", () => {
       expect(swarmBalanced.guidance.omittedDescriptions).toBe(0)
       expect(swarmFull.guidance.complete).toBe(true)
       const browserHelp = yield* capability.describe("browser", "navigate")
-      expect(browserHelp.guidance.authoredDescriptions).toBe(0)
-      expect(browserHelp.guidance.authoringHint).toContain("no authored field descriptions")
+      expect(browserHelp.guidance.authoredDescriptions).toBeGreaterThanOrEqual(1)
+      expect(browserHelp.guidance.returnedDescriptions).toBeGreaterThanOrEqual(1)
+      expect(JSON.stringify(browserHelp.inputSchema)).toContain("Navigate the conversation-owned tab")
       expect(JSON.stringify(swarmCompact.inputSchema)).not.toContain('"description":"')
       expect(JSON.stringify(swarmBalanced.inputSchema)).toContain('"description"')
       expect(swarmCompact.contract).not.toBe(swarmBalanced.contract)
-      expect(JSON.stringify(swarmFull.inputSchema).length).toBeGreaterThanOrEqual(JSON.stringify(swarmBalanced.inputSchema).length)
+      expect(JSON.stringify(swarmFull.inputSchema).length).toBeGreaterThanOrEqual(
+        JSON.stringify(swarmBalanced.inputSchema).length,
+      )
       // Swarm is a flat action enum, not a discriminated union. Explicitly
       // reviewed focused field sets preserve necessary fields and $refs.
       for (const [action, expected] of [
-        ["delegate", ["rootID", "action", "swarmName", "requestKey", "coordinatorName", "coordinatorRole", "members", "tasks"]],
+        [
+          "delegate",
+          ["rootID", "action", "swarmName", "requestKey", "coordinatorName", "coordinatorRole", "members", "tasks"],
+        ],
         ["member.batch", ["rootID", "action", "swarmId", "members"]],
         ["task.batch", ["rootID", "action", "swarmId", "tasks"]],
       ] as const) {
@@ -344,7 +379,8 @@ describe("OxpCapability", () => {
       // All connector-supported Swarm actions have reviewed, executable,
       // action-specific discovery. Exclude native-only operator and force
       // authority instead of merely hiding them in the printed description.
-      const canonical = (swarmBalanced.inputSchema as { properties: { action: { enum: string[] } } }).properties.action.enum
+      const canonical = (swarmBalanced.inputSchema as { properties: { action: { enum: string[] } } }).properties.action
+        .enum
       expect(Object.keys(SWARM_FOCUSED_ACTIONS).sort()).toEqual(
         canonical.filter((action) => !action.startsWith("admin.")).sort(),
       )
@@ -368,7 +404,9 @@ describe("OxpCapability", () => {
       // the narrower discovery schema; the OXP dispatcher revalidates it.
       const settle = yield* capability.describe("openfork_swarm", "task.settle")
       expect((settle.inputSchema as { required: string[] }).required).toContain("sessionID")
-      const settlementSchema = settle.inputSchema as { allOf: Array<{ if: { properties: { settlement: { const: string } } }; then: { required: string[] } }> }
+      const settlementSchema = settle.inputSchema as {
+        allOf: Array<{ if: { properties: { settlement: { const: string } } }; then: { required: string[] } }>
+      }
       expect(settlementSchema.allOf[0]?.if.properties.settlement.const).toBe("failed")
       expect(settlementSchema.allOf[0]?.then.required).toContain("failureKind")
       const send = yield* capability.describe("openfork_swarm", "message.send")
@@ -378,20 +416,29 @@ describe("OxpCapability", () => {
       expect(messageSchema.oneOf[1]?.not?.required).toContain("targetMemberId")
       for (const action of ["member.batch", "task.batch"] as const) {
         const contract = yield* capability.describe("openfork_swarm", action)
-        const limits = (contract.inputSchema as { allOf: Array<{ properties: Record<string, { minItems: number; maxItems: number }> }> }).allOf[0]!.properties
+        const limits = (
+          contract.inputSchema as {
+            allOf: Array<{ properties: Record<string, { minItems: number; maxItems: number }> }>
+          }
+        ).allOf[0]!.properties
         const field = action === "member.batch" ? "members" : "tasks"
         expect(limits[field]).toMatchObject({ minItems: 1, maxItems: 8 })
       }
       for (const mode of ["compact", "balanced", "full"] as const) {
         const createdTask = yield* capability.describe("openfork_swarm", "task.create", mode)
-        expect((createdTask.inputSchema as { properties: Record<string, unknown> }).properties.description)
-          .toBeDefined()
+        expect(
+          (createdTask.inputSchema as { properties: Record<string, unknown> }).properties.description,
+        ).toBeDefined()
       }
       const focusedMembers = yield* capability.describe("openfork_swarm", "member.batch")
-      const crossAction = yield* capability.execute({
-        action: "call", capability: "openfork_swarm", contract: focusedMembers.contract,
-        args: { rootID: "61741854-3c6e-4cd0-9417-acc25c5ade56", action: "task.batch", swarmId: "sw_test", tasks: [] },
-      }).pipe(Effect.flip)
+      const crossAction = yield* capability
+        .execute({
+          action: "call",
+          capability: "openfork_swarm",
+          contract: focusedMembers.contract,
+          args: { rootID: "61741854-3c6e-4cd0-9417-acc25c5ade56", action: "task.batch", swarmId: "sw_test", tasks: [] },
+        })
+        .pipe(Effect.flip)
       expect(crossAction._tag).toBe("OXP_INVALID_ARGUMENT")
       // Prove the real broker-to-leaf decoding boundary returns actionable,
       // bounded guidance instead of a generic failure, without reflecting
@@ -401,16 +448,24 @@ describe("OxpCapability", () => {
       yield* Effect.promise(() => fs.mkdir(validationPath, { recursive: true }))
       const approvedRoot = yield* validationRoot.approve(validationPath)
       yield* config.setGrant({ read: true, browser: true, delegation: "spawn" })
-      const malformed = yield* capability.call("openfork_swarm", {
-        rootID: approvedRoot.id,
-        action: "task.batch", tasks: [], body: "sensitive-payload-do-not-echo",
-      }).pipe(Effect.flip)
+      const malformed = yield* capability
+        .call("openfork_swarm", {
+          rootID: approvedRoot.id,
+          action: "task.batch",
+          tasks: [],
+          body: "sensitive-payload-do-not-echo",
+        })
+        .pipe(Effect.flip)
       expect(malformed._tag).toBe("OXP_INVALID_ARGUMENT")
       expect(malformed.detail).toContain("swarmId is required")
       expect(malformed.detail).not.toContain("sensitive-payload-do-not-echo")
-      const wrongSwarmFocus = yield* capability.execute({
-        action: "describe", capability: "openfork_swarm", focusAction: "administrate-everything",
-      }).pipe(Effect.flip)
+      const wrongSwarmFocus = yield* capability
+        .execute({
+          action: "describe",
+          capability: "openfork_swarm",
+          focusAction: "administrate-everything",
+        })
+        .pipe(Effect.flip)
       expect(wrongSwarmFocus._tag).toBe("OXP_INVALID_ARGUMENT")
       const jsonCompact = yield* capability.describe("json", undefined, "compact")
       const valid = yield* capability.execute({
@@ -421,28 +476,38 @@ describe("OxpCapability", () => {
         args: { mode: "validate", jsonText: '{"ax":true}' },
       })
       expect(valid.output).toContain('ok="true"')
-      const wrongMode = yield* capability.execute({
-        action: "call",
-        capability: "json",
-        contract: jsonCompact.contract,
-        args: { mode: "validate", jsonText: '{"ax":true}' },
-      }).pipe(Effect.flip)
+      const wrongMode = yield* capability
+        .execute({
+          action: "call",
+          capability: "json",
+          contract: jsonCompact.contract,
+          args: { mode: "validate", jsonText: '{"ax":true}' },
+        })
+        .pipe(Effect.flip)
       expect(wrongMode._tag).toBe("OXP_INVALID_ARGUMENT")
 
-      const described = yield* capability.execute({ action: "describe", capability: "browser", focusAction: "navigate" })
-      expect(JSON.parse(described.output).contract).toBe(focused.contract)
-      const wrong = yield* capability.execute({
-        action: "call",
-        capability: "browser",
-        contract: focused.contract,
-        args: { operation: "resize", args: {} },
-      }).pipe(Effect.flip)
-      expect(wrong._tag).toBe("OXP_INVALID_ARGUMENT")
-      const unsupported = yield* capability.execute({
+      const described = yield* capability.execute({
         action: "describe",
-        capability: "json",
-        focusAction: "validate",
-      }).pipe(Effect.flip)
+        capability: "browser",
+        focusAction: "navigate",
+      })
+      expect(JSON.parse(described.output).contract).toBe(focused.contract)
+      const wrong = yield* capability
+        .execute({
+          action: "call",
+          capability: "browser",
+          contract: focused.contract,
+          args: { operation: "resize", args: {} },
+        })
+        .pipe(Effect.flip)
+      expect(wrong._tag).toBe("OXP_INVALID_ARGUMENT")
+      const unsupported = yield* capability
+        .execute({
+          action: "describe",
+          capability: "json",
+          focusAction: "validate",
+        })
+        .pipe(Effect.flip)
       expect(unsupported._tag).toBe("OXP_INVALID_ARGUMENT")
     }),
   )
@@ -481,7 +546,9 @@ describe("OxpCapability", () => {
         "archive",
         "browser",
         "code",
+        "docker",
         "download",
+
         "edit",
         "file.transfer",
         "find",
@@ -536,7 +603,10 @@ describe("OxpCapability", () => {
         mutation: "write",
       })
       expect(rows.find((row) => row.id === "ofxp_setup")).toMatchObject({
-        authority: "ofxpManagement", exposure: "brokered", load: "lazy", workspaceTier: 0, mutation: "write",
+        authority: "ofxpManagement",
+        exposure: "brokered",
+        workspaceTier: 0,
+        mutation: "write",
       })
       expect(rows.find((row) => row.id === "openfork_swarm")).toMatchObject({
         authority: "delegation",
@@ -654,7 +724,19 @@ describe("OxpCapability", () => {
           .filter((row) => row.authorities)
           .map((row) => row.id)
           .toSorted(),
-      ).toEqual(["archive", "download", "json", "memory", "project", "refactor", "sqlite", "test", "typecheck", "write"])
+      ).toEqual([
+        "archive",
+        "docker",
+        "download",
+        "json",
+        "memory",
+        "project",
+        "refactor",
+        "sqlite",
+        "test",
+        "typecheck",
+        "write",
+      ])
       expect(rows.find((row) => row.id === "schedule.create")).toMatchObject({
         authority: "automation",
         exposure: "brokered",
@@ -722,6 +804,8 @@ describe("OxpCapability", () => {
       yield* config.setEnabled(true)
       yield* config.setGrant({ read: true })
       const queries = [
+        ["download a file from a URL", "download"],
+        ["set up OFXP for machines on my local network", "ofxp_setup"],
         ["batch workers", "openfork_swarm"],
         ["JSON patches", "json"],
         ["find symbol references", "symbols"],
@@ -731,15 +815,21 @@ describe("OxpCapability", () => {
       ] as const
       for (const [query, expected] of queries) {
         const rows = yield* capability.list(query, "all")
-        expect(rows.slice(0, 3).map((item) => item.id), query).toContain(expected)
-        expect(rows.every((item) => item.description.length <= 180), query).toBe(true)
+        expect(
+          rows.slice(0, 3).map((item) => item.id),
+          query,
+        ).toContain(expected)
+        expect(
+          rows.every((item) => item.description.length <= 180),
+          query,
+        ).toBe(true)
       }
       // Discovery restrictions are applied before ranking. A query cannot
       // force a lazy capability into the default-only result set.
-      expect((yield* capability.list("batch workers", "default")).map((item) => item.id))
-        .not.toContain("openfork_swarm")
-      expect((yield* capability.list("batch workers", "lazy")).map((item) => item.id))
-        .toContain("openfork_swarm")
+      expect((yield* capability.list("batch workers", "default")).map((item) => item.id)).not.toContain(
+        "openfork_swarm",
+      )
+      expect((yield* capability.list("batch workers", "lazy")).map((item) => item.id)).toContain("openfork_swarm")
     }),
   )
 
@@ -757,7 +847,10 @@ describe("OxpCapability", () => {
       for (const row of rows) {
         expect(row.description).toBe(canonical[row.id])
         expect(row.description.length).toBeGreaterThanOrEqual(90)
-        expect(row.description.length, row.id).toBeLessThanOrEqual(180)
+        // Browser tab ownership and PDF vision/content constraints intentionally
+        // carry longer AX guidance. Keep all other descriptions tightly bounded.
+        const cap = row.id === "browser" ? 512 : row.id === "pdf" ? 384 : 180
+        expect(row.description.length, row.id).toBeLessThanOrEqual(cap)
         expect(row.description).not.toContain("\n")
       }
     }),
@@ -774,6 +867,7 @@ describe("OxpCapability", () => {
       const lazyRows = yield* capability.list(undefined, "lazy")
       expect(lazyRows.map((row) => row.id)).toEqual([
         "archive",
+        "docker",
         "download",
         "json",
         "models",
@@ -804,6 +898,7 @@ describe("OxpCapability", () => {
       const brokerDefaultRows = JSON.parse(brokerDefault.output) as Array<{ id: string; load: string }>
       expect(brokerDefaultRows.map((row) => row.id)).toEqual([
         "archive",
+        "docker",
         "download",
         "json",
         "models",
@@ -824,6 +919,7 @@ describe("OxpCapability", () => {
       expect(fullRows).toHaveLength(Object.keys(CAPABILITY_DESCRIPTIONS).length)
       expect(fullRows.find((row) => row.id === "skill")?.load).toBe("default")
       expect(fullRows.find((row) => row.id === "archive")?.load).toBe("lazy")
+      expect(fullRows.find((row) => row.id === "ofxp_setup")?.load).toBe("lazy")
 
       const targeted = yield* capability.execute({ action: "list", query: "runtime refresh" })
       const targetedRows = JSON.parse(targeted.output) as Array<{ id: string; load: string }>
@@ -962,7 +1058,9 @@ describe("OxpCapability", () => {
       expect(configured._tag).toBe("OXP_INVALID_ARGUMENT")
       const missingSession = yield* capability.call("models", { includeUsage: true }).pipe(Effect.flip)
       expect(missingSession._tag).toBe("OXP_INVALID_ARGUMENT")
-      const unknownSession = yield* capability.call("models", { includeUsage: true, sessionID: "ses_unauthorized" }).pipe(Effect.flip)
+      const unknownSession = yield* capability
+        .call("models", { includeUsage: true, sessionID: "ses_unauthorized" })
+        .pipe(Effect.flip)
       expect(unknownSession._tag).toBe("OXP_NOT_FOUND")
       const publicModels = yield* capability.call("models", { q: "gpt", limit: 1 })
       expect(publicModels.structured).toMatchObject({
@@ -1550,6 +1648,36 @@ describe("OxpCapability", () => {
   )
 
   it.live(
+    "OXP Memory search refuses oversized discovery output without leaking it through structured egress",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const roots = yield* OxpRoot.Service
+      const capability = yield* OxpCapability.Service
+      const rootDir = path.join(suite, "memory-egress-workspace")
+      yield* Effect.promise(() => fs.mkdir(rootDir))
+      const root = yield* roots.approve(rootDir)
+      yield* config.setEnabled(true)
+      yield* config.setGrant({ read: true, sessionSupervision: "none" })
+      const descriptor = yield* capability.describe("memory")
+      const oversized = "AX-UNTRUSTED-EXCESSIVE-QUERY" + "x".repeat(70_000)
+      const result = yield* capability.execute({
+        action: "call",
+        capability: "memory",
+        contract: descriptor.contract,
+        args: { rootID: root.id, action: "search", query: oversized, sources: "memory" },
+      })
+      expect(JSON.parse(result.output)).toMatchObject({
+        status: "budget-exhausted",
+        recovery: { scope: "invocation", status: "exhausted" },
+      })
+      expect(result.structured).toMatchObject({ action: "search", status: "budget-exhausted" })
+      expect(result.output).not.toContain("AX-UNTRUSTED-EXCESSIVE-QUERY")
+      expect(JSON.stringify(result.structured)).not.toContain("AX-UNTRUSTED-EXCESSIVE-QUERY")
+    }),
+    { timeout: 30_000 },
+  )
+
+  it.live(
     "dispatches LSP through the shared runtime and preserves deterministic missing-file failure",
     Effect.gen(function* () {
       const config = yield* OxpConfig.Service
@@ -1827,19 +1955,23 @@ describe("OxpCapability", () => {
         query: "oxpSymbolProbe",
       })
       expect(absentInScope.output).not.toContain('name="oxpSymbolProbe"')
-      const escapedScope = yield* capability.call("symbols", {
-        rootID: root.id,
-        workdir: "../outside-project",
-        action: "search",
-        query: "nestedScopeProbe",
-      }).pipe(Effect.flip)
+      const escapedScope = yield* capability
+        .call("symbols", {
+          rootID: root.id,
+          workdir: "../outside-project",
+          action: "search",
+          query: "nestedScopeProbe",
+        })
+        .pipe(Effect.flip)
       expect(escapedScope._tag).toBe("OXP_PATH_ESCAPE")
-      const fileAsDirectory = yield* capability.call("symbols", {
-        rootID: root.id,
-        workdir: "sample.ts",
-        action: "search",
-        query: "oxpSymbolProbe",
-      }).pipe(Effect.flip)
+      const fileAsDirectory = yield* capability
+        .call("symbols", {
+          rootID: root.id,
+          workdir: "sample.ts",
+          action: "search",
+          query: "oxpSymbolProbe",
+        })
+        .pipe(Effect.flip)
       expect(fileAsDirectory._tag).toBe("OXP_INVALID_ARGUMENT")
 
       yield* config.setGrant({ read: false })
@@ -2197,7 +2329,10 @@ describe("OxpCapability", () => {
             "---\nname: root-skill\ndescription: Root private skill.\n---\n\nUse the root skill.\n",
           ),
           fs.writeFile(path.join(localSkill, "scripts", "probe.txt"), "probe"),
-          fs.writeFile(path.join(nestedSkill, "SKILL.md"), "---\nname: nested-skill\ndescription: Nested project only.\n---\n\nUse nested skill.\n"),
+          fs.writeFile(
+            path.join(nestedSkill, "SKILL.md"),
+            "---\nname: nested-skill\ndescription: Nested project only.\n---\n\nUse nested skill.\n",
+          ),
           fs.writeFile(
             path.join(secondSkill, "SKILL.md"),
             "---\nname: second-skill\ndescription: Another project skill.\n---\n\nSecond skill.\n",
@@ -2256,17 +2391,21 @@ describe("OxpCapability", () => {
       })
       expect(nestedLoaded.output).toContain("Use nested skill.")
       expect(nestedLoaded.output).toContain("/skill-workspace/nested-project/.agents/skills/nested-skill")
-      const fileAsWorkdir = yield* capability.call("skill", {
-        rootID: root.id,
-        workdir: ".opencode/skill/root-skill/SKILL.md",
-        mode: "list",
-      }).pipe(Effect.flip)
+      const fileAsWorkdir = yield* capability
+        .call("skill", {
+          rootID: root.id,
+          workdir: ".opencode/skill/root-skill/SKILL.md",
+          mode: "list",
+        })
+        .pipe(Effect.flip)
       expect(fileAsWorkdir._tag).toBe("OXP_INVALID_ARGUMENT")
-      const escapedWorkdir = yield* capability.call("skill", {
-        rootID: root.id,
-        workdir: "../outside-skill",
-        mode: "list",
-      }).pipe(Effect.flip)
+      const escapedWorkdir = yield* capability
+        .call("skill", {
+          rootID: root.id,
+          workdir: "../outside-skill",
+          mode: "list",
+        })
+        .pipe(Effect.flip)
       expect(escapedWorkdir._tag).toBe("OXP_PATH_ESCAPE")
 
       const escaped = yield* capability
@@ -2436,6 +2575,7 @@ describe("OxpCapability", () => {
       const capability = yield* OxpCapability.Service
       yield* config.setEnabled(true)
       yield* config.setGrant({ integrations: true })
+      const connector = (yield* config.get()).connector.id
 
       const peerID = Ofxp.PeerID.make(`ofxp_${"a".repeat(43)}`)
       const invocationID = Ofxp.InvocationID.create()
@@ -2465,7 +2605,7 @@ describe("OxpCapability", () => {
         invocationID,
         contract,
         args: { action: "providers" },
-        source: { kind: "external" },
+        source: { kind: "external", principal: `oxp:${connector}` },
       })
       expect(ofxpInvocations[0]).not.toHaveProperty("rootID")
 
@@ -2484,8 +2624,18 @@ describe("OxpCapability", () => {
       expect(ofxpReceipts).toEqual([{ peerID, invocationID }])
 
       yield* config.setGrant({ integrations: false })
-      const denied = yield* capability.call("ofxp", { action: "status" }).pipe(Effect.flip)
+      const denied = yield* capability
+        .call("ofxp", {
+          action: "call",
+          peerID,
+          capability: "web",
+          invocationID: Ofxp.InvocationID.create(),
+          contract,
+          args: { action: "providers" },
+        })
+        .pipe(Effect.flip)
       expect(denied._tag).toBe("OXP_AUTH_DENIED")
+      expect(ofxpInvocations).toHaveLength(1)
     }),
   )
 
@@ -2534,7 +2684,8 @@ describe("OxpCapability", () => {
         contract: codeDescriptor.contract,
         args: { action: "search", query: "batch workers", limit: 3 },
       })
-      const actionItems = (actionSearch.structured as { items?: Array<{ ref: string; description: string }> }).items ?? []
+      const actionItems =
+        (actionSearch.structured as { items?: Array<{ ref: string; description: string }> }).items ?? []
       expect(actionItems[0]?.ref).toBe("openfork_swarm")
       expect(actionItems.every((entry) => Object.keys(entry).toSorted().join() === "description,ref")).toBe(true)
 
@@ -2579,14 +2730,110 @@ describe("OxpCapability", () => {
         rootID: root.id,
         args: { action: "run", code: 'return await call("read", { path: "image.png" })' },
       })
-      expect(visual.mediaContent).toEqual([{
-        type: "image",
-        mimeType: "image/png",
-        data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64"),
-      }])
+      expect(visual.mediaContent).toEqual([
+        {
+          type: "image",
+          mimeType: "image/png",
+          data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64"),
+        },
+      ])
       expect(JSON.stringify(visual.structured)).not.toContain("iVBOR")
       expect(JSON.stringify(visual)).not.toContain(rootDir)
     }),
+  )
+
+  it.live(
+    "routes Docker lazy broker and Code through the same scoped read and process authorization",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const roots = yield* OxpRoot.Service
+      const capability = yield* OxpCapability.Service
+      const rootDir = path.join(suite, "docker-workspace")
+      yield* Effect.promise(() => fs.mkdir(rootDir))
+      const root = yield* roots.approve(rootDir)
+      yield* config.setEnabled(true)
+      yield* config.setGrant({ code: true, read: true, process: false })
+      const docker = yield* capability.describe("docker")
+      const code = yield* capability.describe("code")
+      expect(docker.capability).toMatchObject({ load: "lazy", mutation: "none", authorities: ["read", "process"] })
+      expect((yield* capability.list("docker", "lazy")).some((item) => item.id === "docker")).toBe(true)
+      expect((yield* capability.list(undefined, "default")).some((item) => item.id === "docker")).toBe(false)
+      const codeCall = (args: Record<string, unknown>) => capability.execute({
+        action: "call", capability: "code", contract: code.contract, rootID: root.id, args,
+      })
+      const direct = () => capability.execute({
+        action: "call", capability: "docker", contract: docker.contract, rootID: root.id,
+        args: { action: "status" },
+      })
+      const searched = yield* codeCall({ action: "search", query: "docker" })
+      expect((searched.structured as { items?: Array<{ ref: string }> }).items?.some((item) => item.ref === "docker")).toBe(true)
+      const described = yield* codeCall({ action: "describe", ref: "docker" })
+      expect((described.structured as { item?: { signature?: string } }).item?.signature).toContain('call(ref: "docker"')
+      const run = () => codeCall({ action: "run", code: 'return await call("docker", { action: "status" })' })
+      const preview = { action: "plan", project: "fixture-app", container: "c".repeat(64), operation: "restart" }
+      const plan = () => capability.execute({ action: "call", capability: "docker", contract: docker.contract, rootID: root.id, args: preview })
+      const planCode = () => codeCall({ action: "run", code: 'return await call("docker", ' + JSON.stringify(preview) + ')' })
+      expect((yield* direct().pipe(Effect.flip))._tag).toBe("OXP_AUTH_DENIED")
+      expect((yield* run()).structured).toMatchObject({ ok: false, error: { kind: "ToolFailure" } })
+      expect((yield* plan().pipe(Effect.flip))._tag).toBe("OXP_AUTH_DENIED")
+      expect((yield* planCode()).structured).toMatchObject({ ok: false, error: { kind: "ToolFailure" } })
+      expect(dockerCalls).toHaveLength(0)
+      yield* config.setGrant({ read: false, process: true })
+      expect((yield* direct().pipe(Effect.flip))._tag).toBe("OXP_AUTH_DENIED")
+      expect((yield* run()).structured).toMatchObject({ ok: false, error: { kind: "ToolFailure" } })
+      expect((yield* plan().pipe(Effect.flip))._tag).toBe("OXP_AUTH_DENIED")
+      expect(dockerCalls).toHaveLength(0)
+      yield* config.setGrant({ read: true, process: true })
+      const ordinary = yield* direct()
+      expect(ordinary.output).toContain("fixture-server")
+      expect(ordinary.structured).toMatchObject({ action: "status", daemonReachable: true, output: ordinary.output })
+      const composed = yield* run()
+      expect(composed.structured).toMatchObject({ ok: true })
+      expect(JSON.stringify(composed.structured)).toContain("fixture-server")
+      expect(JSON.stringify(composed.structured)).not.toContain(rootDir)
+      expect(dockerCalls.length).toBeGreaterThan(0)
+      const { cases, createDockerSurfaceFixture, FIXTURE_SECRET } = yield* Effect.promise(() => import("../docker/surface-fixture"))
+      surfaceFixture = yield* Effect.promise(() => createDockerSurfaceFixture(rootDir))
+      yield* Effect.gen(function* () {
+        for (const { input, marker } of cases) {
+          const ordinary = yield* capability.execute({
+            action: "call", capability: "docker", contract: docker.contract, rootID: root.id, args: input,
+          })
+          expect(ordinary.output, input.action).toContain(marker)
+          expect(JSON.stringify(ordinary), input.action).not.toContain(FIXTURE_SECRET)
+          const composed = yield* codeCall({ action: "run", code: 'return await call("docker", ' + JSON.stringify(input) + ')' })
+          expect(composed.structured, input.action).toMatchObject({ ok: true })
+          expect(JSON.stringify(composed.structured), input.action).toContain(marker)
+          expect(JSON.stringify(composed.structured), input.action).not.toContain(FIXTURE_SECRET)
+        }
+        const structured = yield* codeCall({
+          action: "run",
+          code: 'const d = await call("docker", { action: "containers", project: "fixture-app" }); return { id: d.observations.rows[0].id, health: d.observations.rows[0].health, version: d.observations.version }',
+        })
+        expect(structured.structured).toMatchObject({ ok: true, value: { id: "c".repeat(64), health: "unhealthy", version: 1 } })
+        const count = dockerCalls.length
+        const blocked = yield* codeCall({ action: "run", code: 'return await call("docker", ' + JSON.stringify({ ...preview, action: "apply" }) + ')' })
+        expect(blocked.structured).toMatchObject({ ok: false })
+        expect(dockerCalls).toHaveLength(count)
+      }).pipe(Effect.ensuring(Effect.sync(() => { surfaceFixture = undefined })))
+      // Revoke during a completed fixture command, not before admission.
+      // The next command and final egress must use fresh grants.
+      const count = dockerCalls.length
+      afterDockerCommand = (input) => input.argv.includes("show")
+        ? config.setGrant({ process: false }).pipe(Effect.orDie, Effect.asVoid)
+        : Effect.void
+      expect((yield* direct().pipe(Effect.flip))._tag).toBe("OXP_AUTH_REVOKED")
+      expect(dockerCalls).toHaveLength(count + 1)
+      yield* config.setGrant({ process: true })
+      afterDockerCommand = (input) => input.argv.includes("ls")
+        ? config.setGrant({ read: false }).pipe(Effect.orDie, Effect.asVoid)
+        : Effect.void
+      const revokedCode = yield* run()
+      expect(revokedCode.structured).toMatchObject({ ok: false, error: { kind: "ToolFailure" } })
+      expect(JSON.stringify(revokedCode.structured)).not.toContain("fixture-server")
+      afterDockerCommand = undefined
+    }),
+    30_000,
   )
 
   it.live(

@@ -57,6 +57,29 @@ document.getElementById("btn-reconnect")?.addEventListener("click", async () => 
   setTimeout(() => void refresh(), 600)
 })
 
+// Human-controlled, persisted opt-in. An agent cannot turn this on through browser.open.
+const focusSetting = "allowAgentTabForeground"
+const focusToggle = $("#agent-foreground-opt-in")
+const focusStatus = $("#agent-focus-status")
+chrome.storage.local.get(focusSetting).then((prefs) => {
+  if (focusToggle) focusToggle.checked = prefs[focusSetting] === true
+}).catch(() => {
+  if (focusToggle) focusToggle.disabled = true
+  if (focusStatus) focusStatus.textContent = "Preference unavailable."
+})
+focusToggle?.addEventListener("change", async () => {
+  focusToggle.disabled = true
+  try {
+    await chrome.storage.local.set({ [focusSetting]: focusToggle.checked })
+    if (focusStatus) focusStatus.textContent = "Saved."
+  } catch {
+    focusToggle.checked = !focusToggle.checked
+    if (focusStatus) focusStatus.textContent = "Could not save."
+  } finally {
+    focusToggle.disabled = false
+  }
+})
+
 // Initial load
 void refresh()
 // Poll lightly — SW may go idle

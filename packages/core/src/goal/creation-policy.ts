@@ -1,6 +1,18 @@
 export * as GoalCreationPolicy from "./creation-policy"
 import { clauses, isExplanatory } from "./language"
 
+export type DelegatedAuthorizationSource =
+  | { readonly kind: "oxp.supervisor"; readonly actorRef: string }
+  | { readonly kind: "ofxp.supervisor"; readonly actorRef: string }
+  | { readonly kind: "agent"; readonly actorRef: string; readonly instructionMessageID: string }
+
+export interface DelegatedAuthorization {
+  readonly source: DelegatedAuthorizationSource
+  /** The exact delegation/instruction text supplied by the trusted transport adapter. */
+  readonly instructionText: string
+  readonly objectiveHint?: string
+}
+
 export interface UserTurnProvenance {
   readonly userMessageID: string
   readonly userText: string
@@ -10,15 +22,34 @@ export interface UserTurnProvenance {
 export interface TurnProvenance extends UserTurnProvenance {
   /** Newest-first bounded human history supplied by the trusted V1 adapter. */
   readonly priorUserTurns?: readonly UserTurnProvenance[]
+  /**
+   * Trusted delegated authorization. When present this is a distinct,
+   * independently-checked path: the caller (OXP/OFXP transport or
+   * agent-prompt admission) has already proven authentication, session
+   * scoping, permission boundaries, and that the text is a genuine
+   * delegation/agent instruction — not a human turn and not invented.
+   * GoalAgent must never treat this as a human turn.
+   */
+  readonly delegated?: DelegatedAuthorization
 }
 
 export type Authorization =
   | {
       readonly allowed: true
-      readonly reason: "explicit-user-request" | "confirmed-agent-proposal" | "explicit-user-update-request"
+      readonly reason:
+        | "explicit-user-request"
+        | "confirmed-agent-proposal"
+        | "explicit-user-update-request"
+        | "delegated-agent-instruction"
       readonly source: UserTurnProvenance
     }
   | { readonly allowed: false; readonly reason: string }
+
+export type AgentCreationAuthorization = Authorization | {
+  readonly allowed: true
+  readonly reason: "agent-initiated"
+  readonly source?: undefined
+}
 
 const GOAL = /\bgoals?(?:\s+mode)?\b/i
 const GOAL_OBJECT = /(?:this|that|it|the\s+(?:task|request|work|job|project|refactor|fix|implementation|migration|plan))/
@@ -253,9 +284,48 @@ export function confirmsGoalProposal(userText: string, previousAssistantText: st
   )
 }
 
-export function authorize(turn: TurnProvenance | undefined): Authorization {
-  if (!turn) return { allowed: false, reason: "Goal creation requires a current human user turn" }
+export function authorizeDelegated(delegated: DelegatedAuthorization | undefined): Authorization | undefined {
+  if (!delegated) return undefined
+  const text = delegated.instructionText.trim()
+  if (!text) return { allowed: false, reason: "Delegated Goal instruction is empty" }
+  // Delegated callers are pre-authenticated by the transport adapter; here we only
+  // prove the instruction actually asks for durable Goal state and is not a
+  // refusal / informational discussion. Session scoping happens in the adapter.
+  const directive = creationDirective(text)
+  if (directive === "decline") {
+    return {
+      allowed: false,
+      reason:
+        "The delegated Goal instruction explicitly declined Goal creation; a newer instruction is required before creating durable Goal state.",
+    }
+  }
+  const source: UserTurnProvenance = {
+    userMessageID:
+      delegated.source.kind === "agent" ? delegated.source.instructionMessageID : delegated.source.actorRef,
+    userText: text,
+  }
+  if (directive === "create") {
+    return { allowed: true, reason: "delegated-agent-instruction", source }
+  }
+  // The agent-initiated path is a *prompt*: the sending agent speaks in
+  // natural language, so only an explicit Goal creation directive authorizes
+  // durable state. A bare objective or unrelated instruction is not consent.
+  if (delegated.source.kind === "agent") {
+    return {
+      allowed: false,
+      reason:
+        "The agent-originated instruction did not explicitly request durable Goal creation. Send an explicit Goal creation instruction before creating durable Goal state.",
+    }
+  }
+  // OXP/OFXP managers may send a bare objective without natural-language Goal
+  // verbs; the transport's explicit `create` action is the authority. Accept
+  // non-empty delegated instructions that were not classified as a refusal —
+  // only because the adapter proved genuine authenticated delegation.
+  return { allowed: true, reason: "delegated-agent-instruction", source }
+}
 
+function humanCreationDecision(turn: TurnProvenance | undefined): Authorization | undefined {
+  if (!turn) return undefined
   const candidates: readonly UserTurnProvenance[] = [turn, ...(turn.priorUserTurns ?? [])]
   for (const candidate of candidates) {
     const directive = creationDirective(candidate.userText)
@@ -284,11 +354,30 @@ export function authorize(turn: TurnProvenance | undefined): Authorization {
     }
   }
 
-  return {
+  return undefined
+}
+
+/** Classify explicit creation intent; absence of a request is not a denial of agent autonomy. */
+export function authorize(turn: TurnProvenance | undefined): Authorization {
+  return authorizeDelegated(turn?.delegated) ?? humanCreationDecision(turn) ?? {
     allowed: false,
-    reason:
-      "No current or recent unrevoked human user turn explicitly requested Goal creation or confirmed a Goal-creation proposal. Ask the user before creating durable Goal state.",
+    reason: "No explicit Goal creation directive was recognized",
   }
+}
+
+/** The trusted tool invocation itself can initiate a Goal. Human intent is optional context, not a prerequisite. */
+export function authorizeAgentCreation(turn: TurnProvenance | undefined): AgentCreationAuthorization {
+  const delegated = turn?.delegated
+  if (delegated) {
+    const decision = authorizeDelegated(delegated)!
+    if (decision.allowed || !delegated.instructionText.trim() || creationDirective(delegated.instructionText) === "decline") {
+      return decision
+    }
+    // An ordinary agent instruction need not explicitly request Goal Mode.
+    // It is not relabeled as human consent or explicit delegated authority.
+    return { allowed: true, reason: "agent-initiated" }
+  }
+  return humanCreationDecision(turn) ?? { allowed: true, reason: "agent-initiated" }
 }
 
 /**
@@ -297,6 +386,42 @@ export function authorize(turn: TurnProvenance | undefined): Authorization {
  * keep rewriting the specification after the user has moved on to other work.
  */
 export function authorizeUpdate(turn: TurnProvenance | undefined): Authorization {
+  if (turn?.delegated) {
+    // Genuinely delegated instructions are re-evaluated for the *target*
+    // mutation. authorizeDelegated() answers only the creation question, so
+    // an agent-originated update directive must be checked before falling
+    // back to the creation gate -- otherwise an explicit update is rejected
+    // for lacking a creation directive, even though the update itself is
+    // explicitly requested. The creation gate still applies to agent
+    // instructions that genuinely request creation rather than an update.
+    const delegated = authorizeDelegated(turn.delegated)
+    if (delegated?.allowed) {
+      const text = turn.delegated.instructionText
+      if (explicitlyDeclinesGoalUpdate(text)) {
+        return { allowed: false, reason: "The delegated instruction explicitly declined changing the Goal" }
+      }
+      if (explicitlyRequestsGoalUpdate(text)) {
+        return { allowed: true, reason: "delegated-agent-instruction", source: delegated.source }
+      }
+      if (turn.delegated.source.kind === "agent") {
+        return {
+          allowed: false,
+          reason: "The agent-originated instruction did not explicitly request an update to the focused Goal.",
+        }
+      }
+      // A delegated create/update with specification fields is the authority
+      // for a delegated amendment: accept it as an explicit update request.
+      return { allowed: true, reason: "delegated-agent-instruction", source: delegated.source }
+    }
+    if (turn.delegated.source.kind === "agent" && explicitlyRequestsGoalUpdate(turn.delegated.instructionText)) {
+      const source: UserTurnProvenance = {
+        userMessageID: turn.delegated.source.instructionMessageID,
+        userText: turn.delegated.instructionText.trim(),
+      }
+      return { allowed: true, reason: "delegated-agent-instruction", source }
+    }
+    return delegated!
+  }
   if (!turn) return { allowed: false, reason: "Goal updates require a current human user turn" }
   if (explicitlyDeclinesGoalUpdate(turn.userText)) {
     return { allowed: false, reason: "The current human user turn explicitly declined changing the Goal" }

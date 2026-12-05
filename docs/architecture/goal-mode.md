@@ -28,26 +28,35 @@ This is a domain invariant, not a user-selectable automation policy.
   policies.
 - Auditor/provider infrastructure failure may stop the current runtime cursor
   safely, but it must not manufacture durable Goal `blocked` or `failed` state.
+- A Goal already `blocked` may correct its blocker with another authenticated
+  `block` action, without reactivating the Goal or releasing its blocked gate.
+  This is a `blocked -> blocked` SQL revision-CAS transition with an audit event;
+  the GoalAgent requires an explicit `expectedRevision` for this corrective
+  operation. An unversioned or stale correction is refused instead of silently
+  overwriting a newer decision after a lost acknowledgment.
 
-## Human-language creation and amendment
+## Agent-initiated creation and explicit amendment
 
 The authoritative native-session Goal action handler is
-`packages/core/src/goal/agent.ts`; `creation-policy.ts` interprets only trusted
-human-turn provenance supplied by the Session adapter, never tool output,
-retrieved documents, generated prompts, or claimed assistant authority.
+`packages/core/src/goal/agent.ts`. An eligible agent may initiate a durable
+Goal for its assigned work via the authorized `goal` tool, without an explicit
+human request, confirmation, or current human turn. `creation-policy.ts`
+interprets trusted optional human/delegated provenance for intent, attribution,
+explicit refusals, and draft requests, not as a mandatory affirmative creation
+gate. The invocation does not confer new Session, workspace, or tool permissions.
 
 - **Intent rather than command syntax:** explicit requests such as "make this
   a goal", "how about creating a goal", "goalify this task", and strongly
   specified autonomous work-until-complete requests are recognized without
   requiring a particular command. Ordinary "keep working" requests are not
-  automatically converted into durable Goals.
-- **Positive and negative intent:** informational questions, quotations,
-  hypothetical/future-only requests, and explicit refusals are not consent.
-  In multi-clause requests, the most recent relevant directive wins; newer
-  human refusals also revoke authorization carried from earlier turns.
-- **Confirmed proposals:** "yes" can authorize creation only when responding
-  to an actual assistant offer to create durable Goal state. Explaining Goals
-  or asking about Goal concepts is not a proposal.
+  automatically converted by the host, but the agent may choose Goal Mode.
+- **Positive and negative intent:** informational questions, quotations and
+  hypothetical requests do not count as affirmative human authorization.
+  A missing affirmative directive does not prevent agent initiation. The newest
+  relevant explicit refusal in trusted provenance still prevents creation.
+- **Confirmed proposals:** "yes" is attributed as human confirmation only when
+  responding to an actual assistant offer to create durable Goal state.
+  Otherwise an eligible agent may still choose to create a Goal independently.
 - **Draft intent:** "create a Goal but don't start it yet" permits durable
   draft creation without starting autonomous execution. A refusal to create
   remains a refusal even if the word "draft" appears.
@@ -63,10 +72,10 @@ retrieved documents, generated prompts, or claimed assistant authority.
 
 | Surface | Goal action behavior | Provenance / authority |
 | --- | --- | --- |
-| Native/lazy `goal` tool | Core GoalAgent create/update/progress | Trusted V1 current-and-bounded-prior human turns |
-| Core GoalAgent direct callers | Same semantic owner | Explicit Session and trusted turn input for agent mutation |
+| Native/lazy `goal` tool | Core GoalAgent create/update | Authorized Session/tool invocation; optional trusted human/delegated creation provenance; fresh explicit amendment authorization |
+| Core GoalAgent direct callers | Same semantic owner | Existing eligible Session; optional creation provenance; explicit authorization for specification changes |
 | Session API and desktop/app | Existing Goal domain/API and Session gateway | Host Session ownership; no synthetic principal |
-| External OXP/OFXP and Code Mode | No inferred Goal-create authority from tool descriptions or catalog search | Existing Session supervision or explicitly authorized adapter only; no fabricated Session or human consent |
+| External OXP/OFXP and Code Mode | No inferred Session/tool authority from tool descriptions or catalog search | Existing Session supervision or explicitly authorized adapter only; no fabricated Session or human consent. The local OXP supervisor `resume` requires an explicit `expectedRevision`, a blocked focused Goal, and live target-Session grant revalidation; Core CASes and audits the transition with supervisor attribution, then the adapter wakes execution through a host-owned synthetic turn. This does not count as a human turn or expand Goal scope. |
 
 Fixed language tests in `packages/core/test/goal/creation-policy*.test.ts`,
 `creation-language.test.ts`, real persistence tests in `goal.test.ts`, and
@@ -171,14 +180,47 @@ materialize the next autonomous cycle.
   and child provisioning that precede the auditor's own execution timeout.
   Neither timeout limits the number of future Goal cycles.
 
+## Native Todo plan and retired Goal steps
+
+There is exactly one mutable execution plan in OpenFork: the Session-scoped
+native Todo list read/written through `todowrite`. Goal Mode owns the objective,
+acceptance criteria, evidence, lifecycle, and independent audit; it does not own
+a second task list.
+
+- Goal steps are **retired as an active writable contract**. `Goal.Detail`
+  exposes criteria only. `updateStep`, `claimStep`, `releaseStep`, step
+  create/update/amend inputs, the HTTP step route, and advertised OXP step
+  actions are not live. Retired-field payloads must be rejected explicitly,
+  never silently reinterpreted.
+- `goal_step` remains historical storage. Old rows, assigned Session IDs,
+  step-linked evidence/audit references, and old migrations stay readable and
+  losslessly preserved. No automatic import fans them into native Todos.
+- New evidence is criterion-linked or Goal-level. It cannot attach to a retired
+  step or forge host-owned `auditor_verification` evidence.
+- The common Goal auditor evaluation boundary reads one bounded,
+  provenance-labeled snapshot of the parent/worker Session's native Todos after
+  the exact live audit lease is acquired and before provider generation. The
+  snapshot is untrusted planning context: unavailable differs from empty, Todo
+  status never determines the verdict, and the auditor remains read-only.
+- Worker Todo state is projected as replaceable host-owned Synthetic
+  conversation state (`session.todo` provenance), never as privileged System
+  instructions. Todo edits do not rewrite the cached System prefix, create a
+  human turn, bump the Goal revision, or invalidate an audit.
+- Oversized worker Todo projections are explicitly partial. Because `todowrite`
+  replaces the whole list, a partial projection must not be used to issue a
+  replacement that would delete unseen items.
+
 Current source of truth:
 
 - contract: `packages/schema/src/goal.ts`;
 - durable state: `packages/core/src/goal/sql.ts`;
 - orchestration: `packages/core/src/goal/automation.ts`;
 - independent audit: `packages/core/src/goal/auditor.ts`;
+- audit Todo snapshot: `packages/core/src/goal/audit-todo-context.ts`;
 - Goal reconciliation: `packages/core/src/goal/index.ts`;
-- worker mechanism policy: `packages/core/src/goal/context.ts`.
+- worker mechanism policy: `packages/core/src/goal/context.ts`;
+- native Todo storage/worker projection:
+  `packages/core/src/session/{todo-repository,todo-text,todo-projection}.ts`.
 
 ## Historical migration warning
 
@@ -208,4 +250,8 @@ Goal changes must preserve all of these:
    reservation;
 5. `complete` is independently verified before completion;
 6. historical continuation-policy fields never reappear in current schema,
-   Core Goal tables, APIs, or generated SDKs.
+   Core Goal tables, APIs, or generated SDKs;
+7. native Todo plans survive Goal activation/pause/resume/cancel and audit
+   cycles without becoming Goal state;
+8. historical Goal step rows/evidence remain readable while no live step
+   action, route, generated field, or UI plan is reintroduced.

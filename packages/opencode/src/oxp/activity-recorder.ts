@@ -2,11 +2,15 @@ import { Cause, Context, Effect, Exit, Layer, Option } from "effect"
 import { makeGlobalNode } from "@opencode-ai/core/effect/app-node"
 import { OxpActivity } from "@opencode-ai/core/oxp-activity/activity"
 import { OxpActivitySchema } from "@opencode-ai/core/oxp-activity/schema"
+import type { OxpLedgerDomain } from "@opencode-ai/core/oxp-activity/ledger-domain"
+import { capabilityOperation, knownCapabilityID } from "@opencode-ai/core/oxp-activity/capability-operation"
 import { OxpActivity as OxpActivityContract } from "@opencode-ai/schema/oxp-activity"
 import { EventV2 } from "@opencode-ai/core/event"
+import { EventTrace } from "@opencode-ai/core/event-trace"
 import { RuntimeOwner } from "@opencode-ai/core/runtime-owner"
 import { Global } from "@opencode-ai/core/global"
 import { OxpHistoryRecorder } from "@opencode-ai/core/oxp-activity/history-recorder"
+import { isSqliteBusy } from "@opencode-ai/core/database/sqlite-busy"
 import type { CallToolResult } from "@modelcontextprotocol/server"
 import { OxpActivityIdentity } from "./activity-identity"
 import { OxpAdmissionDiagnostics } from "./admission-diagnostics"
@@ -33,7 +37,37 @@ export interface BeginInput {
 }
 
 export interface Interface {
+  /** P6.2 SOURCE-ONLY capability proof that the REAL recorder instance bound
+   * into a host graph holds the identical private ledger owner as consumers.
+   * The installed native recorder does not implement this optional method.
+   * Never infer identity from a filename, an Effect tag, or a copied object. */
+  readonly requirePrivateLedgerOwner?: (owner: OxpLedgerDomain.Interface) => void
   readonly begin: (input: BeginInput) => Effect.Effect<Handle | undefined, OxpError.HistoryUnavailable>
+  /**
+   * P8 SOURCE-ONLY execution seam for a separately proven private-ledger
+   * owner. If supplied, the host MUST enter it for every admitted tool,
+   * allowing the recorder to verify real host authority, durably CLAIM the
+   * immutable invocation exactly once, and only THEN call the real dispatch.
+   *
+   * Existing installed native recorder intentionally does not provide this
+   * capability. A one-surface substitution is NOT a valid P6 cutover:
+   * HTTP/ACP/Session readers and producer ownership must also be migrated.
+   */
+  readonly executeClaimed?: (
+    handle: Handle | undefined,
+    input: BeginInput,
+    /** Real OxpServer-owned root/capability authority, called twice around CAS. */
+    verifyAuthority: (boundArgs: unknown) => Effect.Effect<boolean, OxpError.Error>,
+    dispatch: (boundArgs: unknown) => Effect.Effect<OxpResult.CapabilityResult, OxpError.Error>,
+  ) => Effect.Effect<OxpResult.CapabilityResult, OxpError.Error>
+  /**
+   * Optional P8 SOURCE-ONLY idempotent IN-MEMORY admission receipt release.
+   * Called by the real host once every original tool boundary exits, including
+   * interruption or unknown terminal ACK. It MUST NOT delete, unlock or reset
+   * the immutable durable admission/CLAIM/settlement or mint replay authority.
+   * The installed native recorder intentionally has no release hook.
+   */
+  readonly release?: (handle: Handle | undefined) => void
   readonly success: (
     handle: Handle | undefined,
     input: BeginInput,
@@ -155,26 +189,31 @@ const DETAIL_MAX_STRING_BYTES = 2 * 1024
 const DETAIL_MAX_DEPTH = 6
 const DETAIL_MAX_ARRAY_ITEMS = 32
 const DETAIL_MAX_OBJECT_KEYS = 64
-// Activity is optional observability, not user-visible tool execution.
+// Invocation admission is mandatory; subsequent attribution is optional.
+// Neither is the user-visible tool execution itself.
 // The SQLite adapter owns the ONLY safe retry: a rejected native BEGIN before
 // any user statement executes. Never replay the whole activity transaction:
 // its body, counters and COMMIT may already have run, and a lost COMMIT
 // acknowledgement is an unknown outcome, not evidence of rollback. The Core
-// activity service now serializes writers on an interruptible FIFO gate, so
-// this optional deadline can preempt queue wait. A native statement or a
+// activity service serializes each writer on an interruptible FIFO gate, so
+// its deadline can preempt queue wait. A native statement or a
 // blocked JavaScript event loop can still delay timer enforcement; the typed
 // deadline below remains an UNKNOWN attribution outcome, never permission to
 // replay non-idempotent user mutations or a possibly committed activity row.
 class ActivityDeadlineExceeded extends Error {
   readonly code = "OXP_ACTIVITY_TIMEOUT"
-  constructor() { super("Optional OXP activity recording deadline exceeded; durable outcome may be unknown") }
+  constructor(mandatory: boolean) {
+    super(mandatory
+      ? "OXP history admission deadline exceeded; history commit may be unknown"
+      : "Optional OXP activity recording deadline exceeded; durable outcome may be unknown")
+  }
 }
-const recordWrite = <A, E, R>(attempt: () => Effect.Effect<A, E, R>) =>
+const recordWrite = <A, E, R>(attempt: () => Effect.Effect<A, E, R>, mandatory = false) =>
   attempt().pipe(
-    Effect.timeoutOption(650),
+    Effect.timeoutOption(mandatory ? OxpAdmissionDiagnostics.ADMISSION_DEADLINE_MS : OxpAdmissionDiagnostics.OPTIONAL_WRITE_DEADLINE_MS),
     Effect.flatMap((outcome) => Option.isSome(outcome)
       ? Effect.succeed(outcome.value)
-      : Effect.fail(new ActivityDeadlineExceeded())),
+      : Effect.fail(new ActivityDeadlineExceeded(mandatory))),
   )
 const isDeadlineFailure = (squash: unknown) =>
   squash instanceof ActivityDeadlineExceeded ||
@@ -192,7 +231,7 @@ const timedPhase = <A, E, R>(phase: OxpAdmissionDiagnostics.Phase, effect: () =>
     if (Exit.isFailure(outcome)) {
       OxpAdmissionDiagnostics.noteFailure(phase)
     } else if (phase === "activityTransaction" && elapsed > OxpAdmissionDiagnostics.ADMISSION_DEADLINE_MS) {
-      // Effect's 650ms timer cannot preempt an uninterruptible native statement
+      // Effect's admission timer cannot preempt an uninterruptible native statement
       // or a blocked JavaScript event loop. A successful late return is real
       // evidence that the nominal bound did not hold; never report it as a
       // timeout because the durable outcome is known.
@@ -380,6 +419,7 @@ const REQUEST_DETAIL_KEYS: Readonly<Record<string, readonly string[]>> = {
   openfork_request: ["action", "sessionID", "rootID", "requestID", "reply"],
   capability: ["action", "namespace", "rootID", "capability"],
   openfork_info: ["action"],
+  openfork_batch: ["rootID", "maxConcurrency", "failurePolicy"],
   openai_files: ["action", "rootID", "path", "fileID", "purpose", "limit"],
 }
 
@@ -388,7 +428,7 @@ const REQUEST_DETAIL_KEYS: Readonly<Record<string, readonly string[]>> = {
  * of tool arguments. Large/sensitive fields such as prompts, message text,
  * patch/write bodies, capability args and Goal payloads are intentionally absent.
  */
-function requestDetail(input: BeginInput): OxpActivitySchema.InvocationDetail | undefined {
+export function requestDetail(input: BeginInput): OxpActivitySchema.InvocationDetail | undefined {
   const args = record(input.args)
   const keys = REQUEST_DETAIL_KEYS[input.tool]
   if (!args || !keys) return
@@ -396,6 +436,21 @@ function requestDetail(input: BeginInput): OxpActivitySchema.InvocationDetail | 
   for (const key of keys) {
     const value = args[key]
     if (value !== undefined) projected[key] = input.tool === "process" && key === "argv" ? sanitizedArgv(value) : value
+  }
+  if (input.tool === "capability") {
+    const operation = capabilityOperation(args)
+    if (operation) projected.capabilityOperation = operation
+  }
+  // The canonical history already retains sanitized submitted child arguments.
+  // Keep this compact SQLite fallback content-free.
+  if (input.tool === "openfork_batch" && Array.isArray(args.calls)) {
+    projected.calls = args.calls.slice(0, 8).flatMap((entry) => {
+      const row = record(entry)
+      const id = text(row, "id", 40)
+      const tool = text(row, "tool", 16)
+      if (!id || (tool !== "read" && tool !== "find")) return []
+      return [{ id, tool }]
+    })
   }
   // Batch worker names are useful for an explicit activity-title refresh, but
   // worker prompts are private conversation content and never enter this
@@ -419,7 +474,7 @@ function requestDetail(input: BeginInput): OxpActivitySchema.InvocationDetail | 
  * and unknown structured values can contain private data. Keep this projection
  * independent of the full response size and of the UI's current parser.
  */
-function outcomeDetail(input: BeginInput, result: OxpResult.CapabilityResult): OxpActivitySchema.InvocationDetail | undefined {
+export function outcomeDetail(input: BeginInput, result: OxpResult.CapabilityResult): OxpActivitySchema.InvocationDetail | undefined {
   const source = record(result.structured)
   const meta = record(result.metadata)
   const metadata: Record<string, unknown> = {}
@@ -475,6 +530,29 @@ function outcomeDetail(input: BeginInput, result: OxpResult.CapabilityResult): O
       numbers(metadata, meta, ["lines", "offset", "entries", "targets"])
       flags(metadata, meta, ["directory", "attachment", "truncated"])
       break
+    case "openfork_batch": {
+      strings(structured, source, ["batchID", "status"])
+      numbers(structured, source, ["elapsedMs", "peakActiveLeaves", "globalConcurrencyCap"])
+      const counts: Record<string, unknown> = {}
+      numbers(counts, record(source?.summary), ["requested", "started", "succeeded", "failed", "cancelled", "skipped"])
+      if (Object.keys(counts).length) structured.summary = counts
+      if (Array.isArray(source?.results)) {
+        structured.results = source.results.slice(0, 8).flatMap((entry) => {
+          const row = record(entry)
+          const id = text(row, "id", 40)
+          const tool = text(row, "tool", 16)
+          const status = text(row, "status", 16)
+          if (!id || (tool !== "read" && tool !== "find") || !status) return []
+          const receipt: Record<string, unknown> = { id, tool, status }
+          numbers(receipt, row, ["durationMs"])
+          flags(receipt, row, ["truncated"])
+          const errorCode = text(record(row?.error), "code", 128)
+          if (errorCode) receipt.errorCode = errorCode
+          return [receipt]
+        })
+      }
+      break
+    }
     case "edit":
     case "write":
       strings(metadata, meta, ["path", "strategy"])
@@ -568,7 +646,7 @@ function outcomeDetail(input: BeginInput, result: OxpResult.CapabilityResult): O
   })
 }
 
-function failureDetail(error: OxpError.Error): OxpActivitySchema.InvocationDetail | undefined {
+export function failureDetail(error: OxpError.Error): OxpActivitySchema.InvocationDetail | undefined {
   return invocationDetail({
     error: {
       code: error._tag,
@@ -645,22 +723,33 @@ function losslessRecord(value: unknown): Record<string, unknown> {
   }
 }
 
-function resilientRequestRecord(args: unknown): Record<string, unknown> {
+/** Capture the MCP request only once per admission. A previous implementation
+ * re-ran the full recursive sanitizer for the request body and separately for
+ * each of its two flags; under jumbo OXP calls that tripled synchronous CPU
+ * and allocation on the shared sidecar event loop. */
+export function resilientRequestCapture(args: unknown) {
+  const tracing = EventTrace.active()
+  const captureStarted = tracing ? performance.now() : 0
   const transcript = OxpToolTranscript.requestTranscript(args)
+  if (tracing) EventTrace.timing("oxp.history.request.sanitize", performance.now() - captureStarted)
   // requestTranscript.args is the sanitized object; lossless JSON round-trip
   // guarantees no getters/cycles escape into the event payload.
+  const cloneStarted = tracing ? performance.now() : 0
   const serialized = JSON.stringify(transcript)
   const parsed = JSON.parse(serialized) as Record<string, unknown>
   const innerArgs = record(parsed.args)
-  return innerArgs ?? losslessRecord(parsed)
+  if (tracing) {
+    EventTrace.timing("oxp.history.request.clone", performance.now() - cloneStarted)
+    EventTrace.sum("oxp.history.request.serializedChars", serialized.length)
+  }
+  return {
+    request: innerArgs ?? losslessRecord(parsed),
+    truncated: transcript.capture.truncated,
+    redacted: transcript.capture.redacted,
+  }
 }
 
-function requestCaptureFlags(args: unknown): { truncated: boolean; redacted: boolean } {
-  const transcript = OxpToolTranscript.requestTranscript(args)
-  return { truncated: transcript.capture.truncated, redacted: transcript.capture.redacted }
-}
-
-function outcomeTranscriptRecord(
+export function outcomeTranscriptRecord(
   result: OxpResult.CapabilityResult,
   mcpResponse?: CallToolResult,
 ): Record<string, unknown> {
@@ -680,7 +769,7 @@ function outcomeTranscriptRecord(
   }
   return OxpToolTranscript.outcomeTranscript(response) as unknown as Record<string, unknown>
 }
-function safeSummary(
+export function safeSummary(
   input: BeginInput,
   result?: OxpResult.CapabilityResult,
 ): OxpActivitySchema.SafeSummary | undefined {
@@ -691,7 +780,26 @@ function safeSummary(
   const action = text(args, "action", 256)
   if (action) base.action = action
 
-  if (input.tool === "read") {
+  if (input.tool === "openfork_batch") {
+    // No child content or search terms in the eager timeline projection.
+    const calls = Array.isArray(args?.calls) ? args.calls.slice(0, 8) : []
+    if (calls.length) {
+      base.batchRequested = calls.length
+      base.batchChildren = calls.flatMap((entry) => {
+        const row = record(entry)
+        const id = text(row, "id", 40)
+        const tool = text(row, "tool", 16)
+        return id && (tool === "read" || tool === "find") ? [{ id, tool }] : []
+      })
+    }
+    const status = text(structured, "status", 16)
+    if (status) base.batchStatus = status
+    const counts = record(structured?.summary)
+    for (const key of ["requested", "started", "succeeded", "failed", "cancelled", "skipped"] as const) {
+      const value = finite(counts, key)
+      if (value !== undefined) base["batch" + key.charAt(0).toUpperCase() + key.slice(1)] = value
+    }
+  } else if (input.tool === "read") {
     const path = text(metadata, "path", 4096)
     if (path) base.path = path
     for (const key of ["lines", "offset", "entries", "targets"] as const) {
@@ -793,7 +901,7 @@ function safeSummary(
       if (providerID && modelID) base.model = { providerID, modelID, ...(variant ? { variant } : {}) }
     }
   } else if (input.tool === "capability") {
-    const namespace = text(args, "namespace", 64)
+    const namespace = text(args, "namespace", 64) ?? (args?.namespace === undefined ? "openfork" : undefined)
     const capability = text(args, "capability", 512)
     const canonicalNamespace = text(metadata, "namespace", 64)
     const canonicalCapability = text(metadata, "capability", 512)
@@ -806,11 +914,19 @@ function safeSummary(
       // capability broker's canonical server/tool identity after execution.
       base.namespace = canonicalNamespace
       base.capability = canonicalCapability
-    } else if (namespace === "openfork" && capability && /^[A-Za-z0-9_.-]{1,128}$/.test(capability)) {
+    } else if (namespace === "openfork" && knownCapabilityID(capability)) {
       // OpenFork capability identifiers are a closed structural namespace;
       // arguments/results remain excluded from the durable activity record.
       base.namespace = namespace
       base.capability = capability
+    }
+    // Describes the submitted operation, not whether it executed.
+    const operation = capabilityOperation(args)
+    if (operation) base.capabilityOperation = operation
+    if (action === "list" && (namespace === "openfork" || namespace === "mcp")) {
+      base.namespace = namespace
+      const count = finite(metadata, "count")
+      if (count !== undefined && Number.isSafeInteger(count) && count >= 0) base.capabilityCount = count
     }
   } else if (input.tool === "openfork_info") {
     // action is already included in base
@@ -830,7 +946,7 @@ export function plane(tool: string): OxpActivitySchema.Plane {
   return "augmentation"
 }
 
-function status(error: OxpError.Error): Exclude<OxpActivitySchema.Status, "running"> {
+export function status(error: OxpError.Error): Exclude<OxpActivitySchema.Status, "running"> {
   if (error._tag === "OXP_CANCELLED") {
     return error.metadata?.committed === true ? "cancelled_after_commit" : "cancelled_before_commit"
   }
@@ -848,7 +964,7 @@ type Link = {
   readonly label?: string
 }
 
-function inputLinks(tool: string, args: unknown, rootAlias?: string): Link[] {
+export function inputLinks(tool: string, args: unknown, rootAlias?: string): Link[] {
   const source = record(args)
   if (!source) return []
   const links: Link[] = []
@@ -887,7 +1003,7 @@ function inputLinks(tool: string, args: unknown, rootAlias?: string): Link[] {
   return links
 }
 
-function resultLinks(
+export function resultLinks(
   tool: string,
   action: string | undefined,
   args: unknown,
@@ -993,7 +1109,7 @@ function resultLinks(
   return links
 }
 
-function errorLinks(tool: string, error: OxpError.Error): Link[] {
+export function errorLinks(tool: string, error: OxpError.Error): Link[] {
   const metadata = error.metadata
   if (!metadata) return []
   const source = metadata as Readonly<Record<string, unknown>>
@@ -1212,8 +1328,9 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
             }
       OxpAdmissionDiagnostics.observe("prepare", performance.now() - prepareAt)
       const admitHistory = (handle: Handle, turnKind: "attributed" | "unattributed") =>
-        timedPhase("historyAdmission", () =>
-          OxpHistoryRecorder.admit(events, {
+        timedPhase("historyAdmission", () => {
+          const captured = resilientRequestCapture(input.args)
+          return OxpHistoryRecorder.admit(events, {
             activityID: handle.activityID,
             invocationID: handle.invocationID,
             hostRunID,
@@ -1223,11 +1340,12 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
             ...(action === undefined ? {} : { action }),
             ...(rootID === undefined ? {} : { rootID }),
             ...(rootAlias === undefined ? {} : { rootAlias }),
-            request: resilientRequestRecord(input.args),
+            request: captured.request,
             turnKind,
-            ...(requestCaptureFlags(input.args).truncated ? { truncated: true } : {}),
-            ...(requestCaptureFlags(input.args).redacted ? { redacted: true } : {}),
-          }),
+            ...(captured.truncated ? { truncated: true } : {}),
+            ...(captured.redacted ? { redacted: true } : {}),
+          })
+        },
         ).pipe(
           // The invocation row is committed before history admission. If the
           // mandatory history write fails, no tool will be dispatched; settle
@@ -1253,10 +1371,12 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
               ...(summary ? { summary } : {}),
               ...(detail ? { detail } : {}),
               ...contextRequest,
-            }),
+              ...(activity.atomicInitialLinks === true && initialLinks.length <= 64 ? { initialLinks } : {}),
+            }), true,
           ),
         )
-        yield* timedPhase("links", () => linkAll(started.invocationID, initialLinks))
+        if (activity.atomicInitialLinks !== true || initialLinks.length > 64)
+          yield* timedPhase("links", () => linkAll(started.invocationID, initialLinks))
         yield* admitHistory(started, "unattributed")
         return {
           activityID: started.activityID,
@@ -1280,13 +1400,15 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
                   ...(summary ? { summary } : {}),
                   ...(detail ? { detail } : {}),
                   ...contextRequest,
-                }),
+                  ...(activity.atomicInitialLinks === true && initialLinks.length <= 64 ? { initialLinks } : {}),
+                }), true,
               ),
             )
               .pipe(
                 Effect.flatMap((started) =>
                   Effect.gen(function* () {
-                    yield* timedPhase("links", () => linkAll(started.invocationID, initialLinks))
+                    if (activity.atomicInitialLinks !== true || initialLinks.length > 64)
+                      yield* timedPhase("links", () => linkAll(started.invocationID, initialLinks))
                     yield* admitHistory(started, "unattributed")
                     return {
                       activityID: started.activityID,
@@ -1322,7 +1444,7 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
         recordWrite(() =>
           inlineLinks
             ? activity.beginWithLinks({ ...beginInput, initialLinks })
-            : activity.begin(beginInput),
+            : activity.begin(beginInput), true,
         ),
       )
       if (!inlineLinks) yield* timedPhase("links", () => linkAll(started.invocationID, initialLinks))
@@ -1357,7 +1479,11 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
             const squash = Cause.squash(cause)
             reportFailure(cause, input, "begin")
             return yield* new OxpError.HistoryUnavailable({
-              detail: boundHistoryDetail(squash),
+              detail: `OXP tool was not dispatched: ${boundHistoryDetail(squash)}`.slice(0, 1024),
+              metadata: {
+                dispatchAttempted: false,
+                transientContention: isDeadlineFailure(squash) || isSqliteBusy(squash),
+              },
             })
           }),
         ),

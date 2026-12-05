@@ -203,7 +203,11 @@ const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service | EventV2
       )
       if (!result || result.type !== "success") return yield* new OauthCallbackFailed({})
 
-      if ("key" in result) {
+      if ("keyless" in result) {
+        // External CLI-owned authentication (for example first-party Claude),
+        // already persisted by that CLI. OpenFork must not create a placeholder
+        // credential: only the shared connection-updated event is published.
+      } else if ("key" in result) {
         yield* auth.set(input.providerID, {
           type: "api",
           key: result.key,

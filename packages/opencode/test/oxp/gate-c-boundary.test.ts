@@ -274,18 +274,10 @@ describe("OXP Gate C endpoint boundary", () => {
     expect(findSchema.properties).toHaveProperty("syntax")
     expect(findSchema.properties).toHaveProperty("offset")
     expect(findSchema.properties).toHaveProperty("limit")
-    const findBranches = findSchema.oneOf ?? []
-    expect(findBranches).toHaveLength(2)
-    const glob = findBranches.find((branch) => branch.required?.includes("glob"))
-    const grep = findBranches.find((branch) => branch.required?.includes("grep"))
-    expect(glob?.properties).not.toHaveProperty("grep")
-    expect(glob?.properties).not.toHaveProperty("include")
-    expect(glob?.anyOf?.map((item) => item.required)).toEqual([["rootID"], ["path"]])
-    expect(grep?.properties).toHaveProperty("glob")
-    expect(grep?.properties).toHaveProperty("include")
-    expect(grep?.properties).toHaveProperty("syntax")
-    expect(grep?.properties).toHaveProperty("offset")
-    expect(grep?.properties).toHaveProperty("limit")
+    // The direct ChatGPT projection loses exclusivity constraints on nested
+    // branches. Exact grammar is enforced by the runtime and still available
+    // through capability.describe; direct schema must admit valid strategies.
+    expect(findSchema.oneOf).toBeUndefined()
 
     const read = OxpSurface.TOOLS.find((item) => item.name === "read")
     expect(read).toBeDefined()
@@ -368,8 +360,11 @@ describe("OXP Gate C endpoint boundary", () => {
     )
     expect(active).toContain("activeLayer ??= buildActiveLayer()")
     expect(text).toContain('import("./active-runtime")')
-    expect(text).toContain("if (!activeRuntime) await retireIdleRuntime()")
-    expect(text).toContain("There must never be two live OxpConfig caches")
+    const activation = text.slice(text.indexOf("const service = executionService"), text.indexOf("executionService = ready"))
+    expect(activation).toContain("await retireIdleRuntime()")
+    expect(activation).toContain("await getActiveRuntime()")
+    expect(activation.indexOf("await retireIdleRuntime()")).toBeLessThan(activation.indexOf("await getActiveRuntime()"))
+    expect(activation).toContain("never let a cheap and privileged service graph claim independent")
   })
 
   test("fixed info schema advertises only actions with live Gate C owners", async () => {

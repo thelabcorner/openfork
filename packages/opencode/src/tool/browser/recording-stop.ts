@@ -11,7 +11,7 @@ export const BrowserRecordingStopTool = Tool.define(
     const broker = yield* BrokerClient.Service
     return {
       description:
-        "Stop an active browser recording (omit recordingId to stop the current one). Returns the recording file artifact (mime video/webm or image/gif) attached to the result so the model can reference it. Call browser_recording_start first.",
+        "Stop the owned embedded browser tab's bounded screencast and produce its actual artifact: text/html for JPEG-sequence mode, or video/webm playable VP8 if format=webm was selected at start and the optional local FFmpeg encoder succeeds. Specify tabId matching start; omit recordingId only to select that tab's recording. FFmpeg encoding may take up to 45 seconds and is cancelled on tab ownership revocation. No unrelated tab recording is accessible; no Chrome extension continuous recording or GIF/audio is claimed. Call browser_recording_start first.",
       parameters: Parameters,
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {

@@ -1,5 +1,7 @@
 import { Effect, Option, Schema, SchemaGetter, SchemaIssue } from "effect"
 import { SessionV2 } from "@opencode-ai/core/session"
+import { Database } from "@opencode-ai/core/database/database"
+import { SessionAttachment } from "@opencode-ai/core/session/attachment"
 import { SwarmV2 } from "@opencode-ai/core/swarm"
 import { SwarmRender } from "@opencode-ai/core/swarm/render"
 import { Swarm as SwarmModel } from "@opencode-ai/schema/swarm"
@@ -473,11 +475,12 @@ function result(action: Params["action"], permission: string, title: string, out
 export const SwarmTool = Tool.define<
   typeof Parameters,
   Metadata,
-  SwarmV2.Service | SwarmMemberSessionWake.Service | SwarmProfilePreflight.Service | SwarmContainment.Service
+   SwarmV2.Service | SwarmMemberSessionWake.Service | SwarmProfilePreflight.Service | SwarmContainment.Service | Database.Service
 >(
   "swarm",
   Effect.gen(function* () {
     const swarms = yield* SwarmV2.Service
+    const { db } = yield* Database.Service
     const memberWake = yield* SwarmMemberSessionWake.Service
     const profilePreflight = yield* SwarmProfilePreflight.Service
     const containment = yield* SwarmContainment.Service
@@ -666,6 +669,8 @@ export const SwarmTool = Tool.define<
       }
       if (params.action === "task.create") {
         const { caller, detail } = yield* coordinatorOrForced(id, ctx, params.force === true, params.action)
+        if (Object.prototype.hasOwnProperty.call(params.metadata ?? {}, "attachments"))
+          throw new Error("task.create metadata.attachments is not an authorized upload grant; use task.batch tasks[].attachments with an authenticated native Session coordinator.")
         const dependencies = (params.dependencies ?? []).map((dependency) => ({ taskID: SwarmModel.TaskID.make(dependency.taskId), ...(dependency.requirement === undefined ? {} : { requirement: dependency.requirement }) }))
         let reservedMemberID: SwarmModel.MemberID | undefined
         if (params.reservedMemberId) {
@@ -678,9 +683,46 @@ export const SwarmTool = Tool.define<
         return result(params.action, permission, `Created task ${task.title}`, outputData("TASK", task), { swarmId: id, taskId: task.id, status: task.status })
       }
       if (params.action === "task.batch") {
-        const { caller } = yield* coordinatorOrForced(id, ctx, params.force === true, params.action)
+        const { caller, detail } = yield* coordinatorOrForced(id, ctx, params.force === true, params.action)
+        const coordinatorSession = detail.members.find((member) => member.id === detail.swarm.coordinatorMemberID)?.sessionID
         const receipt = yield* SwarmTaskBatch.add(swarms, {
           swarmID: id, createdByMemberID: caller.id, tasks: params.tasks ?? [],
+          // Only the recorded native Session coordinator may grant its uploads.
+          // A swarm.force grant never turns another member into an attachment owner.
+          ...(params.force !== true && coordinatorSession === ctx.sessionID
+            ? { attachmentSourceSessionID: ctx.sessionID }
+            : {}),
+          ...(params.force !== true && coordinatorSession === ctx.sessionID
+            ? {
+                validateAttachmentSelection: (handles: readonly string[]) =>
+                  Effect.gen(function* () {
+                    const selected = yield* SessionAttachment.resolveSelection(db, {
+                      handles, scope: { kind: "index", sessionID: ctx.sessionID },
+                    })
+                    if (selected.length !== new Set(handles).size)
+                      return "Selected user attachment is missing, revoked, or not owned by this coordinator Session."
+                    let bytes = 0
+                    let inlineBytes = 0
+                    for (const item of selected) {
+                      const upload = item.upload
+                      if (!SessionAttachment.isEligibleOrigin(upload.origin) ||
+                          SessionAttachment.classifyMime(upload.mime) !== "eligible")
+                        return "Unsupported selected attachment: " + upload.handle + " (" + upload.mime + ")."
+                      bytes += upload.byteLength
+                      if (upload.byteLength > SessionAttachment.Policy.maxPerFileBytes ||
+                          bytes > SessionAttachment.Policy.maxAggregateBytes)
+                        return "Selected attachments exceed the per-file or aggregate handoff byte budget."
+                      if (upload.mime === "text/plain" || upload.mime === "text/markdown") {
+                        inlineBytes += upload.byteLength
+                        if (upload.byteLength > SessionAttachment.Policy.maxSwarmTextInlineBytes ||
+                            inlineBytes > SessionAttachment.Policy.maxSwarmTextTotalBytes)
+                          return "Selected text exceeds the Swarm model-context handoff budget; choose smaller source text or explicitly stage a workspace document."
+                      }
+                    }
+                    return undefined
+                  }),
+              }
+            : {}),
           beforeWrite: () => coordinatorOrForced(id, ctx, params.force === true, params.action).pipe(Effect.asVoid),
         })
         return result(params.action, permission,

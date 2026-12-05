@@ -3,6 +3,18 @@ import { OxpError } from "@/oxp/error"
 import { OxpResult } from "@/oxp/result"
 
 describe("OXP error contract", () => {
+  test("only a known pre-dispatch transient admission rejection advertises retry", () => {
+    const metadata = { dispatchAttempted: false, transientContention: true }
+    expect(OxpResult.projectError(new OxpError.HistoryUnavailable({ detail: "not dispatched", metadata }))).toEqual({
+      code: "OXP_HISTORY_UNAVAILABLE", message: "not dispatched", retryable: true, metadata,
+    })
+    expect(OxpResult.projectError(new OxpError.HistoryUnavailable({
+      detail: "history integrity failure", metadata: { ...metadata, transientContention: false },
+    })).retryable).toBe(false)
+    expect(OxpResult.projectError(new OxpError.HistoryUnavailable({
+      detail: "unknown execution", metadata: { ...metadata, dispatchAttempted: true },
+    })).retryable).toBe(false)
+  })
   test("bounds verbose downstream diagnostics before tagged-error construction", () => {
     const source = "x".repeat(OxpError.MAX_DETAIL_LENGTH + 500)
     const detail = OxpError.boundDetail(source)

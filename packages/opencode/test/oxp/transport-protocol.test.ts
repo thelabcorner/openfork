@@ -58,6 +58,54 @@ async function loopback(protocol: ReturnType<typeof mockProtocol>["protocol"]) {
 }
 
 describe("OXP standalone, execution-free MCP transport plane", () => {
+  test("modern and legacy enrollment receives empty resource and prompt catalogs, not method-not-found", async () => {
+    const mock = mockProtocol()
+    const endpoint = await loopback(mock.protocol)
+    try {
+      for (const version of ["2026-07-28", "2025-06-18"] as const) {
+        for (const [method, field] of [
+          ["resources/list", "resources"],
+          ["resources/templates/list", "resourceTemplates"],
+          ["prompts/list", "prompts"],
+        ] as const) {
+          const modern = version === "2026-07-28"
+          const meta = {
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientInfo": { name: "openai-mcp", version: "1" },
+            "io.modelcontextprotocol/clientCapabilities": {},
+          }
+          const response = await fetch(endpoint.url, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+              "mcp-protocol-version": version,
+              ...(modern ? { "mcp-method": method } : {}),
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method,
+              params: modern ? { _meta: meta } : {},
+            }),
+          })
+          // Legacy clients may receive a single Server-Sent Events data frame
+          // instead of a bare JSON response; both are valid MCP transports.
+          const raw = await response.text()
+          const encoded = raw.match(/^data: (.*)$/m)?.[1] ?? raw
+          const body = JSON.parse(encoded) as { result?: Record<string, unknown>; error?: { code?: number } }
+          expect(response.status, `${version} ${method}`).toBe(200)
+          expect(response.headers.get("content-type")).toMatch(/application\/json|text\/event-stream/)
+          expect(body.error).toBeUndefined()
+          expect(body.result?.[field]).toEqual([])
+        }
+      }
+      expect(mock.executed).toBe(0)
+    } finally {
+      await endpoint.close()
+    }
+  }, 12_000)
+
   test("modern client initializes and lists all exact schemas, then fails closed on tools/call", async () => {
     const mock = mockProtocol()
     const endpoint = await loopback(mock.protocol)
@@ -77,6 +125,17 @@ describe("OXP standalone, execution-free MCP transport plane", () => {
         expect(projected?._meta).toEqual(expected._meta)
         // The MCP client normalizes away top-level securitySchemes; the OXP
         // declaration is still carried in canonical _meta.securitySchemes.
+      }
+      const capability = listed.tools.find((tool) => tool.name === "capability")
+      const sourceFile = capability?.inputSchema.properties?.source_file as
+        | { type?: string; anyOf?: unknown; required?: string[]; properties?: Record<string, { type?: string }> }
+        | undefined
+      expect(capability?._meta?.["openai/fileParams"]).toEqual(["source_file"])
+      expect(sourceFile?.type).toBe("object")
+      expect(sourceFile?.anyOf).toBeUndefined()
+      expect(sourceFile?.required).toEqual(["download_url", "file_id"])
+      for (const field of ["download_url", "file_id", "mime_type", "file_name"]) {
+        expect(sourceFile?.properties?.[field]?.type).toBe("string")
       }
       expect(client.getServerVersion()?.version).toContain(OXP_STATIC_TRANSPORT.fingerprint.slice(0, 12))
       expect(mock.executed).toBe(0)
@@ -98,6 +157,12 @@ describe("OXP standalone, execution-free MCP transport plane", () => {
       const listed = await client.listTools()
       expect(listed.tools.map((tool) => tool.name)).toEqual(OXP_STATIC_TRANSPORT.tools.map((tool) => tool.name).sort())
       for (const tool of listed.tools) expect(tool.outputSchema?.required).toBeUndefined()
+      const legacyFile = listed.tools.find((tool) => tool.name === "capability")?.inputSchema.properties?.source_file as
+        | { type?: string; anyOf?: unknown; required?: string[] }
+        | undefined
+      expect(legacyFile?.type).toBe("object")
+      expect(legacyFile?.anyOf).toBeUndefined()
+      expect(legacyFile?.required).toEqual(["download_url", "file_id"])
       expect(mock.executed).toBe(0)
     } finally {
       await client.close().catch(() => undefined)

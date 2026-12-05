@@ -1,10 +1,16 @@
 export * as GoCapacityPrior from "./go-prior"
 
 import { Effect } from "effect"
+import { FALLBACK_WORKLOAD_CORPUS } from "@opencode-ai/schema/model-select/usage-yield"
+import * as Catalog from "./go-catalog"
+import { createCatalogStore } from "./go-catalog-store"
 
 export const SOURCE_URL =
-  "https://raw.githubusercontent.com/anomalyco/opencode/dev/packages/web/src/content/docs/go.mdx"
-export const CACHE_TTL_MS = 6 * 60 * 60 * 1000
+  Catalog.GO_CATALOG_URL
+export const CACHE_TTL_MS = 60 * 60 * 1000
+export const RETRY_AFTER_FAILURE_MS = 60_000
+export const MAX_STALE_MS = 7 * 24 * 60 * 60 * 1000
+export const MAX_CATALOG_BYTES = 2_000_000
 export const FETCH_TIMEOUT_MS = 5_000
 
 export type Window = "5h" | "week" | "month"
@@ -50,12 +56,46 @@ export interface ModelPrior {
   readonly profile?: TypicalProfile
   readonly pricing?: readonly PricingRegime[]
   readonly promotionEndsAt?: number
+  /** Structured public economics; old replay fixtures retain their historic prior. */
+  readonly catalog?: Catalog.CatalogModel
+  /** Median standardized workload price, not an upstream published request profile. */
+  readonly referenceCost?: number
 }
 
 export interface Snapshot {
   readonly models: readonly ModelPrior[]
   readonly fetchedAt: number
   readonly status: "ok" | "stale" | "error"
+  /** Includes non-chat and free models for local allowance settlement. */
+  readonly catalog?: readonly Catalog.CatalogModel[]
+}
+
+export type GoPlan = Catalog.GoPlan
+
+export function fromCatalog(catalog: readonly Catalog.CatalogModel[]): ModelPrior[] {
+  return catalog.flatMap((model): ModelPrior[] => {
+    if (model.type !== "chat" || !model.monthlyUsage) return []
+    const priced = FALLBACK_WORKLOAD_CORPUS.flatMap((workload) => {
+      if (model.contextLimit !== undefined && workload.contextTokens > model.contextLimit) return []
+      const cost = Catalog.priceTokens(model, {
+        input: workload.freshInputTokens,
+        cacheRead: workload.cachedReadTokens,
+        cacheWrite: workload.cacheWriteTokens ?? 0,
+        output: workload.outputTokens,
+        reasoning: 0,
+      })
+      return cost !== undefined && cost > 0 ? [cost] : []
+    }).sort((a, b) => a - b)
+    // Do not rank a model on an arbitrarily small surviving subset of the common corpus.
+    if (priced.length !== FALLBACK_WORKLOAD_CORPUS.length) return []
+    const middle = Math.floor(priced.length / 2)
+    const referenceCost = priced.length % 2 ? priced[middle]! : (priced[middle - 1]! + priced[middle]!) / 2
+    if (!(referenceCost > 0)) return []
+    const requests = Object.fromEntries((["5h", "week", "month"] as const).map((window) => [
+      window, { standard: Catalog.windowBudget(model, window)! / referenceCost },
+    ])) as Record<Window, PublishedRequestLimit>
+    return [{ modelID: model.id, name: model.name, requests, catalog: model, referenceCost }]
+  })
 }
 
 type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
@@ -314,7 +354,11 @@ export function parse(markdown: string, referenceTime = Date.now()): ModelPrior[
   return result
 }
 
-export function requestsAt(prior: ModelPrior, window: Window, at = Date.now()) {
+export function requestsAt(prior: ModelPrior, window: Window, at = Date.now(), plan?: GoPlan) {
+  if (prior.catalog && prior.referenceCost) {
+    const budget = Catalog.windowBudget(prior.catalog, window, plan)
+    return budget === undefined ? 0 : budget / prior.referenceCost
+  }
   const value = prior.requests[window]
   if (value.promoted === undefined) return value.standard
   if (prior.promotionEndsAt !== undefined && at > prior.promotionEndsAt) return value.standard
@@ -330,7 +374,9 @@ export function priceTokens(
     readonly output: number
     readonly reasoning: number
   },
+  at?: number,
 ) {
+  if (prior.catalog) return Catalog.priceTokens(prior.catalog, tokens, at)
   const regimes = prior.pricing
   if (!regimes || regimes.length === 0) return undefined
 
@@ -364,6 +410,7 @@ export function priceTokens(
 }
 
 export function priceTypical(prior: ModelPrior) {
+  if (prior.catalog) return prior.referenceCost
   if (!prior.profile) return undefined
   return priceTokens(prior, {
     input: prior.profile.input,
@@ -380,28 +427,89 @@ export function createCache(
     readonly now?: () => number
     readonly ttlMs?: number
     readonly timeoutMs?: number
+    readonly retryMs?: number
+    /** Optional durable public-source store; injected tests do not touch disk. */
+    readonly store?: {
+      load: () => Promise<{ fetchedAt: number; raw: unknown } | undefined>
+      save: (value: { fetchedAt: number; raw: unknown }) => Promise<void>
+    }
   } = {},
 ) {
   const fetchImpl = options.fetch ?? globalThis.fetch
   const now = options.now ?? Date.now
   const ttlMs = options.ttlMs ?? CACHE_TTL_MS
   const timeoutMs = options.timeoutMs ?? FETCH_TIMEOUT_MS
+  const retryMs = options.retryMs ?? Math.min(RETRY_AFTER_FAILURE_MS, ttlMs)
   let lastGood: Snapshot | undefined
   let inFlight: Promise<Snapshot> | undefined
-  let inFlightAt = 0
+  let retryAt = 0
+  let loaded = false
+
+  function decode(raw: unknown, fetchedAt: number): Snapshot {
+    const catalog = Catalog.decodeCatalog(raw)
+    const models = fromCatalog(catalog)
+    if (models.length < Catalog.MIN_METERED_CHAT_PRIORS) {
+      throw new Error("Go catalog contains too few usable standardized capacity priors")
+    }
+    return { models, catalog, fetchedAt, status: "ok" }
+  }
+
+  function fallback(at: number): Snapshot {
+    return lastGood && at - lastGood.fetchedAt <= MAX_STALE_MS
+      ? { ...lastGood, status: "stale" }
+      : { models: [], fetchedAt: 0, status: "error" }
+  }
 
   const fetchFresh = async () => {
     const at = now()
+    if (!loaded) {
+      loaded = true
+      try {
+        const stored = await options.store?.load()
+        if (stored && Number.isFinite(stored.fetchedAt) && stored.fetchedAt > 0 && stored.fetchedAt <= at && at - stored.fetchedAt <= MAX_STALE_MS) {
+          lastGood = decode(stored.raw, stored.fetchedAt)
+          if (at - stored.fetchedAt < ttlMs) return lastGood
+        }
+      } catch { /* Malformed disk data cannot become a live prior. */ }
+    }
     try {
       const response = await fetchImpl(SOURCE_URL, { signal: AbortSignal.timeout(timeoutMs) })
       if (!response.ok) throw new Error("status " + response.status)
-      const models = parse(await response.text(), at)
-      if (models.length === 0) throw new Error("Go capacity prior parse returned no models")
-      lastGood = { models, fetchedAt: at, status: "ok" }
+      const declared = Number(response.headers.get("content-length"))
+      if (declared > MAX_CATALOG_BYTES) throw new Error("Go catalog too large")
+      const reader = response.body?.getReader()
+      if (!reader) throw new Error("Go catalog missing body")
+      const decoder = new TextDecoder()
+      let bytes = 0
+      let body = ""
+      try {
+        for (;;) {
+          const next = await reader.read()
+          if (next.done) break
+          bytes += next.value.byteLength
+          if (bytes > MAX_CATALOG_BYTES) throw new Error("Go catalog too large")
+          body += decoder.decode(next.value, { stream: true })
+        }
+        body += decoder.decode()
+      } finally {
+        if (bytes > MAX_CATALOG_BYTES) await reader.cancel().catch(() => {})
+        reader.releaseLock()
+      }
+      const raw: unknown = JSON.parse(body)
+      const candidate = decode(raw, at)
+      // A catastrophic loss of economics/identities is not a successful refresh.
+      // Ordinary model retirement/addition remains supported.
+      if (lastGood && (candidate.models.length < lastGood.models.length * 0.65 ||
+          (candidate.catalog?.length ?? 0) < (lastGood.catalog?.length ?? 0) * 0.65)) {
+        throw new Error("Suspiciously incomplete Go catalog")
+      }
+      lastGood = candidate
+      retryAt = 0
+      try { await options.store?.save({ fetchedAt: at, raw }) } catch { /* memory remains valid */ }
       return lastGood
     } catch {
-      if (lastGood) return { ...lastGood, status: "stale" as const }
-      return { models: [], fetchedAt: 0, status: "error" as const }
+      retryAt = now() + retryMs
+      return fallback(now())
     }
   }
 
@@ -409,15 +517,25 @@ export function createCache(
     get: Effect.fn("GoCapacityPrior.get")(function* () {
       const at = now()
       if (lastGood && at - lastGood.fetchedAt < ttlMs) return lastGood
-      if (!inFlight || at - inFlightAt >= ttlMs) {
-        inFlightAt = at
+      if (!inFlight && at < retryAt) return fallback(at)
+      if (!inFlight) {
         inFlight = fetchFresh().finally(() => {
           inFlight = undefined
         })
       }
       return yield* Effect.promise(() => inFlight!)
     }),
+    /**
+     * Synchronous last-good view for read-only projections that must not pay a
+     * cold network fetch. Returns undefined when nothing has been loaded (or
+     * the snapshot is beyond the stale horizon); never mutates cache state.
+     */
+    peek: () => {
+      const at = now()
+      if (!lastGood || at - lastGood.fetchedAt > MAX_STALE_MS) return undefined
+      return at - lastGood.fetchedAt < ttlMs ? lastGood : { ...lastGood, status: "stale" as const }
+    },
   }
 }
 
-export const cache = createCache()
+export const cache = createCache({ store: createCatalogStore() })

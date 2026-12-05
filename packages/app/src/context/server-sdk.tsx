@@ -13,6 +13,7 @@ import { createRefCountMap } from "@/utils/refcount"
 import { ServerScope } from "@/utils/server-scope"
 import { detectServerProtocol, type ServerProtocol } from "@/utils/server-protocol"
 import { createCompatibleApi, type CompatibleApi } from "@/utils/server-compat"
+import { createPromptRevisionOperations } from "@/utils/prompt-revision-operations"
 import { markServerStreamDead, markServerStreamLive } from "@/utils/server-liveness"
 import { eventStreamFetch } from "@/utils/event-stream-auth"
 import { streamServerEvents, type ServerEventStreamCursor } from "@/utils/server-event-stream"
@@ -829,6 +830,7 @@ type ServerSDKBase = {
   fetch: typeof globalThis.fetch | undefined
   client: ReturnType<typeof createSdkForServer>
   api: CompatibleApi
+  promptRevisions: ReturnType<typeof createPromptRevisionOperations>
   currentApi: ServerApi
   /** Shared admission control for finite requests targeting this server. */
   requests: ServerRequestScheduler
@@ -1492,6 +1494,7 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
     fetch: platform.fetch,
     client: sdk,
     api,
+    promptRevisions: createPromptRevisionOperations(api.promptRevisor),
     currentApi,
     requests,
     event: {

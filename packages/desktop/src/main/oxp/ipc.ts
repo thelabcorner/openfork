@@ -4,6 +4,12 @@ import type { RendererTrust } from "../browser/renderer-trust"
 import { nativeT } from "../native-translations"
 import type { SidecarOxpGrant, SidecarOxpModelSelection } from "../sidecar-protocol"
 import type { OxpLifecycle } from "./config"
+import {
+  isOxpAttachmentID,
+  isValidCloudflareHostname,
+  isValidTunnelID,
+  type OxpAttachmentSaveInput,
+} from "./attachments"
 import type { OxpController } from "./controller"
 import { projectOxpIpcError } from "./ipc-error"
 
@@ -35,6 +41,46 @@ function boundedString(value: unknown, field: string, max: number) {
   return value
 }
 
+function parseAttachmentID(value: unknown) {
+  if (!isOxpAttachmentID(value)) throw new Error("Invalid OXP attachment ID")
+  return value
+}
+
+function attachmentSaveInput(value: unknown): OxpAttachmentSaveInput {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid OXP attachment input")
+  const raw: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value)) raw[key] = item
+  const allowed = new Set(["id", "kind", "label", "autoConnect", "tunnelID", "hostname", "tunnelToken"])
+  if (Object.keys(raw).some((key) => !allowed.has(key))) throw new Error("Invalid OXP attachment input")
+  const id = raw.id === undefined ? undefined : parseAttachmentID(raw.id)
+  if (raw.kind !== "openai" && raw.kind !== "cloudflare") throw new Error("Invalid OXP attachment kind")
+  if (typeof raw.label !== "string" || typeof raw.autoConnect !== "boolean")
+    throw new Error("Invalid OXP attachment input")
+  const label = raw.label.trim()
+  if (!label || label.length > 80 || /[\x00-\x1f\x7f-\x9f]/.test(label)) throw new Error("Invalid OXP attachment label")
+  const token =
+    raw.tunnelToken === undefined ? undefined : boundedString(raw.tunnelToken, "OXP attachment token", 16 * 1024).trim()
+  if (raw.kind === "openai") {
+    if (raw.hostname !== undefined || token !== undefined) throw new Error("Invalid OXP attachment input")
+    const tunnelID =
+      raw.tunnelID === undefined ? "" : boundedString(raw.tunnelID, "OXP attachment tunnel ID", 128).trim()
+    if (tunnelID && !isValidTunnelID(tunnelID)) throw new Error("Invalid OXP attachment tunnel ID")
+    return { ...(id ? { id } : {}), kind: "openai", label, autoConnect: raw.autoConnect, tunnelID }
+  }
+  if (raw.tunnelID !== undefined) throw new Error("Invalid OXP attachment input")
+  const hostname =
+    raw.hostname === undefined ? "" : boundedString(raw.hostname, "OXP attachment hostname", 253).trim().toLowerCase()
+  if (hostname && !isValidCloudflareHostname(hostname)) throw new Error("Invalid OXP attachment hostname")
+  return {
+    ...(id ? { id } : {}),
+    kind: "cloudflare",
+    label,
+    autoConnect: raw.autoConnect,
+    hostname,
+    ...(token !== undefined ? { tunnelToken: token } : {}),
+  }
+}
+
 function grantPatch(value: unknown): Partial<SidecarOxpGrant> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid OXP grant patch")
   const result: Partial<SidecarOxpGrant> = {}
@@ -42,7 +88,8 @@ function grantPatch(value: unknown): Partial<SidecarOxpGrant> {
     const key = rawKey as keyof SidecarOxpGrant
     if (!grantKeys.has(key)) throw new Error(`Unknown OXP grant field: ${rawKey}`)
     if (key === "sessionSupervision") {
-      if (item !== "none" && item !== "approved-roots" && item !== "all-native") throw new Error("Invalid session supervision policy")
+      if (item !== "none" && item !== "approved-roots" && item !== "all-native")
+        throw new Error("Invalid session supervision policy")
       result.sessionSupervision = item
       continue
     }
@@ -84,18 +131,11 @@ function modelSelection(value: unknown): SidecarOxpModelSelection | undefined {
     throw new Error("Invalid OXP model selection")
   }
   const accountID =
-    source.accountID === undefined
-      ? undefined
-      : boundedString(source.accountID, "account ID", 256).trim()
-  const variant =
-    source.variant === undefined
-      ? undefined
-      : boundedString(source.variant, "variant", 256).trim()
+    source.accountID === undefined ? undefined : boundedString(source.accountID, "account ID", 256).trim()
+  const variant = source.variant === undefined ? undefined : boundedString(source.variant, "variant", 256).trim()
   if (
-    (accountID !== undefined &&
-      (!accountID || /[\x00-\x1f\x7f]/.test(accountID))) ||
-    (variant !== undefined &&
-      (!variant || /[\x00-\x1f\x7f]/.test(variant)))
+    (accountID !== undefined && (!accountID || /[\x00-\x1f\x7f]/.test(accountID))) ||
+    (variant !== undefined && (!variant || /[\x00-\x1f\x7f]/.test(variant)))
   ) {
     throw new Error("Invalid OXP model selection")
   }
@@ -135,30 +175,17 @@ export function registerOxpIpc(controller: OxpController, trust: RendererTrust) 
   handler("oxp-list-worker-agents", (_event, rootID: unknown) =>
     controller.listWorkerAgents(boundedString(rootID, "root ID", 128)),
   )
-  handler(
-    "oxp-set-worker-default-agent",
-    (_event, rootID: unknown, agent: unknown) => {
-      const normalizedRootID = boundedString(rootID, "root ID", 128)
-      if (agent === undefined) {
-        return controller.setWorkerDefaultAgent(normalizedRootID)
-      }
-      const normalizedAgent = boundedString(
-        agent,
-        "worker agent",
-        256,
-      ).trim()
-      if (
-        !normalizedAgent ||
-        /[\x00-\x1f\x7f]/.test(normalizedAgent)
-      ) {
-        throw new Error("Invalid OXP worker agent")
-      }
-      return controller.setWorkerDefaultAgent(
-        normalizedRootID,
-        normalizedAgent,
-      )
-    },
-  )
+  handler("oxp-set-worker-default-agent", (_event, rootID: unknown, agent: unknown) => {
+    const normalizedRootID = boundedString(rootID, "root ID", 128)
+    if (agent === undefined) {
+      return controller.setWorkerDefaultAgent(normalizedRootID)
+    }
+    const normalizedAgent = boundedString(agent, "worker agent", 256).trim()
+    if (!normalizedAgent || /[\x00-\x1f\x7f]/.test(normalizedAgent)) {
+      throw new Error("Invalid OXP worker agent")
+    }
+    return controller.setWorkerDefaultAgent(normalizedRootID, normalizedAgent)
+  })
   handler("oxp-add-root", async (event) => {
     const result = await dialog.showOpenDialog({
       title: nativeT("desktop.oxp.dialog.chooseFolder"),
@@ -179,9 +206,22 @@ export function registerOxpIpc(controller: OxpController, trust: RendererTrust) 
   )
   handler("oxp-remove-root", (_event, rootID: unknown) => controller.removeRoot(boundedString(rootID, "root ID", 64)))
   handler("oxp-reveal-root", (_event, rootID: unknown) => controller.revealRoot(boundedString(rootID, "root ID", 64)))
-  handler("oxp-set-tunnel-id", (_event, value: unknown) => controller.setTunnelID(boundedString(value, "tunnel ID", 128)))
-  handler("oxp-set-cloudflare-hostname", (_event, value: unknown) => controller.setCloudflareHostname(boundedString(value, "Cloudflare hostname", 253)))
-  handler("oxp-set-cloudflare-tunnel-token", (_event, value: unknown) => controller.setCloudflareTunnelToken(boundedString(value, "Cloudflare Tunnel token", 16 * 1024)))
+  handler("oxp-save-attachment", (_event, value: unknown) => controller.saveAttachment(attachmentSaveInput(value)))
+  handler("oxp-clear-attachment-secret", (_event, id: unknown) =>
+    controller.clearAttachmentSecret(parseAttachmentID(id)),
+  )
+  handler("oxp-delete-attachment", (_event, id: unknown) => controller.deleteAttachment(parseAttachmentID(id)))
+  handler("oxp-connect-attachment", (_event, id: unknown) => controller.connectAttachment(parseAttachmentID(id)))
+  handler("oxp-disconnect-attachment", (_event, id: unknown) => controller.disconnectAttachment(parseAttachmentID(id)))
+  handler("oxp-set-tunnel-id", (_event, value: unknown) =>
+    controller.setTunnelID(boundedString(value, "tunnel ID", 128)),
+  )
+  handler("oxp-set-cloudflare-hostname", (_event, value: unknown) =>
+    controller.setCloudflareHostname(boundedString(value, "Cloudflare hostname", 253)),
+  )
+  handler("oxp-set-cloudflare-tunnel-token", (_event, value: unknown) =>
+    controller.setCloudflareTunnelToken(boundedString(value, "Cloudflare Tunnel token", 16 * 1024)),
+  )
   handler("oxp-connect-cloudflare", () => controller.connectCloudflare())
   handler("oxp-disconnect-cloudflare", () => controller.disconnectCloudflare())
   handler("oxp-set-openai-api-key", (_event, value: unknown) =>

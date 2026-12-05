@@ -109,7 +109,7 @@ export type ForkCapacityPredictiveRange =
       status: "unavailable"
       effectiveSamples: number
       matureAt: number
-      reason: "incomplete-local-accounting"
+      reason: "incomplete-local-accounting" | "economics-prior-changed"
       // Additive, same reason as the learning variant.
       calibrationBudget?: 5 | 20 | 100
     }
@@ -158,6 +158,11 @@ export type ForkCapacityEstimate = {
   remainingPercent: number
   workloadMultiplier: number
   workloadSource?: "published-prior" | "personal-base" | "account-hierarchical"
+  economicsBasis?: "official-catalog"
+  entitlementBasis?: "known-plan" | "verified-plan" | "configured-plan" | "minimum-published-plan"
+  subscriptionPlan?: "go" | "go-plus" | "go-teams"
+  economicsStatus?: "ok" | "stale"
+  economicsFetchedAt?: number
   personalized: boolean
   resetAt: number
   quotaStatus: "ok" | "stale"
@@ -372,6 +377,10 @@ export const ForkClient = {
       { method: "DELETE" },
     ),
   usage: (server: ForkServer) => request<ForkUsageResult>(server, "/fork/usage"),
+  goPlans: (server: ForkServer) =>
+    request<Array<{ accountID: string; plan: "go" | "go-plus" | "go-teams" }>>(server, "/fork/go-plan"),
+  setGoPlan: (server: ForkServer, accountID: string, plan: "go" | "go-plus" | "go-teams" | null) =>
+    request<boolean>(server, "/fork/go-plan", { method: "PATCH", body: JSON.stringify({ accountID, plan }) }),
   generalUsage: (server: ForkServer) => request<ForkGeneralUsageSnapshot>(server, "/fork/general-usage"),
   capacity: (server: ForkServer) => request<ForkCapacityResult>(server, "/fork/capacity"),
 }

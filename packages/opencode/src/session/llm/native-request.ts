@@ -64,13 +64,49 @@ const mediaPart = (part: Record<string, unknown>) => {
   }
 }
 
+/**
+ * The AI SDK lowers a tool result with attachments to `{ type: "content",
+ * value: [{ type: "text", text }, { type: "media", mediaType, data }] }`.
+ * The native @opencode-ai/llm `ToolContent` schema uses a different tagged
+ * shape for media: `{ type: "file", uri, mime, name }`. Translate the media
+ * items at this boundary so provider encoders emit native image blocks instead
+ * of JSON-stringifying base64 into unusable prompt text.
+ */
+const nativeToolContent = (value: unknown): unknown => {
+  if (!Array.isArray(value)) return value
+  return value.map((item) => {
+    if (!isRecord(item) || item.type !== "media") return item
+    const mime = typeof item.mediaType === "string" ? item.mediaType : "application/octet-stream"
+    return {
+      type: "file" as const,
+      uri: typeof item.data === "string" ? item.data : "",
+      mime,
+      ...(typeof item.filename === "string" ? { name: item.filename } : {}),
+    }
+  })
+}
+
 const toolResult = (part: Record<string, unknown>) => {
   const output = isRecord(part.output) ? part.output : { type: "json", value: part.output }
-  const type = output.type === "text" ? "text" : output.type === "error-text" ? "error" : "json"
+  // A `content` tool result carries typed text/media (e.g. a browser
+  // screenshot's image). It MUST stay `resultType: "content"` so provider
+  // encoders emit a native image block. Mapping it to `json` would flatten
+  // base64 pixels into unusable prompt text — the exact defect that made
+  // screenshots invisible to the model on the native runtime.
+  const type =
+    output.type === "text"
+      ? "text"
+      : output.type === "error-text"
+        ? "error"
+        : output.type === "content"
+          ? "content"
+          : "json"
+  const result =
+    type === "content" && "value" in output ? nativeToolContent(output.value) : "value" in output ? output.value : output
   return ToolResultPart.make({
     id: typeof part.toolCallId === "string" ? part.toolCallId : "",
     name: typeof part.toolName === "string" ? part.toolName : "",
-    result: "value" in output ? output.value : output,
+    result,
     resultType: type,
     providerExecuted: typeof part.providerExecuted === "boolean" ? part.providerExecuted : undefined,
     providerMetadata: partProviderMetadata(part),

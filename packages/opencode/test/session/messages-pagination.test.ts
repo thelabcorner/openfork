@@ -774,6 +774,31 @@ describe("Session.messages", () => {
     ),
   )
 
+  it.instance("hydrates history pages on a leased scan reader", () =>
+    withSession(({ sessionID }) =>
+      Effect.gen(function* () {
+        const ids = yield* fill(sessionID, 3)
+        const database = yield* Database.Service
+        const original = database.withScanDb
+        expect(original).toBeDefined()
+        let acquisitions = 0
+        const observed = Database.Service.of({
+          ...database,
+          withScanDb: (read) => Effect.suspend(() => {
+            acquisitions++
+            return original!(read)
+          }),
+        })
+        const result = yield* MessageV2.historyPage({ sessionID, limit: 10 }).pipe(
+          Effect.provideService(Database.Service, observed),
+        )
+        expect(acquisitions).toBe(1)
+        expect(result.items.map((item) => item.info.id)).toEqual(ids)
+        expect(result.items.map((item) => item.parts[0]?.type)).toEqual(["text", "text", "text"])
+      }),
+    ),
+  )
+
   it.instance("fails with NotFoundError for non-existent session", () =>
     Effect.gen(function* () {
       const session = yield* SessionNs.Service

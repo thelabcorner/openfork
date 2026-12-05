@@ -164,6 +164,7 @@ export const execute = Effect.fn("OfxpMemoryCapability.execute")(function* (
   const execution = yield* ExchangeMemory.executeRuntime(input, {
     rootPath: root.rootPath,
     signal,
+    discoverySurface: "ofxp",
     sessionSearchAuthorized: sessionAdmission,
     ...(readOnly
       ? {}

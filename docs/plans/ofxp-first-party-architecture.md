@@ -60,6 +60,22 @@ The corresponding OXP distinction is:
 > **OXP serves an already-running ChatGPT-side external agent. OFXP serves an
 > already-running OpenFork Session through another OpenFork installation.**
 
+These are distinct external principals and entry points, not isolated
+reachability domains. When OXP is configured on Machine A, its `ofxp`
+capability uses Machine A's OFXP runtime to discover and invoke explicitly
+trusted Machine B peers. ChatGPT enters through OXP once; the Machine A host
+routes selected peer operations through OFXP while retaining the `oxp:<connector>`
+principal. The remote OFXP host still independently enforces its peer grant,
+root, capability contract, and revocation. Pairing does not grant these
+permissions. This path federates OFXP capabilities; it does not automatically
+federate a remote host's native Session inventory or supervision scope.
+
+The executable implementation is the OXP `ofxp` capability adapter in
+`packages/opencode/src/oxp/ofxp.ts`, backed by the host's `OfxpRuntime` client
+and the remote OFXP capability dispatcher. Keep this gateway explicit in
+architecture and parity documentation; do not infer it from the separate
+native `ofxp` tool registration.
+
 This document is the build-against plan. When implementation proves a durable
 rule, promote that rule into `docs/architecture/`, `docs/specs/`, repository or
 package `AGENTS.md`, or the codebase map as appropriate. Do not make this plan
@@ -1156,6 +1172,7 @@ type OfxpPeerGrant = {
 
   messaging: GrantMode
   sessionSupervision: "none" | "approved-roots"
+  sessionControl: GrantMode
   requestSupervision: GrantMode
   delegation: "disabled" | "spawn"
   nestedDelegation: boolean
@@ -2176,18 +2193,37 @@ Gate with forced mid-response disconnects after side effects.
 
 ### P7 — supervision + requests
 
+**Implementation status (2026-10-26):** OXP can route remote `session.list`,
+`session.get`, `session.selection`, `session.messages`, `session.children`, bounded `session.search`,
+bounded `request.list`, Permission reply, and Question answer/reject through the
+main host's OFXP runtime, plus native Session pause/resume/abort/archive/
+unarchive controls. Prompt turns, model selection, todo update, running
+subagent-job promotion, and root-validated recursive deletion require the
+separate default-off `sessionControl` grant. Todo/checkpoint/Goal-status reads
+use Session supervision; checkpoint reads are pinned to one Session. Request
+supervision requires both the target's Session and request grants, an existing
+Session under one approved root, and revalidation by the native request owner.
+Goal mutations, checkpoint restore, peer messaging, and remote worker lifecycle
+remain unavailable under the current owner contracts.
+
 Implement:
 
-- remote Session catalog for approved roots;
-- messages/state/children;
-- turn/pause/resume/abort as native semantics permit;
-- Permission/Question request inspection/reply behind separate grant;
+- remote Session catalog, metadata, agent/model selection, bounded messages and children (implemented); live execution state remains pending;
+- pause/resume/abort/archive/unarchive through the native Session control owner (implemented);
+- prompt turns, model selection, background-subagent promotion, todo updates, and bounded recursive delete through the native Session control owner under a separate default-off `sessionControl` grant (implemented);
+- todo and Goal-status reads plus bounded Session checkpoint reads (implemented); Goal mutations and worktree-wide checkpoint restore remain outside the current authority/attribution contract;
+- Permission/Question request inspection/reply behind separate grants (implemented);
 - truthful external-peer supervisory provenance.
 
 Never write a remote supervisory action as if the target resident model emitted
 it.
 
 ### P8 — delegated workers
+
+Not implemented. The `delegation` and `nestedDelegation` grant fields are
+compatibility schema only; settings keep them unavailable and the dispatcher
+advertises no worker actions. The existing OXP worker owner is connector-scoped
+and must not be reused as an OFXP peer principal.
 
 Implement:
 
@@ -2199,6 +2235,10 @@ Implement:
 - trace/hop lineage.
 
 ### P9 — peer messaging
+
+Not implemented. The `messaging` grant field is compatibility schema only;
+settings keep it unavailable and the dispatcher advertises no message actions.
+Session transcript text alone is not a durable peer-message store.
 
 Implement:
 

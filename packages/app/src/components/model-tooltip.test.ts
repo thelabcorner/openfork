@@ -179,8 +179,10 @@ test("a borrowed effective price reaches the pooled card with its provenance", (
 
   test("every figure derived from an inferred price is marked", () => {
     // $/M and /1B cells, in both the dollars and the credits formatter path.
-    expect(source).toContain("qualifyInferred(perMillion(value), props.inferred)")
-    expect(source).toContain("qualifyInferred(perBillion(value), props.inferred)")
+    // The card also marks an assumed cache-read rate: a missing published
+    // cache price must never masquerade as an authoritative catalog price.
+    expect(source).toContain("qualifyInferred(perMillion(value), props.inferred || assumed())")
+    expect(source).toContain("qualifyInferred(perBillion(value), props.inferred || assumed())")
     expect(source).toContain("inferred={pricingInferred()}")
     // Dependent economics: generalized $/request and requests per $1.
     expect(source).toContain("qualifyInferred(usd(yielded().costPerEquivalentRequest ?? 0), pricingInferred())")

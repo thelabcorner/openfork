@@ -257,6 +257,7 @@ describe("sessionPreviewRelationships — special agents", () => {
     ["prompt_revisor"],
     ["session_title"],
     ["spad_auditor"],
+    ["supervision_auditor"],
     ["future_special_agent_kind"],
   ])("surfaces %s as a special agent even if unknown", (kind) => {
     const root = member({ id: "root", origin: "auto_subagent" })

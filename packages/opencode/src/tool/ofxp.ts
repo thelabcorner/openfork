@@ -12,7 +12,7 @@ const ACTIONS = ["status", "peers", "roots", "list", "describe", "call", "receip
 export const Parameters = Schema.Struct({
   action: Schema.Literals(ACTIONS).annotate({
     description:
-      "status = local OFXP state; peers = trusted remote OpenFork peers; roots = roots the selected peer grants this instance; list = remote capability summaries; describe = exact remote capability schema/contract; call = invoke that described capability; receipt = reconcile one mutation by InvocationID.",
+      "status = local OFXP state; peers = trusted remote OpenFork peers; roots = roots the selected peer grants this instance; list = remote capability summaries; describe = exact remote capability schema/contract; call = invoke that described remote augmentation or supervision capability; receipt = reconcile one mutation by InvocationID.",
   }),
   peerID: Schema.optional(Ofxp.PeerID).annotate({
     description: "Trusted remote OFXP peer ID. Required for roots/list/describe/call.",
@@ -74,6 +74,7 @@ export const OfxpTool = Tool.define<typeof Parameters, Metadata, OfxpRuntime.Ser
         "Use trusted OpenFork peers over OFXP without manual host/port handling.",
         "This tool cannot pair peers, change trust, approve roots, widen grants, revoke peers, or start/stop OFXP; those are operator-owned settings.",
         "Use peers to choose a trusted machine, roots to discover the roots that machine grants this OpenFork instance, list to discover remote capabilities, then describe before every call and echo the returned contract exactly.",
+        "Remote Session reads, todo/checkpoint inspection, Goal status, and basic lifecycle controls require that peer's approved-root Session grant. Sending prompts, selecting a model, promoting running subagent jobs, updating remote todos, or deleting a Session tree requires its separate session-control grant; Permission and Question requests require their separate request-supervision grant. Checkpoint restore and Goal mutations are not remotely exposed because their current owners cannot enforce approved-root writes or preserve external actor/auditor authority. Remote Session operations run on the peer and do not impersonate a local Session.",
         "Remote schemas stay lazy: never guess capability arguments or reuse a contract from another OFXP peer/capability.",
       ].join(" "),
       parameters: Parameters,
@@ -190,12 +191,18 @@ export const OfxpTool = Tool.define<typeof Parameters, Metadata, OfxpRuntime.Ser
           }
 
           const attachments = response.result.attachments ?? []
+          const images = response.result.media ?? []
           const attachmentNote = attachments.length
             ? `\n\n<remote-attachments>${pretty(attachments)}</remote-attachments>\n<note>These are remote OFXP attachment references only; they are not local file attachments. Binary transfer requires an explicit OFXP file-transfer capability.</note>`
             : ""
           return {
             title: response.result.title,
             output: `${response.result.output}${attachmentNote}`,
+            ...(images.length ? { attachments: images.map(image => ({
+              type: "file" as const, mime: image.mimeType,
+              url: `data:${image.mimeType};base64,${image.data}`,
+              filename: `remote-pdf-page-${image.page}.${image.mimeType === "image/png" ? "png" : "jpg"}`,
+            })) } : {}),
             metadata: {
               ofxpAction: input.action,
               peerID,

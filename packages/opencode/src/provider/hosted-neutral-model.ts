@@ -87,6 +87,7 @@ export function projectHostedNeutralModels(
       headers: model.headers,
       variants: model.variants,
       family: model.family,
+      canonicalModelID: model.canonicalModelID,
       release_date: model.release_date,
     })
     if (candidates.length === 0 || candidates.some((model) => identity(model) !== identity(candidates[0]!)))

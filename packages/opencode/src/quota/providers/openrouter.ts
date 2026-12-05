@@ -4,7 +4,7 @@ import { HttpClient } from "effect/unstable/http"
 import { asObject, buildResult, formatMoney, toNumber, toUsageWindow } from "../format"
 import type { Adapter } from "../registry"
 import { authKey } from "./key"
-import { createQuotaCache, fetchJson, NEXT_REFRESH_NOW, outcomeError } from "./http"
+import { createQuotaCache, fetchJson, outcomeError } from "./http"
 
 /**
  * OpenRouter prepaid credits. Ported from OpenChamber (MIT)
@@ -28,6 +28,7 @@ export const openrouter = (http: HttpClient.HttpClient, auth: Auth.Interface): A
       Effect.gen(function* () {
         const resolved = yield* authKey(auth, ALIASES)
         if (!resolved) {
+          cache.reset()
           return buildResult({ providerId: "openrouter", providerName: NAME, ok: false, configured: false, error: "Not configured" })
         }
         const fresh = cache.fresh(resolved.key)
@@ -40,23 +41,28 @@ export const openrouter = (http: HttpClient.HttpClient, auth: Auth.Interface): A
         const outcome = yield* fetchJson(http, OPENROUTER_CREDITS_URL, resolved.key)
         if (!outcome.ok) {
           if (outcome.error === "status" && outcome.status === 429) {
-            const errRes = buildResult({ providerId: "openrouter", providerName: NAME, ok: false, configured: true, error: outcomeError(outcome) })
+            // Provider-named 429: the shared outcomeError copy names
+            // Anthropic, which would mislabel an OpenRouter throttle.
+            const errRes = buildResult({ providerId: "openrouter", providerName: NAME, ok: false, configured: true, error: "Rate limited (429) — OpenRouter is throttling usage checks" })
             cache.coolDown(errRes, outcome.retryAfterMs, resolved.key)
             return withNext(errRes)
           }
-          const errRes = buildResult({ providerId: "openrouter", providerName: NAME, ok: false, configured: true, error: outcomeError(outcome), nextRefreshAt: NEXT_REFRESH_NOW })
+          const errRes = buildResult({ providerId: "openrouter", providerName: NAME, ok: false, configured: true, error: outcomeError(outcome) })
           if (outcome.error === "status" && (outcome.status === 401 || outcome.status === 403)) {
             cache.coolDown(errRes, undefined, resolved.key)
             return withNext(errRes)
           }
-          return errRes
+          cache.fail(errRes, resolved.key)
+          return withNext(errRes)
         }
         const payload = asObject(outcome.body) ?? {}
         const credits = asObject(payload.data) ?? {}
         const totalCredits = toNumber(credits.total_credits)
         const totalUsage = toNumber(credits.total_usage)
         if (totalCredits === null || totalUsage === null) {
-          return buildResult({ providerId: "openrouter", providerName: NAME, ok: false, configured: true, error: "No quota data in response", nextRefreshAt: NEXT_REFRESH_NOW })
+          const errRes = buildResult({ providerId: "openrouter", providerName: NAME, ok: false, configured: true, error: "No quota data in response" })
+          cache.fail(errRes, resolved.key)
+          return withNext(errRes)
         }
         const remaining = Math.max(0, totalCredits - totalUsage)
         const result = buildResult({

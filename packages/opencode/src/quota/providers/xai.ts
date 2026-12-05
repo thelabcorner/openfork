@@ -5,7 +5,7 @@ import { buildResult, toUsageWindow } from "../format"
 import type { Adapter } from "../registry"
 import type { ProviderResult } from "../schema"
 import { authKey } from "./key"
-import { createQuotaCache, NEXT_REFRESH_NOW } from "./http"
+import { createQuotaCache } from "./http"
 
 /**
  * xAI (Grok) billing-cycle quota. Ported from OpenChamber (MIT)
@@ -19,26 +19,144 @@ import { createQuotaCache, NEXT_REFRESH_NOW } from "./http"
 const ALIASES = ["xai"]
 const NAME = "xAI"
 const USAGE_URL = "https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig"
+const TOKEN_URL = "https://auth.x.ai/oauth2/token"
+const TOKEN_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828"
+/** Matches the login plugin's skew so quota never races inference on an expiring token. */
+const ACCESS_TOKEN_REFRESH_SKEW_MS = 120_000
 
 export type XaiFetch = (input: string, init: RequestInit) => Promise<Response>
 
 type WireOutcome =
   | { readonly kind: "ok"; readonly bytes: Uint8Array }
-  | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "error"; readonly message: string; readonly status?: number }
+
+/**
+ * Quota credential: OAuth bearer when the login holds a usable access
+ * token, an API key when the user pasted one instead, or nothing.
+ */
+type XaiCredential =
+  | { readonly kind: "oauth"; readonly info: Extract<Auth.Info, { type: "oauth" }> }
+  | { readonly kind: "api"; readonly info: Extract<Auth.Info, { type: "api" }> }
+
+function xaiCredential(info: Auth.Info | undefined): XaiCredential | undefined {
+  if (!info) return undefined
+  if (info.type === "oauth" && info.access.trim() !== "") return { kind: "oauth", info }
+  if (info.type === "api" && info.key.trim() !== "") return { kind: "api", info }
+  return undefined
+}
+
+function accessTokenExpiryMs(access: string): number | undefined {
+  const parts = access.split(".")
+  if (parts.length < 2) return undefined
+  try {
+    let payload = parts[1]!.replace(/-/g, "+").replace(/_/g, "/")
+    while (payload.length % 4 !== 0) payload += "="
+    const claims = JSON.parse(Buffer.from(payload, "base64").toString("utf8")) as { exp?: unknown }
+    if (typeof claims?.exp !== "number" || !Number.isFinite(claims.exp)) return undefined
+    return claims.exp * 1000
+  } catch {
+    return undefined
+  }
+}
+
+/** True when the stored OAuth access token can no longer be trusted for a quota read. */
+export function xaiAccessTokenExpired(info: Extract<Auth.Info, { type: "oauth" }>, now = Date.now()): boolean {
+  if (info.expires <= now + ACCESS_TOKEN_REFRESH_SKEW_MS) return true
+  const jwtExp = accessTokenExpiryMs(info.access)
+  if (jwtExp !== undefined && jwtExp <= now + ACCESS_TOKEN_REFRESH_SKEW_MS) return true
+  return false
+}
 
 export const xai = (_http: HttpClient.HttpClient, auth: Auth.Interface, fetchImpl: XaiFetch = globalThis.fetch.bind(globalThis)): Adapter => {
   const cache = createQuotaCache<ProviderResult>("xai", { persistentKey: "xai" })
+  // Coalesce concurrent refreshes the same way the login plugin does so two
+  // Limits-tab polls never replay a rotating refresh_token against each other.
+  let refreshPromise: Promise<{ access: string; refresh: string; expires: number } | undefined> | undefined
+
+  const refreshOAuth = (
+    info: Extract<Auth.Info, { type: "oauth" }>,
+  ): Effect.Effect<{ access: string; refresh: string; expires: number } | undefined> =>
+    Effect.promise(() => {
+      if (!refreshPromise) {
+        refreshPromise = (async () => {
+          try {
+            const response = await fetchImpl(TOKEN_URL, {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+              body: new URLSearchParams({
+                grant_type: "refresh_token",
+                refresh_token: info.refresh,
+                client_id: TOKEN_CLIENT_ID,
+              }).toString(),
+              signal: AbortSignal.timeout(15_000),
+            })
+            if (!response.ok) return undefined
+            const tokens = (await response.json()) as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown }
+            if (typeof tokens.access_token !== "string" || tokens.access_token.length === 0) return undefined
+            return {
+              access: tokens.access_token,
+              refresh: typeof tokens.refresh_token === "string" && tokens.refresh_token.length > 0 ? tokens.refresh_token : info.refresh,
+              expires: Date.now() + (typeof tokens.expires_in === "number" ? tokens.expires_in : 3600) * 1000,
+            }
+          } catch {
+            return undefined
+          } finally {
+            refreshPromise = undefined
+          }
+        })()
+      }
+      return refreshPromise
+    })
 
   return {
     id: "xai",
     name: NAME,
     aliases: ALIASES,
-    configured: () => Effect.map(authKey(auth, ALIASES), (key) => key !== undefined),
+    configured: () =>
+      Effect.gen(function* () {
+        for (const alias of ALIASES) {
+          const credential = xaiCredential(yield* Effect.catch(auth.get(alias), () => Effect.succeed(undefined)))
+          if (credential) return true
+        }
+        return false
+      }),
     fetch: (): Effect.Effect<ProviderResult> =>
       Effect.gen(function* () {
-        const resolved = yield* authKey(auth, ALIASES)
-        const accessToken = resolved?.key
-        if (!accessToken) {
+        let entryId = ALIASES[0]!
+        let accessToken: string | undefined
+        let credentialKind: XaiCredential["kind"] | undefined
+        for (const alias of ALIASES) {
+          const credential = xaiCredential(yield* Effect.catch(auth.get(alias), () => Effect.succeed(undefined)))
+          if (!credential) continue
+          entryId = alias
+          credentialKind = credential.kind
+          if (credential.kind === "oauth") {
+            if (xaiAccessTokenExpired(credential.info)) {
+              const refreshed = yield* refreshOAuth(credential.info)
+              if (!refreshed) {
+                return buildResult({
+                  providerId: "xai",
+                  providerName: NAME,
+                  ok: false,
+                  configured: true,
+                  error: "Session expired — please re-authenticate with xAI",
+                })
+              }
+              yield* Effect.catch(
+                auth.set(entryId, { ...credential.info, access: refreshed.access, refresh: refreshed.refresh, expires: refreshed.expires }),
+                () => Effect.void,
+              )
+              accessToken = refreshed.access
+            } else {
+              accessToken = credential.info.access
+            }
+          } else {
+            accessToken = credential.info.key
+          }
+          break
+        }
+        if (!accessToken || !credentialKind) {
+          cache.reset()
           return buildResult({ providerId: "xai", providerName: NAME, ok: false, configured: false, error: "Not configured" })
         }
         const fresh = cache.fresh(accessToken)
@@ -63,11 +181,56 @@ export const xai = (_http: HttpClient.HttpClient, auth: Auth.Interface, fetchImp
             cache.coolDown(errorResult, undefined, accessToken)
             return withNextRefresh(errorResult, cache)
           }
-          return { ...errorResult, nextRefreshAt: NEXT_REFRESH_NOW }
+          if (credentialKind === "api" && (outcome.status === 401 || outcome.status === 403)) {
+            return buildResult({
+              providerId: "xai",
+              providerName: NAME,
+              ok: false,
+              configured: true,
+              error: "API key is not a subscription credential — sign in with your SuperGrok subscription to see quota",
+            })
+          }
+          cache.fail(errorResult, accessToken)
+          return withNextRefresh(errorResult, cache)
+        }
+        if (outcome.bytes.length === 0) {
+          const errorResult = buildResult({
+            providerId: "xai",
+            providerName: NAME,
+            ok: false,
+            configured: true,
+            error: "xAI returned an empty quota response — retry shortly",
+          })
+          cache.fail(errorResult, accessToken)
+          return withNextRefresh(errorResult, cache)
         }
         const decoded = decodeXaiGrpcWeb(outcome.bytes)
-        if (!decoded || decoded.percent === null) {
-          return buildResult({ providerId: "xai", providerName: NAME, ok: false, configured: true, error: "No quota data in response" })
+        if (!decoded) {
+          const errorResult = buildResult({
+            providerId: "xai",
+            providerName: NAME,
+            ok: false,
+            configured: true,
+            error: "xAI quota format changed — usage checks need an update (no data frame)",
+          })
+          cache.fail(errorResult, accessToken)
+          return withNextRefresh(errorResult, cache)
+        }
+        if (decoded.percent === null) {
+          const result = buildResult({
+            providerId: "xai",
+            providerName: NAME,
+            ok: true,
+            configured: true,
+            usage: {
+              windows: {
+                billing_cycle: toUsageWindow({ usedPercent: null, resetAt: decoded.resetAt, valueLabel: "Subscription active" }),
+              },
+            },
+            fetchedAt: Date.now(),
+          })
+          cache.store(result, accessToken)
+          return withNextRefresh(result, cache)
         }
         const result = buildResult({
           providerId: "xai",
@@ -104,7 +267,7 @@ async function performFetch(token: string, fetchImpl: XaiFetch): Promise<WireOut
       signal: AbortSignal.timeout(15_000),
     })
     if (response.status === 401 || response.status === 403) {
-      return { kind: "error", message: "Session expired — please re-authenticate with xAI" }
+      return { kind: "error", message: "Session expired — please re-authenticate with xAI", status: response.status }
     }
     if (response.status === 429) {
       return { kind: "error", message: "Rate limited" }

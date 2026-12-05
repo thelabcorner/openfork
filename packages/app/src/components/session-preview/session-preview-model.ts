@@ -14,6 +14,7 @@ export const KNOWN_SPECIAL_AGENT_KINDS = [
   "prompt_revisor",
   "session_title",
   "spad_auditor",
+  "supervision_auditor",
 ] as const
 
 export interface SessionPreviewRow {

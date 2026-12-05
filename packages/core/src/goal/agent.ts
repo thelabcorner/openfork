@@ -9,11 +9,6 @@ import { GoalSchema } from "./schema"
 import { GoalCreationPolicy } from "./creation-policy"
 import { SessionStore } from "../session/store"
 
-const Step = Schema.Struct({
-  title: Schema.String,
-  description: Schema.optionalKey(Schema.String),
-})
-
 const Evidence = Schema.Struct({
   type: Schema.String,
   summary: Schema.String,
@@ -29,9 +24,8 @@ export const Input = Schema.Struct({
     "progress",
     "add_evidence",
     "block",
+    "resume",
     "request_verification",
-    "claim_step",
-    "release_step",
     "verify",
     "update",
     "create",
@@ -39,8 +33,6 @@ export const Input = Schema.Struct({
   expectedRevision: Schema.optionalKey(Schema.Number),
   criterionID: Schema.optionalKey(GoalModel.CriterionID),
   criterionStatus: Schema.optionalKey(GoalModel.CriterionStatus),
-  stepID: Schema.optionalKey(GoalModel.StepID),
-  stepStatus: Schema.optionalKey(GoalModel.StepStatus),
   evidence: Schema.optionalKey(Evidence),
   blocker: Schema.optionalKey(Schema.String),
   verdict: Schema.optionalKey(Schema.Literals(["pass", "fail"])),
@@ -48,9 +40,8 @@ export const Input = Schema.Struct({
   objective: Schema.optionalKey(Schema.String),
   constraints: Schema.optionalKey(Schema.Array(Schema.String)),
   criteria: Schema.optionalKey(Schema.Array(Schema.String)),
-  steps: Schema.optionalKey(Schema.Array(Step)),
   start: Schema.optionalKey(Schema.Boolean),
-})
+}).annotate({ parseOptions: { onExcessProperty: "error" } })
 export type Input = typeof Input.Type
 
 /** The only model-authored Goal input. Lifecycle and verification belong to the host. */
@@ -69,12 +60,16 @@ export interface Interface {
     sessionID: SessionSchema.ID,
     input: ObjectiveInput,
     turn?: GoalCreationPolicy.TurnProvenance,
+    agentMessageID?: string,
   ) => Effect.Effect<Output, GoalSchema.Error>
   /** Legacy/internal operations are not exposed in the model tool schema. */
   readonly execute: (
     sessionID: SessionSchema.ID,
     input: Input,
     turn?: GoalCreationPolicy.TurnProvenance,
+    agentMessageID?: string,
+    /** OXP-only authoritative native owner snapshot, checked inside the SQL writer. */
+    expectedOwner?: Goal.TransitionOwner,
   ) => Effect.Effect<Output, GoalSchema.Error>
 }
 
@@ -98,9 +93,11 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       input: Input,
       turn?: GoalCreationPolicy.TurnProvenance,
+      agentMessageID?: string,
+      expectedOwner?: Goal.TransitionOwner,
     ) {
       if (input.action === "create") {
-        const authorization = GoalCreationPolicy.authorize(turn)
+        const authorization = GoalCreationPolicy.authorizeAgentCreation(turn)
         if (!authorization.allowed) return yield* new GoalSchema.ValidationError({ reason: authorization.reason })
         const authorizingTurn = authorization.source
         const session = yield* sessions.get(sessionID)
@@ -118,11 +115,15 @@ const layer = Layer.effect(
         }
         const criteria = (input.criteria ?? []).map((item) => item.trim()).filter(Boolean)
         const existing = yield* goals.focused(sessionID)
-        const shouldStart =
-          GoalCreationPolicy.explicitlyRequestsDraft(turn!.userText) ||
-          GoalCreationPolicy.explicitlyRequestsDraft(authorizingTurn.userText)
-            ? false
-            : (input.start ?? true)
+        // Draft wording has meaning only in a recognized Goal instruction.
+        // Ordinary tasks may mention drafts or tell the agent not to start
+        // an unrelated process; neither should disable a new autonomous Goal.
+        // Supervisors specify lifecycle via the typed start field, not via
+        // words embedded in the objective they supply.
+        const delegatedSource = turn?.delegated?.source.kind
+        const draftRequested = delegatedSource !== "oxp.supervisor" && delegatedSource !== "ofxp.supervisor" &&
+          authorizingTurn !== undefined && GoalCreationPolicy.explicitlyRequestsDraft(authorizingTurn.userText)
+        const shouldStart = (input.start ?? true) && !draftRequested
         if (existing) {
           if (existing.detail.goal.objective !== objective) {
             return yield* new GoalSchema.ValidationError({
@@ -159,8 +160,7 @@ const layer = Layer.effect(
           objective,
           constraints: input.constraints,
           criteria,
-          steps: input.steps,
-          sourceMessageID: authorizingTurn.userMessageID,
+          sourceMessageID: authorizingTurn?.userMessageID ?? agentMessageID,
           actor: "agent",
         })
         yield* goals.focus({ goalID: detail.goal.id, sessionID, role: "owner", actor: "agent" })
@@ -193,11 +193,10 @@ const layer = Layer.effect(
           input.title === undefined &&
           input.objective === undefined &&
           input.constraints === undefined &&
-          input.criteria === undefined &&
-          input.steps === undefined
+          input.criteria === undefined
         ) {
           return yield* new GoalSchema.ValidationError({
-            reason: "update requires title, objective, constraints, criteria, and/or steps",
+            reason: "update requires title, objective, constraints, and/or criteria",
           })
         }
         detail = yield* goals.amend({
@@ -207,21 +206,68 @@ const layer = Layer.effect(
           objective: input.objective,
           appendConstraints: input.constraints,
           appendCriteria: input.criteria,
-          appendSteps: input.steps,
           sourceMessageID: authorization.source.userMessageID,
           actor: "agent",
         })
         return { action: input.action, goal: detail }
       }
 
+      if (input.action === "resume") {
+        // Goal lifecycle restoration is explicit, not a side effect of
+        // changing the specification. This operation is invoked only from
+        // an authenticated delegated supervisor (OXP/OFXP) whose Session
+        // scope and permission were already verified by the transport.
+        // Never let a model-authored objective/tool impersonate a user.
+        if (
+          turn?.delegated?.source.kind !== "oxp.supervisor" &&
+          turn?.delegated?.source.kind !== "ofxp.supervisor"
+        ) {
+          return yield* new GoalSchema.ValidationError({
+            reason: "Goal resume requires an authenticated, session-scoped supervisor instruction",
+          })
+        }
+        if (input.expectedRevision === undefined) {
+          return yield* new GoalSchema.ValidationError({ reason: "Goal resume requires expectedRevision" })
+        }
+        if (detail.goal.status !== "blocked") {
+          return yield* new GoalSchema.ValidationError({
+            reason: `Goal resume requires a blocked Goal; current status is ${detail.goal.status}`,
+          })
+        }
+        detail = yield* goals.transition({
+          id: detail.goal.id,
+          expectedRevision: expected(input, detail.goal.revision),
+          action: "resume",
+          actor: "agent",
+          auditContext: {
+            source: turn.delegated.source.kind,
+            actorRef: turn.delegated.source.actorRef,
+          },
+        })
+        return { action: input.action, goal: detail }
+      }
+
       if (input.action === "block") {
         if (!input.blocker?.trim()) return yield* new GoalSchema.ValidationError({ reason: "block requires blocker" })
+        // Correcting a blocked Goal is a CAS-protected blocker amendment, never
+        // an implicit resume. Require the caller to pin the observed revision so
+        // a lost acknowledgment cannot be blindly replayed as a new correction.
+        if (detail.goal.status === "blocked" && input.expectedRevision === undefined) {
+          return yield* new GoalSchema.ValidationError({
+            reason: "correcting an already blocked Goal requires expectedRevision; inspect its current state before retrying",
+          })
+        }
         detail = yield* goals.transition({
           id: detail.goal.id,
           expectedRevision: expected(input, detail.goal.revision),
           action: "block",
           blocker: input.blocker,
           actor: "agent",
+          // Passed ONLY by the authenticated external Session supervisor.
+          // Native Goal.transition verifies it after BEGIN IMMEDIATE, before
+          // changing Goal revision, blocker or audit; an earlier commitGuard
+          // alone cannot hold a Session ownership epoch across that gap.
+          ...(expectedOwner ? { expectedOwner } : {}),
         })
         return { action: input.action, goal: detail }
       }
@@ -231,18 +277,6 @@ const layer = Layer.effect(
           id: detail.goal.id,
           expectedRevision: expected(input, detail.goal.revision),
           action: "request_verification",
-          actor: "agent",
-        })
-        return { action: input.action, goal: detail }
-      }
-
-      if (input.action === "claim_step" || input.action === "release_step") {
-        if (!input.stepID) return yield* new GoalSchema.ValidationError({ reason: `${input.action} requires stepID` })
-        detail = yield* (input.action === "claim_step" ? goals.claimStep : goals.releaseStep)({
-          goalID: detail.goal.id,
-          stepID: input.stepID,
-          sessionID,
-          expectedRevision: expected(input, detail.goal.revision),
           actor: "agent",
         })
         return { action: input.action, goal: detail }
@@ -264,14 +298,10 @@ const layer = Layer.effect(
 
       if (input.action === "add_evidence") {
         if (!input.evidence) return yield* new GoalSchema.ValidationError({ reason: "add_evidence requires evidence" })
-        if (!input.criterionID && !input.stepID) {
-          return yield* new GoalSchema.ValidationError({ reason: "add_evidence requires criterionID and/or stepID" })
-        }
         evidence = yield* goals.addEvidence({
           goalID: detail.goal.id,
           expectedRevision: expected(input, detail.goal.revision),
           criterionID: input.criterionID,
-          stepID: input.stepID,
           sessionID,
           type: input.evidence.type,
           summary: input.evidence.summary,
@@ -286,8 +316,8 @@ const layer = Layer.effect(
       }
 
       if (input.action !== "progress") return yield* new GoalSchema.ValidationError({ reason: "unsupported Goal action" })
-      if (!input.criterionID && !input.stepID && !input.evidence) {
-        return yield* new GoalSchema.ValidationError({ reason: "progress requires a criterion, step, and/or evidence update" })
+      if (!input.criterionID && !input.evidence) {
+        return yield* new GoalSchema.ValidationError({ reason: "progress requires a criterion and/or evidence update" })
       }
       if (input.criterionStatus === "passed" && !input.evidence) {
         const existing = yield* goals.evidence(detail.goal.id)
@@ -300,14 +330,10 @@ const layer = Layer.effect(
 
       let revision = expected(input, detail.goal.revision)
       if (input.evidence) {
-        if (!input.criterionID && !input.stepID) {
-          return yield* new GoalSchema.ValidationError({ reason: "progress evidence requires criterionID and/or stepID" })
-        }
         evidence = yield* goals.addEvidence({
           goalID: detail.goal.id,
           expectedRevision: revision,
           criterionID: input.criterionID,
-          stepID: input.stepID,
           sessionID,
           type: input.evidence.type,
           summary: input.evidence.summary,
@@ -319,16 +345,6 @@ const layer = Layer.effect(
         })
         revision++
       }
-      if (input.stepID && input.stepStatus) {
-        detail = yield* goals.updateStep({
-          goalID: detail.goal.id,
-          stepID: input.stepID,
-          expectedRevision: revision,
-          status: input.stepStatus,
-          actor: "agent",
-        })
-        revision = detail.goal.revision
-      }
       if (input.criterionID && input.criterionStatus) {
         detail = yield* goals.updateCriterion({
           goalID: detail.goal.id,
@@ -337,7 +353,7 @@ const layer = Layer.effect(
           status: input.criterionStatus,
           actor: "agent",
         })
-      } else if (evidence && !input.stepStatus) {
+      } else if (evidence) {
         detail = yield* goals.get(detail.goal.id)
       }
       return { action: input.action, goal: detail, ...(evidence ? { evidence } : {}) }
@@ -347,6 +363,7 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       input: ObjectiveInput,
       turn?: GoalCreationPolicy.TurnProvenance,
+      agentMessageID?: string,
     ) {
       const objective = input.objective.trim()
       if (!objective) return yield* new GoalSchema.ValidationError({ reason: "Goal objective cannot be empty" })
@@ -355,13 +372,14 @@ const layer = Layer.effect(
         return { action: "create", goal: current.detail }
       }
       if (current) {
-        // Never replace the focused objective without a fresh, explicit human
-        // update request. The model cannot invent or silently broaden the work.
+        // Never replace the focused objective without a fresh, explicit
+        // authorization. Delegated OXP/agent instructions are authorized
+        // separately; the model cannot invent or silently broaden work.
         const authorization = GoalCreationPolicy.authorizeUpdate(turn)
         if (!authorization.allowed) return yield* new GoalSchema.ValidationError({ reason: authorization.reason })
         return yield* execute(sessionID, { action: "update", objective }, turn)
       }
-      return yield* execute(sessionID, { action: "create", objective }, turn)
+      return yield* execute(sessionID, { action: "create", objective, title: objective, start: turn?.delegated ? true : undefined }, turn, agentMessageID)
     })
 
     return Service.of({ execute, submit })

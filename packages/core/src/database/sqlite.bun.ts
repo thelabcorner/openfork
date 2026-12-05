@@ -112,6 +112,7 @@ const make = (options: Config) =>
             delayMs: 30,
             maxDelayMs: 160,
           }).pipe(
+            Effect.tap(() => Effect.sync(() => endStatement(true))),
             Effect.catchCause((cause) => failStatement(Cause.squash(cause), query)),
             Effect.ensuring(Effect.sync(endStatement)),
           )
@@ -120,7 +121,9 @@ const make = (options: Config) =>
           const statement = native.query(query)
           // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
           statement.safeIntegers(Context.get(fiber.context, Client.SafeIntegers))
-          return Effect.succeed((statement.all(...(params as any)) ?? []) as Array<Record<string, unknown>>)
+          const rows = (statement.all(...(params as any)) ?? []) as Array<Record<string, unknown>>
+          endStatement(true)
+          return Effect.succeed(rows)
         } catch (cause) {
           return failStatement(cause, query)
         } finally {
@@ -135,7 +138,9 @@ const make = (options: Config) =>
           const statement = native.query(query)
           // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
           statement.safeIntegers(Context.get(fiber.context, Client.SafeIntegers))
-          return Effect.succeed((statement.values(...(params as any)) ?? []) as Array<unknown[]>)
+          const values = (statement.values(...(params as any)) ?? []) as Array<unknown[]>
+          endStatement(true)
+          return Effect.succeed(values)
         } catch (cause) {
           return failStatement(cause, query)
         } finally {

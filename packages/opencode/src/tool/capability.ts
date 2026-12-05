@@ -6,6 +6,18 @@ import type * as Tool from "./tool"
 export type Kind = "native" | "lazy" | "mcp" | "mcp-resource" | "saved"
 export type Lifetime = "inline" | "durable"
 
+/**
+ * Session-specific discovery projection, never an authorization grant.
+ * Actual calls still pass entry and argument-level permission gates.
+ */
+export type Availability = {
+  readonly direct: boolean
+  readonly broker: boolean
+  readonly code: boolean
+  readonly status: "restricted" | "may-require-approval" | "eligible"
+  readonly reason?: string
+}
+
 export interface Identity {
   /**
    * Authoritative unescaped identity. Never reconstruct this from a rendered
@@ -54,9 +66,14 @@ export interface Registration {
   readonly authorityBinding: string
   readonly classifyWorkspaceMutation: (args: unknown) => boolean
   readonly codeCallable: boolean
+  readonly availability?: Availability
   readonly lifetime: Lifetime
   readonly revision?: string
   readonly diagnostic?: { readonly kind: string; readonly message: string }
+}
+
+export function availableToCode(entry: Registration): boolean {
+  return entry.codeCallable && entry.availability?.code !== false
 }
 
 export interface Inventory {

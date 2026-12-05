@@ -1,4 +1,4 @@
-import { FinishReason, LLMEvent, ProviderMetadata, ToolResultValue, reportedCost } from "@opencode-ai/llm"
+import { FinishReason, LLMEvent, ProviderMetadata, ToolResultValue, reportedCost, UsageEconomics } from "@opencode-ai/llm"
 import { Effect, Schema } from "effect"
 import { type streamText } from "ai"
 import { errorMessage } from "@/util/error"
@@ -68,7 +68,16 @@ function usage(value: unknown) {
     cacheReadInputTokens: item.inputTokenDetails?.cacheReadTokens ?? item.cachedInputTokens,
     cacheWriteInputTokens: item.inputTokenDetails?.cacheWriteTokens,
   }).filter((entry) => entry[1] !== undefined)
-  return entries.length === 0 ? undefined : Object.fromEntries(entries)
+  // Console reports its economics witness beside the provider usage. AI SDK
+  // exposes provider-native usage at `LanguageModelUsage.raw`, which
+  // UsageEconomics.from checks once. Do not copy the rest of either object.
+  const economics = UsageEconomics.from(value)
+  return entries.length === 0 && economics === undefined
+    ? undefined
+    : {
+        ...Object.fromEntries(entries),
+        ...(economics ? { economics } : {}),
+      }
 }
 
 // OpenRouter resolves router slugs (`free`, `auto`) to a concrete upstream

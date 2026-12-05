@@ -57,6 +57,8 @@ export type PromptInputV2Props = {
   footerControl?: JSX.Element
   /** App-owned footer control rendered immediately after the add (+) menu. */
   goalControl?: JSX.Element
+  /** App-owned, session-scoped supervision control beside Goal in the editor toolbar. */
+  supervisionControl?: JSX.Element
   /** App-owned prompt transformation controls rendered beside Goal. */
   revisionControl?: JSX.Element
   /** Optional app-owned submit affordance. The session-ui default remains the
@@ -451,6 +453,7 @@ export function PromptInputV2(props: PromptInputV2Props) {
               onShell={props.controller.openShell}
             />
             <Show when={props.goalControl}>{props.goalControl}</Show>
+            <Show when={props.supervisionControl}>{props.supervisionControl}</Show>
             <Show when={props.revisionControl}>{props.revisionControl}</Show>
             <Show when={view.agent} keyed>
               {(control) => (

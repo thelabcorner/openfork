@@ -12,9 +12,14 @@ export function createSessionContextFormatter(locale: string) {
       if (value === null) return "—"
       return value.toLocaleString(locale) + "%"
     },
-    time(value: number | undefined) {
-      if (!value) return "—"
-      return DateTime.fromMillis(value).setLocale(locale).toLocaleString(DateTime.DATETIME_MED)
+    time(value: number | string | null | undefined) {
+      const date = typeof value === "number" && Number.isFinite(value)
+        ? DateTime.fromMillis(value)
+        : typeof value === "string"
+          ? DateTime.fromISO(value, { setZone: true }).toLocal()
+          : undefined
+      if (!date?.isValid) return "—"
+      return date.setLocale(locale).toLocaleString(DateTime.DATETIME_MED)
     },
     currency(value: number | null | undefined) {
       if (value === undefined || value === null) return "—"
@@ -31,8 +36,13 @@ export function createSessionContextFormatter(locale: string) {
     duration(value: number | null | undefined) {
       if (value === undefined || value === null) return "—"
       if (value < 60) return `${value.toFixed(1)}s`
-      const minutes = Math.floor(value / 60)
-      const seconds = Math.round(value % 60)
+      const total = Math.round(value)
+      const days = Math.floor(total / 86_400)
+      const hours = Math.floor((total % 86_400) / 3_600)
+      const minutes = Math.floor((total % 3_600) / 60)
+      const seconds = total % 60
+      if (days > 0) return `${days}d ${hours}h ${minutes}m ${seconds}s`
+      if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`
       return `${minutes}m ${seconds}s`
     },
   }

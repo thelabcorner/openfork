@@ -1,6 +1,13 @@
 import { NodeHttpServer } from "@effect/platform-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Database } from "@opencode-ai/core/database/database"
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { AbsolutePath } from "@opencode-ai/core/schema"
+import { ProjectV2 } from "@opencode-ai/core/project"
+import { ProjectTable } from "@opencode-ai/core/project/sql"
+import { SessionTable } from "@opencode-ai/core/session/sql"
+import { SessionID } from "@opencode-ai/schema/session-id"
+import { eq } from "drizzle-orm"
 import { SessionExecutionOwner } from "@opencode-ai/core/session/execution-owner"
 import { SessionStatus } from "../../src/session/status"
 import { describe, expect } from "bun:test"
@@ -179,14 +186,18 @@ const apiLayer = HttpRouter.serve(
 ).pipe(
     Layer.provideMerge(NodeHttpServer.layerTest),
     // Root census is owned by durable storage, not a workspace Session mock.
-    Layer.provide(AppNodeBuilder.build(Database.node)),
+    Layer.provideMerge(AppNodeBuilder.build(Database.node)),
     Layer.provide(Layer.mergeAll(
       Layer.mock(SessionExecutionOwner.Service)({}),
       Layer.mock(SessionStatus.Service)({}),
     )),
   Layer.provide(
     Layer.mock(Auth.Service)({
-      all: () => Effect.succeed({ workbuddy: { type: "api", key: "workbuddy-test-marker" } as Auth.Info }),
+      all: () =>
+        Effect.succeed({
+          claude: { type: "api", key: "claude" } as Auth.Info,
+          workbuddy: { type: "api", key: "workbuddy-test-marker" } as Auth.Info,
+        }),
       get: () => Effect.succeed(undefined),
     }),
   ),
@@ -608,6 +619,23 @@ const apiLayer = HttpRouter.serve(
               other: 0,
             },
           }),
+        sessionUsage: (sessionID) =>
+          Effect.succeed(
+            sessionID === "ses_tier0_usage_compact"
+              ? {
+                  sessionID,
+                  totalCost: 3.75,
+                  timeUpdated: 200,
+                  latestAssistant: {
+                    messageID: "msg_tier0_usage_compact_b",
+                    providerID: "openai",
+                    modelID: "gpt-4o",
+                    cost: 2.25,
+                    tokens: { input: 30, output: 4, reasoning: 1, cache: { read: 2, write: 3 } },
+                  },
+                }
+              : undefined,
+          ),
         recordMaintenance: () => Effect.void,
       }),
       Layer.mock(SessionTelemetry.Service)({
@@ -627,6 +655,14 @@ describe("Tier-0 root ownership", () => {
       expect(response.status).toBe(200)
       expect(yield* response.json).toEqual({
         providers: [
+          {
+            id: "claude",
+            name: "Claude Subscription",
+            source: "custom",
+            connected: false,
+            hasPaidModels: false,
+            connections: [],
+          },
           {
             id: "workbuddy",
             name: "WorkBuddy",
@@ -804,6 +840,35 @@ describe("Tier-0 root ownership", () => {
         },
         telemetry: null,
       })
+    }),
+  )
+
+  it.live("serves compact session usage without an Instance or history hydration", () =>
+    Effect.gen(function* () {
+      const before = yield* Ref.get(instanceLoads)
+      const response = yield* HttpClientRequest.get(
+        UsagePaths.sessionUsage.replace(":sessionID", "ses_tier0_usage_compact"),
+      ).pipe(HttpClient.execute)
+      expect(response.status).toBe(200)
+      expect(yield* response.json).toEqual({
+        sessionID: "ses_tier0_usage_compact",
+        totalCost: 3.75,
+        timeUpdated: 200,
+        latestAssistant: {
+          messageID: "msg_tier0_usage_compact_b",
+          providerID: "openai",
+          modelID: "gpt-4o",
+          cost: 2.25,
+          tokens: { input: 30, output: 4, reasoning: 1, cache: { read: 2, write: 3 } },
+        },
+      })
+      expect(yield* Ref.get(instanceLoads)).toBe(before)
+
+      const missing = yield* HttpClientRequest.get(
+        UsagePaths.sessionUsage.replace(":sessionID", "ses_tier0_usage_missing"),
+      ).pipe(HttpClient.execute)
+      expect(missing.status).toBe(404)
+      expect(yield* Ref.get(instanceLoads)).toBe(before)
     }),
   )
 
@@ -1096,6 +1161,47 @@ describe("Tier-0 root ownership", () => {
       const response = yield* HttpClientRequest.get(GlobalPaths.sessionRoots + "?" + query).pipe(HttpClient.execute)
       expect(response.status).toBe(200)
       expect(yield* response.json).toEqual([])
+    }),
+  )
+
+  it.live("archived root census includes grouped OXP workers omitted from active roots", () =>
+    Effect.gen(function* () {
+      const projectID = ProjectV2.ID.make("project-tier0-oxp-archive")
+      const sessionID = SessionID.make("ses_tier0_oxp_archive")
+      const directory = FSUtil.resolve("/canonical/tier0-oxp-archive")
+      const { db } = yield* Database.Service
+      yield* db.insert(ProjectTable).values({
+        id: projectID, worktree: AbsolutePath.make(directory), sandboxes: [],
+        time_created: 100, time_updated: 100,
+      }).run()
+      yield* db.insert(SessionTable).values({
+        id: sessionID,
+        project_id: projectID,
+        slug: "tier0-oxp-archive",
+        directory,
+        title: "Archived delegated work",
+        version: "1",
+        metadata: { workerDelegation: { producer: "oxp" } },
+        group_id: "grp_oxp_archived_fixture",
+        time_created: 100,
+        time_updated: 200,
+        time_archived: 300,
+      }).run()
+      const archived = yield* HttpClientRequest.post(GlobalPaths.archivedSessionRoots).pipe(
+        HttpClientRequest.setBody(HttpBody.jsonUnsafe({ directories: [directory], limit: 1 })),
+        HttpClient.execute,
+      )
+      expect(archived.status).toBe(200)
+      const payload = (yield* archived.json) as unknown as {
+        items: Array<{ id: string }>
+        more: boolean
+      }
+      expect(payload.items.map((row) => row.id)).toContain(sessionID)
+      expect(payload.more).toBe(false)
+      expect(yield* Ref.get(instanceLoads)).toBe(0)
+      // The fixture is independent of the native user DB; tidy its rows so
+      // other Tier-0 tests never inherit a synthetic archived Session.
+      yield* db.delete(ProjectTable).where(eq(ProjectTable.id, projectID)).run()
     }),
   )
 

@@ -21,8 +21,37 @@ export interface Dependencies {
   readonly broker: BrowserHostBroker.Interface
 }
 
-export interface Result extends ExchangeBrowser.Result {
+export interface Result extends Omit<ExchangeBrowser.Result, "media"> {
   readonly grantRevision: number
+  readonly media?: readonly Schema.Schema.Type<typeof Ofxp.CapabilityImage>[]
+}
+
+const MAX_SCREENSHOT_CHARS = 1_300_000
+
+function toOfxpResult(result: ExchangeBrowser.Result, grantRevision: number): Effect.Effect<Result, ExchangeError.Error> {
+  const { media, ...rest } = result
+  if (!media?.length) return Effect.succeed({ ...rest, grantRevision })
+  if (media.length !== 1) {
+    return Effect.fail(new ExchangeError.InvalidArgument({ detail: "OFXP browser results support one inline image" }))
+  }
+  const image = media[0]!
+  if (image.data.length > MAX_SCREENSHOT_CHARS) {
+    return Effect.fail(new ExchangeError.InvalidArgument({
+      detail:
+        "OFXP browser screenshot exceeds the 1.3M encoded-character inline image limit. Retry as JPEG with lower quality or without fullPage.",
+    }))
+  }
+  return Effect.succeed({
+    ...result,
+    media: [{
+      type: "image" as const,
+      mimeType: image.mimeType,
+      data: image.data,
+      page: 1,
+      citation: "browser",
+    }],
+    grantRevision,
+  })
 }
 
 export const execute = Effect.fn("OfxpBrowserCapability.execute")(function* (
@@ -83,7 +112,7 @@ export const execute = Effect.fn("OfxpBrowserCapability.execute")(function* (
 
   if (!ExchangeBrowser.isMutating(operation)) {
     const result = yield* ExchangeBrowser.execute(input, context)
-    return { ...result, grantRevision: admission.grantRevision } satisfies Result
+    return yield* toOfxpResult(result, admission.grantRevision)
   }
 
   const targetRef = resolved?.virtualPath ?? `browser:${principal}`
@@ -170,10 +199,9 @@ export const execute = Effect.fn("OfxpBrowserCapability.execute")(function* (
           }),
       ),
     )
-  return {
+  return yield* toOfxpResult({
     ...result,
     metadata: { ...result.metadata, invocationID: call.context.invocationID, receipt },
-    grantRevision: admission.grantRevision,
-  } satisfies Result
+  }, admission.grantRevision)
 })
 

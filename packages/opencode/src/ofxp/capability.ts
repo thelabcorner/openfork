@@ -3,6 +3,9 @@ export * as OfxpCapability from "./capability"
 import { createHash } from "node:crypto"
 import { Context, Effect, Layer, Schema } from "effect"
 import { HttpClient } from "effect/unstable/http"
+import { Database } from "@opencode-ai/core/database/database"
+import { SessionInspection } from "@opencode-ai/core/session/inspection"
+import { SessionSchema } from "@opencode-ai/core/session/schema"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { BrowserHostBroker } from "@opencode-ai/core/browser/host-broker"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
@@ -37,13 +40,24 @@ import { OfxpSympyCapability } from "./augmentation/sympy"
 import { OfxpTypecheckCapability } from "./augmentation/typecheck"
 import { OfxpTestCapability } from "./augmentation/test"
 import { OfxpArchiveCapability } from "./augmentation/archive"
+import * as OfxpDownloadCapability from "./augmentation/download"
+import * as OfxpPdfCapability from "./augmentation/pdf"
 import { OfxpJsonCapability } from "./augmentation/json"
 import { OfxpSqliteCapability } from "./augmentation/sqlite"
+import { OfxpDockerCapability } from "./augmentation/docker"
+import { DockerProcess } from "@/docker/process"
+import { DockerTyped } from "@/docker/typed"
 import { OfxpMemoryCapability } from "./augmentation/memory"
 import { OfxpRefactorCapability } from "./augmentation/refactor"
 import { OfxpAttribution } from "./attribution"
 import { OfxpRoot } from "./root"
 import { OfxpPrincipal } from "./principal"
+import { OfxpSessionSearch } from "./supervision/session-search"
+import { OfxpSessionSupervision } from "./supervision/session"
+import { OfxpRequestSupervision } from "./supervision/request"
+import { OfxpSessionControl } from "./supervision/session-control"
+import { OxpSessionControl } from "@/oxp/session-control"
+import { OxpSessionControlV1 } from "@/oxp/session-control-v1"
 import type { PeerCertificateIdentity } from "./certificate"
 
 const ReadArgs = Schema.Struct({
@@ -51,6 +65,8 @@ const ReadArgs = Schema.Struct({
   action: Schema.optional(Schema.Literals(["read", "tail"])),
   offset: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   limit: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+  columnOffset: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({ description: "1-based UTF-16 column from the returned continuation; use with offset." }),
+  expectedFingerprint: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
 })
 type ReadArgs = typeof ReadArgs.Type
 
@@ -74,6 +90,102 @@ const WriteArgs = Schema.Struct({
   content: Schema.String.check(Schema.isMaxLength(512 * 1024)),
   expectedFingerprint: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
 })
+const MAX_RESULT_OUTPUT_CHARS = 128 * 1024
+
+const SessionSearchArgs = Schema.Struct({
+  query: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
+  tool: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))),
+  ranking: Schema.optional(Schema.Literals(["recent", "relevance"])),
+})
+const SessionListArgs = Schema.Struct({
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 40 }))),
+  search: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
+  includeArchived: Schema.optional(Schema.Boolean),
+  rootsOnly: Schema.optional(Schema.Boolean),
+  cursor: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512))),
+})
+const SessionTargetArgs = Schema.Struct({ sessionID: SessionSchema.ID })
+const SessionRecallArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  mode: Schema.optional(Schema.Literals(["search", "precompaction", "recent"])),
+  search: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
+  tool: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
+  cursor: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512))),
+  checkpointMessageID: Schema.optional(SessionSchema.ID),
+})
+const SessionReadArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  messageID: SessionSchema.ID,
+  partID: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))),
+  cursor: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512))),
+  maxBytes: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 32 * 1024 }))),
+})
+const SessionPromptArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64 * 1024)),
+})
+const SessionSelectionArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  model: Schema.Struct({
+    providerID: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+    modelID: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+    accountID: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))),
+    variant: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))),
+  }),
+})
+const SessionTodoSetArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  todos: Schema.Array(Schema.Struct({
+    content: Schema.String.check(Schema.isMaxLength(2048)),
+    status: Schema.String.check(Schema.isMaxLength(64)),
+    priority: Schema.String.check(Schema.isMaxLength(64)),
+  })).check(Schema.isMaxLength(200)),
+})
+const SessionCheckpointArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  mode: Schema.optional(Schema.Literals(["help", "list", "search", "view", "diff"])),
+  query: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
+  touchedPath: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
+  status: Schema.optional(Schema.Literals(["capturing", "ready", "partial", "aborted", "error"])),
+  kind: Schema.optional(Schema.Literals(["turn", "manual", "pre-revert", "baseline"])),
+  ordinal: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1_000_000 }))),
+  checkpointID: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
+  scope: Schema.optional(Schema.Literals(["turn", "session"])),
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))),
+  maxBytes: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 2_000, maximum: 80_000 }))),
+})
+const SessionChildrenArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 40 }))),
+  order: Schema.optional(Schema.Literals(["recent", "created"])).annotate({ description: "recent (default) for active supervision; created is stable for full cohort traversal" }),
+  cursor: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512))).annotate({ description: "Opaque nextCursor from a previous children page for the same parent, peer grant, order and limit" }),
+})
+const SessionMessagesArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))),
+  beforeMessageID: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))),
+})
+const RequestTargetArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+})
+const RequestReplyArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  requestID: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+  reply: Schema.Literals(["once", "always", "reject"]),
+  message: Schema.optional(Schema.String.check(Schema.isMaxLength(4096))),
+})
+const RequestQuestionAnswerArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  requestID: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+  answers: Schema.Array(Schema.Array(Schema.String.check(Schema.isMaxLength(4096))).check(Schema.isMaxLength(32))).check(Schema.isMaxLength(32)),
+  details: Schema.optional(Schema.Array(Schema.String.check(Schema.isMaxLength(4096))).check(Schema.isMaxLength(32))),
+})
+const RequestQuestionRejectArgs = Schema.Struct({
+  sessionID: SessionSchema.ID,
+  requestID: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+})
 
 type Definition = {
   readonly id: Ofxp.CapabilityID
@@ -81,17 +193,240 @@ type Definition = {
   readonly schema?: Schema.Top
   readonly inputSchema?: unknown
   readonly authority: Ofxp.CapabilityClass
+  readonly plane?: Ofxp.Plane
   readonly mutation: Ofxp.MutationClass
   readonly commitClass: Ofxp.CommitClass
   readonly requiresRoot: boolean
   /** Operation-dependent capabilities are discoverable with any listed grant. */
   readonly discoverAuthorities?: readonly Ofxp.CapabilityClass[]
+  /** Capabilities with a conjunctive authority requirement may opt into all-grants discovery. */
+  readonly discoverAllAuthorities?: boolean
 }
 
 const DEFINITIONS = Object.freeze([
   Object.freeze({
+    id: "request.list" as const,
+    description: "List bounded pending Permission and Question requests for one existing Session under one approved root.",
+    schema: RequestTargetArgs,
+    authority: "requestSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "request.permission.reply" as const,
+    description: "Settle one pending Permission request belonging to the addressed Session and approved root.",
+    schema: RequestReplyArgs,
+    authority: "requestSupervision",
+    plane: "supervision",
+    mutation: "non-idempotent",
+    commitClass: "non_idempotent_mutation",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "request.question.answer" as const,
+    description: "Answer one pending Question request belonging to the addressed Session and approved root.",
+    schema: RequestQuestionAnswerArgs,
+    authority: "requestSupervision",
+    plane: "supervision",
+    mutation: "non-idempotent",
+    commitClass: "non_idempotent_mutation",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "request.question.reject" as const,
+    description: "Reject one pending Question request belonging to the addressed Session and approved root.",
+    schema: RequestQuestionRejectArgs,
+    authority: "requestSupervision",
+    plane: "supervision",
+    mutation: "non-idempotent",
+    commitClass: "non_idempotent_mutation",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "session.list" as const,
+    description: "List bounded durable Sessions visible under the peer's approved Session-supervision roots.",
+    schema: SessionListArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: false,
+  }),
+  Object.freeze({
+    id: "session.get" as const,
+    description: "Inspect one existing remote Session after resolving its durable directory under an approved Session-supervision root.",
+    schema: SessionTargetArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: false,
+  }),
+  Object.freeze({
+    id: "session.selection" as const,
+    description: "Read the selected agent and model for one existing remote Session under an approved root.",
+    schema: SessionTargetArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: false,
+  }),
+  Object.freeze({
+    id: "session.messages" as const,
+    description: "Read a bounded page of messages from one existing Session under an approved Session-supervision root.",
+    schema: SessionMessagesArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: false,
+  }),
+  Object.freeze({
+    id: "session.children" as const,
+    description: "Page through child Sessions under approved supervision roots. Use order=created and nextCursor for stable exhaustive retrieval across worker updates. Cursors are scoped to peer grant, parent and order; expiry requires a fresh first page.",
+    schema: SessionChildrenArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: false,
+  }),
+  Object.freeze({
+    id: "session.context" as const,
+    description: "Inspect the compaction-aware context snapshot of one existing remote Session: admitted checkpoint, reconstructed effective tail, and session-scoped usage fields.",
+    schema: SessionTargetArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: false,
+  }),
+  Object.freeze({
+    id: "session.recall" as const,
+    description: "Recover bounded evidence from one existing remote Session with source locators, fidelity labels and deterministic cursors.",
+    schema: SessionRecallArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: false,
+  }),
+  Object.freeze({
+    id: "session.read" as const,
+    description: "Read original persisted source text for one exact message/part of a supervised remote Session with explicit fidelity labels.",
+    schema: SessionReadArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: false,
+  }),
+  Object.freeze({
+    id: "session.search" as const,
+    description: "Search bounded historical Session evidence inside one or more approved remote roots. Requires the separate Session-supervision grant.",
+    schema: SessionSearchArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: false,
+  }),
+  ...(["pause", "resume", "abort", "archive", "unarchive"] as const).map((action) => Object.freeze({
+    id: `session.${action}` as Ofxp.CapabilityID,
+    description: `Apply native ${action} control to one existing remote Session under an approved root.`,
+    schema: SessionTargetArgs,
+    authority: "sessionSupervision" as const,
+    plane: "supervision" as const,
+    mutation: "non-idempotent" as const,
+    commitClass: "non_idempotent_mutation" as const,
+    requiresRoot: true,
+  })),
+  ...(["steer", "send", "turn"] as const).map((action) => Object.freeze({
+    id: `session.${action}` as Ofxp.CapabilityID,
+    description: `Send ${action === "steer" ? "safe-boundary guidance" : "a prompt"} to one existing remote Session under an approved root.`,
+    schema: SessionPromptArgs,
+    authority: "sessionControl" as const,
+    plane: "supervision" as const,
+    mutation: "non-idempotent" as const,
+    commitClass: "non_idempotent_mutation" as const,
+    requiresRoot: true,
+  })),
+  Object.freeze({
+    id: "session.select" as const,
+    description: "Change the model selection for one existing remote Session under an approved root.",
+    schema: SessionSelectionArgs,
+    authority: "sessionControl",
+    plane: "supervision",
+    mutation: "non-idempotent",
+    commitClass: "non_idempotent_mutation",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "session.delete" as const,
+    description: "Delete one existing remote Session and its complete descendant tree after every descendant is verified beneath the same approved root.",
+    schema: SessionTargetArgs,
+    authority: "sessionControl",
+    plane: "supervision",
+    mutation: "non-idempotent",
+    commitClass: "non_idempotent_mutation",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "session.background_subagents" as const,
+    description: "Promote already-running subagent jobs for one existing remote Session to durable background work.",
+    schema: SessionTargetArgs,
+    authority: "sessionControl",
+    plane: "supervision",
+    mutation: "non-idempotent",
+    commitClass: "non_idempotent_mutation",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "session.todo.get" as const,
+    description: "Read the bounded todo list owned by one existing remote Session under an approved root.",
+    schema: SessionTargetArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "session.todo.set" as const,
+    description: "Replace the bounded todo list owned by one existing remote Session under an approved root.",
+    schema: SessionTodoSetArgs,
+    authority: "sessionControl",
+    plane: "supervision",
+    mutation: "non-idempotent",
+    commitClass: "non_idempotent_mutation",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "session.checkpoint" as const,
+    description: "Read bounded checkpoint history or inspect a checkpoint belonging to one existing remote Session under an approved root; restore is not exposed.",
+    schema: SessionCheckpointArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "session.goal.status" as const,
+    description: "Read the focused Goal owned by one existing remote Session under an approved root.",
+    schema: SessionTargetArgs,
+    authority: "sessionSupervision",
+    plane: "supervision",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: true,
+  }),
+  Object.freeze({
     id: "read" as const,
-    description: "Read or tail a file or directory inside one approved remote root.",
+    description: "Read or tail a file or directory inside one approved remote root. Copy a clipped line's continuation into read before advancing.",
     schema: ReadArgs,
     authority: "read",
     mutation: "none",
@@ -171,6 +506,25 @@ const DEFINITIONS = Object.freeze([
     requiresRoot: true,
   }),
   Object.freeze({
+    id: "download" as const,
+    description: "Stream an HTTP(S) file into an approved remote root, with independent integrations/write grants, SHA-256 verification and durable invocation receipts.",
+    schema: OfxpDownloadCapability.Parameters,
+    authority: "write",
+    discoverAuthorities: ["write", "integrations"] as const,
+    mutation: "non-idempotent",
+    commitClass: "non_idempotent_mutation",
+    requiresRoot: true,
+  }),
+  Object.freeze({
+    id: "pdf" as const,
+    description: "Read-only PDF inspect/bookmarks/search/text and visual render of one remote page. Image pixels travel in a bounded inline media result, not text; requires a vision-capable recipient and read grant. No OCR, editing, conversion or PDF writes.",
+    schema: OfxpPdfCapability.Parameters,
+    authority: "read",
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: true,
+  }),
+  Object.freeze({
     id: "json" as const,
     description: "Analyze bounded JSON-family data inline or inside an approved root; durable format/patch commits require write authority and stale-safe receipt semantics.",
     schema: OfxpJsonCapability.Parameters,
@@ -179,6 +533,17 @@ const DEFINITIONS = Object.freeze([
     mutation: "non-idempotent",
     commitClass: "non_idempotent_mutation",
     requiresRoot: false,
+  }),
+  Object.freeze({
+    id: "docker" as const,
+    description: "Inspect scoped Compose projects, containers, service health, ports, dependencies and bounded logs; preview single-container lifecycle operations. Requires an approved root plus read and process grants; no lifecycle execution or arbitrary commands.",
+    schema: OfxpDockerCapability.Parameters,
+    authority: "read",
+    discoverAuthorities: ["read", "process"] as const,
+    discoverAllAuthorities: true,
+    mutation: "none",
+    commitClass: "safe_read",
+    requiresRoot: true,
   }),
   Object.freeze({
     id: "sqlite" as const,
@@ -318,6 +683,10 @@ function catalogRow(item: Definition): Ofxp.CapabilityCatalogRow {
   }
 }
 
+function planeOf(item: Definition): Ofxp.Plane {
+  return item.plane ?? "augmentation"
+}
+
 function granted(grant: Ofxp.Grant, authority: Ofxp.CapabilityClass) {
   switch (authority) {
     case "read":
@@ -331,18 +700,24 @@ function granted(grant: Ofxp.Grant, authority: Ofxp.CapabilityClass) {
     case "filesSend":
     case "automation":
     case "messaging":
-    case "requestSupervision":
     case "nestedDelegation":
       return grant[authority] ?? false
+    case "requestSupervision":
+      return grant.requestSupervision && grant.sessionSupervision === "approved-roots"
     case "sessionSupervision":
       return grant.sessionSupervision === "approved-roots"
+    case "sessionControl":
+      return grant.sessionControl
     case "delegation":
       return grant.delegation === "spawn"
   }
 }
 
 function discoverable(grant: Ofxp.Grant, item: Definition) {
-  return (item.discoverAuthorities ?? [item.authority]).some((authority) => granted(grant, authority))
+  const authorities = item.discoverAuthorities ?? [item.authority]
+  return item.discoverAllAuthorities
+    ? authorities.every((authority) => granted(grant, authority))
+    : authorities.some((authority) => granted(grant, authority))
 }
 
 function digestParts(parts: readonly string[]) {
@@ -464,17 +839,28 @@ function success(
     readonly title?: string
     readonly output: string
     readonly attachments?: readonly Schema.Schema.Type<typeof Ofxp.CapabilityAttachment>[]
+    readonly media?: readonly Schema.Schema.Type<typeof Ofxp.CapabilityImage>[]
     readonly metadata?: Readonly<Record<string, unknown>>
   },
 ): Ofxp.CapabilityResponse {
+  const outputTruncated = execution.output.length > MAX_RESULT_OUTPUT_CHARS
+  const output = outputTruncated
+    ? JSON.stringify({
+        truncated: true,
+        originalLength: execution.output.length,
+        message: "The remote result exceeded the OFXP result limit and was omitted. Narrow the request; reconcile the original InvocationID before taking further action on a mutation.",
+      })
+    : execution.output
   return {
     ok: true,
     result: {
       title: (execution.title ?? capability).slice(0, 512),
-      output: execution.output,
+      output,
       ...(execution.attachments?.length ? { attachments: [...execution.attachments] } : {}),
+      ...(execution.media?.length ? { media: [...execution.media] } : {}),
       metadata: {
         ...execution.metadata,
+        ...(outputTruncated ? { outputTruncated: true } : {}),
         capability,
         ...(rootID ? { rootID } : {}),
         grantRevision,
@@ -512,6 +898,9 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const peers = yield* OfxpPeer.Service
+    const sessionControl = yield* OxpSessionControl.Service
+    const database = yield* Database.Service
+    const inspection = yield* SessionInspection.Service
     const roots = yield* OfxpRoot.Service
     const fs = yield* FSUtil.Service
     const ripgrep = yield* Ripgrep.Service
@@ -520,6 +909,7 @@ const layer = Layer.effect(
     const http = yield* HttpClient.HttpClient
     const flags = yield* RuntimeFlags.Service
     const app = yield* AppProcess.Service
+    const dockerRunner = yield* DockerProcess.Service
     const browser = yield* BrowserHostBroker.Service
     const processCapability = yield* OfxpProcessCapability.Service
     const grounding = yield* ExchangeGrounding.Service
@@ -603,11 +993,13 @@ const layer = Layer.effect(
         {
           path: resolved.path,
           displayPath: resolved.virtualPath,
-          action: args.action,
-          offset: args.offset,
-          limit: args.limit,
-          signal,
-          projectionMarker: "<note>OFXP read output truncated; narrow the read window</note>",
+           action: args.action,
+           offset: args.offset,
+           limit: args.limit,
+           columnOffset: args.columnOffset,
+           expectedFingerprint: args.expectedFingerprint,
+           signal,
+           projectionMarker: "<note>OFXP read output truncated; narrow the read window</note>",
           attribution: OfxpAttribution.attribution(resolved, peer, call),
         },
         {
@@ -628,7 +1020,7 @@ const layer = Layer.effect(
         metadata: {
           ...execution.result.metadata,
           ...(execution.fingerprint ? { fingerprint: execution.fingerprint } : {}),
-          ...(execution.fingerprint ? { grounded: true } : {}),
+          ...(execution.fingerprint ? { grounded: true, groundingKind: "file-fingerprint", editRangeVerified: false } : {}),
         },
       })
     })
@@ -1003,6 +1395,26 @@ const layer = Layer.effect(
       return success("archive", call.rootID, execution.grantRevision, execution)
     })
 
+    const downloadCapability = Effect.fn("OfxpCapability.download")(function* (
+      peer: PeerCertificateIdentity,
+      call: Ofxp.CapabilityCall,
+      signal?: AbortSignal,
+    ) {
+      const execution = yield* OfxpDownloadCapability.execute(
+        { peers, roots, invocations }, peer, call, signal,
+      )
+      return success("download", call.rootID, execution.grantRevision, execution)
+    })
+
+    const pdfCapability = Effect.fn("OfxpCapability.pdf")(function* (
+      peer: PeerCertificateIdentity,
+      call: Ofxp.CapabilityCall,
+      signal?: AbortSignal,
+    ) {
+      const execution = yield* OfxpPdfCapability.run({ peers, roots }, peer, call, signal)
+      return success("pdf", call.rootID, execution.grantRevision, execution)
+    })
+
     const jsonCapability = Effect.fn("OfxpCapability.json")(function* (
       peer: PeerCertificateIdentity,
       call: Ofxp.CapabilityCall,
@@ -1072,9 +1484,6 @@ const layer = Layer.effect(
           call.context.invocationID,
         )
       }
-      if (call.context.plane !== "augmentation") {
-        return failure("INVALID_REQUEST", "OFXP capability.call currently accepts only the augmentation plane", call.context.invocationID)
-      }
       return undefined
     }
 
@@ -1107,6 +1516,13 @@ const layer = Layer.effect(
         const item = definitionByID.get(call.capability)
         if (!item) return failure("NOT_FOUND", `OFXP capability is not available: ${call.capability}`, invocationID)
         const descriptor = descriptorOf(item, descriptors)
+        if (call.context.plane !== planeOf(item)) {
+          return failure(
+            "INVALID_REQUEST",
+            `OFXP capability ${call.capability} requires the ${planeOf(item)} plane`,
+            invocationID,
+          )
+        }
         if (call.contract !== descriptor.contract) {
           return failure(
             "STALE_CONTRACT",
@@ -1117,6 +1533,631 @@ const layer = Layer.effect(
         const principalFailure = validatePrincipal(peer, call)
         if (principalFailure) return principalFailure
         switch (call.capability) {
+          case "session.list": {
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionListArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP Session list arguments are invalid" }),
+            })
+            const execution = yield* OfxpSessionSupervision.execute(
+              { peers, roots, inspection, db: database.db },
+              peer.peerID,
+              { action: "session.list", ...args, ...(call.rootID ? { rootID: call.rootID } : {}) },
+              signal,
+            )
+            return success(call.capability, call.rootID, execution.grantRevision, execution)
+          }
+          case "session.get":
+          case "session.selection":
+          case "session.children": {
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(call.capability === "session.children" ? SessionChildrenArgs : SessionTargetArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP Session target arguments are invalid" }),
+            })
+            const execution = yield* OfxpSessionSupervision.execute(
+              { peers, roots, inspection, db: database.db },
+              peer.peerID,
+              { action: call.capability, ...args, ...(call.rootID ? { rootID: call.rootID } : {}) },
+              signal,
+            )
+            return success(call.capability, call.rootID, execution.grantRevision, execution)
+          }
+          case "session.messages": {
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionMessagesArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP Session message arguments are invalid" }),
+            })
+            const execution = yield* OfxpSessionSupervision.execute(
+              { peers, roots, inspection, db: database.db },
+              peer.peerID,
+              { action: "session.messages", ...args, ...(call.rootID ? { rootID: call.rootID } : {}) },
+              signal,
+            )
+            return success(call.capability, call.rootID, execution.grantRevision, execution)
+          }
+          case "session.context": {
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionTargetArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP Session context arguments are invalid" }),
+            })
+            const execution = yield* OfxpSessionSupervision.execute(
+              { peers, roots, inspection, db: database.db },
+              peer.peerID,
+              { action: "session.context", ...args, ...(call.rootID ? { rootID: call.rootID } : {}) },
+              signal,
+            )
+            return success(call.capability, call.rootID, execution.grantRevision, execution)
+          }
+          case "session.recall": {
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionRecallArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP Session recall arguments are invalid" }),
+            })
+            const execution = yield* OfxpSessionSupervision.execute(
+              { peers, roots, inspection, db: database.db },
+              peer.peerID,
+              { action: "session.recall", ...args, ...(call.rootID ? { rootID: call.rootID } : {}) },
+              signal,
+            )
+            return success(call.capability, call.rootID, execution.grantRevision, execution)
+          }
+          case "session.read": {
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionReadArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP Session read arguments are invalid" }),
+            })
+            const execution = yield* OfxpSessionSupervision.execute(
+              { peers, roots, inspection, db: database.db },
+              peer.peerID,
+              { action: "session.read", ...args, ...(call.rootID ? { rootID: call.rootID } : {}) },
+              signal,
+            )
+            return success(call.capability, call.rootID, execution.grantRevision, execution)
+          }
+          case "session.search": {
+            const params = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionSearchArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP Session search arguments are invalid" }),
+            })
+            const execution = yield* OfxpSessionSearch.execute(
+              { db: database.db, scanDb: database.scanDb, withScanDb: database.withScanDb, peers, roots },
+              peer.peerID,
+              { ...params, ...(call.rootID ? { rootID: call.rootID } : {}) },
+              signal,
+            )
+            return success("session.search", call.rootID, execution.metadata.grantRevision, {
+              title: execution.title,
+              output: execution.output,
+              metadata: { ...execution.metadata, mutation: execution.mutation },
+            })
+          }
+          case "request.list":
+          case "request.permission.reply":
+          case "request.question.answer":
+          case "request.question.reject": {
+            if (!call.rootID) {
+              return failure("ROOT_REQUIRED", `${call.capability} requires one approved root`, invocationID)
+            }
+            const schema = call.capability === "request.permission.reply"
+              ? RequestReplyArgs
+              : call.capability === "request.question.answer"
+                ? RequestQuestionAnswerArgs
+                : call.capability === "request.question.reject"
+                  ? RequestQuestionRejectArgs
+                  : RequestTargetArgs
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(schema)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: `OFXP ${call.capability} arguments are invalid` }),
+            })
+            if (call.capability !== "request.list") {
+              const requestInput = { action: call.capability, rootID: call.rootID, ...args } as Exclude<OfxpRequestSupervision.Input, { readonly action: "request.list" }>
+              const mutationInvocationID = call.context.invocationID
+              const targetAdmission = yield* OfxpRequestSupervision.authorizeTarget(
+                { peers, roots, inspection },
+                peer.peerID,
+                requestInput,
+                signal,
+              )
+              const requestID = requestInput.requestID
+              const targetRef = `request:${call.rootID}:${requestInput.sessionID}:${requestID}`
+              const requestDigest = ExchangeRequestDigest.sha256("ofxp:request-supervision:v1", {
+                rootID: call.rootID,
+                capability: call.capability,
+                args,
+              })
+              const admitted = yield* invocations.admit({
+                invocationID: mutationInvocationID,
+                sourcePeerID: peer.peerID,
+                operation: call.capability,
+                commitClass: "non_idempotent_mutation",
+                requestDigest,
+                targetRef,
+              })
+              if (!admitted.fresh && admitted.receipt.state !== "admitted") {
+                yield* targetAdmission.revalidate()
+                if (admitted.receipt.state === "committed") {
+                  return success(call.capability, call.rootID, targetAdmission.grantRevision, {
+                    title: "Remote Session request already settled",
+                    output: `OFXP request invocation ${mutationInvocationID} was already committed; no duplicate settlement was performed.`,
+                    metadata: { duplicate: true, receipt: admitted.receipt },
+                  })
+                }
+                if (admitted.receipt.state === "cancelled") {
+                  return failure("CANCELLED", `OFXP request invocation ${mutationInvocationID} was already cancelled`, mutationInvocationID)
+                }
+                if (admitted.receipt.state === "started") {
+                  return failure("AMBIGUOUS_COMMIT", `OFXP request invocation ${mutationInvocationID} already crossed its settlement boundary; do not settle it again blindly`, mutationInvocationID)
+                }
+                return failure("CONFLICT", `OFXP request invocation ${mutationInvocationID} already settled as ${admitted.receipt.state}; use a new invocation ID`, mutationInvocationID)
+              }
+              let started = false
+              const beforeMutation = Effect.fnUntraced(function* () {
+                const claimed = yield* invocations.claimStart({ invocationID: mutationInvocationID, targetRef })
+                if (!claimed.fresh) {
+                  return yield* new ExchangeError.AmbiguousCommit({
+                    detail: `OFXP request invocation ${mutationInvocationID} crossed its settlement boundary; do not replay it blindly`,
+                    targetRef,
+                  })
+                }
+                started = true
+              })
+              const execution = yield* OfxpRequestSupervision.execute(
+                { peers, roots, inspection },
+                peer.peerID,
+                requestInput,
+                signal,
+                beforeMutation,
+              ).pipe(
+                Effect.catch((error) => error instanceof ExchangeError.Cancelled
+                  ? started
+                    ? Effect.fail(new ExchangeError.AmbiguousCommit({
+                        detail: `OFXP request invocation ${mutationInvocationID} was cancelled after native settlement may have begun; reconcile its receipt before retrying`,
+                        targetRef,
+                      }))
+                    : invocations.settle({ invocationID: mutationInvocationID, state: "cancelled", targetRef }).pipe(
+                        Effect.andThen(Effect.fail(error)),
+                      )
+                  : Effect.fail(error)),
+              )
+              if (!started) {
+                return failure("INVALID_REQUEST", `OFXP ${call.capability} did not cross its request settlement boundary`, mutationInvocationID)
+              }
+              const receipt = yield* invocations.settle({
+                invocationID: mutationInvocationID,
+                state: "committed",
+                targetRef,
+              })
+              return success(call.capability, call.rootID, execution.grantRevision, {
+                ...execution,
+                metadata: { ...execution.metadata, receipt },
+              })
+            }
+            const execution = yield* OfxpRequestSupervision.execute(
+              { peers, roots, inspection },
+              peer.peerID,
+              { action: call.capability, rootID: call.rootID, ...args } as OfxpRequestSupervision.Input,
+              signal,
+            )
+            return success(call.capability, call.rootID, execution.grantRevision, execution)
+          }
+          case "session.pause":
+          case "session.resume":
+          case "session.abort":
+          case "session.archive":
+          case "session.unarchive": {
+            if (!call.rootID) return failure("ROOT_REQUIRED", `${call.capability} requires one approved root`, invocationID)
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionTargetArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: `OFXP ${call.capability} arguments are invalid` }),
+            })
+            const controlInput = { action: call.capability, rootID: call.rootID, ...args } as OfxpSessionControl.Input
+            const deps = { peers, roots, inspection, control: sessionControl }
+            const targetAdmission = yield* OfxpSessionControl.authorizeTarget(deps, peer.peerID, controlInput, signal)
+            const targetRef = `session:${call.rootID}:${controlInput.sessionID}:${call.capability}`
+            const requestDigest = ExchangeRequestDigest.sha256("ofxp:session-control:v1", {
+              rootID: call.rootID,
+              capability: call.capability,
+              args,
+            })
+            const mutationInvocationID = call.context.invocationID
+            const admitted = yield* invocations.admit({
+              invocationID: mutationInvocationID,
+              sourcePeerID: peer.peerID,
+              operation: call.capability,
+              commitClass: "non_idempotent_mutation",
+              requestDigest,
+              targetRef,
+            })
+            if (!admitted.fresh && admitted.receipt.state !== "admitted") {
+              yield* targetAdmission.revalidate()
+              if (admitted.receipt.state === "committed") {
+                return success(call.capability, call.rootID, targetAdmission.grantRevision, {
+                  title: `Remote Session ${call.capability.slice("session.".length)} already committed`,
+                  output: `OFXP Session invocation ${mutationInvocationID} was already committed; no duplicate control was executed.`,
+                  metadata: { duplicate: true, receipt: admitted.receipt },
+                })
+              }
+              if (admitted.receipt.state === "cancelled") return failure("CANCELLED", `OFXP Session invocation ${mutationInvocationID} was already cancelled`, mutationInvocationID)
+              if (admitted.receipt.state === "started") return failure("AMBIGUOUS_COMMIT", `OFXP Session invocation ${mutationInvocationID} crossed its control boundary; do not retry blindly`, mutationInvocationID)
+              return failure("CONFLICT", `OFXP Session invocation ${mutationInvocationID} already settled as ${admitted.receipt.state}`, mutationInvocationID)
+            }
+            let started = false
+            const beforeMutation = Effect.fnUntraced(function* () {
+              const claimed = yield* invocations.claimStart({ invocationID: mutationInvocationID, targetRef })
+              if (!claimed.fresh) return yield* new ExchangeError.AmbiguousCommit({
+                detail: `OFXP Session invocation ${mutationInvocationID} crossed its control boundary; do not replay it blindly`,
+                targetRef,
+              })
+              started = true
+            })
+            const execution = yield* OfxpSessionControl.execute(deps, peer.peerID, controlInput, signal, beforeMutation).pipe(
+              Effect.catch((error) => error instanceof ExchangeError.Cancelled
+                ? started
+                  ? Effect.fail(new ExchangeError.AmbiguousCommit({
+                      detail: `OFXP Session invocation ${mutationInvocationID} was cancelled after native control may have begun; reconcile its receipt before retrying`,
+                      targetRef,
+                    }))
+                  : invocations.settle({ invocationID: mutationInvocationID, state: "cancelled", targetRef }).pipe(
+                      Effect.andThen(Effect.fail(error)),
+                    )
+                : Effect.fail(error)),
+            )
+            if (!started) return failure("INVALID_REQUEST", `${call.capability} did not cross its control boundary`, mutationInvocationID)
+            const receipt = yield* invocations.settle({ invocationID: mutationInvocationID, state: "committed", targetRef })
+            return success(call.capability, call.rootID, execution.grantRevision, {
+              ...execution,
+              metadata: { ...execution.metadata, receipt },
+            })
+          }
+          case "session.delete": {
+            if (!call.rootID) return failure("ROOT_REQUIRED", "session.delete requires one approved root", invocationID)
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionTargetArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP session.delete arguments are invalid" }),
+            })
+            const controlInput = { action: call.capability, rootID: call.rootID, ...args } as OfxpSessionControl.Input
+            const deps = { peers, roots, inspection, control: sessionControl }
+            const targetAdmission = yield* OfxpSessionControl.authorizeTarget(deps, peer.peerID, controlInput, signal)
+            const targetRef = `session:${call.rootID}:${args.sessionID}:session.delete`
+            const requestDigest = ExchangeRequestDigest.sha256("ofxp:session-delete:v1", {
+              rootID: call.rootID,
+              capability: call.capability,
+              args,
+            })
+            const mutationInvocationID = call.context.invocationID
+            const admitted = yield* invocations.admit({
+              invocationID: mutationInvocationID,
+              sourcePeerID: peer.peerID,
+              operation: call.capability,
+              commitClass: "non_idempotent_mutation",
+              requestDigest,
+              targetRef,
+            })
+            if (!admitted.fresh && admitted.receipt.state !== "admitted") {
+              yield* targetAdmission.revalidate()
+              if (admitted.receipt.state === "committed") return success(call.capability, call.rootID, targetAdmission.grantRevision, {
+                title: "Remote Session delete already committed",
+                output: `OFXP Session delete invocation ${mutationInvocationID} was already committed; no duplicate recursive delete was executed.`,
+                metadata: { duplicate: true, receipt: admitted.receipt },
+              })
+              if (admitted.receipt.state === "cancelled") return failure("CANCELLED", `OFXP Session delete invocation ${mutationInvocationID} was already cancelled`, mutationInvocationID)
+              if (admitted.receipt.state === "started") return failure("AMBIGUOUS_COMMIT", `OFXP Session delete invocation ${mutationInvocationID} crossed its recursive-delete boundary; reconcile before retrying`, mutationInvocationID)
+              return failure("CONFLICT", `OFXP Session delete invocation ${mutationInvocationID} already settled as ${admitted.receipt.state}`, mutationInvocationID)
+            }
+            let started = false
+            const beforeMutation = Effect.fnUntraced(function* () {
+              const claimed = yield* invocations.claimStart({ invocationID: mutationInvocationID, targetRef })
+              if (!claimed.fresh) return yield* new ExchangeError.AmbiguousCommit({
+                detail: `OFXP Session delete invocation ${mutationInvocationID} crossed its recursive-delete boundary; reconcile before retrying`,
+                targetRef,
+              })
+              started = true
+            })
+            const execution = yield* OfxpSessionControl.execute(deps, peer.peerID, controlInput, signal, beforeMutation).pipe(
+              Effect.catch((error) => error instanceof ExchangeError.Cancelled
+                ? started
+                  ? Effect.fail(new ExchangeError.AmbiguousCommit({
+                      detail: `OFXP Session delete invocation ${mutationInvocationID} was cancelled after recursive deletion may have begun; reconcile its receipt before retrying`,
+                      targetRef,
+                    }))
+                  : invocations.settle({ invocationID: mutationInvocationID, state: "cancelled", targetRef }).pipe(
+                      Effect.andThen(Effect.fail(error)),
+                    )
+                : Effect.fail(error)),
+            )
+            if (!started) return failure("INVALID_REQUEST", "session.delete did not cross its recursive-delete boundary", mutationInvocationID)
+            const receipt = yield* invocations.settle({ invocationID: mutationInvocationID, state: "committed", targetRef })
+            return success(call.capability, call.rootID, execution.grantRevision, {
+              ...execution,
+              metadata: { ...execution.metadata, receipt },
+            })
+          }
+          case "session.background_subagents": {
+            if (!call.rootID) return failure("ROOT_REQUIRED", "session.background_subagents requires one approved root", invocationID)
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionTargetArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP session.background_subagents arguments are invalid" }),
+            })
+            const controlInput = { action: call.capability, rootID: call.rootID, ...args } as OfxpSessionControl.Input
+            const deps = { peers, roots, inspection, control: sessionControl }
+            const targetAdmission = yield* OfxpSessionControl.authorizeTarget(deps, peer.peerID, controlInput, signal)
+            const targetRef = `session:${call.rootID}:${args.sessionID}:session.background_subagents`
+            const requestDigest = ExchangeRequestDigest.sha256("ofxp:session-background-subagents:v1", {
+              rootID: call.rootID,
+              capability: call.capability,
+              args,
+            })
+            const mutationInvocationID = call.context.invocationID
+            const admitted = yield* invocations.admit({
+              invocationID: mutationInvocationID,
+              sourcePeerID: peer.peerID,
+              operation: call.capability,
+              commitClass: "non_idempotent_mutation",
+              requestDigest,
+              targetRef,
+            })
+            if (!admitted.fresh && admitted.receipt.state !== "admitted") {
+              yield* targetAdmission.revalidate()
+              if (admitted.receipt.state === "committed") return success(call.capability, call.rootID, targetAdmission.grantRevision, {
+                title: "Remote subagent jobs already promoted",
+                output: `OFXP invocation ${mutationInvocationID} was already committed; no duplicate promotion was executed.`,
+                metadata: { duplicate: true, receipt: admitted.receipt },
+              })
+              if (admitted.receipt.state === "cancelled") return failure("CANCELLED", `OFXP invocation ${mutationInvocationID} was already cancelled`, mutationInvocationID)
+              if (admitted.receipt.state === "started") return failure("AMBIGUOUS_COMMIT", `OFXP invocation ${mutationInvocationID} crossed its promotion boundary; reconcile before retrying`, mutationInvocationID)
+              return failure("CONFLICT", `OFXP invocation ${mutationInvocationID} already settled as ${admitted.receipt.state}`, mutationInvocationID)
+            }
+            let started = false
+            const beforeMutation = Effect.fnUntraced(function* () {
+              const claimed = yield* invocations.claimStart({ invocationID: mutationInvocationID, targetRef })
+              if (!claimed.fresh) return yield* new ExchangeError.AmbiguousCommit({
+                detail: `OFXP invocation ${mutationInvocationID} crossed its promotion boundary; reconcile before retrying`,
+                targetRef,
+              })
+              started = true
+            })
+            const execution = yield* OfxpSessionControl.execute(deps, peer.peerID, controlInput, signal, beforeMutation).pipe(
+              Effect.catch((error) => error instanceof ExchangeError.Cancelled
+                ? started
+                  ? Effect.fail(new ExchangeError.AmbiguousCommit({
+                      detail: `OFXP invocation ${mutationInvocationID} was cancelled after subagent promotion may have begun; reconcile its receipt before retrying`,
+                      targetRef,
+                    }))
+                  : invocations.settle({ invocationID: mutationInvocationID, state: "cancelled", targetRef }).pipe(
+                      Effect.andThen(Effect.fail(error)),
+                    )
+                : Effect.fail(error)),
+            )
+            const receipt = yield* invocations.settle({ invocationID: mutationInvocationID, state: "committed", targetRef })
+            return success(call.capability, call.rootID, execution.grantRevision, {
+              ...execution,
+              metadata: { ...execution.metadata, ...(started ? {} : { noOp: true }), receipt },
+            })
+          }
+          case "session.steer":
+          case "session.send":
+          case "session.turn": {
+            if (!call.rootID) return failure("ROOT_REQUIRED", `${call.capability} requires one approved root`, invocationID)
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionPromptArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: `OFXP ${call.capability} arguments are invalid` }),
+            })
+            const controlInput = { action: call.capability, rootID: call.rootID, ...args } as OfxpSessionControl.Input
+            const deps = { peers, roots, inspection, control: sessionControl }
+            const targetAdmission = yield* OfxpSessionControl.authorizeTarget(deps, peer.peerID, controlInput, signal)
+            const targetRef = `session:${call.rootID}:${args.sessionID}:${call.capability}`
+            const requestDigest = ExchangeRequestDigest.sha256("ofxp:session-prompt:v1", {
+              rootID: call.rootID,
+              capability: call.capability,
+              args,
+            })
+            const mutationInvocationID = call.context.invocationID
+            const admitted = yield* invocations.admit({
+              invocationID: mutationInvocationID,
+              sourcePeerID: peer.peerID,
+              operation: call.capability,
+              commitClass: "non_idempotent_mutation",
+              requestDigest,
+              targetRef,
+            })
+            if (!admitted.fresh && admitted.receipt.state !== "admitted") {
+              yield* targetAdmission.revalidate()
+              if (admitted.receipt.state === "committed") return success(call.capability, call.rootID, targetAdmission.grantRevision, {
+                title: `Remote Session ${call.capability.slice("session.".length)} already committed`,
+                output: `OFXP Session invocation ${mutationInvocationID} was already committed; no duplicate prompt was admitted.`,
+                metadata: { duplicate: true, receipt: admitted.receipt },
+              })
+              if (admitted.receipt.state === "cancelled") return failure("CANCELLED", `OFXP Session invocation ${mutationInvocationID} was already cancelled`, mutationInvocationID)
+              if (admitted.receipt.state === "started") return failure("AMBIGUOUS_COMMIT", `OFXP Session invocation ${mutationInvocationID} crossed its prompt boundary; reconcile before retrying`, mutationInvocationID)
+              return failure("CONFLICT", `OFXP Session invocation ${mutationInvocationID} already settled as ${admitted.receipt.state}`, mutationInvocationID)
+            }
+            let started = false
+            const beforeMutation = Effect.fnUntraced(function* () {
+              const claimed = yield* invocations.claimStart({ invocationID: mutationInvocationID, targetRef })
+              if (!claimed.fresh) return yield* new ExchangeError.AmbiguousCommit({ detail: `OFXP Session invocation ${mutationInvocationID} crossed its prompt boundary; reconcile before retrying`, targetRef })
+              started = true
+            })
+            const execution = yield* OfxpSessionControl.execute(deps, peer.peerID, controlInput, signal, beforeMutation).pipe(
+              Effect.catch((error) => error instanceof ExchangeError.Cancelled
+                ? started
+                  ? Effect.fail(new ExchangeError.AmbiguousCommit({
+                      detail: `OFXP Session invocation ${mutationInvocationID} was cancelled after prompt admission may have begun; reconcile its receipt before retrying`,
+                      targetRef,
+                    }))
+                  : invocations.settle({ invocationID: mutationInvocationID, state: "cancelled", targetRef }).pipe(
+                      Effect.andThen(Effect.fail(error)),
+                    )
+                : Effect.fail(error)),
+            )
+            if (!started) return failure("INVALID_REQUEST", `${call.capability} did not cross its prompt boundary`, mutationInvocationID)
+            const receipt = yield* invocations.settle({ invocationID: mutationInvocationID, state: "committed", targetRef })
+            return success(call.capability, call.rootID, execution.grantRevision, {
+              ...execution,
+              metadata: { ...execution.metadata, receipt },
+            })
+          }
+          case "session.select": {
+            if (!call.rootID) return failure("ROOT_REQUIRED", `${call.capability} requires one approved root`, invocationID)
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionSelectionArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP session.select arguments are invalid" }),
+            })
+            const controlInput = { action: call.capability, rootID: call.rootID, ...args } as OfxpSessionControl.Input
+            const deps = { peers, roots, inspection, control: sessionControl }
+            const targetAdmission = yield* OfxpSessionControl.authorizeTarget(deps, peer.peerID, controlInput, signal)
+            const targetRef = `session:${call.rootID}:${args.sessionID}:session.select`
+            const requestDigest = ExchangeRequestDigest.sha256("ofxp:session-selection:v1", {
+              rootID: call.rootID,
+              capability: call.capability,
+              args,
+            })
+            const mutationInvocationID = call.context.invocationID
+            const admitted = yield* invocations.admit({
+              invocationID: mutationInvocationID,
+              sourcePeerID: peer.peerID,
+              operation: call.capability,
+              commitClass: "non_idempotent_mutation",
+              requestDigest,
+              targetRef,
+            })
+            if (!admitted.fresh && admitted.receipt.state !== "admitted") {
+              yield* targetAdmission.revalidate()
+              if (admitted.receipt.state === "committed") return success(call.capability, call.rootID, targetAdmission.grantRevision, {
+                title: "Remote Session selection already committed",
+                output: `OFXP Session invocation ${mutationInvocationID} was already committed; no duplicate model selection was applied.`,
+                metadata: { duplicate: true, receipt: admitted.receipt },
+              })
+              if (admitted.receipt.state === "cancelled") return failure("CANCELLED", `OFXP Session invocation ${mutationInvocationID} was already cancelled`, mutationInvocationID)
+              if (admitted.receipt.state === "started") return failure("AMBIGUOUS_COMMIT", `OFXP Session invocation ${mutationInvocationID} crossed its model-selection boundary; reconcile before retrying`, mutationInvocationID)
+              return failure("CONFLICT", `OFXP Session invocation ${mutationInvocationID} already settled as ${admitted.receipt.state}`, mutationInvocationID)
+            }
+            let started = false
+            const beforeMutation = Effect.fnUntraced(function* () {
+              const claimed = yield* invocations.claimStart({ invocationID: mutationInvocationID, targetRef })
+              if (!claimed.fresh) return yield* new ExchangeError.AmbiguousCommit({
+                detail: `OFXP Session invocation ${mutationInvocationID} crossed its model-selection boundary; reconcile before retrying`,
+                targetRef,
+              })
+              started = true
+            })
+            const execution = yield* OfxpSessionControl.execute(deps, peer.peerID, controlInput, signal, beforeMutation).pipe(
+              Effect.catch((error) => error instanceof ExchangeError.Cancelled
+                ? started
+                  ? Effect.fail(new ExchangeError.AmbiguousCommit({
+                      detail: `OFXP Session invocation ${mutationInvocationID} was cancelled after model selection may have begun; reconcile its receipt before retrying`,
+                      targetRef,
+                    }))
+                  : invocations.settle({ invocationID: mutationInvocationID, state: "cancelled", targetRef }).pipe(
+                      Effect.andThen(Effect.fail(error)),
+                    )
+                : Effect.fail(error)),
+            )
+            if (!started) return failure("INVALID_REQUEST", "session.select did not cross its selection boundary", mutationInvocationID)
+            const receipt = yield* invocations.settle({ invocationID: mutationInvocationID, state: "committed", targetRef })
+            return success(call.capability, call.rootID, execution.grantRevision, {
+              ...execution,
+              metadata: { ...execution.metadata, receipt },
+            })
+          }
+          case "session.todo.get":
+          case "session.goal.status": {
+            if (!call.rootID) return failure("ROOT_REQUIRED", `${call.capability} requires one approved root`, invocationID)
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionTargetArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: `OFXP ${call.capability} arguments are invalid` }),
+            })
+            const controlInput = { action: call.capability, rootID: call.rootID, ...args } as OfxpSessionControl.Input
+            const execution = yield* OfxpSessionControl.execute(
+              { peers, roots, inspection, control: sessionControl },
+              peer.peerID,
+              controlInput,
+              signal,
+            )
+            return success(call.capability, call.rootID, execution.grantRevision, execution)
+          }
+          case "session.checkpoint": {
+            if (!call.rootID) return failure("ROOT_REQUIRED", "session.checkpoint requires one approved root", invocationID)
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionCheckpointArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP session.checkpoint arguments are invalid" }),
+            })
+            const { sessionID, ...checkpoint } = args
+            const controlInput = {
+              action: call.capability,
+              rootID: call.rootID,
+              sessionID,
+              checkpoint,
+            } as OfxpSessionControl.Input
+            const execution = yield* OfxpSessionControl.execute(
+              { peers, roots, inspection, control: sessionControl },
+              peer.peerID,
+              controlInput,
+              signal,
+            )
+            return success(call.capability, call.rootID, execution.grantRevision, execution)
+          }
+          case "session.todo.set": {
+            if (!call.rootID) return failure("ROOT_REQUIRED", "session.todo.set requires one approved root", invocationID)
+            const args = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(SessionTodoSetArgs)(call.args, { onExcessProperty: "error" }),
+              catch: () => new ExchangeError.InvalidArgument({ detail: "OFXP session.todo.set arguments are invalid" }),
+            })
+            const controlInput = { action: call.capability, rootID: call.rootID, ...args } as OfxpSessionControl.Input
+            const deps = { peers, roots, inspection, control: sessionControl }
+            const targetAdmission = yield* OfxpSessionControl.authorizeTarget(deps, peer.peerID, controlInput, signal)
+            const targetRef = `session:${call.rootID}:${args.sessionID}:session.todo.set`
+            const requestDigest = ExchangeRequestDigest.sha256("ofxp:session-todo:v1", {
+              rootID: call.rootID,
+              capability: call.capability,
+              args,
+            })
+            const mutationInvocationID = call.context.invocationID
+            const admitted = yield* invocations.admit({
+              invocationID: mutationInvocationID,
+              sourcePeerID: peer.peerID,
+              operation: call.capability,
+              commitClass: "non_idempotent_mutation",
+              requestDigest,
+              targetRef,
+            })
+            if (!admitted.fresh && admitted.receipt.state !== "admitted") {
+              yield* targetAdmission.revalidate()
+              if (admitted.receipt.state === "committed") return success(call.capability, call.rootID, targetAdmission.grantRevision, {
+                title: "Remote Session todos already updated",
+                output: `OFXP Session todo invocation ${mutationInvocationID} was already committed; no duplicate update was applied.`,
+                metadata: { duplicate: true, receipt: admitted.receipt },
+              })
+              if (admitted.receipt.state === "cancelled") return failure("CANCELLED", `OFXP Session todo invocation ${mutationInvocationID} was already cancelled`, mutationInvocationID)
+              if (admitted.receipt.state === "started") return failure("AMBIGUOUS_COMMIT", `OFXP Session todo invocation ${mutationInvocationID} crossed its update boundary; reconcile before retrying`, mutationInvocationID)
+              return failure("CONFLICT", `OFXP Session todo invocation ${mutationInvocationID} already settled as ${admitted.receipt.state}`, mutationInvocationID)
+            }
+            let started = false
+            const beforeMutation = Effect.fnUntraced(function* () {
+              const claimed = yield* invocations.claimStart({ invocationID: mutationInvocationID, targetRef })
+              if (!claimed.fresh) return yield* new ExchangeError.AmbiguousCommit({
+                detail: `OFXP Session todo invocation ${mutationInvocationID} crossed its update boundary; reconcile before retrying`,
+                targetRef,
+              })
+              started = true
+            })
+            const execution = yield* OfxpSessionControl.execute(deps, peer.peerID, controlInput, signal, beforeMutation).pipe(
+              Effect.catch((error) => error instanceof ExchangeError.Cancelled
+                ? started
+                  ? Effect.fail(new ExchangeError.AmbiguousCommit({
+                      detail: `OFXP Session todo invocation ${mutationInvocationID} was cancelled after update may have begun; reconcile its receipt before retrying`,
+                      targetRef,
+                    }))
+                  : invocations.settle({ invocationID: mutationInvocationID, state: "cancelled", targetRef }).pipe(
+                      Effect.andThen(Effect.fail(error)),
+                    )
+                : Effect.fail(error)),
+            )
+            if (!started) return failure("INVALID_REQUEST", "session.todo.set did not cross its update boundary", mutationInvocationID)
+            const receipt = yield* invocations.settle({ invocationID: mutationInvocationID, state: "committed", targetRef })
+            return success(call.capability, call.rootID, execution.grantRevision, {
+              ...execution,
+              metadata: { ...execution.metadata, receipt },
+            })
+          }
           case "code": {
             const decoded = yield* Effect.try({
               try: () => Schema.decodeUnknownSync(ExternalCode.Parameters)(call.args, { onExcessProperty: "error" }),
@@ -1203,6 +2244,7 @@ const layer = Layer.effect(
                       ...call.context,
                       invocationID: Ofxp.InvocationID.create(),
                       parentInvocationID: call.context.invocationID,
+                      plane: planeOf(item),
                       hopCount: call.context.hopCount + 1,
                     },
                     ...(call.rootID ? { rootID: call.rootID } : {}),
@@ -1218,7 +2260,13 @@ const layer = Layer.effect(
                     return yield* Effect.fail(new Error(`${response.error.code}: ${response.error.message}`))
                   }
                   return {
-                    value: response.result.output,
+                     value: item.id === "docker"
+                       ? DockerTyped.codeValue({
+                           metadata: response.result.metadata && typeof response.result.metadata === "object" && !Array.isArray(response.result.metadata)
+                             ? response.result.metadata as Record<string, unknown> : {},
+                           output: response.result.output,
+                         })
+                       : response.result.output,
                     ...(response.result.attachments?.length ? { attachments: response.result.attachments } : {}),
                   }
                 }),
@@ -1354,10 +2402,18 @@ const layer = Layer.effect(
             return yield* testCapability(peer, call, signal)
           case "archive":
             return yield* archiveCapability(peer, call, signal)
+          case "download":
+            return yield* downloadCapability(peer, call, signal)
+          case "pdf":
+            return yield* pdfCapability(peer, call, signal)
           case "json":
             return yield* jsonCapability(peer, call, signal)
           case "sqlite":
             return yield* sqliteCapability(peer, call, signal)
+          case "docker": {
+            const execution = yield* OfxpDockerCapability.execute({ peers, roots, runner: dockerRunner }, peer, call, signal)
+            return success("docker", call.rootID, execution.grantRevision, execution)
+          }
           case "memory":
             return yield* memoryCapability(peer, call, signal)
           case "refactor":
@@ -1370,17 +2426,20 @@ const layer = Layer.effect(
   }),
 )
 
-export const node = makeGlobalNode({
+export const makeNode = (sessionControlLayer: typeof OxpSessionControlV1.layer = OxpSessionControlV1.layer) => makeGlobalNode({
   service: Service,
-  layer,
+  layer: Layer.provideMerge(layer, sessionControlLayer),
   deps: [
     OfxpPeer.node,
+    Database.node,
+    SessionInspection.node,
     OfxpInvocation.node,
     OfxpRoot.node,
     FSUtil.node,
     Ripgrep.node,
     Symbols.node,
     AppProcess.node,
+    DockerProcess.node,
     BrowserHostBroker.node,
     OfxpProcessCapability.node,
     ExchangeGrounding.node,
@@ -1388,3 +2447,5 @@ export const node = makeGlobalNode({
     RuntimeFlags.node,
   ],
 })
+
+export const node = makeNode()

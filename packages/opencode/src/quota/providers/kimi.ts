@@ -14,7 +14,7 @@ import {
 import type { UsageWindow } from "../schema"
 import type { Adapter } from "../registry"
 import { authKey } from "./key"
-import { createQuotaCache, fetchJson, NEXT_REFRESH_NOW, outcomeError } from "./http"
+import { createQuotaCache, fetchJson, outcomeError } from "./http"
 
 /**
  * Kimi for Coding weekly usage. Ported from OpenChamber (MIT)
@@ -39,6 +39,7 @@ export const kimi = (http: HttpClient.HttpClient, auth: Auth.Interface): Adapter
     Effect.gen(function* () {
       const resolved = yield* authKey(auth, ALIASES)
       if (!resolved) {
+        cache.reset()
         return buildResult({ providerId: "kimi-for-coding", providerName: NAME, ok: false, configured: false, error: "Not configured" })
       }
       const fresh = cache.fresh(resolved.key)
@@ -55,22 +56,25 @@ export const kimi = (http: HttpClient.HttpClient, auth: Auth.Interface): Adapter
           nextRefreshAt: cache.nextRefreshAt(),
         })
       }
-      const outcome = yield* fetchJson(http, KIMI_QUOTA_URL, resolved.key)
-      if (!outcome.ok) {
-        if (outcome.error === "status" && outcome.status === 429) {
-          const errorResult = buildResult({ providerId: "kimi-for-coding", providerName: NAME, ok: false, configured: true, error: outcomeError(outcome) })
-          cache.coolDown(errorResult, outcome.retryAfterMs, resolved.key)
+        const outcome = yield* fetchJson(http, KIMI_QUOTA_URL, resolved.key)
+        if (!outcome.ok) {
+          if (outcome.error === "status" && outcome.status === 429) {
+            // Provider-named 429: the shared outcomeError copy names
+            // Anthropic, which would mislabel a Kimi throttle on this card.
+            const errorResult = buildResult({ providerId: "kimi-for-coding", providerName: NAME, ok: false, configured: true, error: "Rate limited (429) — Kimi is throttling usage checks" })
+            cache.coolDown(errorResult, outcome.retryAfterMs, resolved.key)
+            return withNextRefresh(errorResult, cache)
+          }
+          const errorResult = buildResult({
+            providerId: "kimi-for-coding",
+            providerName: NAME,
+            ok: false,
+            configured: true,
+            error: outcomeError(outcome),
+          })
+          cache.fail(errorResult, resolved.key)
           return withNextRefresh(errorResult, cache)
         }
-        return buildResult({
-          providerId: "kimi-for-coding",
-          providerName: NAME,
-          ok: false,
-          configured: true,
-          error: outcomeError(outcome),
-          nextRefreshAt: NEXT_REFRESH_NOW,
-        })
-      }
       const payload = asObject(outcome.body) ?? {}
       const windows: Record<string, UsageWindow> = {}
       const usage = asObject(payload.usage)
@@ -128,14 +132,17 @@ export const kimi = (http: HttpClient.HttpClient, auth: Auth.Interface): Adapter
             : {}),
         })
       }
+      const ok = Object.keys(windows).length > 0
       const result = buildResult({
         providerId: "kimi-for-coding",
         providerName: NAME,
-        ok: true,
+        ok,
         configured: true,
         usage: { windows },
+        ...(ok ? {} : { error: "No quota data in response" }),
       })
-      cache.store(result, resolved.key)
+      if (ok) cache.store(result, resolved.key)
+      else cache.fail(result, resolved.key)
       return withNextRefresh(result, cache)
     }),
   }

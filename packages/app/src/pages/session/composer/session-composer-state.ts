@@ -14,9 +14,16 @@ export const todoState = (input: {
   count: number
   done: boolean
   live: boolean
-}): "hide" | "clear" | "open" | "close" => {
+  retainPlan?: boolean
+}): "hide" | "open" | "close" => {
   if (input.count === 0) return "hide"
-  if (!input.live) return "clear"
+  // A focused, nonterminal Goal keeps its one native plan visible across
+  // worker settlement, independent auditing, pause, and resume. Completion of
+  // the list is not completion of the Goal.
+  if (input.retainPlan) return "open"
+  // Hiding a dock is presentation only; never clear the authoritative Session
+  // Todo cache simply because a worker is no longer generating.
+  if (!input.live) return "hide"
   if (!input.done) return "open"
   return "close"
 }
@@ -25,7 +32,10 @@ export const todoDockAtBoundary = (state: ReturnType<typeof todoState>) => state
 
 const idle = { type: "idle" as const }
 
-export function createSessionComposerController(options?: { closeMs?: number | (() => number) }) {
+export function createSessionComposerController(options?: {
+  closeMs?: number | (() => number)
+  retainTodoPlan?: () => boolean
+}) {
   const params = useParams()
   const sdk = useSDK()
   const sync = useSync()
@@ -60,11 +70,32 @@ export function createSessionComposerController(options?: { closeMs?: number | (
   )
 
   const live = createMemo(() => sync().data.session_working(params.id ?? "") || blocked())
+  const retainPlan = createMemo(() => options?.retainTodoPlan?.() ?? false)
+  const dockState = createMemo(() => todoState({
+    count: todos().length,
+    done: done(),
+    live: live(),
+    retainPlan: retainPlan(),
+  }))
+
+  // The working flag is renderer-local and can outlive the server execution
+  // when a terminal status event is lost without a stream repair barrier
+  // (queue-overflow repair drops backlog, hidden-tab shedding drops content,
+  // replay can reorder). The stuck flag paints Waiting…/stop/0s for a session
+  // with no live execution. This controller owns the session page's composer
+  // region for both design generations, so it is the single place that
+  // demands proof: verifySessionActivity no-ops for healthy sessions (not
+  // working, live telemetry, or proof-backed scheduled retry) and otherwise
+  // schedules the shared coalesced authoritative repair (10s fence inside),
+  // which either confirms live execution or clears the latch back to idle.
+  createEffect(() => {
+    serverSync().verifySessionActivity(params.id)
+  })
 
   const [store, setStore] = createStore({
     sessionID: params.id,
     responding: undefined as string | undefined,
-    dock: todos().length > 0 && !done() && live(),
+    dock: todoDockAtBoundary(dockState()),
     closing: false,
     opening: false,
   })
@@ -110,31 +141,17 @@ export function createSessionComposerController(options?: { closeMs?: number | (
     }, closeMs())
   }
 
-  // Keep stale turn todos from reopening if the model never clears them.
-  const clear = () => {
-    const id = params.id
-    if (!id) return
-    sync().set("todo", id, [])
-  }
-
   createEffect(
     on(
-      () => [params.id, todos().length, done(), live()] as const,
-      ([id, count, complete, active], previous) => {
+      () => [params.id, dockState()] as const,
+      ([id, next], previous) => {
         if (raf) cancelAnimationFrame(raf)
         raf = undefined
-
-        const next = todoState({
-          count,
-          done: complete,
-          live: active,
-        })
 
         if (!previous || previous[0] !== id) {
           if (timer) window.clearTimeout(timer)
           timer = undefined
           setStore({ sessionID: id, dock: todoDockAtBoundary(next), closing: false, opening: false })
-          if (next === "clear") clear()
           return
         }
 
@@ -145,12 +162,6 @@ export function createSessionComposerController(options?: { closeMs?: number | (
           return
         }
 
-        if (next === "clear") {
-          if (timer) window.clearTimeout(timer)
-          timer = undefined
-          clear()
-          return
-        }
 
         if (next === "open") {
           if (timer) window.clearTimeout(timer)
@@ -195,7 +206,7 @@ export function createSessionComposerController(options?: { closeMs?: number | (
     dock: () =>
       store.sessionID === params.id
         ? store.dock
-        : todoDockAtBoundary(todoState({ count: todos().length, done: done(), live: live() })),
+        : todoDockAtBoundary(dockState()),
     closing: () => store.sessionID === params.id && store.closing,
     opening: () => store.sessionID === params.id && store.opening,
   }

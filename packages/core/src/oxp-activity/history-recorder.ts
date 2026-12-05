@@ -80,6 +80,28 @@ export const admit = Effect.fn("OxpHistoryRecorder.admit")(function* (
     .pipe(Effect.mapError((cause) => historyUnavailable(Cause.squash(cause))))
 })
 
+/**
+ * Internal atomic-begin counterpart. The Activity producer must call this
+ * INSIDE its own SQLite writer transaction and deliver the returned Effect
+ * only after that transaction's durable COMMIT. Failure discards the
+ * delivery; no phantom EventV2 notification or running invocation remains.
+ *
+ * Uses the same source-of-truth envelope, phase identity, and exact owner
+ * proof as normal publish; no duplicate surrogate event representation.
+ */
+export const admitDeferred = Effect.fn("OxpHistoryRecorder.admitDeferred")(function* (
+  events: EventV2.Interface,
+  input: AdmitInput,
+) {
+  const data = admittedData(input, input.startedAt ?? Date.now())
+  return yield* events
+    .publishDeferred(OxpActivity.HistoryEvent.InvocationAdmitted, data as never, {
+      id: phaseEventID(input.invocationID, "admitted"),
+      admit: proveInvocationOwner(input),
+    })
+    .pipe(Effect.mapError((cause) => historyUnavailable(Cause.squash(cause))))
+})
+
 export const settle = Effect.fn("OxpHistoryRecorder.settle")(function* (
   events: EventV2.Interface,
   input: SettleInput,
@@ -89,6 +111,21 @@ export const settle = Effect.fn("OxpHistoryRecorder.settle")(function* (
     id: phaseEventID(input.invocationID, "settled"),
     admit: proveInvocationOwner(input),
   })
+})
+
+/** Optional ledger-only analogue of admitDeferred: the caller already owns
+ * the Activity BEGIN IMMEDIATE writer, so the original terminal EventV2 phase
+ * and pointer use its nested savepoint and defer ALL publication until COMMIT.
+ * The ordinary legacy native-DB `settle` producer is unchanged. */
+export const settleDeferred = Effect.fn("OxpHistoryRecorder.settleDeferred")(function* (
+  events: EventV2.Interface,
+  input: SettleInput & { readonly completedAt: number },
+) {
+  const data = settledData(input, input.completedAt)
+  return yield* events.publishDeferred(OxpActivity.HistoryEvent.InvocationSettled, data as never, {
+    id: phaseEventID(input.invocationID, "settled"),
+    admit: proveInvocationOwner(input),
+  }).pipe(Effect.mapError((cause) => historyUnavailable(Cause.squash(cause))))
 })
 
 export { OxpHistoryPayloadTable }

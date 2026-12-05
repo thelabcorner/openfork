@@ -186,6 +186,12 @@ describe("tool.git", () => {
 
       const ok = yield* tool.execute({ mode: "shell", argv: ["rev-parse", "--is-inside-work-tree"] }, asks().ctx)
       expect(ok.output).toContain("true")
+      const inspected = yield* tool.execute({ mode: "shell", argv: ["status", "-sb"] }, asks().ctx)
+      expect(inspected.metadata.exitCode).toBe(0)
+      const captured = asks()
+      const invalid = yield* tool.execute({ mode: "shell", argv: ["config", "user.name", "changed"] }, captured.ctx).pipe(Effect.exit)
+      expect(invalid._tag).toBe("Failure")
+      expect(captured.items).toHaveLength(0)
     }),
   )
 

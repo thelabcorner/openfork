@@ -207,6 +207,26 @@
     margin-top: 1px;
   }
 
+  /* Group scope: one compact, bounded aggregate strip under the title. It
+     never grows the card beyond its adapter's max-height because the
+     relationships section below absorbs the remaining space. */
+  [data-slot="group-stats"] {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    min-width: 0;
+    padding-inline-start: 23px;
+    font-size: 10.5px;
+    line-height: 14px;
+    white-space: nowrap;
+    color: var(--v2-text-text-muted);
+
+    [data-slot="stat"][data-tone="partial"] {
+      color: var(--v2-text-text-faint);
+    }
+  }
+
   [data-slot="chip"] {
     display: inline-flex;
     flex: 0 1 auto;

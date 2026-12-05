@@ -208,9 +208,23 @@ export const MessageTable = sqliteTable(
     // every SQLite index write. OPCL marks opaque references explicitly.
     context_summary: integer({ mode: "boolean" }).notNull().default(false),
     context_opaque: integer({ mode: "boolean" }).notNull().default(false),
+    // NULL means historical/unverified. Only the canonical V1 MessageUpdated
+    // producer may certify an assistant as open or closed; never infer safety
+    // from a missing projection (including older or opaque OPCL rows).
+    recovery_state: text().$type<"user" | "assistant_open" | "assistant_closed">(),
   },
   (table) => [
     index("message_session_time_created_id_idx").on(table.session_id, table.time_created, table.id),
+    // Recovery reads only open assistants and uncertified historical rows, not
+    // every completed step in an arbitrarily long execution generation.
+    index("message_session_recovery_candidate_idx")
+      .on(table.session_id, table.time_created, table.id)
+      .where(sql`${table.recovery_state} IS NULL OR ${table.recovery_state} = 'assistant_open'`),
+    // Detect older assistant messages updated by an interrupted generation;
+    // timestamp alone cannot authorize sealing them without exact lineage.
+    index("message_session_recovery_updated_idx")
+      .on(table.session_id, table.time_updated, table.id)
+      .where(sql`${table.recovery_state} IS NULL OR ${table.recovery_state} = 'assistant_open'`),
     // Context's paged ledger must prove whether completed compaction can
     // reorder the effective transcript. Ordinary Sessions should not scan
     // every message JSON just to establish that the first 50 rows are safe.
@@ -225,6 +239,37 @@ export const MessageTable = sqliteTable(
       .where(sql`${table.context_opaque} = 1`),
   ],
 )
+
+/**
+ * Durable, source-event-linked V1 assistant-step provenance. This ledger is
+ * observational until a generation has a separately certified complete-coverage
+ * boundary: absence of a row is NEVER evidence of absence of execution.
+ *
+ * owner_id is deliberately not a RuntimeOwner FK. Historical step provenance
+ * must outlive a retired runtime owner, whose heartbeat row can be collected.
+ */
+export const SessionV1GenerationStepTable = sqliteTable("session_v1_generation_step", {
+  message_id: text().$type<MessageID>().primaryKey()
+    .references(() => MessageTable.id, { onDelete: "cascade" }),
+  session_id: text().$type<SessionSchema.ID>().notNull()
+    .references(() => SessionTable.id, { onDelete: "cascade" }),
+  generation: integer().notNull(),
+  owner_id: text().notNull(),
+  start_event_seq: integer().notNull(),
+  finish_event_seq: integer(),
+  state: text().$type<"open" | "completed" | "interrupted_unknown">().notNull(),
+}, (table) => [
+  index("session_v1_generation_step_generation_state_idx")
+    .on(table.session_id, table.generation, table.state, table.message_id),
+])
+
+// Maintenance-only cursor for opportunistic historical V1 lifecycle certification.
+// The cursor is progress, never a negative proof: NULL recovery_state rows remain
+// visible to the conservative recovery path regardless of backfill progress.
+export const SessionV1RecoveryBackfillTable = sqliteTable("session_v1_recovery_backfill", {
+  id: integer().primaryKey(),
+  watermark_rowid: integer().notNull().default(0),
+})
 
 export const PartTable = sqliteTable(
   "part",
@@ -266,6 +311,12 @@ export const PartTable = sqliteTable(
     // a historical compaction/signature when its part type is opaque.
     index("part_session_opaque_context_probe_idx").on(table.session_id)
       .where(sql`${table.context_opaque} = 1`),
+    // Compaction markers are producer-flagged; the boundary lookup must not
+    // JSON-scan every part of a huge Session (measured 21.6 ms at 50k parts
+    // versus 0.07 ms with this partial index). Historical rows whose flag is 0
+    // still fall back to the JSON predicate in CompactionAdmission.
+    index("part_session_compaction_probe_idx").on(table.session_id)
+      .where(sql`${table.context_compaction} = 1`),
   ],
 )
 
@@ -718,5 +769,48 @@ export const SessionForkOriginTable = sqliteTable(
   (table) => [
     primaryKey({ columns: [table.session_id] }),
     index("session_fork_origin_parent_idx").on(table.parent_session_id),
+  ],
+)
+
+// ── Durable recovery-budget reservation (§18) ────────────────────────
+// Fork-owned. One row per (caller Session, admitted compaction boundary); the
+// call table makes reservation idempotent and preserves the decision across
+// process restarts without refunding unknown deliveries.
+
+export const SessionRecoveryBudgetTable = sqliteTable(
+  "session_recovery_budget",
+  {
+    id: text().notNull(),
+    session_id: text()
+      .$type<SessionSchema.ID>()
+      .notNull()
+      .references(() => SessionTable.id, { onDelete: "cascade" }),
+    boundary: text().notNull(),
+    limit_bytes: integer().notNull(),
+    used_bytes: integer().notNull().default(0),
+    updated_at: integer().notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.id] }),
+    index("session_recovery_budget_session_idx").on(table.session_id),
+  ],
+)
+
+export const SessionRecoveryBudgetCallTable = sqliteTable(
+  "session_recovery_budget_call",
+  {
+    id: text().notNull(),
+    budget_id: text()
+      .notNull()
+      .references(() => SessionRecoveryBudgetTable.id, { onDelete: "cascade" }),
+    fingerprint: text().notNull(),
+    outcome: text().notNull(),
+    requested_bytes: integer().notNull(),
+    charged_bytes: integer().notNull(),
+    created_at: integer().notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.id] }),
+    index("session_recovery_budget_call_budget_idx").on(table.budget_id),
   ],
 )

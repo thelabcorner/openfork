@@ -4,7 +4,7 @@ import { HttpClient } from "effect/unstable/http"
 import { asObject, buildResult, formatMoney, toNumber, toUsageWindow } from "../format"
 import type { Adapter } from "../registry"
 import { authKey } from "./key"
-import { createQuotaCache, fetchJson, NEXT_REFRESH_NOW, outcomeError, type FetchOutcome } from "./http"
+import { createQuotaCache, fetchJson, outcomeError, type FetchOutcome } from "./http"
 
 /**
  * DeepSeek prepaid balance. Ported from OpenChamber (MIT)
@@ -20,6 +20,11 @@ function deepseekError(outcome: Extract<FetchOutcome, { ok: false }>): string {
   if (outcome.error === "status" && (outcome.status === 401 || outcome.status === 403)) {
     return "Session expired — please re-authenticate with DeepSeek"
   }
+  // Provider-named 429: the shared outcomeError copy names Anthropic, which
+  // would mislabel a DeepSeek throttle on this card.
+  if (outcome.error === "status" && outcome.status === 429) {
+    return "Rate limited (429) — DeepSeek is throttling usage checks"
+  }
   return outcomeError(outcome)
 }
 
@@ -33,9 +38,10 @@ export const deepseek = (http: HttpClient.HttpClient, auth: Auth.Interface): Ada
     configured: () => Effect.map(authKey(auth, ALIASES), (key) => key !== undefined),
     fetch: () =>
       Effect.gen(function* () {
-        const resolved = yield* authKey(auth, ALIASES)
-        if (!resolved) {
-          return buildResult({ providerId: "deepseek", providerName: NAME, ok: false, configured: false, error: "Not configured" })
+      const resolved = yield* authKey(auth, ALIASES)
+      if (!resolved) {
+        cache.reset()
+        return buildResult({ providerId: "deepseek", providerName: NAME, ok: false, configured: false, error: "Not configured" })
         }
         const fresh = cache.fresh(resolved.key)
         if (fresh) return withNext(fresh)
@@ -51,13 +57,14 @@ export const deepseek = (http: HttpClient.HttpClient, auth: Auth.Interface): Ada
             cache.coolDown(errRes, outcome.retryAfterMs, resolved.key)
             return withNext(errRes)
           }
-          const errRes = buildResult({ providerId: "deepseek", providerName: NAME, ok: false, configured: true, error: deepseekError(outcome), nextRefreshAt: NEXT_REFRESH_NOW })
+          const errRes = buildResult({ providerId: "deepseek", providerName: NAME, ok: false, configured: true, error: deepseekError(outcome) })
           // cache short negative to avoid hammering on 4xx
           if (outcome.error === "status" && (outcome.status === 401 || outcome.status === 403)) {
             cache.coolDown(errRes, undefined, resolved.key)
             return withNext(errRes)
           }
-          return errRes
+          cache.fail(errRes, resolved.key)
+          return withNext(errRes)
         }
         const payload = asObject(outcome.body) ?? {}
         const balanceInfos = Array.isArray(payload.balance_infos) ? payload.balance_infos : []
@@ -66,7 +73,9 @@ export const deepseek = (http: HttpClient.HttpClient, auth: Auth.Interface): Ada
           balanceInfos.map(asObject).find((info) => info?.currency === "CNY")
         const totalBalance = toNumber(balanceInfo?.total_balance)
         if (totalBalance === null) {
-          return buildResult({ providerId: "deepseek", providerName: NAME, ok: false, configured: true, error: "No quota data in response", nextRefreshAt: NEXT_REFRESH_NOW })
+          const errRes = buildResult({ providerId: "deepseek", providerName: NAME, ok: false, configured: true, error: "No quota data in response" })
+          cache.fail(errRes, resolved.key)
+          return withNext(errRes)
         }
         const currency = balanceInfo?.currency === "CNY" ? "CNY" : "USD"
         const symbol = currency === "CNY" ? "¥" : "$"

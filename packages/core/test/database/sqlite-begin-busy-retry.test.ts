@@ -21,6 +21,8 @@ test("BEGIN retry gate never admits writes, COMMIT, ROLLBACK, or nested savepoin
 
 test("SQLite BEGIN retry budgets prioritize control and foreground over maintenance", () => {
   expect(sqliteBeginRetryElapsedMs("maintenance")).toBe(350)
+  expect(sqliteBeginRetryElapsedMs("activity")).toBe(350)
+  expect(sqliteBeginRetryElapsedMs("activity-admission")).toBe(3_000)
   expect(sqliteBeginRetryElapsedMs("control")).toBe(3_000)
   expect(sqliteBeginRetryElapsedMs("primary")).toBe(15_000)
   expect(sqliteBeginRetryElapsedMs(undefined)).toBe(15_000)

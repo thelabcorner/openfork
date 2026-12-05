@@ -10,6 +10,7 @@ import { SessionMessage } from "@opencode-ai/core/session/message"
 import { SessionSchema } from "@opencode-ai/core/session/schema"
 import { SessionMetadataOwnership } from "@opencode-ai/core/session/metadata-ownership"
 import { SessionExecutionOwner } from "@opencode-ai/core/session/execution-owner"
+import { SessionIdentityContext } from "@opencode-ai/core/session/identity-context"
 import { SessionTelemetry } from "@opencode-ai/core/session/telemetry"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -34,7 +35,8 @@ import { Image } from "../../src/image/image"
 import { Question } from "../../src/question"
 import { Todo } from "../../src/session/todo"
 import { Session } from "@/session/session"
-import { SessionMessageTable } from "@opencode-ai/core/session/sql"
+import { SessionMessageTable, SessionV1GenerationStepTable } from "@opencode-ai/core/session/sql"
+import { SessionExecutionGenerationProtocolTable } from "@opencode-ai/core/session/execution-owner.sql"
 import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -43,6 +45,7 @@ import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
 import { SessionPrompt } from "../../src/session/prompt"
+import type { PromptFailure, SessionPromptOps } from "../../src/session/prompt-contract"
 import { clearPersistedMotifs } from "../../src/session/spad/pattern-store"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
@@ -342,6 +345,7 @@ function makeHttp(input?: {
   mcpInstructions?: MCP.ServerInstructions[]
   processor?: "blocking"
   executionOwner?: boolean
+  plugin?: Layer.Layer<Plugin.Service>
 }) {
   const root = input?.executionOwner
     ? LayerNode.group([promptRoot, testLLMServerNode, SessionExecutionOwner.node])
@@ -351,6 +355,7 @@ function makeHttp(input?: {
     [LSP.node, lsp],
     [MCP.node, makeMcp(input?.mcpInstructions)],
     [RuntimeFlags.node, runtimeFlags],
+    ...(input?.plugin ? [[Plugin.node, input.plugin] as const] : []),
   ] as const
   if (input?.processor === "blocking") {
     return LayerNode.compile(root, [...replacements, [SessionProcessor.node, blockingProcessor]])
@@ -395,6 +400,17 @@ function makeGoalHttp(input?: { processor?: "compact" | "capture" }) {
 }
 
 const it = testEffect(makeHttp())
+const noHooksIt = testEffect(
+  makeHttp({
+    plugin: Layer.mock(Plugin.Service)({
+      trigger: <Name extends string, Input, Output>(_name: Name, _input: Input, output: Output) =>
+        Effect.succeed(output),
+      list: () => Effect.succeed([]),
+      transformChatMessages: <M>(messages: M[]) => Effect.succeed(messages),
+      init: () => Effect.void,
+    }),
+  }),
+)
 const orphanIt = testEffect(makeHttp({ executionOwner: true }))
 const goalIt = testEffect(makeGoalHttp())
 const goalCompactionFailureIt = testEffect(makeGoalHttp({ processor: "compact" }))
@@ -496,6 +512,15 @@ function providerCfg(url: string) {
         },
       },
     },
+  }
+}
+
+function backgroundProviderCfg(url: string) {
+  const base = providerCfg(url)
+  return {
+    ...base,
+    experimental: { background_compaction: true },
+    compaction: { models: { small: "test/test-model" } },
   }
 }
 
@@ -1095,6 +1120,131 @@ delegatedRouteIt.instance(
 )
 
 noLLMServer.instance(
+  "human prompts reach an ordinary Task child with a capability marker but not a bare child",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const parent = yield* sessions.create({ title: "Task parent" })
+      const capability = SessionMetadataOwnership.taskChild({
+        parentSessionID: parent.id,
+        agent: "build",
+        model: { providerID: String(ref.providerID), modelID: String(ref.modelID) },
+        supervised: false,
+      })
+      const child = yield* sessions.create({
+        parentID: parent.id,
+        agent: "build",
+        model: { providerID: ref.providerID, id: ref.modelID },
+        metadata: capability,
+      })
+      expect((yield* sessions.get(child.id)).humanInterjection).toBe(true)
+      const admitted = yield* prompt
+        .prompt({
+          sessionID: child.id,
+          noReply: true,
+          parts: [{ type: "text", text: "focus on the client path instead" }],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isSuccess(admitted)).toBe(true)
+      if (Exit.isSuccess(admitted)) {
+        expect(admitted.value.info).toMatchObject({ role: "user", provenance: { owner: "user" } })
+      }
+      const messages = yield* sessions.messages({ sessionID: child.id })
+      expect(messages).toHaveLength(1)
+      // Common built-in subagents are conversational participants. A first
+      // human prompt and an additional follow-up both remain on the same
+      // child Session, rather than opening a replacement root.
+      for (const subagent of ["general", "explore"]) {
+        const ordinary = yield* sessions.create({
+          parentID: parent.id,
+          agent: subagent,
+          model: { providerID: ref.providerID, id: ref.modelID },
+          metadata: SessionMetadataOwnership.taskChild({
+            parentSessionID: parent.id,
+            agent: subagent,
+            model: { providerID: String(ref.providerID), modelID: String(ref.modelID) },
+            supervised: false,
+          }),
+        })
+        expect((yield* sessions.get(ordinary.id)).humanInterjection).toBe(true)
+        for (const text of ["direct human guidance", "reprompt the same worker"]) {
+          const result = yield* prompt.prompt({
+            sessionID: ordinary.id,
+            noReply: true,
+            parts: [{ type: "text", text }],
+          }).pipe(Effect.exit)
+          expect(Exit.isSuccess(result)).toBe(true)
+        }
+        expect((yield* sessions.messages({ sessionID: ordinary.id }))).toHaveLength(2)
+      }
+      // A moved capability is not authority: marker, actual parent, and
+      // assigned agent must agree, and a protected built-in stays protected
+      // even if a trusted test fixture attaches an otherwise valid marker.
+      const forged = yield* sessions.create({
+        parentID: parent.id,
+        agent: "explore",
+        metadata: SessionMetadataOwnership.taskChild({
+          parentSessionID: parent.id,
+          agent: "general",
+          model: { providerID: String(ref.providerID), modelID: String(ref.modelID) },
+          supervised: false,
+        }),
+      })
+      expect((yield* sessions.get(forged.id)).humanInterjection).toBe(false)
+      const forgedPrompt = yield* prompt.prompt({
+        sessionID: forged.id,
+        noReply: true,
+        parts: [{ type: "text", text: "forged child" }],
+      }).pipe(Effect.exit)
+      expect(Exit.isFailure(forgedPrompt)).toBe(true)
+      const protectedChild = yield* sessions.create({
+        parentID: parent.id,
+        agent: "dreamer",
+        metadata: SessionMetadataOwnership.taskChild({
+          parentSessionID: parent.id,
+          agent: "dreamer",
+          model: { providerID: String(ref.providerID), modelID: String(ref.modelID) },
+          supervised: false,
+        }),
+      })
+      expect((yield* sessions.get(protectedChild.id)).humanInterjection).toBe(false)
+      const protectedPrompt = yield* prompt.prompt({
+        sessionID: protectedChild.id,
+        noReply: true,
+        parts: [{ type: "text", text: "protected child" }],
+      }).pipe(Effect.exit)
+      expect(Exit.isFailure(protectedPrompt)).toBe(true)
+      // Protected permission override remains refused on the same child.
+      const refused = yield* prompt
+        .prompt({
+          sessionID: child.id,
+          noReply: true,
+          tools: { task: true },
+          parts: [{ type: "text", text: "escalate permissions" }],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(refused)).toBe(true)
+
+      // A bare child with no capability remains non-promptable.
+      const bare = yield* sessions.create({ parentID: parent.id, agent: "build" })
+      expect((yield* sessions.get(bare.id)).humanInterjection).toBe(false)
+      const bareExit = yield* prompt
+        .prompt({ sessionID: bare.id, noReply: true, parts: [{ type: "text", text: "nope" }] })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(bareExit)).toBe(true)
+      if (Exit.isFailure(bareExit)) {
+        expect(Cause.squash(bareExit.cause)).toMatchObject({
+          _tag: "SessionPrompt.HostOwnedSessionError",
+          kind: "child",
+        })
+      }
+    }),
+  { config: cfg },
+  { timeout: 15000 },
+)
+
+noLLMServer.instance(
   "human prompts reach delegated root and nested workers while paused or occupied without changing producer configuration",
   () =>
     Effect.gen(function* () {
@@ -1332,6 +1482,21 @@ noLLMServer.instance(
       expect((yield* sessions.get(chat.id)).agent).toBe("build")
       expect((yield* sessions.get(chat.id)).metadata).toEqual(chat.metadata)
 
+      // A human's agent choice belongs to one turn, not the protected
+      // producer permission envelope. Preserve the primary negative test.
+      expectRefused(
+        yield* prompt
+          .prompt({
+            sessionID: chat.id,
+            noReply: true,
+            agent: "build",
+            model: ref,
+            tools: { task: true },
+            parts: [{ type: "text", text: "user permission takeover attempt" }],
+          })
+          .pipe(Effect.exit),
+      )
+
       // A privileged host turn with the wrong source is not the delegation seam.
       expectRefused(
         yield* prompt
@@ -1373,7 +1538,8 @@ noLLMServer.instance(
       )
 
       // Only the genuine human turn is durable. Neither failed host call
-      // may append another message or alter the OXP producer contract.
+      // nor rejected permission takeover may append another message or alter
+      // the OXP producer contract.
       expect(yield* sessions.messages({ sessionID: chat.id })).toHaveLength(1)
 
       // Presence of the envelope is fail-closed even when it cannot be parsed:
@@ -1679,6 +1845,47 @@ noLLMServer.instance(
 
 // Loop semantics
 
+it.instance(
+  "includes the current Session identity once in every resumed provider prompt without seeding history",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({ title: "Session identity context" })
+      const identity = SessionIdentityContext.render({ sessionID: session.id })
+
+      for (const [index, text] of ["First identity check", "Resumed identity check"].entries()) {
+        yield* llm.push(reply().text(`Response ${index + 1}`).stop().item())
+        yield* prompt.prompt({
+          sessionID: session.id,
+          agent: "build",
+          model: ref,
+          parts: [{ type: "text", text }],
+        })
+      }
+
+      const identityHits = (yield* llm.hits).filter((hit) =>
+        providerSystemText(hit.body).includes("OpenFork session identity"),
+      )
+      expect(identityHits).toHaveLength(2)
+      for (const hit of identityHits) {
+        const system = providerSystemText(hit.body)
+        expect(system.split(identity)).toHaveLength(2)
+      }
+
+      const history = yield* sessions.messages({ sessionID: session.id })
+      expect(
+        history.some((message) =>
+          message.parts.some((part) => part.type === "text" && part.text.includes("OpenFork session identity")),
+        ),
+      ).toBe(false)
+      expect(history.filter((message) => message.info.role === "user")).toHaveLength(2)
+    }),
+  { config: cfg },
+  30_000,
+)
+
 noLLMServer.instance(
   "loop exits immediately when last assistant has stop finish",
   () =>
@@ -1693,6 +1900,84 @@ noLLMServer.instance(
       if (result.info.role === "assistant") expect(result.info.finish).toBe("stop")
     }),
   { config: cfg },
+)
+
+goalIt.instance(
+  "Goal Mode: an agent-originated instruction creates a real durable Goal without a human turn",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const goals = yield* Goal.Service
+      const { llm } = yield* useServerConfig(providerCfg)
+      goalAuditorBaseURL = llm.url
+      const sender = yield* sessions.create({ title: "Agent sender" })
+      const chat = yield* sessions.create({
+        title: "Agent-directed Goal",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      const isAuditor = (hit: { body: Record<string, unknown> }) => {
+        const tools = hit.body.tools
+        return Array.isArray(tools) && tools.some((tool) => {
+          if (typeof tool !== "object" || tool === null) return false
+          const candidate = tool as { name?: unknown; function?: { name?: unknown } }
+          return candidate.name === "audit_verdict" || candidate.function?.name === "audit_verdict"
+        })
+      }
+      yield* llm.pushMatch(
+        (hit) => !isAuditor(hit),
+        reply().tool("goal", { objective: "Implement the agent-directed Goal" }).stop().item(),
+      )
+      yield* llm.pushMatch((hit) => !isAuditor(hit), reply().text("Goal created").stop().item())
+      yield* llm.pushMatch(isAuditor, reply().text("auditor pending").stop().item())
+
+      // Agent-sent prompt: sender uses the trusted agentGoalInstruction seam.
+      const admitted = yield* prompt.agentGoalInstruction({
+        sessionInputID: "msg_agent_instruction_e2e",
+        targetSessionID: chat.id,
+        senderSessionID: sender.id,
+        instruction: "Create a Goal to implement the agent-directed objective.",
+      }).pipe(Effect.timeout(Duration.seconds(25)), Effect.option)
+      expect(admitted._tag).not.toBe("None")
+
+      const focus = yield* goals.focused(chat.id)
+      expect(focus?.detail.goal.id.startsWith("gol_")).toBe(true)
+      expect(focus?.detail.goal.status).toBe("active")
+      expect(focus?.detail.goal.objective).toBe("Implement the agent-directed Goal")
+      const created = (yield* goals.audit(focus!.detail.goal.id)).find((item) => item.type === "created")
+      expect(created?.payload.sourceMessageID).toBe("msg_agent_instruction_e2e")
+    }),
+  { config: cfg },
+  35_000,
+)
+
+goalIt.instance(
+  "Goal Mode: a no-reply host admission does not invoke the Goal tool",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const goals = yield* Goal.Service
+      const chat = yield* sessions.create({
+        title: "Host prompt fence",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      const { llm } = yield* useServerConfig(providerCfg)
+      yield* llm.pushMatch((hit) => true, reply().tool("goal", { objective: "Must not be created" }).stop().item())
+      yield* prompt
+        .hostPrompt({
+          sessionID: chat.id,
+          agent: "build",
+          model: ref,
+          noReply: true,
+          parts: [{ type: "text", text: "Create a Goal to implement the host-directed objective." }],
+        })
+        .pipe(Effect.timeout(Duration.seconds(25)), Effect.option)
+      expect(yield* goals.focused(chat.id)).toBeUndefined()
+      expect(yield* llm.hits).toHaveLength(0)
+    }),
+  { config: cfg },
+  35_000,
 )
 
 goalIt.instance(
@@ -1753,6 +2038,9 @@ goalIt.instance(
         title: "Goal loop",
         permission: [{ permission: "*", pattern: "*", action: "allow" }],
       })
+      const todos = yield* Todo.Service
+      const planMarker = "NATIVE-TODO-CONTINUATION: inspect <worker outcome>"
+      yield* todos.update({ sessionID: chat.id, todos: [{ content: planMarker, status: "in_progress", priority: "high" }] })
       const created = yield* goals
         .create({
           projectID: chat.projectID,
@@ -1884,6 +2172,10 @@ goalIt.instance(
       expect(firstSpec).toBeGreaterThanOrEqual(0)
       expect(firstProgress).toBeGreaterThan(firstSpec)
       expect(firstHuman).toBeGreaterThan(firstProgress)
+      const firstTodo = firstWorkerUsers.findIndex((text) => text.includes('<session_todo_state state="current"'))
+      expect(firstTodo).toBeGreaterThanOrEqual(0)
+      expect(firstTodo).toBeLessThan(firstHuman)
+      expect(firstWorkerUsers[firstTodo]).toContain("NATIVE-TODO-CONTINUATION: inspect &lt;worker outcome&gt;")
 
       // V1 persists a real user steer before the runner can reach its next safe
       // state-reconciliation boundary. The provider materialized view must still
@@ -1896,6 +2188,12 @@ goalIt.instance(
       expect(continuedSpec).toBeGreaterThanOrEqual(0)
       expect(continuedProgress).toBeGreaterThan(continuedSpec)
       expect(continuedTurn).toBeGreaterThan(continuedProgress)
+      const continuedTodo = continuedUsers.findIndex((text) => text.includes('<session_todo_state state="current"'))
+      expect(continuedTodo).toBeGreaterThanOrEqual(0)
+      expect(continuedTodo).toBeLessThan(continuedTurn)
+      expect(continuedUsers.filter((text) => text.includes('<session_todo_state state="current"'))).toHaveLength(1)
+      expect(continuedUsers[continuedTodo]).toContain("NATIVE-TODO-CONTINUATION: inspect &lt;worker outcome&gt;")
+      expect(auditorHits.every((hit) => JSON.stringify(hit.body).includes("NATIVE-TODO-CONTINUATION"))).toBe(true)
       // The continuation is a durable host-authored turn boundary, not worker
       // system context. This is the role/cache isolation invariant: changing
       // auditor text may append to the transcript but must never mutate the
@@ -1913,6 +2211,8 @@ goalIt.instance(
         expect(system).not.toContain("Prove worker -> auditor -> worker until complete")
         expect(system).not.toContain('<goal_spec state="current"')
         expect(system).not.toContain('<goal_progress state="current"')
+        expect(system).not.toContain("NATIVE-TODO-CONTINUATION")
+        expect(system).not.toContain("<session_todo_state")
       }
       const transcript = yield* sessions.messages({ sessionID: chat.id, limit: 100 }).pipe(Effect.orDie)
       const stateTurns = transcript.filter(SessionTurnProvenance.isStateProjectionTurn)
@@ -1930,6 +2230,10 @@ goalIt.instance(
       )
       expect(specTurns).toHaveLength(1)
       expect(progressTurns.length).toBeGreaterThanOrEqual(2)
+      const todoTurns = stateTurns.filter((message) => message.info.role === "user" && message.info.provenance?.source === SessionTurnProvenance.Source.SessionTodoState)
+      expect(todoTurns).toHaveLength(1)
+      expect(SessionTurnProvenance.isWorkerPromptTurn(todoTurns[0]!)).toBe(false)
+      expect(yield* todos.get(chat.id)).toEqual([{ content: planMarker, status: "in_progress", priority: "high" }])
       for (const stateTurn of stateTurns) {
         expect(stateTurn.info.role).toBe("user")
         expect(stateTurn.parts).toHaveLength(1)
@@ -2035,8 +2339,12 @@ goalIt.instance(
   30_000,
 )
 
-goalIt.instance(
-  "Goal Mode: a Goal created by the agent mid-turn enters the independent auditor on its first worker cycle",
+for (const initiation of [
+  { name: "ordinary task", text: "Implement the refactor comprehensively and verify it end to end.", host: false },
+  { name: "original reported wording", text: "set an EXHAUSTIVE E2E goal. think critically, ensure it is a comprehensive, long goal", host: false },
+  { name: "host-originated task without a human turn", text: "Implement the refactor comprehensively and verify it end to end.", host: true },
+] as const) goalIt.instance(
+  `Goal Mode: an independently initiated Goal enters the independent auditor on its first worker cycle (${initiation.name})`,
   () =>
     Effect.gen(function* () {
       const prompt = yield* SessionPrompt.Service
@@ -2060,9 +2368,7 @@ goalIt.instance(
       yield* llm.pushMatch(
         (hit) => !isAuditor(hit),
         reply().tool("goal", {
-          action: "create",
           objective: "Finish and verify the requested refactor",
-          criteria: ["The refactor is implemented and independently verified"],
         }).stop().item(),
       )
       yield* llm.pushMatch((hit) => !isAuditor(hit), reply().text("Worker setup is complete").stop().item())
@@ -2072,16 +2378,27 @@ goalIt.instance(
       yield* llm.pushMatch(isAuditor, reply().text("Forgot audit_verdict").stop().item())
       yield* llm.pushMatch(isAuditor, reply().text("Still missing the completion tool").stop().item())
 
-      const run = yield* prompt.prompt({
+      const input = {
         sessionID: chat.id,
         agent: "build",
         model: ref,
-        parts: [{ type: "text", text: "Create a Goal for the refactor and start working on it." }],
-      }).pipe(Effect.timeout(Duration.seconds(25)), Effect.option)
+        parts: [{ type: "text" as const, text: initiation.text }],
+      }
+      const run = yield* (initiation.host ? prompt.hostPrompt(input) : prompt.prompt(input))
+        .pipe(Effect.timeout(Duration.seconds(25)), Effect.option)
       expect(run._tag).not.toBe("None")
       const focus = yield* goals.focused(chat.id)
       expect(focus?.detail.goal.objective).toBe("Finish and verify the requested refactor")
       expect(focus?.detail.goal.status).toBe("active")
+      if (initiation.host) {
+        const transcript = yield* sessions.messages({ sessionID: chat.id })
+        expect(transcript.some(SessionTurnProvenance.isDurableUserActionAuthorizationTurn)).toBe(false)
+        const invocation = transcript.find((message) => message.info.role === "assistant" &&
+          message.parts.some((part) => part.type === "tool" && part.tool === "goal"))
+        expect(invocation).toBeDefined()
+        const created = (yield* goals.audit(focus!.detail.goal.id)).find((event) => event.type === "created")
+        expect(created?.payload.sourceMessageID).toBe(invocation!.info.id)
+      }
       const hits = yield* llm.hits
       expect(hits.some(isAuditor)).toBe(true)
       const runtime = yield* automation.runtime(chat.id)
@@ -2246,6 +2563,14 @@ goalCompactionResetIt.instance(
       const sessions = yield* Session.Service
       const goals = yield* Goal.Service
       const automation = yield* GoalAutomation.Service
+      const { db } = yield* Database.Service
+      const { llm } = yield* useServerConfig(providerCfg)
+      goalAuditorBaseURL = llm.url
+      // The capturing worker processor stops without a provider request. The
+      // settled cycle must still be audited. Supply a deterministic malformed
+      // verdict instead of accidentally connecting to the default dead URL.
+      yield* llm.push(reply().text("Missing independent audit verdict").stop().item())
+      yield* llm.push(reply().text("Still missing independent audit verdict").stop().item())
 
       // This fixture captures a resumed worker and returns a processor-level
       // stop, not a successful provider finish. The V1 Goal owner MUST send
@@ -2379,14 +2704,19 @@ goalCompactionResetIt.instance(
       expect(
         resetContinuation ? SessionTurnProvenance.goalContinuationSourceMessageID(resetContinuation) : undefined,
       ).toBe(source.info.id)
-      // The capturing processor returns stop before a valid model finish.
-      // The Goal owner audits partial work, but a failed independent audit
-      // preserves the active Goal and a bounded retry rather than producing
-      // another worker reservation, completion or blocking.
+      // A worker processor stop does not cancel an active Goal. The current
+      // recovery contract independently audits the settled cycle, and a
+      // malformed verdict must leave the exact reservation retryable as audit
+      // work, never runnable as another worker continuation.
       expect((yield* goals.focused(chat.id))?.detail.goal.status).toBe("active")
-      const retry = yield* automation.runtime(chat.id)
-      expect(retry).toMatchObject({ phase: "audit_error", error: expect.stringContaining("Goal audit provider request failed") })
-      expect(retry?.phase === "audit_error" ? retry.retryAt : undefined).toBeDefined()
+      const hits = yield* llm.hits
+      expect(hits.some((hit) => JSON.stringify(hit.body.tools).includes("audit_verdict"))).toBe(true)
+      const runtime = yield* automation.runtime(chat.id)
+      expect(runtime?.phase).toBe("audit_error")
+      if (runtime?.phase === "audit_error") expect(runtime.retryAt).toBeDefined()
+      const cursor = yield* db.select().from(GoalAutomationTable).where(eq(GoalAutomationTable.session_id, chat.id)).get()
+      expect(cursor).toMatchObject({ reservation_id: reservation.id, reservation_owner: null, auditing_at: null })
+      expect(yield* automation.claim(chat.id)).toBeUndefined()
     }),
   { config: cfg },
   30_000,
@@ -2406,6 +2736,9 @@ goalIt.instance(
         title: "Goal projection compaction reset",
         permission: [{ permission: "*", pattern: "*", action: "allow" }],
       })
+      const todos = yield* Todo.Service
+      const obsoleteMarker = "NATIVE-TODO-BEFORE-COMPACTION"
+      yield* todos.update({ sessionID: chat.id, todos: [{ content: obsoleteMarker, status: "pending", priority: "medium" }] })
       const goal = yield* goals
         .create({
           projectID: chat.projectID,
@@ -2429,9 +2762,14 @@ goalIt.instance(
       const root = transcript.find(SessionTurnProvenance.isWorkerPromptTurn)
       if (!root || root.info.role !== "user") throw new Error("expected worker root")
       const before = transcript.filter(SessionTurnProvenance.isStateProjectionTurn)
-      expect(before).toHaveLength(2)
+      expect(before).toHaveLength(3)
+      const firstHit = (yield* llm.hits)[0]!
+      expect(providerRoleTexts(firstHit.body, "user").join("\n")).toContain(obsoleteMarker)
+      expect(providerSystemText(firstHit.body)).not.toContain(obsoleteMarker)
       const beforeIDs = new Set(before.map((message) => message.info.id))
       const hitsBeforeReset = (yield* llm.hits).length
+      // The list was cleared at its authoritative owner, not by compaction.
+      yield* todos.update({ sessionID: chat.id, todos: [] })
 
       const compactionID = MessageID.ascending()
       yield* sessions.updateMessage({
@@ -2476,7 +2814,7 @@ goalIt.instance(
       transcript = yield* sessions.messages({ sessionID: chat.id, limit: 100 }).pipe(Effect.orDie)
       const after = transcript.filter(SessionTurnProvenance.isStateProjectionTurn)
       const republished = after.filter((message) => !beforeIDs.has(message.info.id))
-      expect(republished).toHaveLength(2)
+       expect(republished).toHaveLength(3)
       expect(
         republished
           .flatMap((message) =>
@@ -2485,13 +2823,25 @@ goalIt.instance(
               : [],
           )
           .sort(),
-      ).toEqual([SessionTurnProvenance.Source.GoalProgress, SessionTurnProvenance.Source.GoalSpecification].sort())
+       ).toEqual([SessionTurnProvenance.Source.GoalProgress, SessionTurnProvenance.Source.GoalSpecification, SessionTurnProvenance.Source.SessionTodoState].sort())
+       const todoProjection = republished.find((message) => message.info.role === "user" && message.info.provenance?.source === SessionTurnProvenance.Source.SessionTodoState)
+       expect(todoProjection?.parts[0]).toMatchObject({ type: "text", synthetic: true, text: expect.stringContaining('state="none"') })
 
       // A second reconciliation in the same reset epoch is a no-op.
       yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.timeout(Duration.seconds(20)))
       const finalTranscript = yield* sessions.messages({ sessionID: chat.id, limit: 100 }).pipe(Effect.orDie)
       expect(finalTranscript.filter(SessionTurnProvenance.isStateProjectionTurn)).toHaveLength(after.length)
       expect((yield* llm.hits).length).toBe(hitsBeforeReset)
+      // Exercise real provider lowering after recovery, not just the persisted
+      // projection. Current empty truth must supersede the pre-reset plan.
+      yield* llm.push(reply().text("worker sees cleared plan").stop().item())
+      yield* prompt.prompt({ sessionID: chat.id, agent: "build", model: ref, parts: [{ type: "text", text: "continue from the compacted history" }] })
+      const recoveredHit = (yield* llm.hits).at(-1)!
+      const users = providerRoleTexts(recoveredHit.body, "user").join("\n")
+      expect(users).toContain('<session_todo_state state="none"')
+      expect(users).not.toContain(obsoleteMarker)
+      expect(providerSystemText(recoveredHit.body)).not.toContain("<session_todo_state")
+      expect(yield* todos.get(chat.id)).toEqual([])
     }),
   { config: cfg },
   30_000,
@@ -3304,10 +3654,96 @@ it.instance("loop calls LLM and returns assistant message", () =>
 
     const result = yield* prompt.loop({ sessionID: chat.id })
     expect(result.info.role).toBe("assistant")
+    const { db } = yield* Database.Service
+    const generation = yield* db.select().from(SessionV1GenerationStepTable)
+      .where(eq(SessionV1GenerationStepTable.message_id, result.info.id)).get()
+    expect(generation?.generation).toBeGreaterThan(0)
+    expect(generation?.state).toBe("completed")
+    expect(generation?.finish_event_seq).toBeGreaterThan(generation!.start_event_seq)
+    const protocol = yield* db.select().from(SessionExecutionGenerationProtocolTable)
+      .where(eq(SessionExecutionGenerationProtocolTable.session_id, chat.id)).get()
+    expect(protocol).toMatchObject({
+      generation: generation!.generation,
+      owner_id: generation!.owner_id,
+      writer_protocol: 1,
+    })
     const parts = result.parts.filter((p) => p.type === "text")
     expect(parts.some((p) => p.type === "text" && p.text === "world")).toBe(true)
     expect(yield* llm.hits).toHaveLength(1)
   }),
+)
+
+it.instance("cancels a running background candidate on prompt cancel", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(backgroundProviderCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const compaction = yield* SessionCompaction.Service
+    const chat = yield* sessions.create({
+      title: "Cancel background compaction",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+    yield* llm.text("world", { usage: { input: 80_000, output: 10 } })
+    yield* llm.hang
+
+    yield* prompt.loop({ sessionID: chat.id })
+    const running = yield* pollWithTimeout(
+      compaction.backgroundCandidate({ sessionID: chat.id }).pipe(
+        Effect.map((value) => (value?.status === "running" ? value : undefined)),
+      ),
+      "background compaction did not start",
+      "10 seconds",
+    )
+    expect(running.status).toBe("running")
+    yield* prompt.cancel(chat.id)
+    expect(yield* compaction.backgroundCandidate({ sessionID: chat.id })).toBeUndefined()
+  }),
+  15_000,
+)
+
+noHooksIt.instance("schedules one background compaction candidate at quiescence", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(backgroundProviderCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const compaction = yield* SessionCompaction.Service
+    const chat = yield* sessions.create({
+      title: "Background compaction",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+    yield* llm.text("world", { usage: { input: 80_000, output: 10 } })
+    yield* llm.text("prepared summary", { usage: { input: 80_000, output: 5 } })
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    expect(result.info.role).toBe("assistant")
+    const candidate = yield* pollWithTimeout(
+      compaction.backgroundCandidate({ sessionID: chat.id }).pipe(
+        Effect.map((value) => (value?.status === "ready" ? value : undefined)),
+      ),
+      "background compaction candidate did not become ready",
+      "10 seconds",
+    )
+    expect(candidate.summary).toBe("prepared summary")
+    // Exactly one primary turn request plus one speculative request. The
+    // speculative result stays in memory and creates no durable message/part.
+    expect(yield* llm.hits).toHaveLength(2)
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+    expect(messages).toHaveLength(2)
+    expect(messages.at(-1)?.parts.some((part) => part.type === "text" && part.text === "prepared summary")).toBe(false)
+  }),
+  15_000,
 )
 
 withMcpInstructions.instance(
@@ -4929,6 +5365,102 @@ it.instance("loop continues when finish is tool-calls", () =>
       expect(result.info.finish).toBe("stop")
     }
   }),
+)
+
+it.instance(
+  "restricted Task mention never instructs the model to call a hidden Task tool",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({
+        title: "Denied Task mention",
+        permission: [{ permission: "task", pattern: "*", action: "deny" }],
+      })
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "general",
+        noReply: true,
+        parts: [
+          { type: "text", text: "Delegate to @general" },
+          { type: "agent", name: "general" },
+        ],
+      })
+      yield* llm.text("Task restricted")
+      yield* prompt.loop({ sessionID: session.id })
+      const inputs = yield* llm.inputs
+      expect(inputs).toHaveLength(1)
+      const outbound = JSON.stringify(inputs[0])
+      expect(outbound).toContain("Effective session permissions restrict Task delegation")
+      expect(outbound).not.toContain("guaranteed to exist")
+      expect(outbound).not.toContain("generate a standalone prompt")
+    }),
+  30_000,
+)
+
+it.instance(
+  "explicit tool mention context is injected once and not re-sent after the tool runs",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({
+        title: "Mention context",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        noReply: true,
+        parts: [{ type: "text", text: "Use @find to locate text files" }],
+      })
+      yield* llm.tool("glob", { pattern: "**/*.txt" })
+      yield* llm.text("done")
+
+      const result = yield* prompt.loop({ sessionID: session.id })
+      expect(yield* llm.calls).toBe(2)
+      expect(result.info.role).toBe("assistant")
+
+      const inputs = yield* llm.inputs
+      expect(inputs).toHaveLength(2)
+      expect(JSON.stringify(inputs[0])).toContain("<explicit-tool-mention-context>")
+      expect(JSON.stringify(inputs[1])).not.toContain("<explicit-tool-mention-context>")
+    }),
+  30_000,
+)
+
+it.instance(
+  "explicit tool mention context is not re-appended on later steps while the mention is unsatisfied",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({
+        title: "Mention context step gate",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        noReply: true,
+        parts: [{ type: "text", text: "Use @find to locate text files after inspecting" }],
+      })
+      yield* llm.tool("first", { value: "first" })
+      yield* llm.text("done")
+
+      const result = yield* prompt.loop({ sessionID: session.id })
+      expect(yield* llm.calls).toBe(2)
+      expect(result.info.role).toBe("assistant")
+
+      const inputs = yield* llm.inputs
+      expect(inputs).toHaveLength(2)
+      expect(JSON.stringify(inputs[0])).toContain("<explicit-tool-mention-context>")
+      expect(JSON.stringify(inputs[1])).not.toContain("<explicit-tool-mention-context>")
+    }),
+  30_000,
 )
 
 it.instance("an OpenAI-compatible stream without terminal finish fails closed without replaying provider work", () =>
@@ -7060,5 +7592,147 @@ noLLMServer.instance(
         }
       }
     }),
+  30_000,
+)
+
+// ── Typed producer boundary invariants ─────────────────────────────────────
+// These are compile-time assertions: the package typecheck fails if an
+// implementation reintroduces an `any` environment or drops a real domain
+// error from a public prompt/ops entry point.
+
+type BoundaryEnv<T> = T extends Effect.Effect<any, any, infer R> ? R : never
+type BoundaryIsAny<T> = 0 extends 1 & T ? true : false
+type BoundaryIsNever<T> = [T] extends [never] ? true : false
+type BoundaryAssert<T extends true> = T
+type BoundaryEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+  ? true
+  : false
+
+type PromptMethod = "prompt" | "interactivePrompt" | "userActionPrompt" | "hostPrompt" | "agentGoalInstruction" | "command"
+
+type ExpectedPromptError = Image.Error | SessionPrompt.HostOwnedSessionError | Session.BusyError
+type PromptMethodError<M extends PromptMethod> = Effect.Error<ReturnType<SessionPrompt.Interface[M]>>
+type PromptMethodEnv<M extends PromptMethod> = BoundaryEnv<ReturnType<SessionPrompt.Interface[M]>>
+
+type _PromptError = BoundaryAssert<BoundaryEqual<PromptMethodError<"prompt">, ExpectedPromptError>>
+type _InteractivePromptError = BoundaryAssert<
+  BoundaryEqual<PromptMethodError<"interactivePrompt">, ExpectedPromptError>
+>
+type _UserActionPromptError = BoundaryAssert<
+  BoundaryEqual<PromptMethodError<"userActionPrompt">, ExpectedPromptError>
+>
+type _HostPromptError = BoundaryAssert<BoundaryEqual<PromptMethodError<"hostPrompt">, ExpectedPromptError>>
+type _AgentGoalInstructionError = BoundaryAssert<
+  BoundaryEqual<PromptMethodError<"agentGoalInstruction">, ExpectedPromptError>
+>
+type _CommandError = BoundaryAssert<BoundaryEqual<PromptMethodError<"command">, ExpectedPromptError>>
+
+type _PromptEnv = BoundaryAssert<BoundaryIsNever<PromptMethodEnv<"prompt">>>
+type _InteractivePromptEnv = BoundaryAssert<BoundaryIsNever<PromptMethodEnv<"interactivePrompt">>>
+type _UserActionPromptEnv = BoundaryAssert<BoundaryIsNever<PromptMethodEnv<"userActionPrompt">>>
+type _HostPromptEnv = BoundaryAssert<BoundaryIsNever<PromptMethodEnv<"hostPrompt">>>
+type _AgentGoalInstructionEnv = BoundaryAssert<BoundaryIsNever<PromptMethodEnv<"agentGoalInstruction">>>
+type _CommandEnv = BoundaryAssert<BoundaryIsNever<PromptMethodEnv<"command">>>
+
+type _PromptEnvNotAny = BoundaryAssert<BoundaryIsAny<PromptMethodEnv<"prompt">> extends false ? true : false>
+type _InteractivePromptEnvNotAny = BoundaryAssert<
+  BoundaryIsAny<PromptMethodEnv<"interactivePrompt">> extends false ? true : false
+>
+type _UserActionPromptEnvNotAny = BoundaryAssert<
+  BoundaryIsAny<PromptMethodEnv<"userActionPrompt">> extends false ? true : false
+>
+type _HostPromptEnvNotAny = BoundaryAssert<
+  BoundaryIsAny<PromptMethodEnv<"hostPrompt">> extends false ? true : false
+>
+type _AgentGoalInstructionEnvNotAny = BoundaryAssert<
+  BoundaryIsAny<PromptMethodEnv<"agentGoalInstruction">> extends false ? true : false
+>
+type _CommandEnvNotAny = BoundaryAssert<
+  BoundaryIsAny<PromptMethodEnv<"command">> extends false ? true : false
+>
+
+type LoopError = Effect.Error<ReturnType<SessionPrompt.Interface["loop"]>>
+type LoopEnv = BoundaryEnv<ReturnType<SessionPrompt.Interface["loop"]>>
+type _LoopErrorExact = BoundaryAssert<BoundaryEqual<LoopError, Session.BusyError>>
+type _LoopEnvNever = BoundaryAssert<BoundaryIsNever<LoopEnv>>
+type _LoopEnvNotAny = BoundaryAssert<BoundaryIsAny<LoopEnv> extends false ? true : false>
+
+type OpsPromptError = Effect.Error<ReturnType<SessionPromptOps["prompt"]>>
+type OpsPromptEnv = BoundaryEnv<ReturnType<SessionPromptOps["prompt"]>>
+type OpsAgentError = Effect.Error<ReturnType<NonNullable<SessionPromptOps["agentGoalInstruction"]>>>
+type OpsAgentEnv = BoundaryEnv<ReturnType<NonNullable<SessionPromptOps["agentGoalInstruction"]>>>
+type OpsSteerError = Effect.Error<ReturnType<SessionPromptOps["steer"]>>
+type OpsSteerEnv = BoundaryEnv<ReturnType<SessionPromptOps["steer"]>>
+type _OpsPromptErrorExact = BoundaryAssert<BoundaryEqual<OpsPromptError, PromptFailure>>
+type _OpsAgentErrorExact = BoundaryAssert<BoundaryEqual<OpsAgentError, PromptFailure>>
+type _OpsSteerErrorExact = BoundaryAssert<
+  BoundaryEqual<OpsSteerError, SessionPrompt.HostOwnedSessionError>
+>
+type _OpsPromptEnvNever = BoundaryAssert<BoundaryIsNever<OpsPromptEnv>>
+type _OpsAgentEnvNever = BoundaryAssert<BoundaryIsNever<OpsAgentEnv>>
+type _OpsSteerEnvNever = BoundaryAssert<BoundaryIsNever<OpsSteerEnv>>
+type _OpsPromptEnvNotAny = BoundaryAssert<BoundaryIsAny<OpsPromptEnv> extends false ? true : false>
+type _OpsAgentEnvNotAny = BoundaryAssert<BoundaryIsAny<OpsAgentEnv> extends false ? true : false>
+type _OpsSteerEnvNotAny = BoundaryAssert<BoundaryIsAny<OpsSteerEnv> extends false ? true : false>
+
+noLLMServer.instance(
+  "concurrent durable ownership surfaces a typed SessionBusyError, not a defect",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const ownership = yield* SessionExecutionOwner.Service
+      const chat = yield* sessions.create({})
+
+      const acquired = yield* ownership.tryAcquire(chat.id)
+      expect(acquired.state).toBe("acquired")
+      const exit = yield* prompt.loop({ sessionID: chat.id }).pipe(
+        Effect.ensuring(
+          acquired.state === "acquired" ? ownership.release(acquired.token).pipe(Effect.ignore) : Effect.void,
+        ),
+        Effect.exit,
+      )
+
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        expect(Cause.squash(exit.cause)).toBeInstanceOf(Session.BusyError)
+      }
+    }),
+  { config: cfg },
+  30_000,
+)
+
+noLLMServer.instance(
+  "invalid image data URL stays a typed recoverable InvalidDataUrlError",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({})
+
+      const exit = yield* prompt
+        .prompt({
+          sessionID: chat.id,
+          noReply: true,
+          parts: [
+            {
+              type: "file",
+              mime: "image/png",
+              filename: "not-a-data-url.png",
+              url: "https://example.com/not-a-data-url.png",
+            },
+          ],
+        })
+        .pipe(Effect.exit)
+
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        expect(Cause.squash(exit.cause)).toBeInstanceOf(Image.InvalidDataUrlError)
+      }
+      // Image normalization runs before persistence: no partial user message is
+      // left behind when admission fails.
+      expect(yield* sessions.messages({ sessionID: chat.id })).toHaveLength(0)
+    }),
+  { config: cfg },
   30_000,
 )

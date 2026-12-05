@@ -14,16 +14,24 @@ returns evidence and uncommitted proposals; it never auto-saves memory.
 Progressive disclosure (cheapest first):
   map      - what memory EXISTS (free). Start here when unsure.
   search   - consults SAVED memory and recent indexed Session evidence by default;
-             compact results are separately labeled, dated, and scoped. Then:
+              compact results are separately labeled, dated, and scoped. Then:
   open     - the full current view of one topic (current facts + history)
   get      - one memory in detail, with its evidence
   timeline - the supersession chain for a memory or a stable key
 
 Writing:
   remember - persist durable experience. Requires at least one real evidence
-             source (user message, tool output, git commit, test, or file).
-             Without one it is stored QUARANTINED and never enters recall —
-             recalled memory must never become its own justification.
+              source (user message, tool output, git commit, test, or file).
+              Without one it is stored QUARANTINED and never enters recall —
+              recalled memory must never become its own justification.
+              In a native Session, a bare user_message resolves to the current
+              explicitly human-owned turn. A bare tool_output resolves only
+              when exactly one finished tool result is in the current turn;
+              add a unique excerpt or explicit Session/message/part IDs when
+              multiple results exist. Never invent IDs or cite a memory call
+              as its own evidence. OXP/OFXP have no implicit Session identity:
+              retrieve exact historical identifiers before citing messages.
+              Use test_result only for a real executed test.
   forget   - tombstone a memory and suppress re-ingestion
 
 Good memory: a decision and its REASON, a rejected approach, a correction, a
@@ -35,6 +43,14 @@ Search sources: both (default), fallback (Session lookup only if no saved memory
 or memory (saved entries only). Session hits are uncurated historical evidence,
 NOT automatically saved facts. Session indexed coverage may be incomplete. Newer
 message evidence normally outranks older mutable state; live code/runtime wins.
+Search and native Session search/recall share bounded per-invocation INDEX
+NAVIGATION semantics, separate from the cumulative durable allowance governing
+original Session history/context/read bytes. Indexed snippets are not exact
+original-source witnesses. If Session source recovery says remainingBytes=0,
+do not repeatedly alter Memory queries to rebuild a long source from snippets:
+use exact locators where possible, mark evidence partial, verify live state or
+report the blocked original-source recovery. An external supervisor does not
+inherit the target Session's native context or spend its recovery budget.
 Use sessionRanking:"relevance" for intentional historical/corroborative searches;
 the default sessionRanking:"recent" prioritizes matching conversation recency.
 

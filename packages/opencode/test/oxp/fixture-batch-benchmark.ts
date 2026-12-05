@@ -30,7 +30,9 @@ const fileCount = envInt("OXP_BATCH_BENCH_FILES")
 const workers = envInt("OXP_BATCH_BENCH_WORKERS")
 const lines = envInt("OXP_BATCH_BENCH_LINES")
 const limit = envInt("OXP_BATCH_BENCH_LIMIT")
+const batchConcurrency = envInt("OXP_BATCH_BENCH_BATCH_CONCURRENCY")
 const mixed = process.env.OXP_BATCH_BENCH_MIXED === "1"
+const findOnly = process.env.OXP_BATCH_BENCH_FIND_ONLY === "1"
 if (
   trials < 1 ||
   trials > 100 ||
@@ -42,6 +44,9 @@ if (
   lines > 1000 ||
   limit < 1 ||
   limit > 200 ||
+  batchConcurrency < 1 ||
+  batchConcurrency > 8 ||
+  (mixed && findOnly) ||
   (mixed && fileCount === 8)
 ) {
   throw new Error("Out-of-range isolated benchmark configuration")
@@ -64,7 +69,9 @@ const enabled = await OxpHost.setEnabled(true)
 if (!enabled.endpoint.url) throw new Error("Disposable OXP listener did not start")
 
 type Variant = "sequential" | "native-concurrent" | "specialized-read-reads" | "first-class-batch"
-const labels: Variant[] = mixed
+const labels: Variant[] = findOnly
+  ? ["sequential", "native-concurrent", "first-class-batch"]
+  : mixed
   ? ["sequential", "native-concurrent", "first-class-batch"]
   : ["sequential", "native-concurrent", "specialized-read-reads", "first-class-batch"]
 const clients = Array.from(
@@ -76,11 +83,23 @@ const clients = Array.from(
     ),
 )
 const windows = names.map((name) => ({ path: name, offset: 1, limit }))
-const batchCalls = [
+const findCalls = names.map((_, index) => ({
+  name: "find",
+  arguments: { rootID, grep: `benchmark_${index}_line_0`, syntax: "literal", limit },
+}))
+const batchCalls = findOnly
+  ? names.map((_, index) => ({
+      id: `search_${index}`,
+      tool: "find",
+      args: { grep: `benchmark_${index}_line_0`, syntax: "literal", limit },
+    }))
+  : [
   ...names.map((name, index) => ({ id: `source_${index}`, tool: "read", args: { path: name, offset: 1, limit } })),
   ...(mixed ? [{ id: "matches", tool: "find", args: { glob: "*.txt", limit: Math.max(20, fileCount) } }] : []),
 ]
-const individual = [
+const individual = findOnly
+  ? findCalls
+  : [
   ...names.map((name) => ({ name: "read", arguments: { rootID, path: name, offset: 1, limit } })),
   ...(mixed ? [{ name: "find", arguments: { rootID, glob: "*.txt", limit: Math.max(20, fileCount) } }] : []),
 ]
@@ -100,7 +119,7 @@ const variants: Record<Variant, (client: Client) => Promise<unknown[]>> = {
       arguments: {
         rootID,
         calls: batchCalls,
-        maxConcurrency: 3,
+        maxConcurrency: batchConcurrency,
       },
     }),
   ],
@@ -117,6 +136,11 @@ function completeEvidence(label: Variant, results: unknown[]): boolean {
   if (label === "first-class-batch") {
     const data = record(record(results[0]).structuredContent).data
     const receipts = record(data).results
+    if (findOnly) {
+      return Array.isArray(receipts) && names.every((_, index) =>
+        String(record(receipts[index]).output).includes(`benchmark_${index}_line_0`),
+      )
+    }
     return (
       Array.isArray(receipts) &&
       names.every((_, index) => String(record(receipts[index]).output).includes(`benchmark_${index}_line_${lastLine}`))
@@ -124,6 +148,9 @@ function completeEvidence(label: Variant, results: unknown[]): boolean {
   }
   if (label === "specialized-read-reads") {
     return names.every((_, index) => JSON.stringify(results[0]).includes(`benchmark_${index}_line_${lastLine}`))
+  }
+  if (findOnly) {
+    return names.every((_, index) => JSON.stringify(results[index]).includes(`benchmark_${index}_line_0`))
   }
   return names.every((_, index) => JSON.stringify(results[index]).includes(`benchmark_${index}_line_${lastLine}`))
 }
@@ -136,6 +163,13 @@ function verify(label: Variant, results: unknown[]): boolean {
     const receipts = output.results
     if (!Array.isArray(receipts) || receipts.length !== batchCalls.length) return false
     if (record(output.summary).succeeded !== batchCalls.length) return false
+    if (findOnly) {
+      return names.every((_, index) => {
+        const receipt = record(receipts[index])
+        return receipt.id === `search_${index}` && receipt.status === "success" &&
+          String(receipt.output).includes(`benchmark_${index}_line_0`)
+      })
+    }
     for (const [index] of names.entries()) {
       const receipt = record(receipts[index])
       if (receipt.id !== `source_${index}` || receipt.status !== "success") return false
@@ -154,6 +188,9 @@ function verify(label: Variant, results: unknown[]): boolean {
     return names.every((_, index) => combined.includes(`benchmark_${index}_line_0`))
   }
   if (results.length !== individual.length) return false
+  if (findOnly) {
+    return names.every((_, index) => JSON.stringify(results[index]).includes(`benchmark_${index}_line_0`))
+  }
   for (let index = 0; index < names.length; index++) {
     if (!JSON.stringify(results[index]).includes(`benchmark_${index}_line_0`)) return false
   }
@@ -167,9 +204,22 @@ const measurements = new Map<
     errors: number
     completeEvidenceTrials: number
     resultBytes: number
+    batchElapsedMs: number[]
+    maxLeafMs: number[]
+    beyondLongestLeafMs: number[]
   }
 >()
-for (const label of labels) measurements.set(label, { ms: [], errors: 0, completeEvidenceTrials: 0, resultBytes: 0 })
+for (const label of labels) {
+  measurements.set(label, {
+    ms: [],
+    errors: 0,
+    completeEvidenceTrials: 0,
+    resultBytes: 0,
+    batchElapsedMs: [],
+    maxLeafMs: [],
+    beyondLongestLeafMs: [],
+  })
+}
 function percentile(values: readonly number[], p: number) {
   if (values.length === 0) return null
   const sorted = [...values].sort((a, b) => a - b)
@@ -210,6 +260,21 @@ try {
       if (outcomes.every((results) => completeEvidence(label, results))) row.completeEvidenceTrials++
       row.ms.push(elapsed)
       row.resultBytes += Buffer.byteLength(JSON.stringify(outcomes), "utf8")
+      if (label === "first-class-batch") {
+        for (const outcome of outcomes) {
+          const data = record(record(outcome[0]).structuredContent).data
+          const batchElapsedMs = Number(record(data).elapsedMs)
+          const receipts = record(data).results
+          const leafMs = Array.isArray(receipts)
+            ? receipts.map((receipt) => Number(record(receipt).durationMs)).filter(Number.isFinite)
+            : []
+          if (!Number.isFinite(batchElapsedMs) || leafMs.length === 0) continue
+          const maxLeafMs = Math.max(...leafMs)
+          row.batchElapsedMs.push(batchElapsedMs)
+          row.maxLeafMs.push(maxLeafMs)
+          row.beyondLongestLeafMs.push(Math.max(0, batchElapsedMs - maxLeafMs))
+        }
+      }
     }
   }
 
@@ -225,6 +290,13 @@ try {
         p95Ms: percentile(row.ms, 0.95),
         meanMs: Math.round((row.ms.reduce((sum, time) => sum + time, 0) / row.ms.length) * 100) / 100,
         avgResultBytes: Math.round(row.resultBytes / row.ms.length),
+        ...(row.batchElapsedMs.length
+          ? {
+              meanBatchElapsedMs: Math.round(row.batchElapsedMs.reduce((sum, time) => sum + time, 0) / row.batchElapsedMs.length * 100) / 100,
+              meanLongestLeafMs: Math.round(row.maxLeafMs.reduce((sum, time) => sum + time, 0) / row.maxLeafMs.length * 100) / 100,
+              meanBeyondLongestLeafMs: Math.round(row.beyondLongestLeafMs.reduce((sum, time) => sum + time, 0) / row.beyondLongestLeafMs.length * 100) / 100,
+            }
+          : {}),
       },
     ]),
   )
@@ -239,7 +311,9 @@ try {
       trialCount: trials,
       files: fileCount,
       workers,
+      batchConcurrency,
       mixed,
+      findOnly,
       lines,
       readLimit: limit,
       sourceVersion: process.versions.bun,

@@ -25,6 +25,41 @@ correct owner of a model-produced artifact that must survive UI failure.
 
 ## Ownership
 
+### Prompt composer operation lifetime
+
+Prompt Input V2 delegates submission to the connection-scoped
+`createPromptRevisionOperations` owner in ServerSDK. A user action registers
+an immutable target, directory, operation ID and draft snapshot synchronously,
+before the asynchronous source digest or network admission. Disposing or
+changing the composer releases only its observer and progress polling. The
+operation keeps running independently; other targets can revise concurrently.
+
+After admission, the sidecar's PromptRevisorRuns registry owns execution.
+Explicit Stop is correlated to the original operation, including a bounded
+pre-admission cancellation fence for a Stop that arrives before its POST.
+The accepted result belongs to the existing durable RevisionDraft mailbox.
+Returning composers first attach to the connection's outstanding operation,
+then inspect the server run status before recovering a completed artifact.
+Transport failures must not be interpreted as an absent run. Reconciliation
+queries the exact operation ID and uses bounded terminal receipts; it does not
+automatically submit another generation. Joining requires matching operation
+and request identity, not merely matching source text. Superseded runs unwind
+under a per-target execution lane before their successors can acquire a claim.
+An acknowledged Stop wins before the commit fence; once commit is admitted,
+Stop or a competing generation is rejected rather than contradicting the
+durable result. Failed cancellation requests leave execution alive.
+
+The visible composer applies the complete rich draft in a single state
+update, not by persisting animation frames. Acknowledgement remains after
+the canonical draft flush. The original view may auto-send only while it
+still owns the same target and applied fingerprint; returning views recover
+for review rather than inheriting that authorization. Running execution is
+process-local; a full sidecar shutdown does not promise replay of unfinished
+model requests, while committed artifacts remain durable. Persistence flushes
+include in-flight writes, retain failed pending writes for retry, and serialize
+writes and deletions per storage key. Obsolete observers are unsubscribed, and
+recovery checks the current draft owner, editor mode, and exact artifact ID.
+
 ### Current producer inventory
 
 The production app currently has exactly three call sites for

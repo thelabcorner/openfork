@@ -1606,3 +1606,38 @@ describe("OpenAI Responses route", () => {
     }),
   )
 })
+
+describe("OpenAI Responses Console economics witness", () => {
+  it.effect("captures response.completed usage.opencode and strips it from openai metadata", () =>
+    Effect.gen(function* () {
+      const body = sseEvents(
+        { type: "response.output_text.delta", item_id: "msg_1", delta: "Hi" },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_1",
+            service_tier: "default",
+            usage: {
+              input_tokens: 5,
+              output_tokens: 2,
+              total_tokens: 7,
+              cost: 0,
+              opencode: { allowance: 4, list_cost: 1, billing_source: "go-plus", estimated: false },
+            },
+          },
+        },
+      )
+      const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(body)))
+
+      expect(response.usage?.economics).toMatchObject({
+        allowance: 4,
+        listCost: 1,
+        cost: 0,
+        billingSource: "go-plus",
+        estimated: false,
+      })
+      expect(response.usage?.providerMetadata?.openai).not.toHaveProperty("cost")
+      expect(response.usage?.providerMetadata?.openai).not.toHaveProperty("opencode")
+    }),
+  )
+})

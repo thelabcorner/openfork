@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   measureToolOutputPressure,
   recordToolOutputPressure,
+  recordV1ToolOutputPressure,
   resetToolOutputPressureStats,
   toolOutputPressureStats,
 } from "./tool-output-pressure"
@@ -67,5 +68,16 @@ describe("payload-free tool output ingress pressure telemetry", () => {
     ] })
     expect(toolOutputPressureStats().sizeBucketCounts).toEqual([1, 1, 1, 1])
     resetToolOutputPressureStats()
+  })
+
+  test("V1 successful settlements have a separate bounded string-length distribution", () => {
+    resetToolOutputPressureStats()
+    const payload = { output: "😀".repeat(100_000), attachments: [{ url: "a".repeat(400_000) }], metadata: { toJSON() { throw Error("must not serialize") } } }
+    for (let i = 0; i < 100; i++) recordV1ToolOutputPressure(payload)
+    const stats = toolOutputPressureStats()
+    expect(stats).toMatchObject({ outputs: 0, v1SettledOutputs: 100, v1LargeOutputs: 100, v1MaxTextEstimatedBytes: 400000, v1MaxFileUriEstimatedBytes: 800000, v1MaxCombinedEstimatedBytes: 1200000, v1SizeBucketCounts: [0, 0, 100, 0] })
+    expect(JSON.stringify(stats)).not.toContain(payload.output.slice(0, 8))
+    resetToolOutputPressureStats()
+    expect(toolOutputPressureStats().v1SettledOutputs).toBe(0)
   })
 })

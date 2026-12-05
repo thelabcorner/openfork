@@ -24,7 +24,7 @@ import { HttpClient } from "effect/unstable/http"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import * as ProviderCatalogContributions from "./catalog-contributions"
-import { WORKBUDDY_CATALOG_RETRY_MS, workBuddyRefreshDecision } from "./workbuddy-catalog-refresh-policy"
+import { codexModels } from "./codex-models"
 import { EffectPromise } from "@/effect/promise"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { isRecord } from "@/util/record"
@@ -36,6 +36,11 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { SessionSchema as CoreSessionSchema } from "@opencode-ai/core/session/schema"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import {
+  WORKBUDDY_CATALOG_RETRY_MS,
+  WORKBUDDY_CATALOG_TTL_MS,
+  workBuddyRefreshDecision,
+} from "./workbuddy-catalog-refresh-policy"
 import { trackNvidiaRequest } from "@/quota/providers/nvidia-usage"
 import { ProviderError } from "./error"
 import { shouldEnableClaudeFirstParty } from "@/plugin/shared"
@@ -57,7 +62,6 @@ import {
   OFFICIAL_TTL_MS,
   officialUsageCache,
   type OfficialUsage,
-  type OfficialWindow,
 } from "@/fork/usage-cache"
 import {
   MODEL_IDS,
@@ -112,8 +116,10 @@ import {
 } from "./account-resolution"
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 300_000
-// Claude Subscription is authenticated by its own first-party CLI. Never
-// hydrate the native provider with API keys; those belong to claude-api.
+
+// Native first-party Claude subscription. The official CLI owns this account's
+// credentials; an OpenFork auth.json entry must never attach an API key here.
+// `claude-api` remains the distinct API-key provider.
 const CLAUDE_NATIVE_PROVIDER_ID = ProviderV2.ID.make("claude")
 
 async function readGensparkKeyFromFallbackConfig(): Promise<string | undefined> {
@@ -1503,6 +1509,9 @@ const ProviderCapabilities = Schema.Struct({
 const ProviderCacheCost = Schema.Struct({
   read: Schema.Finite,
   write: Schema.Finite,
+  // Set when the provider published no discounted re-read price and the normal
+  // input price was used instead.
+  readAssumed: optional(Schema.Boolean),
 })
 
 const ProviderCostTier = Schema.Struct({
@@ -1541,6 +1550,7 @@ export const Model = Schema.Struct({
   api: ProviderApiInfo,
   name: Schema.String,
   family: optional(Schema.String),
+  canonicalModelID: optional(Schema.String),
   primitive: optional(ModelV2.Primitive),
   capabilities: ProviderCapabilities,
   cost: ProviderCost,
@@ -1741,7 +1751,11 @@ export class RouteResolutionError extends Schema.TaggedErrorClass<RouteResolutio
         : this.cause instanceof ProviderRouteResolution.NoEligibleRouteError
         ? "No eligible subscription account can serve this model. Check connected credentials, model access, and quota."
         : this.cause instanceof ProviderRouteResolution.ExplicitAccountUnavailableError
-          ? `The selected account (${this.cause.accountID}) is unavailable or ineligible for this model. Select another account, Adaptive, or Round Robin.`
+          ? `The selected account (${this.cause.accountID}) is unavailable or ineligible for this model. ${
+              isHostedZenProvider(this.cause.providerID)
+                ? "Select another account, Adaptive, or Round Robin."
+                : "Select another account."
+            }`
         : this.cause instanceof ProviderRouteResolution.BoundRouteUnavailableError
           ? this.cause.hardPin
             ? "The selected account is pinned and unavailable."
@@ -1816,28 +1830,18 @@ export function isHostedZenProvider(providerID: string): boolean {
 
 const GO_USAGE_ROUTING_MAX_ACCOUNTS = 10
 
-/**
- * Greedy quota-use heuristic for the next account assignment: rank by the
- * highest remaining fraction per hour until reset across all current windows.
- * This makes an imminent hourly reset visible even when a longer window is
- * more heavily used. The shared Core policy compares this only when every
- * eligible Go key has usable fresh data; otherwise it falls back to round-robin.
- */
-function quotaExpiryUrgency(usage: OfficialUsage | undefined, now: number) {
-  const windows = Object.values(usage ?? {}).filter(
-    (window): window is OfficialWindow =>
-      window !== undefined &&
-      Number.isFinite(window.percent) &&
-      Number.isFinite(window.resetsAt) &&
-      window.resetsAt > now,
-  )
-  if (windows.length === 0) return undefined
-  const urgency = windows.map((window) => {
-    const remainingFraction = Math.max(0, Math.min(100, 100 - window.percent)) / 100
-    const hoursUntilReset = Math.max(1 / 60, (window.resetsAt - now) / (60 * 60 * 1000))
-    return remainingFraction / hoursUntilReset
-  })
-  return urgency.length ? Math.max(...urgency) : undefined
+/** Preserve fresh usage and time-to-reset for concentration and bounded expiry overrides. */
+function quotaWindowStates(usage: OfficialUsage | undefined, now: number) {
+  const result: Partial<Record<"month" | "week" | "5h", { usedPercent: number; hoursUntilReset: number }>> = {}
+  for (const key of ["month", "week", "5h"] as const) {
+    const window = usage?.[key]
+    if (!window || !Number.isFinite(window.percent) || !Number.isFinite(window.resetsAt) || window.resetsAt <= now) continue
+    result[key] = {
+      usedPercent: Math.max(0, Math.min(100, window.percent)),
+      hoursUntilReset: Math.max(1 / 60, (window.resetsAt - now) / (60 * 60 * 1000)),
+    }
+  }
+  return result
 }
 
 const noHostedRouteError = (providerID: ProviderV2.ID, modelID: ModelV2.ID) =>
@@ -1904,6 +1908,49 @@ export type CatalogRefreshResult = {
   readonly status: "fresh" | "cached" | "failed" | "retry-after" | "unavailable"
   readonly modelCount: number
   readonly lastSuccessAt?: number
+}
+
+// WorkBuddy discovery is workspace-independent: the account roster, registry
+// proxy and upstream product catalog are process-global. Provider state is per
+// directory, so a project switch materializes a fresh InstanceState and would
+// otherwise run live discovery again for a roster another directory already
+// resolved. Share only the raw discovery result; each instance still applies
+// its own config projection (enabled/whitelist/blacklist/variants) below.
+const WORKBUDDY_DISCOVERY_SHARE_LIMIT = 4
+type WorkBuddyDiscoveryShare = {
+  readonly at: number
+  readonly discovered: Record<string, Model>
+}
+const workBuddyDiscoveryShare = new Map<string, WorkBuddyDiscoveryShare>()
+const workBuddyDiscoveryInflight = new Map<string, Promise<Record<string, Model>>>()
+
+const workBuddyDiscoveryShareKey = (providerID: ProviderV2.ID, revision: string | undefined) =>
+  `${providerID}\u0000${revision ?? ""}`
+
+function readWorkBuddyDiscoveryShare(key: string, now: number) {
+  const shared = workBuddyDiscoveryShare.get(key)
+  if (!shared) return undefined
+  if (now - shared.at >= WORKBUDDY_CATALOG_TTL_MS) {
+    workBuddyDiscoveryShare.delete(key)
+    return undefined
+  }
+  return shared
+}
+
+function publishWorkBuddyDiscoveryShare(key: string, discovered: Record<string, Model>) {
+  workBuddyDiscoveryShare.delete(key)
+  workBuddyDiscoveryShare.set(key, { at: Date.now(), discovered })
+  while (workBuddyDiscoveryShare.size > WORKBUDDY_DISCOVERY_SHARE_LIMIT) {
+    const oldest = workBuddyDiscoveryShare.keys().next().value
+    if (oldest === undefined) break
+    workBuddyDiscoveryShare.delete(oldest)
+  }
+}
+
+/** Test-only: isolate cross-instance discovery reuse between fixtures. */
+export function resetWorkBuddyDiscoveryShareForTest() {
+  workBuddyDiscoveryShare.clear()
+  workBuddyDiscoveryInflight.clear()
 }
 
 export interface Interface {
@@ -2068,32 +2115,38 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Pr
 
 export const use = serviceUse(Service)
 
+type CatalogCacheRates = { read: number; write: number; readAssumed?: true }
+
+/**
+ * Cache rates for one model. A provider that publishes no discounted re-read
+ * price is charged the normal input rate for re-sent text. The old silent zero
+ * made re-sent text free, so those models ranked far cheaper than they are. The
+ * assumption is flagged so the picker can show it as an estimate. Cache-write
+ * stays 0 when unpublished, because most providers do not charge for writes.
+ */
+function cacheCost(input: number, read: number | undefined, write: number | undefined): CatalogCacheRates {
+  const cache: CatalogCacheRates = { read: read ?? input, write: write ?? 0 }
+  if (read === undefined && input > 0) cache.readAssumed = true
+  return cache
+}
+
 function cost(c: ModelsDev.Model["cost"]): Model["cost"] {
   const result: Model["cost"] = {
     input: c?.input ?? 0,
     output: c?.output ?? 0,
-    cache: {
-      read: c?.cache_read ?? 0,
-      write: c?.cache_write ?? 0,
-    },
+    cache: cacheCost(c?.input ?? 0, c?.cache_read, c?.cache_write),
   }
   if (c?.tiers) {
     result.tiers = c.tiers.map((item) => ({
       input: item.input,
       output: item.output,
-      cache: {
-        read: item.cache_read ?? 0,
-        write: item.cache_write ?? 0,
-      },
+      cache: cacheCost(item.input, item.cache_read, item.cache_write),
       tier: item.tier,
     }))
   }
   if (c?.context_over_200k) {
     result.experimentalOver200K = {
-      cache: {
-        read: c.context_over_200k.cache_read ?? 0,
-        write: c.context_over_200k.cache_write ?? 0,
-      },
+      cache: cacheCost(c.context_over_200k.input, c.context_over_200k.cache_read, c.context_over_200k.cache_write),
       input: c.context_over_200k.input,
       output: c.context_over_200k.output,
     }
@@ -2144,6 +2197,7 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
     providerID: ProviderV2.ID.make(provider.id),
     name: model.name,
     family: model.family,
+    ...(model.canonical_model_id ? { canonicalModelID: model.canonical_model_id } : {}),
     primitive: ModelsDev.modelPrimitive(provider.id, model),
     api: {
       id: model.id,
@@ -2307,10 +2361,11 @@ export function fromConfigProvider(
       cost: {
         input: model.cost?.input ?? existingModel?.cost.input ?? 0,
         output: model.cost?.output ?? existingModel?.cost.output ?? 0,
-        cache: {
-          read: model.cost?.cache_read ?? existingModel?.cost.cache.read ?? 0,
-          write: model.cost?.cache_write ?? existingModel?.cost.cache.write ?? 0,
-        },
+        cache: cacheCost(
+          model.cost?.input ?? existingModel?.cost.input ?? 0,
+          model.cost?.cache_read ?? (existingModel?.cost.cache.readAssumed ? undefined : existingModel?.cost.cache.read),
+          model.cost?.cache_write ?? existingModel?.cost.cache.write,
+        ),
       },
       options: mergeDeep(existingModel?.options ?? {}, model.options ?? {}),
       limit: {
@@ -2320,11 +2375,14 @@ export function fromConfigProvider(
       },
       headers: mergeDeep(existingModel?.headers ?? {}, model.headers ?? {}),
       family: model.family ?? existingModel?.family ?? "",
+      ...(existingModel?.canonicalModelID ? { canonicalModelID: existingModel.canonicalModelID } : {}),
       release_date: model.release_date ?? existingModel?.release_date ?? "",
       variants: {},
     }
     const variants =
-      existingModel?.api.npm === parsedModel.api.npm
+      model.reasoning_options !== undefined
+        ? (ProviderTransform.reasoningVariants(model as ModelsDev.Model, parsedModel) ?? ProviderTransform.variants(parsedModel))
+        : existingModel?.api.npm === parsedModel.api.npm
         ? (existingModel.variants ?? ProviderTransform.variants(parsedModel))
         : ProviderTransform.variants(parsedModel)
     const merged = mergeDeep(variants, model.variants ?? {})
@@ -2412,23 +2470,26 @@ export function consoleModel(
     base?.api.url ??
     ""
 
+  const accountInput = consoleFinite(rawCost.input) ?? base?.cost.input ?? 0
   const accountCost = Object.keys(rawCost).length
     ? {
-        input: consoleFinite(rawCost.input) ?? base?.cost.input ?? 0,
+        input: accountInput,
         output: consoleFinite(rawCost.output) ?? base?.cost.output ?? 0,
-        cache: {
-          read: consoleFinite(rawCost.cache_read) ?? base?.cost.cache.read ?? 0,
-          write: consoleFinite(rawCost.cache_write) ?? base?.cost.cache.write ?? 0,
-        },
+        cache: cacheCost(
+          accountInput,
+          consoleFinite(rawCost.cache_read) ?? (base?.cost.cache.readAssumed ? undefined : base?.cost.cache.read),
+          consoleFinite(rawCost.cache_write) ?? base?.cost.cache.write,
+        ),
         ...(Object.keys(rawOver200K).length
           ? {
               experimentalOver200K: {
                 input: consoleFinite(rawOver200K.input) ?? 0,
                 output: consoleFinite(rawOver200K.output) ?? 0,
-                cache: {
-                  read: consoleFinite(rawOver200K.cache_read) ?? 0,
-                  write: consoleFinite(rawOver200K.cache_write) ?? 0,
-                },
+                cache: cacheCost(
+                  consoleFinite(rawOver200K.input) ?? 0,
+                  consoleFinite(rawOver200K.cache_read),
+                  consoleFinite(rawOver200K.cache_write),
+                ),
               },
             }
           : {}),
@@ -2696,16 +2757,16 @@ const layer = Layer.effect(
           if (!isHostedZenProvider(input.providerID)) return core
 
           const compatInventory = yield* zenCompatInventory(input.providerID)
-          const expiringCapacityByAccount = new Map<string, number>()
+          const quotaByAccount = new Map<string, ReturnType<typeof quotaWindowStates>>()
           const usageAccounts = compatInventory.filter((entry) => entry.state === "READY")
           // The Go usage endpoint is account-key scoped. Compare quotas only
           // when the eligible pool is the bounded compatibility-key pool; an
           // eligible OAuth/API-key mix has no comparable usage data and falls
-          // back to round-robin. Core accounts that cannot serve this model or
+          // back to the normal policy tie-breaks. Core accounts that cannot serve this model or
           // are already unhealthy do not compete for this assignment.
           if (
             input.providerID === ProviderV2.ID.make("opencode-go") &&
-            input.mode === "session-round-robin" &&
+            input.mode === "concentrate" &&
             !core.candidates.some((entry) => entry.candidate.admissible) &&
             usageAccounts.length <= GO_USAGE_ROUTING_MAX_ACCOUNTS
           ) {
@@ -2725,8 +2786,8 @@ const layer = Layer.effect(
             )
             for (const entry of snapshots) {
               if (entry.snapshot?.status !== "ok" || entry.snapshot.ageMs > OFFICIAL_TTL_MS) continue
-              const urgency = quotaExpiryUrgency(entry.snapshot.snapshot, observedAt)
-              if (urgency !== undefined) expiringCapacityByAccount.set(entry.accountID, urgency)
+              const windows = quotaWindowStates(entry.snapshot.snapshot, observedAt)
+              if (Object.keys(windows).length) quotaByAccount.set(entry.accountID, windows)
             }
           }
 
@@ -2736,7 +2797,9 @@ const layer = Layer.effect(
             .map((entry) => {
               const accountID = ProviderAccount.ID.make(entry.accountID)
               const handle = Credential.ID.make(zenCompatHandle(entry.accountID))
-              const ready = entry.state === "READY"
+              const windows = quotaByAccount.get(entry.accountID)
+              const exhausted = windows !== undefined && Object.values(windows).some((window) => window.usedPercent >= 100)
+              const ready = entry.state === "READY" && !exhausted
               const cooling = entry.state === "COOLING_DOWN"
               return {
                 account: {
@@ -2759,9 +2822,7 @@ const layer = Layer.effect(
                   ...(cooling ? { ineligibleReason: "cooldown" as const } : {}),
                   ...(!ready && !cooling ? { ineligibleReason: "quota-exhausted" as const } : {}),
                   ...(entry.resetAt === undefined ? {} : { resetAt: entry.resetAt }),
-                  ...(expiringCapacityByAccount.has(entry.accountID)
-                    ? { quotaExpiryUrgency: expiringCapacityByAccount.get(entry.accountID)! }
-                    : {}),
+                  ...(windows ? { quotaWindows: windows } : {}),
                 } satisfies ProviderAccountPolicy.Candidate,
               } satisfies OpencodeRouteCandidates.CandidateSnapshot
             })
@@ -3112,6 +3173,8 @@ const layer = Layer.effect(
         for (const id of Object.keys(database)) {
           const providerID = ProviderV2.ID.make(id)
           if (disabled.has(providerID)) continue
+          // Native Claude is CLI-owned; a configured/env API key must not
+          // attach to the subscription provider. Use `claude-api` instead.
           if (providerID === CLAUDE_NATIVE_PROVIDER_ID) continue
           const providerEnv = cfg.provider?.[id]?.env ?? modelsDev[id]?.env ?? database[providerID].env
           const apiKey = providerEnv.map((item) => envs[item]).find(Boolean)
@@ -3126,8 +3189,10 @@ const layer = Layer.effect(
         for (const [id, provider] of Object.entries(auths)) {
           const providerID = ProviderV2.ID.make(id)
           if (disabled.has(providerID)) continue
-          // Old or injected auth.json entries cannot turn the CLI subscription
-          // into an API-key provider.
+          // The native Claude subscription is CLI-owned. Ignore any stale or
+          // malicious auth.json entry (including the historical placeholder
+          // key) so it cannot turn `claude` into an API-key connection or leak
+          // into the native provider's transport.
           if (providerID === CLAUDE_NATIVE_PROVIDER_ID) continue
           if (provider.type === "api") {
             mergeProvider(providerID, {
@@ -3166,7 +3231,8 @@ const layer = Layer.effect(
           if (!plugin.auth) continue
           const providerID = ProviderV2.ID.make(plugin.auth.provider)
           if (disabled.has(providerID)) continue
-          // Plugins must not relay API-key entries into CLI-owned Claude auth.
+          // Native Claude auth is relayed to the CLI and never hydrated from
+          // OpenFork's credential store.
           if (providerID === CLAUDE_NATIVE_PROVIDER_ID) continue
 
           const stored = auths[providerID]
@@ -3227,6 +3293,12 @@ const layer = Layer.effect(
           }
 
           const configProvider = cfg.provider?.[providerID]
+
+          // Apply after config and plugin merges so neither can reintroduce an
+          // API-only flex row into a ChatGPT subscription inventory.
+          if (providerID === ProviderV2.ID.openai && auths[providerID]?.type === "oauth") {
+            provider.models = codexModels(provider.models)
+          }
 
           for (const [modelID, model] of Object.entries(provider.models)) {
             model.api.id = model.api.id ?? model.id ?? modelID
@@ -3446,6 +3518,8 @@ const layer = Layer.effect(
       return current
     })
 
+    // Only WorkBuddy needs periodic revalidation on model-picker demand.
+    // Other provider discovery hooks retain their existing one-shot contract.
     const ensureProviderDiscovery = Effect.fn("Provider.ensureProviderDiscovery")(function* (
       current: State,
       providerID: ProviderV2.ID,
@@ -3464,6 +3538,48 @@ const layer = Layer.effect(
 
       const recurring = providerID === ProviderV2.ID.make("workbuddy")
       const revision = recurring ? loader.revision?.() : undefined
+      const discoveryKey =
+        recurring && revision !== undefined ? workBuddyDiscoveryShareKey(providerID, revision) : undefined
+      // One projector is shared by live discovery and shared-result reuse so a
+      // directory's config projection can never be skipped on a cache hit.
+      const applyDiscoveredModels = (discovered: Record<string, Model>) => {
+        const configured = current.config.provider?.[providerID]
+        const next: Record<string, Model> = {}
+        for (const [modelID, raw] of Object.entries(discovered)) {
+          if (loader.mode === "merge" && provider.models[modelID]) continue
+          if (raw.status === "deprecated") continue
+          if (raw.status === "alpha" && !runtimeFlags.enableExperimentalModels) continue
+          if (configured?.blacklist?.includes(modelID)) continue
+          if (configured?.whitelist && !configured.whitelist.includes(modelID)) continue
+          // The raw discovery result may be shared with another directory's
+          // instance. Clone before applying variants so this instance's config
+          // cannot mutate the shared catalog.
+          const model: Model = {
+            ...raw,
+            ...(raw.variants ? { variants: mapValues(raw.variants, (variant) => ({ ...variant })) } : {}),
+          }
+          if (model.variants === undefined) model.variants = mapValues(ProviderTransform.variants(model), (v) => v)
+          const variants = configured?.models?.[modelID]?.variants
+          if (variants && model.variants) {
+            const merged = mergeDeep(model.variants, variants)
+            model.variants = mapValues(pickBy(merged, (v) => !v.disabled), (v) => omit(v, ["disabled"]))
+          }
+          next[modelID] = model
+        }
+        if (loader.mode === "replace") {
+          const replacement = { ...provider, models: next }
+          provider.models = configured
+            ? fromConfigProvider(providerID, configured, replacement, current.modelsDev).models
+            : replacement.models
+        } else {
+          Object.assign(provider.models, next)
+        }
+        const projected = projectHostedNeutralModels(provider, (base) =>
+          !(configured?.blacklist?.includes(base)) &&
+          (!configured?.whitelist || configured.whitelist.includes(base)),
+        )
+        if (projected !== provider) provider.models = projected.models
+      }
       let pending = current.discoveryPromises.get(providerID)
       if (!pending && recurring) {
         const decision = workBuddyRefreshDecision({
@@ -3476,50 +3592,60 @@ const layer = Layer.effect(
         })
         if (decision === "cached") return result("cached")
         if (decision === "retry-after") return result("retry-after")
+        // Another directory instance already resolved this exact roster.
+        const shared = discoveryKey ? readWorkBuddyDiscoveryShare(discoveryKey, Date.now()) : undefined
+        if (shared) {
+          applyDiscoveredModels(shared.discovered)
+          current.discoveryLastSuccess.set(providerID, shared.at)
+          if (revision !== undefined) {
+            current.discoveryRevisions.set(providerID, revision)
+            current.discoveryAttemptRevisions.set(providerID, revision)
+          }
+          current.discoveryRetryAfter.delete(providerID)
+          yield* catalogContributions.publish({
+            directory: yield* InstanceState.directory,
+            providers: current.providers,
+          })
+          return result("cached")
+        }
       }
       if (!pending) {
         if (revision !== undefined) current.discoveryAttemptRevisions.set(providerID, revision)
-        pending = Promise.resolve()
-          .then(() => loader.load())
+        // Cross-instance single-flight: two directories switching at the same
+        // time must share one live upstream discovery for an unchanged roster.
+        const sharedLoad =
+          (discoveryKey ? workBuddyDiscoveryInflight.get(discoveryKey) : undefined) ??
+          (() => {
+            const load = Promise.resolve()
+              .then(() => loader.load())
+              .then((discovered) => {
+                // A login/credential change during the request makes the
+                // completed result obsolete, even if the roster IDs stayed equal.
+                if (revision !== undefined && loader.revision?.() !== revision) {
+                  throw new Error("Provider catalog revision changed during discovery")
+                }
+                // An empty/error-shaped discovery must not erase the last good
+                // catalog, even under discoveryMode="replace".
+                if (Object.keys(discovered).length === 0) throw new Error("Empty provider discovery result")
+                if (discoveryKey) publishWorkBuddyDiscoveryShare(discoveryKey, discovered)
+                return discovered
+              })
+            if (discoveryKey) {
+              workBuddyDiscoveryInflight.set(discoveryKey, load)
+              void load
+                .finally(() => {
+                  if (workBuddyDiscoveryInflight.get(discoveryKey) === load)
+                    workBuddyDiscoveryInflight.delete(discoveryKey)
+                })
+                .catch(() => {})
+            }
+            return load
+          })()
+        pending = sharedLoad
           .then((discovered) => {
-            // A login/credential change during the request makes the
-            // completed result obsolete, even if the roster IDs stayed equal.
-            if (revision !== undefined && loader.revision?.() !== revision) {
-              throw new Error("Provider catalog revision changed during discovery")
-            }
-            // An empty/error-shaped discovery must not erase the last good
-            // catalog, even under discoveryMode="replace".
-            if (Object.keys(discovered).length === 0) throw new Error("Empty provider discovery result")
-            const configured = current.config.provider?.[providerID]
-            const next: Record<string, Model> = {}
-            for (const [modelID, model] of Object.entries(discovered)) {
-              if (loader.mode === "merge" && provider.models[modelID]) continue
-              if (model.status === "deprecated") continue
-              if (model.status === "alpha" && !runtimeFlags.enableExperimentalModels) continue
-              if (configured?.blacklist?.includes(modelID)) continue
-              if (configured?.whitelist && !configured.whitelist.includes(modelID)) continue
-              if (model.variants === undefined) model.variants = mapValues(ProviderTransform.variants(model), (v) => v)
-              const variants = configured?.models?.[modelID]?.variants
-              if (variants && model.variants) {
-                const merged = mergeDeep(model.variants, variants)
-                model.variants = mapValues(pickBy(merged, (v) => !v.disabled), (v) => omit(v, ["disabled"]))
-              }
-              next[modelID] = model
-            }
-            if (loader.mode === "replace") {
-              const replacement = { ...provider, models: next }
-              provider.models = configured
-                ? fromConfigProvider(providerID, configured, replacement, current.modelsDev).models
-                : replacement.models
-            } else {
-              Object.assign(provider.models, next)
-            }
-            const projected = projectHostedNeutralModels(provider, (base) =>
-              !(configured?.blacklist?.includes(base)) &&
-              (!configured?.whitelist || configured.whitelist.includes(base)),
-            )
-            if (projected !== provider) provider.models = projected.models
-            current.discoveryLastSuccess.set(providerID, Date.now())
+            applyDiscoveredModels(discovered)
+            const shared = discoveryKey ? readWorkBuddyDiscoveryShare(discoveryKey, Date.now()) : undefined
+            current.discoveryLastSuccess.set(providerID, shared?.at ?? Date.now())
             if (revision !== undefined) current.discoveryRevisions.set(providerID, revision)
             current.discoveryRetryAfter.delete(providerID)
           })

@@ -12,8 +12,9 @@ import { FileSystem } from "@opencode-ai/core/filesystem"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { GoalV2 } from "@opencode-ai/core/goal"
 import { GoalAutomation } from "@opencode-ai/core/goal/automation"
+import { GoalAuditTodoContext } from "@opencode-ai/core/goal/audit-todo-context"
 import { GoalAuditor } from "@opencode-ai/core/goal/auditor"
-import { GoalAuditorSessionTable } from "@opencode-ai/core/goal/sql"
+import { GoalAuditorSessionTable, GoalAutomationTable } from "@opencode-ai/core/goal/sql"
 import { Location } from "@opencode-ai/core/location"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProjectV2 } from "@opencode-ai/core/project"
@@ -25,6 +26,7 @@ import { SessionRunnerModel } from "@opencode-ai/core/session/runner/model"
 import { SessionV2 } from "@opencode-ai/core/session"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionTurnProvenance } from "@opencode-ai/core/session/turn-provenance"
+import { SessionTodoRepository } from "@opencode-ai/core/session/todo-repository"
 import { MaintenanceUsageTable } from "@opencode-ai/core/usage/sql"
 import { Config } from "@opencode-ai/core/config"
 import { and, eq } from "drizzle-orm"
@@ -165,6 +167,20 @@ const it = testEffect(
     ],
   ),
 )
+
+const stringsWithin = (value: unknown, out: string[] = []): string[] => {
+  if (typeof value === "string") out.push(value)
+  else if (Array.isArray(value)) for (const item of value) stringsWithin(item, out)
+  else if (value && typeof value === "object") for (const item of Object.values(value)) stringsWithin(item, out)
+  return out
+}
+
+const auditTodoSnapshot = (request: LLMRequest) => {
+  const text = stringsWithin(request.messages).find((value) => value.includes("<native-todo-snapshot")) ?? ""
+  const start = text.indexOf("<native-todo-snapshot")
+  const end = text.indexOf("</native-todo-snapshot>", start)
+  return start < 0 || end < 0 ? "" : text.slice(start, end + "</native-todo-snapshot>".length)
+}
 
 const response = (...calls: Array<{ id: string; name: string; input: unknown }>) =>
   LLMResponse.fromEvents([
@@ -372,6 +388,65 @@ describe("GoalAuditor", () => {
     }),
   )
 
+  it.effect("sends a bounded, escaped, provenance-labeled worker Todo snapshot to the real audit request", () =>
+    Effect.gen(function* () {
+      yield* setup
+      yield* focusedGoal()
+      const { db } = yield* Database.Service
+      yield* SessionTodoRepository.replace(db, {
+        sessionID,
+        todos: [
+          {
+            content: `<script>alert("audit")</script>${"&".repeat(900)}`,
+            status: "in_progress",
+            priority: "high",
+          },
+          ...Array.from({ length: 29 }, (_, index) => ({
+            content: `worker plan item ${index}`,
+            status: "pending",
+            priority: "low",
+          })),
+        ],
+      })
+      generateResponses = [verdict("todo-snapshot", "continue", true)]
+
+      const result = yield* (yield* GoalAuditor.Service).evaluate({ sessionID, workerModel: workerRef })
+      expect(result.ok).toBe(true)
+      expect(generateRequests).toHaveLength(1)
+
+      const snapshot = auditTodoSnapshot(generateRequests[0]!)
+      expect(snapshot.startsWith("<native-todo-snapshot")).toBe(true)
+      expect(snapshot.endsWith("</native-todo-snapshot>")).toBe(true)
+      expect(snapshot.length).toBeLessThanOrEqual(GoalAuditTodoContext.MAX_SNAPSHOT_CHARS)
+      expect(snapshot).toContain('provenance="host:parent-worker-session"')
+      expect(snapshot).toContain(`session="${sessionID}"`)
+      expect(snapshot).toContain("state: available")
+      expect(snapshot).toContain("omitted")
+      expect(snapshot).toContain("&amp;")
+      expect(snapshot).toContain("&lt;script&gt;")
+      expect(snapshot).not.toContain("<script>")
+      expect(snapshot).toContain("[truncated]")
+    }),
+  )
+
+  it.effect("shows an intentionally empty worker plan without treating it as completion evidence", () =>
+    Effect.gen(function* () {
+      yield* setup
+      yield* focusedGoal()
+      generateResponses = [verdict("empty-todo-snapshot", "continue", false)]
+
+      const result = yield* (yield* GoalAuditor.Service).evaluate({ sessionID, workerModel: workerRef })
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(generateRequests).toHaveLength(1)
+      const snapshot = auditTodoSnapshot(generateRequests[0]!)
+      expect(snapshot).toContain("state: available (0 items; complete current list)")
+      expect(snapshot).toContain("(the worker currently reports no native Todo items)")
+      expect(snapshot).toContain("must not mechanically determine the verdict")
+      expect(result.verdict).toMatchObject({ decision: "continue" })
+    }),
+  )
+
   it.effect("performs read-only reconnaissance before committing audit_verdict", () =>
     Effect.gen(function* () {
       yield* setup
@@ -396,6 +471,7 @@ describe("GoalAuditor", () => {
         sessionID,
         workerModel: workerRef,
         inspectionRoot: String(directory),
+        handoff: { origin: "user", sourceMessageID: "msg_verified_worker_cycle" },
         latestWork:
           '<worker-prose role="assistant">Worker says it shipped.</worker-prose>\n<host-tool-record role="assistant" tool="bash" status="completed">\n<title>Inspect remote workspace</title>\n<command>ssh homelab "Set-Location E:\\quant\\vector-lab; git status --short"</command>\n<result-data>working tree clean</result-data>\n</host-tool-record>',
       })
@@ -403,8 +479,8 @@ describe("GoalAuditor", () => {
       expect(result).toMatchObject({ ok: true, model: auditorRef, rounds: 2 })
       if (!result.ok) return
        // A successful model verdict is NOT a committed Goal decision. The
-       // live lease persists until the host reconciles its verdict and the
-       // durable next-cycle reservation; a restart meanwhile must re-audit.
+        // live lease persists until the host reconciles its verdict and the
+        // durable next-cycle reservation; the staged verdict survives restart.
        expect(yield* (yield* GoalAutomation.Service).runtime(sessionID)).toMatchObject({
          phase: "auditing", auditorSessionID: result.auditorSessionID,
        })
@@ -438,6 +514,14 @@ describe("GoalAuditor", () => {
       })
 
       const { readDb } = yield* Database.Service
+      const cursor = yield* readDb.select().from(GoalAutomationTable)
+        .where(eq(GoalAutomationTable.session_id, sessionID)).get().pipe(Effect.orDie)
+      expect(cursor?.staged_audit).toMatchObject({
+        attemptID: `${result.auditorSessionID}:${result.auditStartedAt}`,
+        sourceMessageID: "msg_verified_worker_cycle",
+        goalRevision: active.goal.revision,
+        verdict: { decision: "continue" },
+      })
       const child = yield* readDb
         .select()
         .from(SessionTable)

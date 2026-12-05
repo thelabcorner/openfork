@@ -18,9 +18,13 @@ export const BrowserWaitForTool = Tool.define(
           if (params.condition === undefined && params.target === undefined) {
             throw new Error("browser_wait_for requires either condition or target")
           }
+          // An expression condition executes page JavaScript (including
+          // potential mutations). Never authorize it under the weaker
+          // browser.interact permission used for DOM/URL observations.
+          const isEvaluation = params.condition?.type === "expression"
           yield* ctx.ask({
-            permission: FAMILY.wait_for,
-            patterns: [permissionPattern("wait_for")],
+            permission: isEvaluation ? FAMILY.evaluate : FAMILY.wait_for,
+            patterns: [permissionPattern(isEvaluation ? "evaluate" : "wait_for")],
             always: ["*"],
             metadata: { tool: "browser_wait_for", condition: params.condition, target: params.target, state: params.state },
           })

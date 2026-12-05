@@ -15,6 +15,7 @@ import { canOpenTabRename, forwardTabRef } from "./titlebar-tab-gesture"
 import { sessionApiOf } from "./titlebar-tab-actions"
 import { tabSessionState } from "./titlebar-tab-state"
 import { stopSession } from "@/utils/session-stop"
+import { resumeSession } from "@/utils/session-resume"
 import { showToast } from "@/utils/toast"
 import "./titlebar-tab-nav.css"
 
@@ -78,7 +79,11 @@ export function TabNavItem(props: {
         description: error instanceof Error ? error.message : String(error),
       }))
     }
-    else if (state === "paused") void api.resume({ sessionID: id })
+    else if (state === "paused") void resumeSession(api, id).catch((error) => showToast({
+      variant: "error",
+      title: language.t("common.requestFailed"),
+      description: error instanceof Error ? error.message : String(error),
+    }))
   }
 
   const selectTitle = () => {

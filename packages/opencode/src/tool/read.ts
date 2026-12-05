@@ -21,8 +21,9 @@ import {
   type GlobSearch,
 } from "./read/path"
 import { AROUND_MAX, renderGrep, renderHeal, renderOutline, aroundWindow } from "./read/inspect"
-import { globalReadCache } from "./edit/prior-read"
+import { globalReadCache, type LineRange } from "./edit/prior-read"
 import { ReadFilesystem } from "@/read/filesystem"
+import { FileSearch } from "@/search/filesystem"
 import { remuxMpegTransportStream } from "@/exchange/media-preview"
 
 const DEFAULT_READ_LIMIT = ReadFilesystem.DEFAULT_READ_LIMIT
@@ -57,7 +58,7 @@ const noteRead = (
   sessionID: string,
   filepath: string,
   stat: { type: string; mtime: Option.Option<Date>; size: unknown } | undefined,
-  groundedByRead = true,
+  groundedByRead = false,
 ) => {
   if (!stat || stat.type === "Directory") return
   globalReadCache.recordRead(
@@ -67,6 +68,17 @@ const noteRead = (
     Number(stat.size),
     groundedByRead,
   )
+}
+
+type LineWitness = { path: string; mtimeMs: number; size: number; range: LineRange }
+
+function lineWitness(filepath: string, stat: { mtime: Option.Option<Date>; size: unknown }, file: ReadFilesystem.LineResult): LineWitness | undefined {
+  // Brotli exposes decompressed display text, not the raw edit target.
+  if (path.extname(filepath).toLowerCase() === ".br") return undefined
+  const start = file.offset + (file.columnOffset !== undefined && file.columnOffset > 1 ? 1 : 0)
+  const end = file.offset + file.raw.length - 1 - (file.partialLine ? 1 : 0)
+  if (start > end) return undefined
+  return { path: filepath, mtimeMs: Option.getOrElse(stat.mtime, () => new Date(0)).getTime(), size: Number(stat.size), range: { start, end } }
 }
 
 const activityModel = (extra: Tool.Context["extra"]): CodingActivity.Model | undefined => {
@@ -139,6 +151,8 @@ export const Parameters = Schema.Struct({
     description:
       "read = file window (default). outline = symbol TOC. grep = search this file. around = jump to symbol. tail = last N lines.",
   }),
+  columnOffset: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({ description: "Single text target: 1-based UTF-16 column, with offset. Copy the returned continuation to recover a clipped line." }),
+  expectedFingerprint: Schema.optional(Schema.String.check(Schema.isMaxLength(128))).annotate({ description: "Copy from the continuation; rejects detected changes to the observed file." }),
   pattern: Schema.optional(Schema.String).annotate({
     description: "Regex to search inside this file (implies action=grep unless action is set). Prefer this over paging.",
   }),
@@ -179,6 +193,7 @@ type Display =
       lineStart: number
       lineEnd: number
       totalLines: number
+      lineCountComplete?: boolean
       truncated: boolean
     }
 
@@ -192,6 +207,15 @@ type Metadata = {
   clamped?: boolean
   requested?: string
   healed?: boolean
+  continuation?: ReturnType<typeof ReadFilesystem.continuation>
+  nextOffset?: number
+  columnOffset?: number
+  evidenceCoverage?: "partial-line" | "line-window"
+  continuationRequiresCompletePage?: boolean
+  coverage?: Ripgrep.Coverage
+  coverageIncomplete?: boolean
+  tailBudgetClipped?: boolean
+  producedLineWindows?: readonly LineWitness[]
 }
 
 type LineResult = ReadFilesystem.LineResult
@@ -246,7 +270,7 @@ export const ReadTool = Tool.define<
 
     const readSample = (filepath: string, fileSize: number, sampleSize: number) =>
       ReadFilesystem.readSample(fs, filepath, fileSize, sampleSize)
-    const clampRead = (filepath: string, opts: { limit: number; offset: number }) =>
+    const clampRead = (filepath: string, opts: ReadFilesystem.LineWindow) =>
       ReadFilesystem.clampRead(fs, filepath, opts)
 
     const grepFile = Effect.fn("ReadTool.grepFile")(function* (filepath: string, pattern: string) {
@@ -273,24 +297,34 @@ export const ReadTool = Tool.define<
       return "read" as const
     }
 
-    const renderWindow = (filepath: string, file: LineResult, extra?: string) => {
+    const renderWindow = (filepath: string, file: LineResult, extra?: string, fingerprint?: string): {
+      output: string
+      last: number
+      truncated: boolean
+      nextOffset?: number
+      continuation?: ReturnType<typeof ReadFilesystem.continuation>
+    } => {
       const last = file.raw.length === 0 ? file.offset - 1 : file.offset + file.raw.length - 1
       const next = last + 1
-      const truncated = file.more || file.cut
-      let output = [`<path lines="${file.count}">${filepath}</path>`, `<type>file</type>`, "<content>\n"].join("\n")
+      const truncated = file.more || file.cut || file.tailBudgetClipped === true
+      let output = [`<path ${file.cut ? "linesAtLeast" : "lines"}="${file.count}">${filepath}</path>`, `<type>file</type>`, "<content>\n"].join("\n")
       output += file.raw.map((line, i) => `${i + file.offset}: ${line}`).join("\n")
-      if (file.clamped && file.requestedOffset !== undefined) {
+      const continuation = fingerprint === undefined ? undefined : ReadFilesystem.continuation(file, fingerprint)
+      if (file.partialLine) {
+        output += `\n\n(Incomplete line ${file.partialLine.offset}. Resume with action="read", offset=${file.partialLine.offset}, columnOffset=${file.partialLine.columnOffset}, limit=1${fingerprint === undefined ? "" : ", expectedFingerprint=" + JSON.stringify(fingerprint)} before advancing.)`
+      } else if (file.clamped && file.requestedOffset !== undefined) {
         output += `\n\n(offset ${file.requestedOffset} is past end of file — ${file.count} lines. Showing last page ${file.offset}-${Math.max(file.offset, last)}.)`
       } else if (file.cut) {
-        output += `\n\n(Output capped at ${MAX_BYTES_LABEL}. Showing lines ${file.offset}-${last}. Use offset=${next} to continue. ${HINT})`
+        output += `\n\n(Output capped at ${MAX_BYTES_LABEL}. Showing lines ${file.offset}-${last}; total line count unknown. Use offset=${next} to continue. ${HINT})`
       } else if (file.more) {
         output += `\n\n(Showing lines ${file.offset}-${last} of ${file.count}. Use offset=${next} to continue. ${HINT})`
       } else {
         output += `\n\n(End of file - total ${file.count} lines)`
       }
+      if (file.tailBudgetClipped) output += `\n(Tail byte budget retained only a suffix of the requested lines; read earlier lines starting before offset=${file.offset}.)`
       if (extra) output += `\n${extra}`
       output += "\n</content>"
-      return { output, last, truncated }
+      return { output, last, truncated, ...(continuation ? { continuation } : !file.partialLine && (file.more || file.cut) ? { nextOffset: next } : {}) }
     }
 
     const run = Effect.fn("ReadTool.execute")(function* (
@@ -332,6 +366,12 @@ export const ReadTool = Tool.define<
       const readsInput = Array.isArray(params.reads) ? params.reads.filter((item) => hasText(item.filePath)) : []
       const hasFilePaths = filePathsInput.length > 0
       const hasReads = readsInput.length > 0
+      if (params.columnOffset !== undefined && (action !== "read" || !params.offset || hasReads || hasFilePaths)) {
+        throw new Error("columnOffset requires one text target, action=read, and a positive offset; copy the returned continuation")
+      }
+      if (params.expectedFingerprint !== undefined && (action !== "read" || hasReads || hasFilePaths)) {
+        throw new Error("expectedFingerprint is for single-target read continuations")
+      }
       const singlePathIsBatchEcho =
         hasSinglePath && hasFilePaths && filePathsInput.some((filePath) => filePath === singlePathInput)
       const hasIndependentSinglePath = hasSinglePath && !singlePathIsBatchEcho
@@ -377,6 +417,7 @@ export const ReadTool = Tool.define<
         const overflow = requests.length > MAX_BULK_FILES ? requests.slice(MAX_BULK_FILES) : []
         const batch = requests.slice(0, MAX_BULK_FILES)
         const blocks: string[] = []
+        const witnesses: LineWitness[] = []
         let truncated = false
         for (const request of batch) {
           const input = request.filePath
@@ -431,13 +472,21 @@ export const ReadTool = Tool.define<
           const file = yield* clampRead(filepath, {
             limit: request.limit ?? DEFAULT_READ_LIMIT,
             offset: request.offset || 1,
+            signal: ctx.abort,
           })
-          noteRead(ctx.sessionID, filepath, resolved.stat)
+          const after = yield* statPath(fs, filepath)
+          if (!after || after.type !== "File" || ReadFilesystem.statFingerprint(after) !== ReadFilesystem.statFingerprint(resolved.stat)) {
+            blocks.push(`<file path="${filepath}"><conflict>File changed during read; retry this target.</conflict></file>`)
+            continue
+          }
+          noteRead(ctx.sessionID, filepath, after)
+          const witness = lineWitness(filepath, after, file)
+          if (witness) witnesses.push(witness)
           if (resolved.stat?.type === "File") yield* noteActivity(filepath)
           const heal = resolved.repaired ? renderHeal(input, filepath, resolved.repaired) : ""
           const block = [
             heal,
-            `<file path="${filepath}" lines="${file.count}">`,
+            `<file path="${filepath}" ${file.cut ? "linesAtLeast" : "lines"}="${file.count}">`,
             ...(isAmbiguousTsPath(filepath) ? [
               mime === "application/xml"
                 ? "<note>Qt Linguist XML translation catalog, not TypeScript or video.</note>"
@@ -445,8 +494,10 @@ export const ReadTool = Tool.define<
             ] : []),
             "<content>",
             file.raw.map((line, i) => `${i + file.offset}: ${line}`).join("\n"),
-            file.more || file.cut
-              ? `\n(Showing lines ${file.offset}-${file.offset + file.raw.length - 1} of ${file.count}. Use offset=${file.offset + file.raw.length} to continue.)`
+            file.partialLine
+              ? `\n(Incomplete line ${file.partialLine.offset}. Read this target individually with ${JSON.stringify(ReadFilesystem.continuation(file, ReadFilesystem.statFingerprint(after)))} before advancing.)`
+              : file.more || file.cut
+              ? `\n(Showing lines ${file.offset}-${file.offset + file.raw.length - 1}${file.cut ? "; total line count unknown" : " of " + file.count}. Use offset=${file.offset + file.raw.length} to continue.)`
               : "",
             "</content>",
             "</file>",
@@ -457,6 +508,7 @@ export const ReadTool = Tool.define<
           truncated = truncated || file.more || file.cut
         }
         if (overflow.length > 0) {
+          truncated = true
           blocks.push(
             `<remaining count="${overflow.length}">Read ${batch.length} of ${requests.length}. Remaining:\n${overflow
               .map((item) => item.filePath)
@@ -469,6 +521,7 @@ export const ReadTool = Tool.define<
           metadata: {
             preview: blocks[0]?.slice(0, 20) ?? "",
             truncated,
+            producedLineWindows: witnesses,
             loaded: [] as string[],
             action: "read",
           },
@@ -500,6 +553,12 @@ export const ReadTool = Tool.define<
       })
 
       if (!stat) return yield* miss(filepath, instance.directory, resolved.candidates)
+      if (params.expectedFingerprint !== undefined && resolved.repaired) {
+        throw new Error("Continuation must target the exact previously resolved path; restart the read rather than healing the path")
+      }
+      if (params.expectedFingerprint !== undefined && ReadFilesystem.statFingerprint(stat) !== params.expectedFingerprint) {
+        throw new Error("File changed since the prior observation; restart the read before relying on this window")
+      }
 
       const repairNote = resolved.repaired
         ? renderHeal(resolved.requested ?? filepathIn, filepath, resolved.repaired)
@@ -509,6 +568,7 @@ export const ReadTool = Tool.define<
         : {}
 
       if (stat.type === "Directory") {
+        if (params.columnOffset !== undefined) throw new Error("columnOffset requires a text file, not a directory")
         const items = yield* list(filepath)
         const limit = params.limit ?? DEFAULT_READ_LIMIT
         let offset = params.offset || 1
@@ -577,6 +637,7 @@ export const ReadTool = Tool.define<
       }
 
       if (isImage || isPdfAttachment(mime) || isVideoAttachment(mime) || isAudioAttachment(mime)) {
+        if (params.columnOffset !== undefined) throw new Error("columnOffset requires text, not a media attachment")
         if ((isVideoAttachment(mime) || isAudioAttachment(mime)) && Number(stat.size) > MAX_VIDEO_BYTES) {
           return yield* Effect.fail(
             new Error(
@@ -661,13 +722,15 @@ export const ReadTool = Tool.define<
         if (!pattern) throw new Error(`grep requires pattern. Example: {"filePath":"${filepath}","pattern":"TODO"}`)
         const found = yield* grepFile(filepath, pattern)
         noteRead(ctx.sessionID, filepath, stat, false)
-        const output = repairNote + renderGrep(filepath, pattern, found.hits, found.truncated)
+        const output = repairNote + renderGrep(filepath, pattern, found.hits, found.truncated, found.coverage)
         return {
           title: `grep ${title}`,
           output,
           metadata: {
             preview: output.slice(0, 200),
-            truncated: found.truncated,
+            truncated: found.truncated || FileSearch.incomplete(found.coverage),
+            coverage: found.coverage,
+            coverageIncomplete: FileSearch.incomplete(found.coverage),
             loaded: loaded.map((item) => item.filepath),
             action: "grep",
             matches: found.hits.length,
@@ -753,14 +816,20 @@ export const ReadTool = Tool.define<
         }
       }
 
-      const file =
+      const file: LineResult =
         action === "tail"
-          ? yield* tailFile(filepath, params.limit ?? DEFAULT_TAIL)
-          : yield* clampRead(filepath, { limit: params.limit ?? DEFAULT_READ_LIMIT, offset: params.offset || 1 })
-      // Only a successful text window/tail establishes line grounding.
-      noteRead(ctx.sessionID, filepath, stat)
+          ? yield* tailFile(filepath, params.limit || DEFAULT_TAIL)
+          : yield* clampRead(filepath, { limit: params.limit ?? (params.columnOffset !== undefined ? 1 : DEFAULT_READ_LIMIT), offset: params.offset || 1, columnOffset: params.columnOffset, signal: ctx.abort })
+      const after = yield* statPath(fs, filepath)
+      if (!after || after.type !== "File" || ReadFilesystem.statFingerprint(after) !== ReadFilesystem.statFingerprint(stat)) {
+        throw new Error("File changed while it was being read; retry before relying on this content")
+      }
+      // The producer records freshness; only unclipped provider delivery
+      // registers complete line windows.
+      noteRead(ctx.sessionID, filepath, after)
+      const witness = lineWitness(filepath, after, file)
 
-      const rendered = renderWindow(filepath, file)
+      const rendered = renderWindow(filepath, file, undefined, ReadFilesystem.statFingerprint(after))
       yield* warm(filepath)
 
       let output = repairNote + (tsSource
@@ -781,6 +850,13 @@ export const ReadTool = Tool.define<
           loaded: loaded.map((item) => item.filepath),
           action: action === "tail" ? "tail" : "read",
           clamped: Boolean(file.clamped),
+          ...(witness ? { producedLineWindows: [witness] } : {}),
+          continuationRequiresCompletePage: true,
+          ...(file.tailBudgetClipped ? { tailBudgetClipped: true } : {}),
+          ...(rendered.continuation ? { continuation: rendered.continuation } : {}),
+          ...(rendered.nextOffset === undefined ? {} : { nextOffset: rendered.nextOffset }),
+          ...(file.columnOffset === undefined ? {} : { columnOffset: file.columnOffset }),
+          evidenceCoverage: file.partialLine || file.columnOffset !== undefined ? "partial-line" as const : "line-window" as const,
           ...(tsSource ? { detectedFileKind: "typescript-candidate", detection: "verified-text-not-video" } : {}),
           ...(tsTranslation ? { detectedFileKind: "qt-translation", detection: "xml-content-header" } : {}),
           ...healMeta,
@@ -791,6 +867,7 @@ export const ReadTool = Tool.define<
             lineStart: file.offset,
             lineEnd: rendered.last,
             totalLines: file.count,
+            lineCountComplete: !file.cut,
             truncated: rendered.truncated,
           },
         },
@@ -800,6 +877,13 @@ export const ReadTool = Tool.define<
     return {
       description: DESCRIPTION,
       parameters: Parameters,
+      observeUnclippedDelivery: (result: Tool.ExecuteResult<Metadata>, ctx: Tool.Context) => {
+        for (const witness of result.metadata.producedLineWindows ?? []) {
+          const current = globalReadCache.get(ctx.sessionID, witness.path)
+          if (!current?.exists || current.mtimeMs !== witness.mtimeMs || current.size !== witness.size) continue
+          globalReadCache.recordRead(ctx.sessionID, witness.path, witness.mtimeMs, witness.size, true, witness.range)
+        }
+      },
       formatValidationError: (error) => {
         const message = error instanceof Error ? error.message : String(error)
         if (message.includes("filePaths")) {

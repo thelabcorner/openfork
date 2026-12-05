@@ -2,6 +2,7 @@ export * as SessionMetadataOwnership from "./metadata-ownership"
 
 import { Option, Schema } from "effect"
 import { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
+import { Agent as AgentContract } from "@opencode-ai/schema/agent"
 
 /**
  * Root Session metadata is a V1 compatibility bag. Most keys are caller-owned,
@@ -18,6 +19,7 @@ export const Keys = {
   scheduledTaskID: "scheduledTaskID",
   scheduledTaskRunID: "scheduledTaskRunID",
   workerDelegation: "workerDelegation",
+  taskChild: "taskChild",
 } as const
 
 export interface WorkerDelegationModel {
@@ -45,6 +47,23 @@ export interface WorkerDelegationOrigin {
   readonly parentWorkerID?: string
 }
 
+/**
+ * Capability marker for an ordinary `Task`-created child Session that the
+ * human may continue directly. Unlike `workerDelegation`, this is NOT producer
+ * identity: the child remains an orchestration participant owned by its parent,
+ * and `isProducerOwned` deliberately excludes it. It exists only to bind a
+ * narrow interactive seam to the immutable agent/model/parent the Task runtime
+ * assigned, so a human turn cannot silently widen permissions or model routing.
+ */
+export interface TaskChildCapability {
+  /** Session that delegated this child. */
+  readonly parentSessionID: string
+  readonly agent: string
+  readonly model: WorkerDelegationModel
+  /** True only for supervisor-mode children. */
+  readonly supervised: boolean
+}
+
 type Metadata = Readonly<Record<string, unknown>>
 
 const immutableOriginKeys = [
@@ -54,6 +73,7 @@ const immutableOriginKeys = [
   Keys.scheduledTaskID,
   Keys.scheduledTaskRunID,
   Keys.workerDelegation,
+  Keys.taskChild,
 ] as const
 
 // Current special-agent producers attach these relation details alongside the
@@ -71,6 +91,78 @@ function clone(value: Metadata | undefined) {
 
 function stripImmutableOrigin(value: Record<string, unknown>) {
   for (const key of immutableOriginKeys) delete value[key]
+}
+
+/**
+ * Parse the interactive child capability without trusting arbitrary metadata.
+ * Presence of a malformed envelope is meaningful (fail-closed) but yields no
+ * capability, exactly like the protected delegated-worker envelope.
+ */
+export function taskChildCapability(value: Metadata | undefined): TaskChildCapability | undefined {
+  const raw = value?.[Keys.taskChild]
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return
+  const row = raw as Record<string, unknown>
+  const parentSessionID = stringField(row, "parentSessionID")
+  const agent = stringField(row, "agent")
+  const model = normalizeWorkerDelegationModel(row.model)
+  if (!parentSessionID || !agent || !model || typeof row.supervised !== "boolean") return
+  return { parentSessionID, agent, model, supervised: row.supervised }
+}
+
+/** Presence is fail-closed: a corrupt marker must not downgrade to a public Session. */
+export function hasTaskChildCapability(value: Metadata | undefined) {
+  return hasOwn(value, Keys.taskChild)
+}
+
+/**
+ * Is this child Session an ordinary Task child the human may prompt directly?
+ * Mixed/corrupt origins must not bypass a special-agent, scheduled, or protected
+ * delegated-worker fence.
+ */
+export function isHumanControllableTaskChild(value: Metadata | undefined) {
+  return (
+    !hasOwn(value, Keys.specialAgent) &&
+    !hasOwn(value, Keys.specialAgentOwnerKind) &&
+    !hasOwn(value, Keys.specialAgentOwnerID) &&
+    !hasScheduledTaskOrigin(value) &&
+    !hasWorkerDelegationOrigin(value) &&
+    taskChildCapability(value) !== undefined
+  )
+}
+
+/**
+ * The persisted marker is a claim about a particular child aggregate, not an
+ * authorization token that can be moved to another child or survive an agent
+ * reassignment. Check the actual Session relation at every UI projection and
+ * prompt admission. Current model selection is intentionally not compared:
+ * interactive users may choose another model for a subsequent turn.
+ */
+export function isHumanControllableTaskChildSession(input: {
+  readonly parentID?: string
+  readonly agent?: string
+  readonly metadata?: Metadata
+}) {
+  const capability = taskChildCapability(input.metadata)
+  return !!(
+    input.parentID &&
+    input.agent &&
+    !AgentContract.isSpecialAgentID(input.agent) &&
+    capability?.parentSessionID === input.parentID &&
+    capability.agent === input.agent &&
+    isHumanControllableTaskChild(input.metadata)
+  )
+}
+
+/**
+ * Compose the interactive child capability. Host-owned metadata wins over
+ * caller-provided extras by construction; callers cannot forge the binding.
+ */
+export function taskChild(input: TaskChildCapability & { readonly metadata?: Metadata }): Record<string, unknown> {
+  const { metadata, ...capability } = input
+  return {
+    ...metadata,
+    [Keys.taskChild]: structuredClone(capability),
+  }
 }
 
 /**
@@ -231,6 +323,15 @@ export function isProducerOwned(value: Metadata | undefined) {
 export function isHumanControllableWorker(value: Metadata | undefined) {
   // Mixed/corrupt origins must not bypass a special-agent or scheduler fence.
   return !isSpecialAgent(value) && !hasScheduledTaskOrigin(value) && workerDelegation(value) !== undefined
+}
+
+/**
+ * Any Session the human may prompt directly: a protected delegated worker or an
+ * ordinary Task child, but never a special-agent/scheduled/malformed transcript.
+ * Host-owned metadata always wins; this is a read-only projection, not authority.
+ */
+export function isHumanPromptableChild(value: Metadata | undefined) {
+  return isHumanControllableWorker(value) || isHumanControllableTaskChild(value)
 }
 
 /**

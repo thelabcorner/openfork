@@ -7,39 +7,80 @@ import { nodeProcessPort } from "@/claude/process"
 
 const PROVIDER_ID = "claude"
 
-let relay: CliLoginRelay | undefined
+/**
+ * A successful CLI-owned sign-in has no OpenFork credential material. This
+ * value is exported so the auth-storage boundary can be regression-tested
+ * without spawning a real Claude CLI.
+ */
+export const CLAUDE_AUTH_SUCCESS = { type: "success" as const, keyless: true as const }
 
-async function signedIn() {
-  // Login is an explicit active boundary, so it is safe to ask the official
-  // Agent SDK for the account-visible model catalog here. Failure is advisory:
-  // models.dev/emergency metadata remains available and inference is not gated.
-  // Do not make a successful auth callback wait up to the discovery timeout.
-  void refreshClaudeSubscriptionModels({ force: true, timeoutMs: 10_000 }).catch(() => false)
-  return { type: "success" as const, key: "claude" }
+let relay: CliLoginRelay | undefined
+let relayDirectory: string | undefined
+
+/**
+ * Refresh the account-visible model catalog after an explicit CLI login.
+ * This is deliberately fire-and-forget: the auth callback must not wait for a
+ * Claude process. The CLI owns the account; OpenFork only records a non-secret
+ * account fingerprint so one account's catalog cannot be reused for another.
+ */
+async function refreshAfterLogin() {
+  const { checkAvailability } = await import("@/claude/availability")
+  const report = await checkAvailability({ process: nodeProcessPort }).catch(() => undefined)
+  await refreshClaudeSubscriptionModels({
+    force: true,
+    timeoutMs: 10_000,
+    ...(report?.accountFingerprint ? { accountFingerprint: report.accountFingerprint } : {}),
+  }).catch(() => false)
+}
+
+function signedIn() {
+  void refreshAfterLogin().catch(() => {})
+  // The CLI performed and stored the credential. Never return a placeholder
+  // key here: ProviderAuth would persist it as an OpenFork API credential,
+  // incorrectly connecting the native `claude` provider to Claude API-key auth.
+  return CLAUDE_AUTH_SUCCESS
 }
 
 function relayFor(directory: string) {
   const binaryPath = resolveCliPath() ?? "claude"
-  if (!relay) {
+  // A sign-in relay is bound to the CLI cwd that started it. Reusing a relay
+  // from another project would carry that project's Claude settings into a
+  // later login, so a directory change replaces the transient relay.
+  if (!relay || relayDirectory !== directory) {
+    relay?.cancel()
     relay = new CliLoginRelay({
       process: nodeProcessPort,
       binaryPath,
       cwd: directory,
     })
+    relayDirectory = directory
   }
   return relay
 }
 
-function alreadySignedInResponse() {
+function alreadySignedInResponse(report?: {
+  account?: { email?: string; orgName?: string; orgId?: string }
+}) {
   return {
     url: "",
-    instructions:
-      "Claude Code CLI is already signed in. Click Complete — or sign in from a terminal instead with `claude auth login --claudeai`.",
+    instructions: signedInInstructions(report?.account),
     method: "auto" as const,
     async callback() {
       return signedIn()
     },
   }
+}
+
+/**
+ * Show the currently bound CLI account so users can confirm which subscription
+ * the native provider will use. Only non-secret identity metadata is rendered.
+ */
+export function signedInInstructions(account?: { email?: string; orgName?: string; orgId?: string }): string {
+  const identity = account?.email?.trim() || account?.orgName?.trim() || account?.orgId?.trim()
+  if (!identity) {
+    return "Claude Code CLI is already signed in. Click Complete — or sign in from a terminal instead with `claude auth login --claudeai`."
+  }
+  return `Claude Code CLI is already signed in as ${identity}. Click Complete — or sign in from a terminal instead with \`claude auth login --claudeai\`.`
 }
 
 function manualInstallResponse(launchMessage: string) {
@@ -97,7 +138,7 @@ export function buildClaudeAuthMethods(cliPresent: boolean, directory: string) {
         async authorize() {
           const { checkAvailability } = await import("@/claude/availability")
           const detection = await checkAvailability({ process: nodeProcessPort })
-          if (detection.loggedIn) return alreadySignedInResponse()
+          if (detection.loggedIn) return alreadySignedInResponse(detection)
           if (detection.readiness === "missing-cli") {
             const install = await installCli({ process: nodeProcessPort, cwd: directory })
             if (!install.ok) return manualInstallResponse(install.message ?? "Claude CLI install failed")
@@ -119,7 +160,7 @@ export function buildClaudeAuthMethods(cliPresent: boolean, directory: string) {
       async authorize() {
         const { checkAvailability } = await import("@/claude/availability")
         const detection = await checkAvailability({ process: nodeProcessPort })
-        if (detection.loggedIn) return alreadySignedInResponse()
+        if (detection.loggedIn) return alreadySignedInResponse(detection)
         return relayOrFallback(relayFor(directory))
       },
     },

@@ -231,6 +231,17 @@ export class ControlSessionManager {
     return session.withPermit(async (handle) => fn(handle.send, handle.sendCleanup), waitMs)
   }
 
+  /** Lazily subscribe to CDP events for a single, previously authorized guest.
+   * The session's existing callback ownership remains authoritative; no
+   * competing debugger attachment, transport or native Messaging host. */
+  onTabDebuggerEvent(
+    tabId: string,
+    wc: WebContentsLike,
+    callback: (method: string, params: Record<string, unknown>) => void,
+  ): () => void {
+    return this.obtain(tabId, wc).onDebuggerMessage(callback)
+  }
+
   detach(webContentsId: number): Promise<void> {
     const session = this.sessions.get(webContentsId)
     if (!session) return Promise.resolve()

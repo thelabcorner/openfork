@@ -342,7 +342,6 @@ describe("OxpProcess", () => {
       action: "start",
       rootID: root.id,
       argv: [process.execPath, "-e", "process.stdout.write('argv-wins')"],
-      command: "this command must never execute",
       shell: "ignored-shell",
       mode: "foreground",
       yieldMs: 5_000,
@@ -351,9 +350,17 @@ describe("OxpProcess", () => {
     })
     expect(start.output).toBe("argv-wins")
     expect(start.metadata).toMatchObject({
-      transportIgnored: ["command", "shell", "timeoutMs", "maxBytes"],
+      transportIgnored: ["shell", "timeoutMs", "maxBytes"],
     })
+    expect(start.metadata?.transportWarning).toContain("does not terminate the process")
 
+    const conflict = yield* proc.execute({
+      action: "start",
+      rootID: root.id,
+      argv: [process.execPath, "-e", "process.stdout.write('must not start')"],
+      command: "this command must never execute",
+    }).pipe(Effect.flip)
+    expect(conflict._tag).toBe("OXP_INVALID_ARGUMENT")
     const handle = (start.structured as { handle: string }).handle
     const wait = yield* proc.execute({
       action: "wait",
@@ -966,6 +973,13 @@ describe("OxpProcess", () => {
       polled = yield* proc.execute({ action: "poll", handle, offset: 0, maxBytes: 64 })
     }
     expect(polled.output).toBe("argv🙂")
+    const second = yield* proc.execute({ action: "write", handle, chars: " again" })
+    expect(second.metadata).toMatchObject({ stdinBytesAccepted: 6, childConsumptionConfirmed: false })
+    for (let attempt = 0; attempt < 20 && polled.output !== "argv🙂 again"; attempt++) {
+      yield* Effect.sleep("50 millis")
+      polled = yield* proc.execute({ action: "poll", handle, offset: 0, maxBytes: 64 })
+    }
+    expect(polled.output).toBe("argv🙂 again")
     yield* proc.execute({ action: "kill", handle })
   }))
 
@@ -1010,15 +1024,26 @@ describe("OxpProcess", () => {
     })
     const handle = (started.structured as { handle: string }).handle
 
-    const blocked = yield* proc.execute({
-      action: "write",
-      handle,
-      chars: "x".repeat(256 * 1024),
-      timeoutMs: 100,
-    }).pipe(Effect.flip)
+    // Pipe capacity is OS/runtime-dependent. A single write can fit in the
+    // transport buffer even though the child never consumes stdin.
+    const blocked = yield* Effect.gen(function* () {
+      for (let i = 0; i < 16; i++) {
+        const result = yield* proc.execute({
+          action: "write",
+          handle,
+          chars: "x".repeat(256 * 1024),
+          timeoutMs: 100,
+        }).pipe(
+          Effect.map((receipt) => ({ ok: true as const, receipt })),
+          Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+        )
+        if (!result.ok) return result.error
+        expect(result.receipt.metadata).toMatchObject({ stdinBytesAccepted: 256 * 1024, childConsumptionConfirmed: false })
+      }
+      throw new Error("Non-reading child accepted 4 MiB of stdin without observable backpressure")
+    }).pipe(Effect.ensuring(proc.execute({ action: "kill", handle }).pipe(Effect.ignore)))
     expect(blocked._tag).toBe("OXP_TIMEOUT")
     expect(blocked.metadata).toMatchObject({ ambiguous: true })
-    yield* proc.execute({ action: "kill", handle })
   }), { timeout: 10_000 })
 
 

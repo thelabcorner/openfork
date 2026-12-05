@@ -43,6 +43,7 @@ describe("accounting lazy-tool context budgets", () => {
         modelProfile: () => Effect.succeed({ models: [] }),
         pricingCatalog: () => Effect.succeed({ models: [] }),
         sessionContext: () => Effect.succeed(undefined),
+        sessionUsage: (sessionID) => Effect.die("quota usage fixture must not read session usage (" + sessionID + ")"),
         recordMaintenance: () => Effect.void,
       })
       const quotaTool = yield* Effect.gen(function* () {
@@ -333,6 +334,7 @@ describe("tool.usage", () => {
       modelProfile: () => Effect.succeed({ models: [] }),
       pricingCatalog: () => Effect.succeed({ models: [] }),
       sessionContext: () => Effect.succeed(undefined),
+      sessionUsage: (sessionID) => Effect.die("quota usage fixture must not read session usage (" + sessionID + ")"),
       workload: () => Effect.die("unused"),
       recordMaintenance: () => Effect.void,
     })
@@ -398,6 +400,7 @@ describe("tool.usage", () => {
             other: 0,
           },
         }),
+      sessionUsage: (sessionID) => Effect.die("quota usage fixture must not read session usage (" + sessionID + ")"),
       recordMaintenance: () => Effect.void,
     })
 

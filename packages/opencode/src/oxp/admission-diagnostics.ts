@@ -10,8 +10,7 @@ import { createLatencyHistogram, type LatencySnapshot } from "./latency-histogra
  * Phase ownership:
  * - prepare: bounded request shaping, config lookup and correlation hashing
  * - activityTransaction: the isolated activity lane's BEGIN IMMEDIATE and
- *   atomic invocation/counter writes (wrapped by the optional-admission
- *   deadline)
+ *   atomic invocation/counter writes (mandatory admission deadline)
  * - links: separate atomic lineage pages only when initial links were not
  *   admitted in the begin transaction
  * - historyAdmission: the durable EventV2 history projection required before
@@ -75,8 +74,9 @@ const histograms = new Map<Phase, ReturnType<typeof createLatencyHistogram>>(
 )
 const counters = Object.fromEntries(COUNTERS.map((counter) => [counter, 0])) as Record<Counter, number>
 
-/** Optional-admission deadline, mirrored from the recorder's bounded attempt. */
-export const ADMISSION_DEADLINE_MS = 650
+/** Mandatory invocation admission and optional attribution have distinct budgets. */
+export const ADMISSION_DEADLINE_MS = 5_000
+export const OPTIONAL_WRITE_DEADLINE_MS = 650
 
 function finiteNonNegative(value: number) {
   return Number.isFinite(value) && value >= 0
@@ -100,6 +100,7 @@ export function noteFailure(phase: Phase) {
 export interface Snapshot {
   readonly deadlines: {
     readonly admissionDeadlineMs: number
+    readonly optionalWriteDeadlineMs: number
     readonly lateSuccess: number
     readonly deadlineExceeded: number
   }
@@ -114,6 +115,7 @@ export function snapshot(): Snapshot {
   return Object.freeze({
     deadlines: Object.freeze({
       admissionDeadlineMs: ADMISSION_DEADLINE_MS,
+      optionalWriteDeadlineMs: OPTIONAL_WRITE_DEADLINE_MS,
       lateSuccess: counters.lateSuccess,
       deadlineExceeded: counters.deadlineExceeded,
     }),

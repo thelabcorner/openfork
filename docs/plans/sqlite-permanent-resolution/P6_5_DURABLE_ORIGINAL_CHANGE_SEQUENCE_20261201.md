@@ -1,0 +1,78 @@
+# P6.5 — Transactional monotonic original OXP change-sequence + offline migration drift fence
+
+**Checkpoint:** December 1, 2026. **SOURCE-ONLY, NOT INSTALLED.** Objective: advance the permanent original OpenFork OXP native Session SQLite WAL repair without turning a live, volatile listener or a SQL row count into false proof of a complete original history stream.
+
+## Concrete P6.4 defect closed
+
+P6.4 was a bounded source-only private EventV2 invalidation feed with a COUNT(event) check to detect lost post-COMMIT notifications. **Two committed original changes can preserve COUNT exactly**: insert one EventV2 row, delete another; update an existing event payload; rename/archive a parent activity with no original EventV2 phase; or delete and reinsert a canonical row. On those paths the P6.4 subscriber could incorrectly replay an apparently complete ring despite committed history/projection drift. External signed migrations and offline copies also need to reject a prepared target that was changed and later restored to byte-identical source rows; row fingerprints alone cannot detect that transient intervening operation.
+
+## Durable SQLite implementation, isolated from native Session
+
+**Two deliberately separate Core modules:** pure reviewed SQLite DDL in `packages/core/src/oxp-activity/ledger-change-sequence-ddl.ts`, and generation/Flock-checked live reads in `packages/core/src/oxp-activity/ledger-change-sequence.ts`. The pure DDL leaf imports **no** Effect, Database or live owner. This removes a circular `dispatch → change-sequence → domain → ledger-database → schema → dispatch` source dependency before it could become a startup-order defect.
+
+- Private supplementary `oxp_ledger_change_sequence` table has exactly one optional lazily initialized ID=1 row with two unsigned, JS-safe, monotonically increasing 64-bit SQLite INTEGER counters: **`event_revision`** and **`projection_revision`**. The empty PREPARED target reads as (0,0). No activity IDs, invocation IDs, tool names, correlation, credentials, paths, arguments or original EventV2 `data` are stored in this table.
+- **Physical AFTER INSERT/UPDATE/DELETE SQLite triggers** for `event` increment `event_revision`. Equivalent triggers on canonical OXP activity, invocation, correlation, history payload/snapshot/detail, links, OXP original outbox, ledger dispatch claims and retired invocation IDs increment `projection_revision`. Every increment is executed in the **SAME SQLite transaction as the original mutation**, on the privately owned OXP ledger only. A failed/rolled-back original transaction rolls back its revision increments; native Session SQL is untouched.
+- A one-row UPSERT is implemented as `UPDATE` then `INSERT ... WHERE NOT EXISTS` inside the trigger body, so the first actual history mutation can initialize the row without requiring a divergent HTTP-specific seed or a new installed native migration. Reviewable SQL `BEFORE DELETE` / regress / duplicate-insert triggers reject reset, rollback, replacement or duplicate authority; SQLite CHECK constraints reject out-of-range safe integers. A direct `INSERT OR REPLACE` of the revision row is rejected.
+- The new canonical pure `OxpLedgerChangeSequenceDDL.REVIEWED_DDL` is included in existing `OxpLedgerDispatch.REVIEWED_DDL`, not the native Session source migrations. `OxpLedgerSchema.reviewedSnapshot()` now checks that **every canonical `oxp_*` source table** has a private revision trigger; a future Core migration cannot silently create an unobserved OXP projection table and falsely certify global replay. A dedicated test rejects such an unknown table. This causes **every existing** `OxpLedgerSchema.prepareOffline`, `requireCanonicalSchema`, startup owner gate, offline copy, rollback schema proof and disposable fixture based on the canonical supplementary list to require precisely the new physical schema/triggers. No runtime automatic migration is introduced. An old/private target without this exact new manifest is intentionally refused, not upgraded in place.
+- `OxpLedgerChangeSequence.read(domain)` binds the exact P6 owner/Flock/physical ledger, does `requireActive` before/after the SQL row inside one private read transaction, and enforces JS-safe monotonic values. The caller cannot supply native `Database.Service` or forge a matching filename/manifest without a real private owner.
+
+## P6.4 source feed strengthened (safety over apparent liveness)
+
+`packages/opencode/src/server/routes/instance/httpapi/handlers/ledger-original-event-feed.ts` now reads this **durable private change vector** instead of `COUNT(event)` + `PRAGMA data_version`.
+
+- A durable EventV2 admitted/progress/settled INSERT adds exactly **one** `event_revision` increment. A matching original typed post-COMMIT notification adds one temporary `durableNotified` count. A missing notification, EventV2 UPDATE/DELETE, or count-neutral insert/delete produces an exact mismatch and mandates `snapshot_required` with a rotated transport epoch. No invented event or re-dispatch is allowed.
+- There is **no proven one-to-one mapping** between canonical parent/invocation/dispatch SQL mutations and all legacy non-durable `oxpActivity.*` notifications. Consequently ANY `projection_revision` drift also mandates a fresh, independently authorized P6.1 private activity snapshot. The prior ring may still emit **scalar volatile-only updates** during stable revision windows, but it no longer falsely certifies complete event replay after a normal OXP admission. This conservative limitation is deliberate; a release-level monotonic per-change outbox is still required to optimize incremental global SSE/ACP/Desktop replay without frequent full hydration.
+- The source's exact PRIVATE revision snapshot is checked after asynchronous principal revalidation and before response release. It remains an **unmounted source-only candidate**, not an actual global SSE route; native Session events and all non-OXP compatibility traffic remain in their installed native stream.
+
+## P5 prepared copy / rollback compatibility
+
+`packages/core/src/oxp-activity/ledger-offline-copy.ts` now requires that a **fresh PREPARED** target's private change vector equals (0,0). A target that was once used and then completely erased fails before copy, even if every OXP history and dispatch row appears empty.
+
+During source-to-prepared copy, original native OXP rows are inserted into the new private ledger under the existing dual WAL fences. The new private physical triggers increment their counters in that same PREPARED copy transaction. The converter calculates the **exact expected counter values** from the reviewed source copy report: one event increment per copied OXP EventV2 row and one projection increment per copied canonical original OXP table row. It verifies the counters **before COMMIT**, then `verifyPrepared` checks those **same exact expected values** again under fresh dual WAL locks. Thus a postcopy change that is later fully reverted, preserving source/target row contents and all row hashes, invalidates the otherwise valid prepared copy receipt.
+
+Existing `OxpLedgerRollbackFence.assertLedger` and `OxpLedgerBackupProof.snapshot` already compare the complete reviewed schema and every stored private table/row (including the new scalar sequence), so the new supplementary DDL inherits their fail-closed structural/byte parity checks. This is **not** a signed migration coordinator, backup authenticity proof, permanent old-binary exclusion, live cutover or permission to roll back an installed host.
+
+## Real Windows disposable acceptance
+
+- Original WAL forcibly `BEGIN IMMEDIATE` locked: actual private Core original EventV2 admission and invocation metadata advance the independent change counters with no native Session OXP write; an interrupted SQL transaction rolls its revision back.
+- **Count-neutral adversarial transaction:** original EventV2 INSERT and DELETE in a single committed private transaction yield the **same** `COUNT(*)` but advance `event_revision` exactly twice, forcing a new-epoch `snapshot_required` even with no live listener callback. A separate parent-only PATCH advances `projection_revision` with no new EventV2 and forces the same repair. No original sensitive payload escapes.
+- Direct SQLite attempts to delete, regress or replace the revision authority fail by SQL triggers. PREPARED/retired/expired generation cannot lend a revision reader authority; no native fallback.
+- Offline migration destination that was inserted into and then fully erased, leaving zero invocations/retired IDs, now fails freshness. A copied target whose parent was changed and restored to precisely the old value now fails re-verification by its exact durable revision despite source/target row hashes agreeing.
+- Existing P6.4 tests updated to the stronger contract: ordinary committed parent/invocation mutations require snapshot reconciliation, whereas scalar **volatile-only** updates on a stable private revision still replay with normal bounded monotonic transport cursors. Existing real `OxpServer` source-only file write/read integration now requires snapshot instead of accepting unsupported volatile-only proof.
+- All tests operate only in disposable Windows Temp SQLite files. Native installed OpenFork OXP remains unchanged and can still report `SQLITE_BUSY`, `OXP_ACTIVITY_TIMEOUT`, or `OXP_HISTORY_UNAVAILABLE`.
+
+## Pending release-critical work
+
+1. A real **durable per-change original OXP semantic outbox** or equivalent incremental proof (including privacy erasure and after-commit notifications) is still necessary for efficient global SSE and ACP/Desktop replay without mandatory hydration at each structural change. The two scalar counters are durable/monotonic but do NOT by themselves provide event payloads, individual mutation identities or a native Session + private OXP merged stream.
+2. Original HTTP/SSE/ACP/Desktop, attribution, original event headers, capture/transcript erasure and all consumer routing need ONE signed/verified source generation and real remote principal authentication. No P6.5 module has been mounted into installed routes or the original native tunnel.
+3. The P5 signed offline migration and old-native-binary writer exclusion, P7 separate native Session permit-owner remediation, crash-safe rollback and actual installer/on-device acceptance remain open. Do not activate isolated producers/consumers independently.
+4. Performance of 30+ short private SQLite triggers on the long-run original OXP write path, replay hydration frequency, and passive cross-process original readers still require release-level sustained benchmarks. No performance or reliability claims about installed native OXP are made.
+5. Preserve unrelated dirty worktrees; do not stage/commit/push this source-only change without project owner/coordinator approval.
+
+## Final executed Windows source validation
+
+The commands below completed in the actual Windows checkout. **All files are disjoint across the five suites**. Focused P6.5 runs (11/11 source feed, 17/17 focused offline copy) are **subsets** and are NOT added again. These are disposable injected private-ledger proofs, not installed OXP acceptance.
+
+| Package | Actual tested files / gate | Passed | Assertions | Exit |
+| --- | --- | ---: | ---: | ---: |
+| `packages/opencode` | `bun test test/server/oxp-ledger-original-event-feed-20261201.test.ts test/server/oxp-ledger-http-inspection-20261130.test.ts test/server/oxp-ledger-history-read-20261130.test.ts test/server/oxp-ledger-original-event-headers-20261201.test.ts test/server/oxp-invocation-history.test.ts --timeout 150000` | **79** | **488** | **0** |
+| `packages/opencode` | `bun test test/oxp/oxp-isolated-ledger-real-dispatch-20261130.test.ts test/oxp/oxp-ledger-claim-authority-20261201.test.ts test/oxp/session.test.ts test/oxp/server.test.ts test/oxp/request.test.ts test/oxp/worker.test.ts --timeout 150000` | **143** | **1,803** | **0** |
+| `packages/core` | `bun test test/oxp-ledger-offline-copy-e2e-20261129.test.ts test/oxp-ledger-offline-copy-denial-20261129.test.ts test/oxp-ledger-postcopy-drift-fence-20261130.test.ts test/oxp-ledger-signed-provenance-20261130.test.ts --timeout 150000` | **24** | **97** | **0** |
+| `packages/core` | `bun test test/oxp-ledger-private-backup-capture-20261130.test.ts test/oxp-ledger-private-signed-backup-20261130.test.ts test/oxp-ledger-rollback-replay-fence-20261130.test.ts --timeout 150000` | **28** | **108** | **0** |
+| `packages/core` | `bun test test/oxp-ledger-private-domain-20261130.test.ts test/oxp-ledger-call-adapter-20261130.test.ts test/oxp-ledger-owner-fence-20261129.test.ts --timeout 150000` | **25** | **141** | **0** |
+
+**Total: 299 DISTINCT passing tests, 2,637 assertions, ZERO failures across 21 non-overlapping test files.**
+
+- **OpenCode TS:** `packages/opencode bun run typecheck`, `tsgo --noEmit` exit **0** on final P6.5 modified source and tests.
+- **Core TS:** `packages/core bun run typecheck` exit **2** solely for the **previously known unrelated** `test/migration-checksum.test.ts:17 TS2769` (a broad `string` against the auto-generated migration checksum literal union). No new P6.5 source errors were reported. Do NOT claim Core typecheck fully green.
+- **Scoped whitespace/graph QA:** `git diff --check --` all **thirteen** P6.5 source/test/docs paths **exit 0**. A separate Bun UTF-8 trailing-whitespace/final-newline scan of **all 13 paths, including untracked files that Git diff skips**, found **ZERO issues**. The pure DDL leaf and fail-closed future-schema table coverage gate were included.
+- **Shared dirty worktree preserved:** Final scoped `git summary` confirms precisely these **13** source/test/docs paths remain untracked/dirty on `main`, without touching unrelated agents' changes. **No stage, commit, push, production SQLite mutation, currently installed OpenFork repair, migration activation or installer.**
+
+**Source-level P6.5 completed. Permanent original installed OXP recovery remains OPEN.** The remaining release-critical dependency is a bounded, privacy-safe semantic per-change durable original OXP outbox plus unified native/global SSE/ACP/Desktop routing, signed and independently verified P5 source-to-private migration, durable exclusion of old native writers, P7 native Session permit-owner remediation, real authenticated principals/erasure/rollback and installed acceptance.
+
+
+## P6.6 follow-on: durable anonymous change journal (December 1, 2026)
+
+The P6.5 counters are retained unchanged as the **irreversible global replay floor**. [P6.6 source-only change journal](P6_6_PRIVATE_DURABLE_CHANGE_JOURNAL_20261201.md) now uses their rollback-atomic sum as a globally ordered SQL sequence, recording one **ID-free category/operation** row per canonical original EventV2/OXP SQL mutation. Entries retain no activity/Session/invocation ID and are physically bounded to 2,048 records. An independently authenticated GLOBAL original-history principal may page this journal using a process-restart-stable pinned-generation cursor. P5 prepared copy/verification additionally checks the **exact bounded journal row sequence** rather than trusting P6.5 counters and row fingerprints alone.
+
+This **supersedes the previously open durable per-change counterexample** but does NOT complete a semantic per-activity original EventV2 replay stream, global native+private SSE merge, installed OXP host cutover or old-native-writer exclusion. The P6.5 test matrix above belongs to its historical checkpoint, not to the modified P6.6 DDL; only the separate P6.6 full regression run may claim P6.6 acceptance.

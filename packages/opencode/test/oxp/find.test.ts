@@ -265,6 +265,26 @@ describe("OxpFind", () => {
     }),
   )
 
+  it.live("reports oversized match omissions and displays late matches in bounded previews", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const find = yield* OxpFind.Service
+    const rootDir = path.join(suite, "workspace")
+    yield* Effect.promise(() => fs.mkdir(rootDir))
+    yield* Effect.promise(() => fs.writeFile(path.join(rootDir, "large.txt"), "x".repeat(4 * 1024 * 1024) + "OMITTED\n" + "😀".repeat(2500) + "VISIBLE\n"))
+    const root = yield* roots.approve(rootDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ read: true })
+    const zero = yield* find.execute({ rootID: root.id, path: "large.txt", grep: "OMITTED" })
+    expect(zero.metadata).toMatchObject({ count: 0, coverageIncomplete: true, complete: false, truncated: true })
+    expect(zero.output).toContain("Absence is not established")
+    expect(zero.output).not.toContain("No files found")
+    const visible = yield* find.execute({ rootID: root.id, path: "large.txt", grep: "VISIBLE" })
+    expect(visible.output).toContain("VISIBLE")
+    expect(visible.output).toContain("partial line preview from column 4801")
+    expect(visible.output).not.toContain("�")
+  }))
+
   it.live(
     "requires live read authority rather than treating discovery or a root grant as execution authority",
     Effect.gen(function* () {

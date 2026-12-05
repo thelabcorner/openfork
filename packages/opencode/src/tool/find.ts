@@ -11,17 +11,22 @@ import * as Tool from "./tool"
 
 export const Parameters = Schema.Struct({
   glob: Schema.optional(Schema.String).annotate({
-    description: "Glob pattern for finding files by path/name. Set exactly one of glob or grep.",
+    description: "Path/name search pattern when grep is absent; file filter when grep is present.",
   }),
   grep: Schema.optional(Schema.String).annotate({
-    description: "Regex pattern for searching file contents. Set exactly one of grep or glob.",
+    description: "Content search pattern; optionally combine with glob or include for a file filter. Native default is regex for compatibility; specify syntax:literal for exact text.",
   }),
   path: Schema.optional(Schema.String).annotate({
     description: "Directory to search, or an exact file path for grep. Defaults to the current working directory.",
   }),
   include: Schema.optional(Schema.String).annotate({
-    description: 'Grep-only file filter such as "*.js" or "*.{ts,tsx}".',
+    description: 'Grep-only alias for glob such as "*.js" or "*.{ts,tsx}". If both are present they must agree.',
   }),
+  syntax: Schema.optional(Schema.Literals(["literal", "regex"])).annotate({
+    description: "Content search only: literal exact text or regex (native default). Specify explicitly for portable native/OXP behavior.",
+  }),
+  offset: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100000 }))).annotate({ description: "Zero-based result offset; copy nextOffset to continue the same live query." }),
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1000 }))).annotate({ description: "Maximum results (default 100)." }),
 })
 
 type Params = Schema.Schema.Type<typeof Parameters>
@@ -45,9 +50,9 @@ function usageError(detail: string, note = false): Error {
   return new Error(
     [
       detail,
-      "Accepted fields: glob | grep (exactly one), plus optional path and grep-only include.",
+      "Accepted fields: glob (path search), grep (content search), or grep + glob (filtered content search); optional path, grep-only include and syntax.",
       '  glob — find files by path/name, e.g. {"glob":"**/*.ts","path":"packages/opencode/src"}',
-      '  grep — search file contents with a regex, e.g. {"grep":"someRegex","include":"*.ts","path":"packages"}',
+      '  grep — search file contents, e.g. {"grep":"some text","glob":"*.ts","syntax":"literal","path":"packages"}',
       ...(note ? [PATTERN_NOTE] : []),
     ].join("\n"),
   )
@@ -57,17 +62,16 @@ function resolveAction(params: Params): Action {
   const hasGlob = hasText(params.glob)
   const hasGrep = hasText(params.grep)
   const hasInclude = hasText(params.include)
-  if (hasGlob && hasGrep) {
-    if (hasInclude) return "grep"
-    throw usageError("find received both glob and grep; pass exactly one search mode per call.")
+  if (hasGrep && hasGlob && hasInclude && params.glob !== params.include) {
+    throw usageError("grep glob/include filters conflict; use one filter or the same pattern in both fields.")
   }
   if (!hasGlob && !hasGrep) {
     throw usageError("find received neither glob nor grep; one search mode is required.", true)
   }
-  if (hasGlob && hasInclude) {
-    throw usageError('"include" only filters grep results; it cannot be combined with glob.')
+  if (!hasGrep && (hasInclude || params.syntax !== undefined)) {
+    throw usageError('"include" and "syntax" are only valid for content search (grep).')
   }
-  return hasGlob ? "glob" : "grep"
+  return hasGrep ? "grep" : "glob"
 }
 
 export const FindTool = Tool.define<
@@ -96,21 +100,28 @@ export const FindTool = Tool.define<
               : {
                   pattern: params.grep,
                   ...(hasText(params.path) ? { path: params.path } : {}),
-                  ...(hasText(params.include) ? { include: params.include } : {}),
+                  ...(hasText(params.glob) ? { include: params.glob } : hasText(params.include) ? { include: params.include } : {}),
+                  ...(params.syntax === undefined ? {} : { syntax: params.syntax }),
                 }
+           if (params.offset !== undefined) args.offset = params.offset
+           if (params.limit !== undefined) args.limit = params.limit
 
           yield* plugin.trigger(
             "tool.execute.before",
             { tool: target.id, sessionID: ctx.sessionID, callID: ctx.callID },
             { args },
           )
-          const result = yield* target.execute(args, ctx)
+          // Delegate to the decoded semantic leaf; only the outer Find wrapper
+          // owns provider projection/retention. Preserve legacy permission keys.
+          if (!Tool.hasSemantic(target)) throw new Error("Find search leaf has no semantic executor")
+          const result = yield* target.semantic(args, ctx)
           const output = {
             ...result,
             metadata: {
               ...result.metadata,
               action,
               delegatedTool: target.id as Action,
+              ...(action === "grep" ? { syntax: params.syntax ?? "regex", ...(args.include === undefined ? {} : { fileFilter: args.include }) } : {}),
             },
           } satisfies Tool.ExecuteResult<Metadata>
           yield* plugin.trigger(

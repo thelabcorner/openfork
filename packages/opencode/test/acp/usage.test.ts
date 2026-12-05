@@ -1,56 +1,32 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionNotification } from "@agentclientprotocol/sdk"
-import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { UsageService } from "@/acp/usage"
 import { Provider } from "@/provider/provider"
-import { Effect, Layer } from "effect"
-import { it } from "../lib/effect"
+import { Effect } from "effect"
 
-const assistant = (
-  input: Partial<UsageService.AssistantMessage> & Pick<UsageService.AssistantMessage, "cost">,
-): UsageService.SessionMessage => ({
-  info: {
-    role: "assistant",
-    providerID: "anthropic",
-    modelID: "claude-sonnet",
-    tokens: {
-      input: 10,
-      output: 20,
-      reasoning: 0,
-      cache: { read: 0, write: 0 },
-    },
-    ...input,
+const providerID = ProviderV2.ID.make("anthropic")
+const modelID = ModelV2.ID.make("claude-sonnet")
+
+const assistant = (input: Partial<UsageService.AssistantMessage> = {}): UsageService.AssistantMessage => ({
+  role: "assistant",
+  providerID: "anthropic",
+  modelID: "claude-sonnet",
+  cost: 1,
+  tokens: {
+    input: 10,
+    output: 20,
+    reasoning: 0,
+    cache: { read: 0, write: 0 },
   },
+  ...input,
 })
 
-const user = (): UsageService.SessionMessage => ({
-  info: { role: "user" },
-})
-
-const assistantWithoutProvider = (): UsageService.SessionMessage => ({
-  info: {
-    role: "assistant",
-    modelID: "claude-sonnet",
-    cost: 1,
-    tokens: {
-      input: 10,
-      output: 20,
-      reasoning: 0,
-      cache: { read: 0, write: 0 },
-    },
-  },
-})
-
-const model = (providerID: ProviderV2.ID, modelID: ModelV2.ID, context: number): Provider.Model => ({
+const model = (context: number): Provider.Model => ({
   id: modelID,
   providerID,
-  api: {
-    id: modelID,
-    url: "https://example.com",
-    npm: "@ai-sdk/openai-compatible",
-  },
+  api: { id: modelID, url: "https://example.com", npm: "@ai-sdk/openai-compatible" },
   name: modelID,
   family: "test",
   capabilities: {
@@ -62,68 +38,34 @@ const model = (providerID: ProviderV2.ID, modelID: ModelV2.ID, context: number):
     output: { text: true, audio: false, image: false, video: false, pdf: false },
     interleaved: false,
   },
-  cost: {
-    input: 0,
-    output: 0,
-    cache: { read: 0, write: 0 },
-  },
-  limit: {
-    context,
-    output: 4096,
-  },
+  cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+  limit: { context, output: 4096 },
   status: "active",
   options: {},
   headers: {},
   release_date: "2026-01-01",
 })
 
-const providers = (context = 128_000): Record<ProviderV2.ID, Provider.Info> => {
-  const providerID = ProviderV2.ID.make("anthropic")
-  const modelID = ModelV2.ID.make("claude-sonnet")
-  return {
-    [providerID]: {
-      id: providerID,
-      name: "Anthropic",
-      source: "config",
-      env: [],
-      options: {},
-      models: {
-        [modelID]: model(providerID, modelID, context),
-      },
-    },
-  }
-}
-
-const fakeLayer = (input: {
-  readonly messages?: Effect.Effect<readonly UsageService.SessionMessage[], unknown>
-  readonly providers?: (directory: string) => Effect.Effect<Record<ProviderV2.ID, Provider.Info>, unknown>
-}) =>
-  LayerNode.compile(UsageService.node, [
-    [
-      UsageService.messageLoaderNode,
-      Layer.succeed(
-        UsageService.MessageLoader,
-        UsageService.MessageLoader.of({
-          messages: () => input.messages ?? Effect.succeed([]),
-        }),
-      ),
-    ],
-    [
-      UsageService.contextLimitLoaderNode,
-      Layer.succeed(
-        UsageService.ContextLimitLoader,
-        UsageService.ContextLimitLoader.of({
-          providers: input.providers ?? (() => Effect.succeed(providers())),
-        }),
-      ),
-    ],
-  ])
+const providers = (context = 128_000): Record<ProviderV2.ID, Provider.Info> => ({
+  [providerID]: {
+    id: providerID,
+    name: "Anthropic",
+    source: "config",
+    env: [],
+    options: {},
+    models: { [modelID]: model(context) },
+  },
+})
 
 const connection = (updates: SessionNotification[]) => ({
   sessionUpdate(params: SessionNotification) {
     updates.push(params)
     return Promise.resolve()
   },
+})
+
+const projection = (input?: UsageService.Projection) => ({
+  load: () => Effect.succeed(input),
 })
 
 describe("acp usage", () => {
@@ -148,171 +90,195 @@ describe("acp usage", () => {
     })
   })
 
-  test("omits optional token fields when they are zero", () => {
-    expect(
-      UsageService.buildUsage({
-        cost: 0,
-        tokens: {
-          input: 3,
-          output: 4,
-          reasoning: 0,
-          cache: { read: 0, write: 0 },
-        },
-      }),
-    ).toEqual({
-      inputTokens: 3,
-      outputTokens: 4,
-      totalTokens: 7,
-    })
+  test("finds the latest assistant and totals assistant cost", () => {
+    const messages: UsageService.SessionMessage[] = [
+      { info: assistant({ cost: 1.25, modelID: "older" }) },
+      { info: { role: "user" } },
+      { info: assistant({ cost: 2.5 }) },
+    ]
+    expect(UsageService.latestAssistantMessage(messages)).toMatchObject({ cost: 2.5 })
+    expect(UsageService.totalSessionCost(messages)).toBe(3.75)
   })
 
-  test("finds the latest assistant message", () => {
-    expect(
-      UsageService.latestAssistantMessage([assistant({ cost: 1, modelID: "older" }), user(), assistant({ cost: 2 })]),
-    ).toMatchObject({ cost: 2 })
-  })
-
-  test("calculates total session cost from assistant messages", () => {
-    expect(UsageService.totalSessionCost([assistant({ cost: 1.25 }), user(), assistant({ cost: 2.5 })])).toBe(3.75)
-  })
-
-  it.effect("loads context limits from providers and caches by directory/provider/model", () => {
-    const calls: string[] = []
-    return Effect.gen(function* () {
-      const usage = yield* UsageService.Service
-      const first = yield* usage.contextLimit({
-        directory: "/workspace",
-        providerID: ProviderV2.ID.make("anthropic"),
-        modelID: ModelV2.ID.make("claude-sonnet"),
-      })
-      const second = yield* usage.contextLimit({
-        directory: "/workspace",
-        providerID: ProviderV2.ID.make("anthropic"),
-        modelID: ModelV2.ID.make("claude-sonnet"),
-      })
-
-      expect(first).toBe(200_000)
-      expect(second).toBe(200_000)
-      expect(calls).toEqual(["/workspace"])
-    }).pipe(
-      Effect.provide(
-        fakeLayer({
-          providers: (directory) =>
-            Effect.sync(() => {
-              calls.push(directory)
-              return providers(200_000)
-            }),
-        }),
-      ),
-    )
-  })
-
-  it.effect("includes cache reads and writes in ACP context usage", () => {
-    const updates: SessionNotification[] = []
-    return Effect.gen(function* () {
-      const usage = yield* UsageService.Service
-      yield* usage.sendUpdate({
-        connection: connection(updates),
-        sessionID: "ses_1",
-        directory: "/workspace",
-      })
-
-      expect(updates).toEqual([
-        {
-          sessionId: "ses_1",
-          update: {
-            sessionUpdate: "usage_update",
-            used: 22,
-            size: 128_000,
-            cost: { amount: 3, currency: "USD" },
+  test("maps the compact route projection to the exact assistant shape", async () => {
+    let sessionsMessagesCalls = 0
+    const sdk: UsageService.SDK & { session: { messages: () => Promise<never> } } = {
+      sessionUsage: async (sessionID) => ({
+        data: {
+          sessionID,
+          totalCost: 9.5,
+          timeUpdated: 1,
+          latestAssistant: {
+            messageID: "msg_1",
+            providerID: "anthropic",
+            modelID: "claude-sonnet",
+            cost: 1.75,
+            tokens: { input: 30, output: 4, reasoning: 2, cache: { read: 5, write: 6 } },
+            completed: 10,
           },
         },
-      ])
-    }).pipe(
-      Effect.provide(
-        fakeLayer({
-          messages: Effect.succeed([
-            assistant({ cost: 1 }),
-            assistant({
-              cost: 2,
-              tokens: {
-                input: 10,
-                output: 20,
-                reasoning: 0,
-                cache: { read: 5, write: 7 },
-              },
-            }),
-          ]),
-        }),
-      ),
+      }),
+      session: {
+        messages: async () => {
+          sessionsMessagesCalls++
+          throw new Error("session.messages must never be used for usage")
+        },
+      },
+    }
+    const loaded = await Effect.runPromise(
+      UsageService.projectionLoaderFromSDK(sdk).load({ sessionID: "ses_1", directory: "/workspace" }),
     )
+    expect(loaded).toMatchObject({
+      totalCost: 9.5,
+      latestAssistant: {
+        role: "assistant",
+        providerID: "anthropic",
+        modelID: "claude-sonnet",
+        cost: 1.75,
+        tokens: { input: 30, output: 4, reasoning: 2, cache: { read: 5, write: 6 } },
+      },
+    })
+    expect(sessionsMessagesCalls).toBe(0)
   })
 
-  it.effect("skips usage update when messages cannot be fetched", () => {
+  test("uses exact cumulative cost from the compact projection", async () => {
     const updates: SessionNotification[] = []
-    return Effect.gen(function* () {
-      const usage = yield* UsageService.Service
-      yield* usage.sendUpdate({
-        connection: connection(updates),
-        sessionID: "ses_1",
-        directory: "/workspace",
-      })
-
-      expect(updates).toEqual([])
-    }).pipe(Effect.provide(fakeLayer({ messages: Effect.fail(new Error("boom")) })))
-  })
-
-  it.effect("skips usage update when no assistant message exists", () => {
-    const updates: SessionNotification[] = []
-    return Effect.gen(function* () {
-      const usage = yield* UsageService.Service
-      yield* usage.sendUpdate({
-        connection: connection(updates),
-        sessionID: "ses_1",
-        directory: "/workspace",
-      })
-
-      expect(updates).toEqual([])
-    }).pipe(Effect.provide(fakeLayer({ messages: Effect.succeed([user()]) })))
-  })
-
-  it.effect("skips usage update when assistant message has no provider or model", () => {
-    const updates: SessionNotification[] = []
-    return Effect.gen(function* () {
-      const usage = yield* UsageService.Service
-      yield* usage.sendUpdate({
-        connection: connection(updates),
-        sessionID: "ses_1",
-        directory: "/workspace",
-      })
-
-      expect(updates).toEqual([])
-    }).pipe(
-      Effect.provide(
-        fakeLayer({
-          messages: Effect.succeed([assistantWithoutProvider()]),
+    const usage = UsageService.make({
+      projection: projection({
+        totalCost: 12.75,
+        latestAssistant: assistant({
+          providerID: "anthropic",
+          modelID: "claude-sonnet",
+          tokens: { input: 10, output: 20, reasoning: 0, cache: { read: 5, write: 7 } },
         }),
-      ),
+      }),
+      contextLimit: () => Effect.succeed(128_000),
+    })
+    await Effect.runPromise(
+      usage.sendUpdate({ connection: connection(updates), sessionID: "ses_1", directory: "/workspace" }),
     )
+    expect(updates).toEqual([
+      {
+        sessionId: "ses_1",
+        update: {
+          sessionUpdate: "usage_update",
+          used: 22,
+          size: 128_000,
+          cost: { amount: 12.75, currency: "USD" },
+        },
+      },
+    ])
   })
 
-  it.effect("skips usage update when context size is unknown", () => {
+  test("prefers the revision-fenced snapshot limit and falls back when it is absent", async () => {
     const updates: SessionNotification[] = []
-    return Effect.gen(function* () {
-      const usage = yield* UsageService.Service
-      yield* usage.sendUpdate({
+    let fallback = 0
+    const usage = UsageService.make({
+      projection: projection({ totalCost: 1, latestAssistant: assistant() }),
+      contextLimit: () =>
+        Effect.sync(() => {
+          fallback++
+          return 64_000
+        }),
+    })
+    await Effect.runPromise(
+      usage.sendUpdate({
         connection: connection(updates),
         sessionID: "ses_1",
         directory: "/workspace",
-      })
-
-      expect(updates).toEqual([])
-    }).pipe(
-      Effect.provide(
-        fakeLayer({
-          messages: Effect.succeed([assistant({ cost: 1, providerID: "missing" })]),
-        }),
-      ),
+        revision: "rev-1",
+        contextLimit: () => 200_000,
+      }),
     )
+    expect(updates[0]?.update).toMatchObject({ size: 200_000 })
+    expect(fallback).toBe(0)
+
+    updates.length = 0
+    await Effect.runPromise(
+      usage.sendUpdate({
+        connection: connection(updates),
+        sessionID: "ses_1",
+        directory: "/workspace",
+        revision: "rev-1",
+        contextLimit: () => undefined,
+      }),
+    )
+    expect(updates[0]?.update).toMatchObject({ size: 64_000 })
+    expect(fallback).toBe(1)
+  })
+
+  test("skips updates when the compact projection is missing or fails", async () => {
+    const updates: SessionNotification[] = []
+    const missing = UsageService.make({
+      projection: projection(undefined),
+      contextLimit: () => Effect.succeed(128_000),
+    })
+    await Effect.runPromise(
+      missing.sendUpdate({ connection: connection(updates), sessionID: "ses_1", directory: "/workspace" }),
+    )
+    const failed = UsageService.make({
+      projection: { load: () => Effect.fail(new Error("boom")) },
+      contextLimit: () => Effect.succeed(128_000),
+    })
+    await Effect.runPromise(
+      failed.sendUpdate({ connection: connection(updates), sessionID: "ses_1", directory: "/workspace" }),
+    )
+    expect(updates).toEqual([])
+  })
+
+  test("skips updates without provider/model or a known context size", async () => {
+    const updates: SessionNotification[] = []
+    const noProvider = UsageService.make({
+      projection: projection({ totalCost: 1, latestAssistant: assistant({ providerID: undefined }) }),
+      contextLimit: () => Effect.succeed(128_000),
+    })
+    await Effect.runPromise(
+      noProvider.sendUpdate({ connection: connection(updates), sessionID: "ses_1", directory: "/workspace" }),
+    )
+    const noSize = UsageService.make({
+      projection: projection({ totalCost: 1, latestAssistant: assistant() }),
+      contextLimit: () => Effect.succeed(0),
+    })
+    await Effect.runPromise(
+      noSize.sendUpdate({ connection: connection(updates), sessionID: "ses_1", directory: "/workspace" }),
+    )
+    const lookupFailed = UsageService.make({
+      projection: projection({ totalCost: 1, latestAssistant: assistant() }),
+      contextLimit: () => Effect.succeed(undefined),
+    })
+    await Effect.runPromise(
+      lookupFailed.sendUpdate({ connection: connection(updates), sessionID: "ses_1", directory: "/workspace" }),
+    )
+    expect(updates).toEqual([])
+  })
+
+  test("caches context limits only for an explicit catalog revision", async () => {
+    let reads = 0
+    const contextLimit = UsageService.makeContextLimit(() =>
+      Effect.sync(() => {
+        reads++
+        return providers(200_000)
+      }),
+    )
+    const input = { directory: "/workspace", providerID, modelID } as const
+    expect(await Effect.runPromise(contextLimit({ ...input, revision: "rev-1" }))).toBe(200_000)
+    expect(await Effect.runPromise(contextLimit({ ...input, revision: "rev-1" }))).toBe(200_000)
+    expect(reads).toBe(1)
+    expect(await Effect.runPromise(contextLimit({ ...input, revision: "rev-2" }))).toBe(200_000)
+    expect(reads).toBe(2)
+    expect(await Effect.runPromise(contextLimit(input))).toBe(200_000)
+    expect(await Effect.runPromise(contextLimit(input))).toBe(200_000)
+    expect(reads).toBe(4)
+  })
+
+  test("resolves context limits from a directory snapshot when the picker exposes them", () => {
+    const snapshotProviders = {
+      [providerID]: { id: providerID, name: "Anthropic", models: { [modelID]: model(200_000) } },
+    }
+    const snapshotWithoutLimit = {
+      [providerID]: { id: providerID, name: "Anthropic", models: { [modelID]: { id: modelID } } },
+    }
+    expect(UsageService.snapshotContextLimit(snapshotProviders, providerID, modelID)).toBe(200_000)
+    expect(UsageService.snapshotContextLimit(snapshotWithoutLimit, providerID, modelID)).toBeUndefined()
   })
 })

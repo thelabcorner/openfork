@@ -135,9 +135,12 @@ describe("model-usage-yield", () => {
 
   test("DeepSeek peak blending is between off-peak and peak", () => {
     const bands = buildStandardWorkloadCorpus([{ input: 800, cached: 65_000, output: 220 }])
+    const offPeak = { input: 0.22, output: 0.66, cache: { read: 0.007, write: 0 } }
+    const peak = { input: 0.6, output: 1.8, cache: { read: 0.02, write: 0 } }
     const deepFlash = evaluateModelUsageYield(
-      { id: "deepseek-v4-flash", name: "DeepSeek Flash", provider: { id: "opencode" }, cost: { input: 0.22, output: 0.66, cache: { read: 0.007, write: 0 } } },
+      { id: "deepseek-v4-flash", name: "DeepSeek Flash", provider: { id: "opencode" }, cost: offPeak },
       bands,
+      { timePricing: { offPeak, peak, peakFraction: 0.3 } },
     )
     const best = deepFlash.regimes.find((r) => r.label === "off-peak")!
     const worst = deepFlash.regimes.find((r) => r.label === "peak")!

@@ -133,6 +133,13 @@ describe("OxpGit", () => {
     }).pipe(Effect.flip)
     expect(missingArgv._tag).toBe("OXP_INVALID_ARGUMENT")
     expect(missingArgv.detail).toContain("shell mode requires argv")
+    const unsafe = yield* oxpGit.execute({
+      rootID: root.id,
+      mode: "shell",
+      argv: ["branch", "new-branch"],
+    }).pipe(Effect.flip)
+    expect(unsafe._tag).toBe("OXP_INVALID_ARGUMENT")
+    expect(unsafe.detail).toContain("read-only")
   }))
 
   it.live("shares the typed Git executor for read and write operations without a Session", Effect.gen(function* () {
@@ -156,6 +163,25 @@ describe("OxpGit", () => {
     expect(staged.mutation).toEqual({ attempted: true, committed: true })
     expect(yield* git(rootDir, ["diff", "--cached", "--name-only"])).toContain("a.txt")
     expect(JSON.stringify(staged)).not.toContain(rootDir)
+  }))
+
+  it.live("reports capped status as incomplete rather than a complete file census", Effect.gen(function* () {
+    const config = yield* OxpConfig.Service
+    const roots = yield* OxpRoot.Service
+    const oxpGit = yield* OxpGit.Service
+    const rootDir = path.join(suite, "workspace")
+    yield* Effect.promise(() => fs.mkdir(rootDir))
+    yield* git(rootDir, ["init", "-q"])
+    yield* Effect.promise(() => Promise.all(Array.from({ length: 100 }, (_, i) =>
+      fs.writeFile(path.join(rootDir, `file-${String(i).padStart(3, "0")}-${"x".repeat(35)}.txt`), "x"),
+    )))
+    const root = yield* roots.approve(rootDir)
+    yield* config.setEnabled(true)
+    yield* config.setGrant({ git: true })
+    const result = yield* oxpGit.execute({ rootID: root.id, mode: "status", maxBytes: 2000 })
+    expect(result.metadata).toMatchObject({ ok: true, truncated: true, changed: true })
+    expect(result.output).toContain("incomplete")
+    expect(result.mutation).toEqual({ attempted: false, committed: false })
   }))
 
   it.live("treats commit dry-run as read-only and confirmation as part of the real mutation contract", Effect.gen(function* () {

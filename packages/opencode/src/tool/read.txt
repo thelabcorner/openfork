@@ -4,6 +4,7 @@ COST MODEL: tool round trips repeatedly carry/reprocess conversation context and
 
 ROUTING
 - ONE target -> filePath (or file_path), with offset + limit when a window is known.
+- If a line is clipped, copy its continuation (offset, columnOffset, limit, expectedFingerprint) into a single-target read before advancing. columnOffset is a 1-based UTF-16 position; use the returned value, not a guessed byte offset. A partial line is not a complete source witness.
 - 2-8 known text files sharing one window -> filePaths:[...]. Top-level offset/limit applies to every file.
 - 2-8 known text-file targets needing DIFFERENT windows -> reads:[{filePath,offset?,limit?}, ...]. This is the preferred economy path for several known ranges.
 - Need a symbol/name inside ONE file -> pattern or symbol. Do NOT page through the file looking for it.

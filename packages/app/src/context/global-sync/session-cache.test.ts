@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { Message, Part, PermissionRequest, QuestionRequest, SessionStatus, Todo } from "@opencode-ai/sdk/v2/client"
 import type { FileDiffInfo } from "@opencode-ai/client/promise"
-import { dropSessionCaches, estimateSessionCacheBytes, pickSessionCacheEvictions } from "./session-cache"
+import { dropSessionCaches, estimateSessionCacheBytes, estimateSessionStatusBytes, pickSessionCacheEvictions } from "./session-cache"
 
 const msg = (id: string, sessionID: string) =>
   ({
@@ -150,5 +150,58 @@ describe("app session cache", () => {
     }
 
     expect(estimateSessionCacheBytes(store, "ses_media")).toBeGreaterThan(12 * 1024 * 1024)
+  })
+
+  test("estimateSessionCacheBytes tolerates reconciled sparse message and part arrays", () => {
+    const m = msg("msg_sparse", "ses_sparse")
+    const store = {
+      session_status: {},
+      session_diff: {},
+      todo: {},
+      message: { ses_sparse: [m, undefined] },
+      session_message: { ses_sparse: [undefined] },
+      part: { [m.id]: [part("prt_sparse", "ses_sparse", m.id), undefined] },
+      permission: {},
+      question: {},
+      part_text_accum_delta: {},
+    } as unknown as Parameters<typeof estimateSessionCacheBytes>[0]
+
+    expect(estimateSessionCacheBytes(store, "ses_sparse")).toBeGreaterThan(0)
+  })
+
+  test("estimateSessionStatusBytes tracks the retained status record size", () => {
+    expect(estimateSessionStatusBytes(undefined)).toBe(0)
+    expect(estimateSessionStatusBytes({ type: "busy" } as SessionStatus)).toBeGreaterThan(0)
+    expect(
+      estimateSessionStatusBytes({ type: "retry", attempt: 3, message: "waiting longer", next: 1000 } as SessionStatus),
+    ).toBeGreaterThan(estimateSessionStatusBytes({ type: "busy" } as SessionStatus))
+  })
+
+  test("pickSessionCacheEvictions makes the same decisions from a precomputed retained total", () => {
+    const weights = new Map([
+      ["ses_1", 80],
+      ["ses_2", 30],
+      ["ses_3", 20],
+      ["ses_4", 10],
+    ])
+    const expected = pickSessionCacheEvictions({
+      seen: new Set(["ses_1", "ses_2", "ses_3"]),
+      keep: "ses_4",
+      limit: 40,
+      preserve: ["ses_2"],
+      weights,
+      maxBytes: 70,
+    })
+    const actual = pickSessionCacheEvictions({
+      seen: new Set(["ses_1", "ses_2", "ses_3"]),
+      keep: "ses_4",
+      limit: 40,
+      preserve: ["ses_2"],
+      weights,
+      maxBytes: 70,
+      retainedBytes: 140,
+    })
+
+    expect(actual).toEqual(expected)
   })
 })

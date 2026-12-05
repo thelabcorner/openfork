@@ -21,14 +21,30 @@ export function resumeHasUnfinishedTurn(info?: {
   return info.time?.completed === undefined || info.finish === "unknown" || info.finish === "tool-calls" || info.finish === "length"
 }
 
+export type ResumeBlockedReason = "uncontained" | "ownership_race" | "recovery_owned_elsewhere"
+
+/** Typed admission failure; never confuse a blocked Session with bad input. */
+export class SessionResumeBlockedError extends Error {
+  override readonly name = "SessionResumeBlockedError"
+  constructor(readonly reason: ResumeBlockedReason) {
+    super(reason === "uncontained"
+      ? "Session recovery cannot prove the interrupted generation safe to release; the Session remains paused."
+      : reason === "ownership_race"
+        ? "Session recovery ownership changed while Resume was being admitted; no execution was started."
+        : "Another runtime currently owns Session recovery; no execution was started.")
+  }
+}
+
 /** Shared admission check; healthy live contention remains coalescible. */
 export const requireResumeReady = Effect.fn("SessionResume.requireReady")(function* (sessionID: SessionID) {
   const ownership = yield* SessionExecutionOwner.Service
   const recovery = yield* SessionOperatorRecovery.Service
   const snapshot = yield* ownership.snapshot(sessionID)
   const recovered = yield* recovery.recover(sessionID, snapshot.generation)
-  if (recovered === "uncontained" || recovered === "stale")
-    return yield* Effect.fail(new Error("Session recovery raced execution or task ownership; Resume has not started execution. Retry Resume after ownership settles."))
+  if (recovered === "uncontained")
+    return yield* Effect.fail(new SessionResumeBlockedError("uncontained"))
+  if (recovered === "stale")
+    return yield* Effect.fail(new SessionResumeBlockedError("ownership_race"))
   if (recovered === "live" && snapshot.recoveryOwnerID)
-    return yield* Effect.fail(new Error("Session recovery is owned by another runtime; Resume has not started execution."))
+    return yield* Effect.fail(new SessionResumeBlockedError("recovery_owned_elsewhere"))
 })

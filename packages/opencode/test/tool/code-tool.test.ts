@@ -131,6 +131,24 @@ describe("code provider discovery UX", () => {
     expect(CodeService.describe(indexed, entry.identity.ref).item.ref).toBe(entry.identity.ref)
   })
 
+  test("restricted exact capability is not advertised as callable or given a call example", () => {
+    const denied: Capability.Registration = {
+      ...entry,
+      availability: { direct: false, broker: false, code: false, status: "restricted", reason: "Session policy denies this tool." },
+    }
+    const restricted = { generation: "restricted", entries: [denied] }
+    expect(CodeService.search(restricted, { target: "callable", query: entry.identity.ref }).items).toEqual([])
+    expect(CodeService.search(restricted, { target: "callable", query: entry.identity.ref }).restricted?.[0]).toMatchObject({
+      ref: entry.identity.ref, callable: false, availability: { status: "restricted" },
+    })
+    expect(CodeService.search(restricted, { target: "capabilities" }).items[0]?.callable).toBe(false)
+    const described = CodeService.describe(restricted, entry.identity.ref).item
+    expect(described.callable).toBe(false)
+    expect(described.example).toBe("Session policy denies this tool.")
+    expect(described.canonical.invocation.hint).not.toContain("await call")
+    expect(denied.codeCallable).toBe(true)
+  })
+
   test("reuses ranked search work across reconstructed inventories with the same search generation", () => {
     const first: Capability.Inventory = {
       generation: "cursor-generation-a",

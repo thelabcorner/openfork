@@ -336,9 +336,78 @@ describe("SessionTitle.regenerate", () => {
       yield* insertUserMessage(sessionID, "first message")
       const baseline = (yield* session.get(sessionID)).title
       h.failNextTitle(transportFailure("provider down"))
+      h.failNextTitle(transportFailure("provider still down"))
       yield* Effect.ignore(regenerate())
       expect(yield* waitForNoChange(baseline, 500)).toBe(true)
       expect((yield* session.get(sessionID)).title).toBe(baseline)
+      expect(h.titleRequests).toHaveLength(2)
+    }),
+  )
+
+  fx.live("rejected title-model authentication does not replay the same provider request", () =>
+    Effect.gen(function* () {
+      h.reset()
+      yield* insertSession(sessionID)
+      const session = yield* SessionV2.Service
+      yield* insertUserMessage(sessionID, "first message")
+      const baseline = (yield* session.get(sessionID)).title
+      h.failNextTitle(transportFailure("401 Unauthorized"))
+      h.enqueueTitle(generatedTitleCompletion("Must not be accepted"))
+      yield* Effect.ignore(regenerate())
+      expect(h.titleRequests).toHaveLength(1)
+      expect((yield* session.get(sessionID)).title).toBe(baseline)
+    }),
+  )
+
+  fx.live("retries one failed provider turn and commits the recovered title without another host prompt", () =>
+    Effect.gen(function* () {
+      h.reset()
+      yield* insertSession(sessionID)
+      yield* insertUserMessage(sessionID, "compare two powdered milk brands")
+      h.failNextTitle(transportFailure("transient connection reset"))
+      h.enqueueTitle(generatedTitleCompletion("Powdered milk comparison"))
+      yield* regenerate()
+      expect(yield* waitForTitle("Powdered milk comparison")).toBe(true)
+      expect(h.titleRequests).toHaveLength(2)
+      const { readDb } = yield* Database.Service
+      const transcriptID = SpecialAgentSession.sessionIDFor({
+        ownerKind: SpecialAgentSession.OWNER_SESSION,
+        ownerID: sessionID,
+        agent: "session_title",
+      })
+      const history = yield* SessionHistory.load(readDb, transcriptID)
+      expect(
+        history.filter(
+          (message) =>
+            message.type === "synthetic" &&
+            message.provenance?.owner === "host" &&
+            message.provenance.source === SessionTurnProvenance.Source.SessionTitle,
+        ),
+      ).toHaveLength(1)
+      expect(
+        history.flatMap((message) =>
+          message.type === "assistant"
+            ? message.content.filter((part) => part.type === "tool" && part.name === "generated_title")
+            : [],
+        ),
+      ).toHaveLength(1)
+    }),
+  )
+
+  fx.live("does not retry a failed title after a manual rename supersedes its baseline", () =>
+    Effect.gen(function* () {
+      h.reset()
+      yield* insertSession(sessionID)
+      yield* insertUserMessage(sessionID, "first message")
+      h.enqueueTitleEffect(
+        Effect.sleep("25 millis").pipe(Effect.andThen(Effect.fail(transportFailure("connection reset")))),
+      )
+      const failed = yield* regenerate().pipe(Effect.exit, Effect.forkScoped)
+      yield* Effect.sleep("75 millis")
+      yield* setTitle(sessionID, "Manual title")
+      yield* Fiber.join(failed)
+      expect(yield* waitForNoChange("Manual title", 400)).toBe(true)
+      expect(h.titleRequests).toHaveLength(1)
     }),
   )
 
@@ -503,6 +572,21 @@ describe("SessionTitle.autoTitle", () => {
       h.enqueueTitle(generatedTitleCompletion("Auto title applied"))
       yield* drainOnce()
       expect(yield* waitForTitle("Auto title applied")).toBe(true)
+    }),
+  )
+
+  fx.live("automatically retries a failed provider turn before leaving the default title", () =>
+    Effect.gen(function* () {
+      h.reset()
+      yield* insertSession(sessionID)
+      const session = yield* SessionV2.Service
+      yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "first message" }), resume: false })
+      h.enqueueCompletion(textCompletion(["Answer"]))
+      h.failNextTitle(transportFailure("temporary provider failure"))
+      h.enqueueTitle(generatedTitleCompletion("Recovered automatic title"))
+      yield* drainOnce()
+      expect(yield* waitForTitle("Recovered automatic title")).toBe(true)
+      expect(h.titleRequests).toHaveLength(2)
     }),
   )
 

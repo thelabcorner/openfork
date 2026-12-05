@@ -25,8 +25,11 @@ export type AuditOutcome =
       readonly auditorSessionID?: SessionSchema.ID
       /** Durable exact audit lease generation; never inferred from the reused child Session. */
       readonly auditStartedAt?: number
+      readonly auditAttemptID?: string
     }
   | { readonly ok: false; readonly error: string; readonly retryable?: boolean; readonly tokens?: number; readonly auditorSessionID?: SessionSchema.ID; readonly auditStartedAt?: number }
+
+export type StagedAudit = NonNullable<typeof GoalAutomationTable.$inferSelect.staged_audit>
 
 export interface Reservation {
   readonly id: string
@@ -73,6 +76,14 @@ export interface Interface {
     readonly auditorSessionID: SessionSchema.ID
     readonly auditStartedAt: number
   }) => Effect.Effect<void>
+  /** Validated terminal artifact is durable before fallible Goal settlement. */
+  readonly stageAudit: (input: {
+    readonly sessionID: SessionSchema.ID
+    readonly auditorSessionID: SessionSchema.ID
+    readonly auditStartedAt: number
+    readonly staged: StagedAudit
+  }) => Effect.Effect<boolean>
+  readonly stagedAudit: (sessionID: SessionSchema.ID) => Effect.Effect<StagedAudit | undefined>
   /**
    * Converts an interrupted live auditor lease back into durable audit work.
    * Any reservation for the already-completed worker cycle is preserved and
@@ -82,6 +93,10 @@ export interface Interface {
   readonly deferAudit: (sessionID: SessionSchema.ID, expected: {
     readonly auditorSessionID: SessionSchema.ID
     readonly auditStartedAt: number
+    /** Abnormal failure requiring durable exponential backoff and diagnostics. */
+    readonly failure?: string
+    /** A revised Goal cannot reuse the superseded semantic verdict. */
+    readonly discardStaged?: boolean
   }) => Effect.Effect<boolean>
   /** Persist an operational auditor failure and schedule a bounded-backoff re-audit, without blocking the Goal. */
   readonly failAudit: (input: { sessionID: SessionSchema.ID; error: string }) => Effect.Effect<void>
@@ -235,10 +250,13 @@ const layer = Layer.effect(
     yield* db
       .update(GoalAutomationTable)
       .set({
-        audit_requested_at: restartedAt,
+        // A restart during a live audit must not turn a crashed settlement
+        // into an immediate full-model re-audit on every service bootstrap.
+        audit_requested_at: restartedAt + AUDIT_RETRY_INITIAL_MS,
+        audit_retry_count: sql`${GoalAutomationTable.audit_retry_count} + 1`,
         auditing_at: null,
         auditor_session_id: null,
-        runtime_error: null,
+        runtime_error: "Goal auditor lease interrupted by process restart; recover the staged verdict if present.",
         reservation_owner: null,
         time_updated: restartedAt,
       })
@@ -370,6 +388,7 @@ const layer = Layer.effect(
           continuation_source_message_id: null,
           continuation_expected_user_seq: null,
           continuation_prompt: null,
+          staged_audit: null,
           time_updated: now,
         })
         .onConflictDoUpdate({
@@ -387,6 +406,7 @@ const layer = Layer.effect(
             continuation_source_message_id: null,
             continuation_expected_user_seq: null,
             continuation_prompt: null,
+            staged_audit: null,
             time_updated: now,
           },
         })
@@ -502,6 +522,44 @@ const layer = Layer.effect(
       return automation
     })
 
+    const stageAudit = Effect.fn("GoalAutomation.stageAudit")(function* (input: {
+      readonly sessionID: SessionSchema.ID
+      readonly auditorSessionID: SessionSchema.ID
+      readonly auditStartedAt: number
+      readonly staged: StagedAudit
+    }) {
+      if (input.staged.auditorSessionID !== input.auditorSessionID ||
+          input.staged.attemptID !== `${input.auditorSessionID}:${input.auditStartedAt}`)
+        return false
+      const focused = yield* goals.focusedLifecycle(input.sessionID)
+      if (!focused) return false
+      const row = yield* db
+        .update(GoalAutomationTable)
+        .set({ staged_audit: input.staged, time_updated: Date.now() })
+        .where(and(
+          eq(GoalAutomationTable.session_id, input.sessionID),
+          eq(GoalAutomationTable.auditor_session_id, input.auditorSessionID),
+          eq(GoalAutomationTable.auditing_at, input.auditStartedAt),
+          eq(GoalAutomationTable.goal_id, focused.goalID),
+        ))
+        .returning({ sessionID: GoalAutomationTable.session_id })
+        .get()
+        .pipe(Effect.orDie)
+      return row !== undefined
+    })
+
+    const stagedAudit = Effect.fn("GoalAutomation.stagedAudit")(function* (sessionID: SessionSchema.ID) {
+      const row = yield* db
+        .select({ staged: GoalAutomationTable.staged_audit })
+        .from(GoalAutomationTable)
+        .where(and(eq(GoalAutomationTable.session_id, sessionID),
+          isNotNull(GoalAutomationTable.audit_requested_at),
+          isNull(GoalAutomationTable.auditing_at)))
+        .get()
+        .pipe(Effect.orDie)
+      return row?.staged ?? undefined
+    })
+
     const endAudit = Effect.fn("GoalAutomation.endAudit")(function* (input: {
       sessionID: SessionSchema.ID
       auditorSessionID: SessionSchema.ID
@@ -526,16 +584,29 @@ const layer = Layer.effect(
     const deferAudit = Effect.fn("GoalAutomation.deferAudit")(function* (sessionID: SessionSchema.ID, expected: {
       readonly auditorSessionID: SessionSchema.ID
       readonly auditStartedAt: number
+      readonly failure?: string
+      readonly discardStaged?: boolean
     }) {
       const now = Date.now()
+      const existing = yield* db.select().from(GoalAutomationTable)
+        .where(and(eq(GoalAutomationTable.session_id, sessionID),
+          eq(GoalAutomationTable.auditor_session_id, expected.auditorSessionID),
+          eq(GoalAutomationTable.auditing_at, expected.auditStartedAt)))
+        .get().pipe(Effect.orDie)
+      if (!existing) return false
+      const failure = expected.failure?.trim().slice(0, 4_000)
+      const failures = failure ? Math.min(1_000_000, existing.audit_retry_count + 1) : existing.audit_retry_count
+      const due = failure ? now + auditRetryBackoffMs(failures) : now
       const row = yield* db
         .update(GoalAutomationTable)
         .set({
-          audit_requested_at: now,
+          audit_requested_at: due,
+          audit_retry_count: failures,
           auditing_at: null,
           auditor_session_id: null,
-          runtime_error: null,
+          runtime_error: failure ?? null,
           reservation_owner: null,
+          ...(expected.discardStaged ? { staged_audit: null } : {}),
           time_updated: now,
         })
         .where(
@@ -1054,6 +1125,7 @@ const layer = Layer.effect(
           goalID: detail.goal.id,
           expectedRevision: audit.goalRevision ?? detail.goal.revision,
           verdict: audit.verdict,
+          auditAttemptID: audit.auditAttemptID,
           // Auditor-authored evidence should link to the durable auditor child
           // transcript when available. Older/mocked audit producers fall back
           // to the parent Session for backward compatibility.
@@ -1081,6 +1153,7 @@ const layer = Layer.effect(
           const deferred = yield* deferAudit(input.sessionID, {
             auditorSessionID: audit.auditorSessionID,
             auditStartedAt: audit.auditStartedAt,
+            discardStaged: true,
           })
           return stop(deferred ? "auditor_reconciliation_reaudit" : "audit_superseded", detail)
         }
@@ -1136,6 +1209,7 @@ const layer = Layer.effect(
         continuation_source_message_id: continuationSourceMessageID ?? null,
         continuation_expected_user_seq: input.expectedLatestUserSeq ?? null,
         continuation_prompt: continuationPrompt,
+        staged_audit: null,
         time_updated: now,
       } satisfies typeof GoalAutomationTable.$inferInsert
       const persisted = yield* db
@@ -1156,6 +1230,7 @@ const layer = Layer.effect(
             continuation_source_message_id: row.continuation_source_message_id,
             continuation_expected_user_seq: row.continuation_expected_user_seq,
             continuation_prompt: row.continuation_prompt,
+            staged_audit: null,
             time_updated: row.time_updated,
           },
         })
@@ -1185,6 +1260,8 @@ const layer = Layer.effect(
       runtime,
       requestAudit,
       beginAudit,
+      stageAudit,
+      stagedAudit,
       endAudit,
       deferAudit,
       failAudit,

@@ -1,5 +1,7 @@
 import { describe, expect } from "bun:test"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, DateTime, Effect, Exit } from "effect"
+import { Model } from "@opencode-ai/schema/model"
+import { Provider } from "@opencode-ai/schema/provider"
 import { eq } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { AgentV2 } from "@opencode-ai/core/agent"
@@ -646,6 +648,47 @@ describe("SessionInput generalized lifecycle", () => {
           origin: { producer: "swarm.test", actor: { type: "host" } },
         },
       })
+    }),
+  )
+  it.effect("keeps a V1-only confirmed human execution selection across durable promotion and rejects drift", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const { db } = yield* Database.Service
+      const events = yield* EventV2.Service
+      const id = SessionMessage.ID.make("msg_frozen_human_execution")
+      const execution = { runtime: "v1" as const, agent: "build", model: Model.Ref.make({
+        providerID: Provider.ID.make("test-provider"), id: Model.ID.make("selected-model"),
+        variant: Model.VariantID.make("max"), accountID: "account-B",
+        routeIntent: { kind: "account", accountID: "account-B", pin: "hard" },
+      }) }
+      const data = { sessionID, messageID: id, timestamp: yield* DateTime.now,
+        prompt: Prompt.make({ text: "Confirmed task" }), delivery: "queue" as const,
+        provenance: SessionTurnProvenance.user(SessionTurnProvenance.Source.Prompt), execution }
+      yield* events.publish(SessionEvent.PromptAdmitted, data)
+      expect((yield* SessionInput.findEntry(db, id))?.item).toEqual({ type: "user", prompt: data.prompt, execution })
+      yield* db.update(SessionTable).set({ agent: "plan", model: { providerID: "other", id: "different" } })
+        .where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
+      const { execution: _omitted, ...withoutExecution } = data
+      const wrong = yield* Effect.exit(events.publish(SessionEvent.Prompted, withoutExecution))
+      expect(Exit.isFailure(wrong)).toBe(true)
+      expect((yield* SessionInput.findEntry(db, id))?.promotedSeq).toBeUndefined()
+      const denied = yield* Effect.exit(SessionInput.promoteLane(db, events, sessionID,
+        { admissionClass: "user", delivery: "queue" }, Number.MAX_SAFE_INTEGER))
+      expect(Exit.isFailure(denied)).toBe(true)
+      expect((yield* SessionInput.findEntry(db, id))?.promotedSeq).toBeUndefined()
+      const result = yield* SessionInput.promoteLane(db, events, sessionID,
+        { admissionClass: "user", delivery: "queue" }, Number.MAX_SAFE_INTEGER, "v1")
+      expect(result.promoted).toBe(1)
+      const legacy = yield* db.select().from(MessageTable).where(eq(MessageTable.id, SessionV1.MessageID.ascending(id))).get()
+      expect(legacy?.data).toMatchObject({ role: "user", agent: "build", model: {
+        providerID: "test-provider", modelID: "selected-model", variant: "max",
+        accountID: "account-B", routeIntent: { kind: "account", accountID: "account-B", pin: "hard" },
+      } })
+      expect((yield* SessionInput.findEntry(db, id))?.item).toEqual({ type: "user", prompt: data.prompt, execution })
+      const replay = yield* SessionInput.promoteLane(db, events, sessionID,
+        { admissionClass: "user", delivery: "queue" }, Number.MAX_SAFE_INTEGER, "v1")
+      expect(replay.promoted).toBe(0)
+      expect(yield* db.select().from(PartTable).where(eq(PartTable.message_id, SessionV1.MessageID.ascending(id))).all()).toHaveLength(1)
     }),
   )
 })

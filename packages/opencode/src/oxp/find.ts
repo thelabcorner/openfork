@@ -16,8 +16,8 @@ const NonEmpty = Schema.String.check(Schema.isMinLength(1))
 const Offset = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100_000 }))
 const Limit = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1_000 }))
 const Scope = Schema.Struct({
-  path: Schema.optionalKey(Schema.String),
-  rootID: Schema.optionalKey(OxpSchema.RootID),
+  path: Schema.optionalKey(Schema.String).annotate({ description: "Directory or exact file for grep; relative to rootID, or an explicit virtual-root path. Supply rootID or a virtual-root path." }),
+  rootID: Schema.optionalKey(OxpSchema.RootID).annotate({ description: "Approved root ID; can be omitted for an explicit virtual-root path." }),
 })
 const GlobSearch = Schema.Struct({
   ...Scope.fields,
@@ -57,10 +57,10 @@ type RuntimeInput = Schema.Schema.Type<typeof RuntimeParameters>
  */
 export const Parameters = Schema.Struct({
   ...Scope.fields,
-  glob: Schema.optionalKey(NonEmpty),
-  grep: Schema.optionalKey(NonEmpty),
-  include: Schema.optionalKey(Schema.String),
-  syntax: Schema.optionalKey(Schema.Literals(["literal", "regex"])),
+  glob: Schema.optionalKey(NonEmpty).annotate({ description: "Path/name search pattern when grep is absent; file filter when grep is present." }),
+  grep: Schema.optionalKey(NonEmpty).annotate({ description: "Content search pattern, optionally combined with glob/include. Exact literal text by default." }),
+  include: Schema.optionalKey(Schema.String).annotate({ description: "Grep-only file-filter alias for glob; conflicting values are rejected." }),
+  syntax: Schema.optionalKey(Schema.Literals(["literal", "regex"])).annotate({ description: "Grep only: literal exact text (default) or regex. Specify explicitly for native/OXP portability." }),
   offset: Schema.optionalKey(Offset),
   limit: Schema.optionalKey(Limit),
 })
@@ -74,8 +74,10 @@ const locationRequirement = Object.freeze({
 })
 
 /**
- * Conditional grammar for MCP hosts that preserve oneOf. Keep the top-level
- * Parameters envelope flat because some connector projections discard unions.
+ * Conditional grammar for exact broker descriptors. The direct MCP surface
+ * deliberately does not attach this oneOf: observed ChatGPT host projection
+ * weakens the branch constraints and rejects otherwise-valid direct searches
+ * as overlapping. The same strict runtime decoder owns both entry points.
  *
  * Text search intentionally allows grep + glob: glob is a file filter there.
  * Conflicting glob/include filters remain a runtime InvalidArgument.
@@ -124,7 +126,13 @@ export const use = serviceUse(Service)
 function mapExchangeError(error: ExchangeError.Error): OxpError.Error {
   if (error instanceof ExchangeError.InvalidArgument) return new OxpError.InvalidArgument({ detail: OxpError.boundDetail(error.detail) })
   if (error instanceof ExchangeError.Cancelled) return new OxpError.Cancelled({ detail: "OXP file search was cancelled" })
-  return new OxpError.DependencyUnavailable({ detail: "OXP file search is unavailable" })
+  if (error instanceof ExchangeError.NotFound) return new OxpError.NotFound({ detail: OxpError.boundDetail(error.detail) })
+  if (error instanceof ExchangeError.AuthorityDenied) return new OxpError.AuthDenied({ detail: OxpError.boundDetail(error.detail) })
+  if (error instanceof ExchangeError.PathEscape) return new OxpError.PathEscape({ detail: OxpError.boundDetail(error.detail) })
+  if (error instanceof ExchangeError.Conflict) return new OxpError.Conflict({ detail: OxpError.boundDetail(error.detail) })
+  const detail = OxpError.boundDetail(error.detail)
+  if (detail.startsWith("Ripgrep search exceeded ")) return new OxpError.Timeout({ detail })
+  return new OxpError.DependencyUnavailable({ detail })
 }
 
 const layer = Layer.effect(

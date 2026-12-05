@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { BrowserHostBroker } from "@opencode-ai/core/browser/host-broker"
 import { ExchangeBrowser } from "../../src/exchange/browser"
@@ -64,16 +64,113 @@ const runFailure = (input: ExchangeBrowser.Input, context: ExchangeBrowser.Conte
 const click: ExchangeBrowser.Input = { operation: "click", args: { target: { ref: "e1", snapshotVersion: 1 } } }
 
 describe("ExchangeBrowser dispatch certainty", () => {
-  it.live("a mutating call whose dispatched outcome was lost is AmbiguousCommit with inspect-before-replay recovery", () =>
-    Effect.gen(function* () {
-      const error = yield* runFailure(click, contextFor(brokerResponse(interrupted("dispatched_unconfirmed"))))
-      expect(error).toBeInstanceOf(ExchangeError.AmbiguousCommit)
-      const detail = error instanceof ExchangeError.AmbiguousCommit ? error.detail : ""
-      expect(detail).toContain("browser.click")
-      // Recovery is state inspection, never blind replay.
-      expect(detail).toContain("before replaying")
-      expect(detail).not.toMatch(/just retry|retry it/i)
-    }),
+  test("external status projection strips a separate Chrome extension mirror", () => {
+    const scoped = ExchangeBrowser.scopeExternalStatus(
+      {
+        tabs: [{ tabId: "foreign", owner: { kind: "user" } }],
+        status: {
+          guest: {
+            windowId: "window",
+            state: "attached",
+            activeTab: { tabId: "foreign", url: "https://private.example" },
+          },
+        },
+        chrome: {
+          attached: true,
+          activeTabId: "private",
+          url: "https://chrome-secret.example",
+          tabs: [{ tabId: "private" }],
+        },
+      },
+      "oxp:caller",
+    ) as {
+      tabs: unknown[]
+      chrome: { attached: boolean; activeTabId: null; url: null; tabs: unknown[] }
+    }
+    expect(scoped.tabs).toEqual([])
+    expect(scoped.chrome).toEqual({ attached: true, activeTabId: null, url: null, tabs: [] })
+    expect(JSON.stringify(scoped)).not.toContain("private.example")
+    expect(JSON.stringify(scoped)).not.toContain("chrome-secret.example")
+    // OFXP must not learn even the number of human tabs unless its own
+    // operator authority evolves; OXP's explicit local discovery is separate.
+    expect("discovery" in scoped).toBe(false)
+    const forgedDiscovery = ExchangeBrowser.scopeExternalStatus(
+      { tabs: [{ tabId: "foreign", owner: { kind: "user" }, title: "Private", url: "https://private.example" }] },
+      "oxp:caller",
+      { includeUserTabs: true },
+    )
+    expect(JSON.stringify(forgedDiscovery)).not.toContain("foreign")
+    expect(JSON.stringify(forgedDiscovery)).not.toContain("Private")
+    expect(JSON.stringify(forgedDiscovery)).not.toContain("discovery")
+  })
+
+  test("automatic OXP user tab discovery is bounded, origin-only and not an ownership grant", () => {
+    const rows = Array.from({ length: 45 }, (_, index) => ({
+      tabId: String(index + 1),
+      url: index === 0
+        ? "https://alice:password@bank.example/statement/123?access_token=SECRET#balance"
+        : index === 1
+          ? "file:///C:/Users/Alice/Documents/medical-record.pdf"
+          : index === 2
+            ? "chrome://settings/passwords?secret=SECRET"
+            : `https://site-${index}.example/private?token=SECRET`,
+      title: index === 0 ? "Statement\nBank" : `Tab ${index}`,
+      active: index === 0,
+      muted: false,
+      owner: { kind: "user" },
+    }))
+    const value = {
+      status: { connected: true, guest: { windowId: "win", state: "attached", activeTab: { tabId: "1", url: rows[0]!.url } }, recording: { active: true, recordingId: "secret-rec" } },
+      tabs: [
+        { tabId: "mine", url: "https://own.example/path", title: "Own", active: false, muted: false, owner: { kind: "external", principalId: "oxp:self" } },
+        ...rows,
+        { tabId: "foreign", url: "https://foreign.example/secret", title: "Foreign title", active: true, muted: false, owner: { kind: "external", principalId: "oxp:someone-else" } },
+      ],
+      chrome: { attached: true, activeTabId: "1", url: rows[0]!.url, tabs: rows },
+    }
+    const hidden = ExchangeBrowser.scopeExternalStatus(value, "oxp:self", {
+      advertiseUserTabs: true,
+      includeUserTabs: false,
+    }) as any
+    expect(hidden.tabs.map((tab: { tabId: string }) => tab.tabId)).toEqual(["mine"])
+    expect(hidden.discovery).toMatchObject({ userTabCount: 45, userTabsListed: 0, remaining: 45 })
+    expect(JSON.stringify(hidden)).not.toContain("Statement")
+
+    const visible = ExchangeBrowser.scopeExternalStatus(value, "oxp:self", {
+      advertiseUserTabs: true,
+    }) as any
+    expect(visible.tabs).toHaveLength(41)
+    expect(visible.discovery).toMatchObject({ userTabCount: 45, userTabsListed: 40, remaining: 5 })
+    expect(visible.tabs[1]).toMatchObject({
+      tabId: "1", url: "https://bank.example", title: "Statement Bank", owner: { kind: "user" },
+    })
+    expect(visible.tabs[2].url).toBe("file:")
+    expect(visible.tabs[3].url).toBe("chrome://settings")
+    expect(JSON.stringify(visible)).not.toContain("SECRET")
+    expect(JSON.stringify(visible)).not.toContain("password@")
+    expect(JSON.stringify(visible)).not.toContain("medical-record")
+    expect(JSON.stringify(visible)).not.toContain("statement/123")
+    expect(JSON.stringify(visible)).not.toContain("foreign.example")
+    expect(JSON.stringify(visible)).not.toContain("Foreign title")
+    expect(JSON.stringify(visible)).not.toContain("secret-rec")
+    expect(visible.status.guest).toMatchObject({ state: "detached" })
+    expect(visible.chrome).toEqual({ attached: true, activeTabId: null, url: null, tabs: [] })
+    expect(visible.discovery.next).toContain("browser.claim")
+    expect(JSON.stringify(visible)).not.toContain("claimed")
+  })
+
+  it.live(
+    "a mutating call whose dispatched outcome was lost is AmbiguousCommit with inspect-before-replay recovery",
+    () =>
+      Effect.gen(function* () {
+        const error = yield* runFailure(click, contextFor(brokerResponse(interrupted("dispatched_unconfirmed"))))
+        expect(error).toBeInstanceOf(ExchangeError.AmbiguousCommit)
+        const detail = error instanceof ExchangeError.AmbiguousCommit ? error.detail : ""
+        expect(detail).toContain("browser.click")
+        // Recovery is state inspection, never blind replay.
+        expect(detail).toContain("before replaying")
+        expect(detail).not.toMatch(/just retry|retry it/i)
+      }),
   )
 
   it.live("a mutating call rejected BEFORE dispatch is not ambiguous and stays retryable", () =>
@@ -158,6 +255,33 @@ describe("ExchangeBrowser dispatch certainty", () => {
       )
       const result = yield* ExchangeBrowser.execute(click, contextFor(broker))
       expect(result.mutation).toEqual({ attempted: true, committed: true })
+    }),
+  )
+})
+
+
+describe("WebMCP non-idempotent external-tool certainty", () => {
+  const discovered: ExchangeBrowser.Input = { operation: "webmcp_list", args: { tabId: "owned" } }
+  const invoked: ExchangeBrowser.Input = {
+    operation: "webmcp_call",
+    args: {
+      tabId: "owned", documentId: "loader-current", name: "save_order",
+      signature: "wm1-12345678-42", input: { quantity: 1 },
+    },
+  }
+  test("WebMCP metadata discovery is read-only; invocation is always potentially mutating regardless of page annotations", () => {
+    expect(ExchangeBrowser.isMutating("webmcp_list")).toBe(false)
+    expect(ExchangeBrowser.isMutating("webmcp_call")).toBe(true)
+  })
+  it.live("lost WebMCP execution receipt produces AmbiguousCommit and never authorizes automatic replay", () =>
+    Effect.gen(function* () {
+      const error = yield* runFailure(invoked, contextFor(brokerResponse(interrupted("dispatched_unconfirmed"))))
+      expect(error).toBeInstanceOf(ExchangeError.AmbiguousCommit)
+      if (error instanceof ExchangeError.AmbiguousCommit)
+        expect(error.detail).toContain("Inspect")
+      const readError = yield* runFailure(discovered,
+        contextFor(brokerResponse(interrupted("dispatched_unconfirmed"))))
+      expect(readError).not.toBeInstanceOf(ExchangeError.AmbiguousCommit)
     }),
   )
 })

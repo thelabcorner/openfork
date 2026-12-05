@@ -51,10 +51,38 @@ export const SyntheticExecution = Schema.Struct({
   routeIntent: ProviderRouteIntent.Info.pipe(optional),
 }).annotate({ identifier: "SessionInput.SyntheticExecution" })
 
+/** A turn-owned execution selection. V1-only until other consumers explicitly
+ * implement it; it is not an agent privilege or a review-consent grant. */
+export interface UserExecution extends Schema.Schema.Type<typeof UserExecution> {}
+export const UserExecution = Schema.Struct({
+  runtime: Schema.Literal("v1"),
+  agent: Schema.String,
+  model: Model.Ref,
+}).annotate({ identifier: "SessionInput.UserExecution" })
+const encodeUserExecution = Schema.encodeSync(UserExecution)
+export const sameUserExecution = (left: UserExecution | undefined, right: UserExecution | undefined) =>
+  left === undefined || right === undefined ? left === right :
+    JSON.stringify(encodeUserExecution(left)) === JSON.stringify(encodeUserExecution(right))
+
+/** Lower the V1 modelID compatibility name without inferring account/route. */
+export function userExecutionFromV1(agent: unknown, model: unknown): UserExecution | undefined {
+  if (!model || typeof model !== "object") return undefined
+  const value = model as Record<string, unknown>
+  const decoded = Schema.decodeUnknownOption(UserExecution)({
+    runtime: "v1", agent,
+    model: { providerID: value.providerID, id: value.modelID,
+      ...(value.accountID === undefined ? {} : { accountID: value.accountID }),
+      ...(value.variant === undefined ? {} : { variant: value.variant }),
+      ...(value.routeIntent === undefined ? {} : { routeIntent: value.routeIntent }) },
+  })
+  return decoded._tag === "Some" ? decoded.value : undefined
+}
+
 export interface UserItem extends Schema.Schema.Type<typeof UserItem> {}
 export const UserItem = Schema.Struct({
   type: Schema.Literal("user"),
   prompt: Prompt,
+  execution: UserExecution.pipe(optional),
 }).annotate({ identifier: "SessionInput.User" })
 
 export interface SyntheticItem extends Schema.Schema.Type<typeof SyntheticItem> {}
@@ -100,6 +128,7 @@ export const Admitted = Schema.Struct({
   id: SessionMessage.ID,
   sessionID: SessionID,
   prompt: Prompt,
+  execution: UserExecution.pipe(optional),
   delivery: Delivery,
   provenance: SessionMessage.Provenance.pipe(optional),
   timeCreated: DateTimeUtcFromMillis,

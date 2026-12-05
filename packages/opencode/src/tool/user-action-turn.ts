@@ -14,6 +14,15 @@ export interface Turn extends UserTurn {
    * semantics unless their domain policy explicitly adopts persistent consent.
    */
   readonly priorUserTurns?: readonly UserTurn[]
+  /**
+   * Trusted agent-originated instruction. Set only when the current worker
+   * root is an explicit `agent.goal-instruction` host turn admitted from a
+   * real agent-sent prompt. Never a human turn.
+   */
+  readonly delegated?: {
+    readonly source: { readonly kind: "agent"; readonly actorRef: string; readonly instructionMessageID: string }
+    readonly instructionText: string
+  }
 }
 
 const MAX_HISTORY_MESSAGES = 8_192
@@ -97,10 +106,14 @@ export function current(messages: readonly SessionV1.WithParts[]): Turn | undefi
 }
 
 /**
- * Goal creation uses persistent human intent rather than requiring the model to
- * invoke the tool on the exact turn containing "create a Goal". The active
- * worker root must still be a real human authorization turn, which prevents
- * scheduled/host/subagent work from borrowing old consent.
+ * Optional Goal intent/attribution uses bounded human history rather than
+ * requiring the model to invoke the tool on the exact turn containing a Goal
+ * directive. Only a real human worker root can supply human provenance; an
+ * absent result does not prevent independent Goal creation by an eligible agent.
+ *
+ * Exception: an explicit `agent.goal-instruction` host turn is a distinct
+ * trusted agent-originated authority. It is carried as `delegated`, never as
+ * a human turn, and only when the producer stamped that exact source.
  *
  * History traversal is bounded by message count, human-turn count and copied
  * text bytes. It only inspects the messages already supplied to the tool; there
@@ -110,8 +123,27 @@ export function currentWithHistory(messages: readonly SessionV1.WithParts[]): Tu
   const rootIndex = messages.findLastIndex(SessionTurnProvenance.isWorkerPromptTurn)
   if (rootIndex < 0) return undefined
   const root = messages[rootIndex]
-  if (!root || !SessionTurnProvenance.isDurableUserActionAuthorizationTurn(root)) return undefined
+  if (!root) return undefined
   if (root.info.role !== "user") return undefined
+  if (SessionTurnProvenance.isAgentGoalInstructionTurn(root)) {
+    const text = boundedText(root, MAX_ACTIVE_USER_CHARS, true)
+    const provenance = root.info.provenance
+    const ref = provenance && provenance.owner === "host" ? provenance.ref : undefined
+    return {
+      userMessageID: String(root.info.id),
+      userText: text,
+      ...(previousAssistantText(messages, rootIndex) ? { previousAssistantText: previousAssistantText(messages, rootIndex) } : {}),
+      delegated: {
+        source: {
+          kind: "agent" as const,
+          actorRef: ref ?? "agent-goal-instruction",
+          instructionMessageID: String(root.info.id),
+        },
+        instructionText: text,
+      },
+    }
+  }
+  if (!SessionTurnProvenance.isDurableUserActionAuthorizationTurn(root)) return undefined
 
   const active = humanTurn(root, previousAssistantText(messages, rootIndex))
   const priorUserTurns: UserTurn[] = []

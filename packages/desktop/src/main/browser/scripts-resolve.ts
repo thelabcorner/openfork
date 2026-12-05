@@ -1,10 +1,21 @@
-import { MAX_INTERACTIVE_ELEMENTS, MAX_VISIBLE_TEXT_LENGTH, type ElementSelector, type ElementState, type Locator, type QueryMatch } from "./types"
+import {
+  MAX_INTERACTIVE_ELEMENTS,
+  MAX_VISIBLE_TEXT_LENGTH,
+  type ElementSelector,
+  type ElementState,
+  type Locator,
+  type QueryMatch,
+} from "./types"
 
 // In-page script builders for element resolution + snapshot scans. These run
 // inside the guest page via Runtime.evaluate (browser-process CDP path, not
 // gated by guest sandbox). Pure string builders — testable without Electron.
 
-export type SynthSelector = { selector: string; kind: ElementSelector["kind"]; confidence: ElementSelector["confidence"] }
+export type SynthSelector = {
+  selector: string
+  kind: ElementSelector["kind"]
+  confidence: ElementSelector["confidence"]
+}
 
 // Selector synthesis ladder: data-testid -> id -> aria-label/name -> role+name
 // -> bounded structural chain. Returns the wire ElementSelector shape.
@@ -42,20 +53,24 @@ function visibleFilterSource(includeHidden: boolean) {
 }
 
 /** Expression that resolves a Locator to an element (or null). */
-export function findLocatorExpression(locator: Locator, filter = "") {
+function locateWithinRootExpression(locator: Locator, filter = "") {
   const value = JSON.stringify(locator.value)
   switch (locator.type) {
     case "css":
       return `function() {
-        let el;
-        try { el = document.querySelector(${value}); } catch (e) { throw new Error('Invalid css selector: ' + e.message); }
+        let matches;
+        try { matches = document.querySelectorAll(${value}); } catch (e) { throw new Error('Invalid css selector: ' + e.message); }
+        if (matches.length > 1) throw new Error('Ambiguous explicit css locator');
+        const el = matches[0];
         if (!el) return null;
         ${filter}
         return el;
       }`
     case "testid":
       return `function() {
-        const el = document.querySelector('[data-testid="' + CSS.escape(${value}) + '"]');
+        const matches = document.querySelectorAll('[data-testid="' + CSS.escape(${value}) + '"]');
+        if (matches.length > 1) throw new Error('Ambiguous explicit testid locator');
+        const el = matches[0];
         if (!el) return null;
         ${filter}
         return el;
@@ -64,8 +79,9 @@ export function findLocatorExpression(locator: Locator, filter = "") {
       return `function() {
         let el = null;
         try {
-          const res = document.evaluate(${value}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
-          el = res.singleNodeValue;
+          const res = document.evaluate(${value}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+          if (res.snapshotLength > 1) throw new Error('Ambiguous explicit xpath locator');
+          el = res.snapshotItem(0);
         } catch (e) { throw new Error('Invalid xpath: ' + e.message); }
         if (!el || el.nodeType !== 1) return null;
         ${filter}
@@ -73,7 +89,9 @@ export function findLocatorExpression(locator: Locator, filter = "") {
       }`
     case "placeholder":
       return `function() {
-        const el = Array.prototype.find.call(document.querySelectorAll('input,textarea'), (n) => (n.getAttribute('placeholder') || '') === ${value});
+        const matches = Array.prototype.filter.call(document.querySelectorAll('input,textarea'), (n) => (n.getAttribute('placeholder') || '') === ${value});
+        if (matches.length > 1) throw new Error('Ambiguous explicit placeholder locator');
+        const el = matches[0];
         if (!el) return null;
         ${filter}
         return el;
@@ -81,18 +99,22 @@ export function findLocatorExpression(locator: Locator, filter = "") {
     case "label":
       return `function() {
         let el = null;
-        const label = Array.prototype.find.call(document.querySelectorAll('label'), (n) => (n.textContent || '').trim() === ${value});
+        const labels = Array.prototype.filter.call(document.querySelectorAll('label'), (n) => (n.textContent || '').trim() === ${value});
+        if (labels.length > 1) throw new Error('Ambiguous explicit label locator');
+        const label = labels[0];
         if (label) {
           if (label.htmlFor) el = document.getElementById(label.htmlFor);
           if (!el) el = label.querySelector('input,textarea,select,button');
         }
         if (!el) {
-          el = Array.prototype.find.call(document.querySelectorAll('input,textarea,select'), (n) => {
+          const associated = Array.prototype.filter.call(document.querySelectorAll('input,textarea,select'), (n) => {
             const id = n.id;
             if (!id) return false;
             const l = document.querySelector('label[for="' + CSS.escape(id) + '"]');
             return l !== null && (l.textContent || '').trim() === ${value};
           });
+          if (associated.length > 1) throw new Error('Ambiguous explicit label locator');
+          el = associated[0];
         }
         if (!el) return null;
         ${filter}
@@ -101,11 +123,13 @@ export function findLocatorExpression(locator: Locator, filter = "") {
     case "text":
       return `function() {
         const exact = ${JSON.stringify(locator.exact ?? false)};
-        const el = Array.prototype.find.call(document.querySelectorAll('a[href],button,input,textarea,select,[role],[tabindex]'), (n) => {
+        const matches = Array.prototype.filter.call(document.querySelectorAll('a[href],button,input,textarea,select,[role],[tabindex]'), (n) => {
           const text = (n.innerText || n.textContent || (n.value != null ? String(n.value) : '') || '').trim();
           if (exact) return text === ${value};
           return text.includes(${value});
         });
+        if (matches.length > 1) throw new Error('Ambiguous explicit text locator');
+        const el = matches[0];
         if (!el) return null;
         ${filter}
         return el;
@@ -117,7 +141,7 @@ export function findLocatorExpression(locator: Locator, filter = "") {
         const wantedRole = ${locator.type === "role" ? value : "null"};
         const wantedName = ${locator.type === "name" ? value : "null"};
         const q = ${locator.type === "role" ? `'[role],a[href],button,input,textarea,select'` : `'a[href],button,input,textarea,select,[role]'`};
-        const el = Array.prototype.find.call(document.querySelectorAll(q), (n) => {
+        const matches = Array.prototype.filter.call(document.querySelectorAll(q), (n) => {
           const role = n.getAttribute ? (n.getAttribute('role') || (n.tagName === 'A' && n.href ? 'link' : n.tagName === 'BUTTON' ? 'button' : null)) : null;
           const name = (n.getAttribute && (n.getAttribute('aria-label') || n.getAttribute('data-label'))) || (n.innerText || n.textContent || (n.value != null ? String(n.value) : '') || '').trim();
           if (wantedRole && role !== wantedRole) return false;
@@ -127,11 +151,52 @@ export function findLocatorExpression(locator: Locator, filter = "") {
           }
           return wantedName == null;
         });
+        if (matches.length > 1) throw new Error('Ambiguous explicit role/name locator');
+        const el = matches[0];
         if (!el) return null;
         ${filter}
         return el;
       }`
   }
+}
+
+/**
+ * Traverse one explicitly selected same-origin frame, followed by up to four
+ * explicitly identified *open* shadow roots. No auto-piercing or fallback to
+ * the top document when a scope cannot be resolved.
+ */
+export function findLocatorExpression(locator: Locator, filter = "") {
+  const locate = locateWithinRootExpression(locator, filter)
+  const scope = locator.scope
+  if (!scope) return locate
+  const frame = scope.frame
+  const shadows = scope.shadowHosts ?? []
+  if ((frame !== undefined && (typeof frame !== "string" || frame.length < 1 || frame.length > 512)) ||
+    !Array.isArray(shadows) || shadows.length > 4 ||
+    shadows.some((selector) => typeof selector !== "string" || selector.length < 1 || selector.length > 512))
+    throw new Error("Browser locator scope exceeds bounded frame/shadow selectors")
+  if (shadows.length > 0 && locator.type === "xpath")
+    throw new Error("XPath in a shadow root is not supported; use a CSS/testid locator instead")
+  return `function() {
+    const scopedDocument = (() => {
+      let root = globalThis.document;
+      ${frame ? `
+      const frames = root.querySelectorAll(${JSON.stringify(frame)});
+      if (frames.length !== 1 || frames[0].tagName !== "IFRAME")
+        throw new Error("Scoped frame locator is missing or ambiguous");
+      root = frames[0].contentDocument;
+      if (!root) throw new Error("Cross-origin or unavailable iframe is not authorized for DOM targeting");
+      ` : ""}
+      ${shadows.map((selector) => `
+      const hosts = root.querySelectorAll(${JSON.stringify(selector)});
+      if (hosts.length !== 1) throw new Error("Scoped shadow host is missing or ambiguous");
+      root = hosts[0].shadowRoot;
+      if (!root) throw new Error("Closed or unavailable shadow root is not accessible");
+      `).join("\n")}
+      return root;
+    })();
+    return (function(document) { return (${locate})(); })(scopedDocument);
+  }`
 }
 
 /** Expression that resolves a raw CSS-viewport point to the top element. */
@@ -153,8 +218,36 @@ export function resolveElementScript(target: Locator | { x: number; y: number },
     let el;
     try { el = find(); } catch (e) { return { error: e.message }; }
     if (!el) return null;
-    const rect = el.getBoundingClientRect();
-    const cs = window.getComputedStyle(el);
+    const local = el.getBoundingClientRect();
+    const rect = { x: local.x, y: local.y, width: local.width, height: local.height };
+    let ownerDocument = el.ownerDocument;
+    let frameDepth = 0;
+    while (ownerDocument !== document && frameDepth++ < 4) {
+      const frame = ownerDocument.defaultView?.frameElement;
+      if (!frame || frame.tagName !== "IFRAME")
+        return { error: "Frame document is no longer attached or same-origin" };
+      const outer = frame.getBoundingClientRect();
+      const width = frame.offsetWidth, height = frame.offsetHeight;
+      if (!(width > 0 && height > 0))
+        return { error: "Frame geometry is not actionable" };
+      const style = frame.ownerDocument.defaultView.getComputedStyle(frame);
+      const transform = style.transform;
+      if (transform && transform !== "none") {
+        const m = new DOMMatrixReadOnly(transform);
+        if (Math.abs(m.b) > 1e-6 || Math.abs(m.c) > 1e-6 || !m.is2D)
+          return { error: "Rotated or skewed iframe is not actionable" };
+      }
+      const scaleX = outer.width / width, scaleY = outer.height / height;
+      if (!(Number.isFinite(scaleX) && Number.isFinite(scaleY) && scaleX > 0 && scaleY > 0))
+        return { error: "Unsupported iframe coordinate transform" };
+      rect.x = outer.x + (rect.x + frame.clientLeft) * scaleX;
+      rect.y = outer.y + (rect.y + frame.clientTop) * scaleY;
+      rect.width *= scaleX;
+      rect.height *= scaleY;
+      ownerDocument = frame.ownerDocument;
+    }
+    if (ownerDocument !== document) return { error: "Exceeded maximum same-origin iframe depth" };
+    const cs = el.ownerDocument.defaultView.getComputedStyle(el);
     const visible = !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) && cs.display !== 'none' && cs.visibility !== 'hidden';
     const tagName = el.tagName.toLowerCase();
     const role = el.getAttribute ? (el.getAttribute('role') || (tagName === 'a' && el.href ? 'link' : tagName === 'button' ? 'button' : tagName === 'input' || tagName === 'textarea' || tagName === 'select' ? tagName : null)) : null;
@@ -164,13 +257,13 @@ export function resolveElementScript(target: Locator | { x: number; y: number },
       visible: visible || ${includeHidden ? "true" : "false"},
       enabled: !el.disabled,
       checked: (el.type === 'checkbox' || el.type === 'radio') ? !!el.checked : false,
-      focused: document.activeElement === el,
+      focused: el.ownerDocument.activeElement === el,
       readonly: !!el.readOnly || el.getAttribute('aria-readonly') === 'true',
     };
     return {
       selector: { kind: synth.kind, value: synth.selector, confidence: synth.confidence },
       rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-      center: { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) },
+      center: { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) },
       role: role || null,
       name: name || null,
       tagName,
@@ -184,19 +277,42 @@ export function resolveElementScript(target: Locator | { x: number; y: number },
 }
 
 /** Interactive-element scan for snapshot badge data (bounded, wire SnapshotElement shapes). */
-export function interactiveElementsScanScript() {
+export function interactiveElementsScanScript(includeHidden = false) {
   return `(() => {
-    const all = Array.from(document.querySelectorAll('a[href],button,input,textarea,select,[role],[tabindex]'));
-    const seen = new Set();
+    // Bounded TreeWalker avoids materializing an arbitrarily large NodeList.
+    // A page can contain millions of nodes; never let a snapshot build an
+    // unbounded collection simply because only 200 results are returned.
+    const maxScanned = 20000;
+    const interactive = 'a[href],button,input,textarea,select,[role],[tabindex]';
+    const key = '__openfork_snapshot_identity_v1';
+    let identities = window[key];
+    if (!identities || identities.document !== document || !(identities.map instanceof WeakMap)) {
+      identities = { document, map: new WeakMap(), sequence: 0 };
+      Object.defineProperty(window, key, { configurable: true, value: identities });
+    }
+    const identityFor = (el) => {
+      let identity = identities.map.get(el);
+      if (!identity) {
+        identity = 'n' + (++identities.sequence);
+        identities.map.set(el, identity);
+      }
+      return identity;
+    };
+    const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+    let node = walker.currentNode;
     const elements = [];
     let count = 0;
-    for (const el of all) {
-      if (seen.has(el)) continue;
-      seen.add(el);
+    let scanned = 0;
+    while (node && scanned < maxScanned) {
+      const el = node;
+      node = walker.nextNode();
+      scanned++;
+      if (!el.matches(interactive)) continue;
       const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) continue;
-      const cs = window.getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+       if (!${includeHidden} && rect.width === 0 && rect.height === 0) continue;
+       const cs = window.getComputedStyle(el);
+       const visible = rect.width > 0 && rect.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+       if (!${includeHidden} && !visible) continue;
       count++;
       if (elements.length >= ${MAX_INTERACTIVE_ELEMENTS}) continue;
       const synth = ${synthesizeSelectorScript()}(el);
@@ -204,7 +320,7 @@ export function interactiveElementsScanScript() {
       const role = el.getAttribute ? (el.getAttribute('role') || (tagName === 'a' && el.href ? 'link' : tagName === 'button' ? 'button' : tagName === 'input' || tagName === 'textarea' || tagName === 'select' ? tagName : null)) : null;
       const name = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('data-label'))) || (el.innerText || el.textContent || (el.value != null ? String(el.value) : '') || '').trim().slice(0, 120) || null;
       const state = {
-        visible: true,
+         visible,
         enabled: !el.disabled,
         checked: (el.type === 'checkbox' || el.type === 'radio') ? !!el.checked : false,
         focused: document.activeElement === el,
@@ -212,6 +328,7 @@ export function interactiveElementsScanScript() {
       };
       elements.push({
         ref: 'e' + (elements.length + 1),
+        identity: identityFor(el),
         role: role || 'generic',
         name: name || '',
         selector: { kind: synth.kind, value: synth.selector, confidence: synth.confidence },
@@ -228,7 +345,7 @@ export function interactiveElementsScanScript() {
     return {
       elements,
       text,
-      truncated: count > ${MAX_INTERACTIVE_ELEMENTS} || (document.body && document.body.innerText ? document.body.innerText.length > ${MAX_VISIBLE_TEXT_LENGTH} : false),
+       truncated: !!node || count > ${MAX_INTERACTIVE_ELEMENTS} || (document.body && document.body.innerText ? document.body.innerText.length > ${MAX_VISIBLE_TEXT_LENGTH} : false),
       count,
       viewport: { width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio, scrollX: window.scrollX, scrollY: window.scrollY },
       title: document.title,
@@ -242,12 +359,65 @@ export function interactiveElementsScanScript() {
 export function queryElementsScript(locator: Locator, maxResults: number): string {
   const value = JSON.stringify(locator.value)
   const exact = JSON.stringify(locator.exact ?? false)
+  const outputLimit = Number.isSafeInteger(maxResults) ? Math.max(1, Math.min(maxResults, 100)) : 50
+  const scope = locator.scope
+  const frame = scope?.frame
+  const shadows = scope?.shadowHosts ?? []
+  if ((frame !== undefined && (typeof frame !== "string" || frame.length < 1 || frame.length > 512)) ||
+    !Array.isArray(shadows) || shadows.length > 4 ||
+    shadows.some((selector) => typeof selector !== "string" || selector.length < 1 || selector.length > 512))
+    throw new Error("Browser query scope exceeds bounded frame/shadow selectors")
+  if (shadows.length > 0 && locator.type === "xpath")
+    throw new Error("XPath in a shadow root is not supported")
+  // Resolve exactly the supplied scope; never fall back to the top document.
+  const scopeSource = `
+    let document = globalThis.document;
+    let frame = null;
+    ${frame ? `
+      const frames = document.querySelectorAll(${JSON.stringify(frame)});
+      if (frames.length !== 1 || frames[0].tagName !== "IFRAME")
+        throw new Error("Scoped frame locator is missing or ambiguous");
+      frame = frames[0];
+      document = frame.contentDocument;
+      if (!document) throw new Error("Cross-origin or unavailable iframe is not authorized");
+    ` : ""}
+    ${shadows.map((selector) => `
+      const hosts = document.querySelectorAll(${JSON.stringify(selector)});
+      if (hosts.length !== 1) throw new Error("Scoped shadow host is missing or ambiguous");
+      document = hosts[0].shadowRoot;
+      if (!document) throw new Error("Closed or unavailable shadow root");
+    `).join("\n")}
+  `
+  // Never allocate an unbounded Array.from(querySelectorAll), even for "*"
+  // against a hostile multi-million-node document. Iterate at most 20k nodes.
   const candidateExpr: string =
-    locator.type === "css"
-      ? `Array.from(document.querySelectorAll(${value}))`
-      : locator.type === "xpath"
-        ? `(() => { const out = []; try { const res = document.evaluate(${value}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); for (let i = 0; i < res.snapshotLength; i++) out.push(res.snapshotItem(i)); } catch (e) { throw new Error('Invalid xpath: ' + e.message); } return out; })()`
-        : `Array.from(document.querySelectorAll('a[href],button,input,textarea,select,[role],[tabindex]'))`
+    locator.type === "xpath"
+      ? `(() => { let result; try {
+          result = document.evaluate(${value}, document, null, XPathResult.ORDERED_NODE_ITERATOR_TYPE, null);
+        } catch (e) { throw new Error('Invalid xpath: ' + e.message); }
+        return { next: () => result.iterateNext(), truncated: () => false }; })()`
+      : `(() => {
+          const walker = (document.ownerDocument || document).createTreeWalker(
+            document.documentElement || document, NodeFilter.SHOW_ELEMENT);
+          const selector = ${locator.type === "css" ? value : "'a[href],button,input,textarea,select,[role],[tabindex]'"};
+          // Validate CSS syntax before traversal, including a document with no matches.
+          // querySelector validates CSS on both Document and ShadowRoot;
+          // ShadowRoot has no documentElement.
+          document.querySelector(selector);
+          let current = walker.currentNode.nodeType === 1 ? walker.currentNode : walker.nextNode(), scanned = 0;
+          return {
+            next: () => {
+              while (current && scanned < 20000) {
+                const el = current;
+                current = walker.nextNode();
+                scanned++;
+                if (el.matches(selector)) return el;
+              }
+              return null;
+            },
+            truncated: () => !!current && scanned >= 20000,
+          };
+        })()`
 
   const matchExpr = (el: string): string => {
     switch (locator.type) {
@@ -277,22 +447,44 @@ export function queryElementsScript(locator: Locator, maxResults: number): strin
   }
 
   return `(() => {
+    ${scopeSource}
     const nodes = ${candidateExpr};
-    const seen = new Set();
     const out = [];
     let count = 0;
-    for (const el of nodes) {
+    let iterated = 0;
+    while (iterated < 20000) {
+      const el = nodes.next();
+      if (!el) break;
+      iterated++;
       if (!el || el.nodeType !== 1) continue;
-      if (seen.has(el)) continue;
-      seen.add(el);
       let match = false;
       try { match = ${matchExpr("el")}; } catch (e) { match = false; }
       if (!match) continue;
       count++;
-      if (out.length >= ${maxResults}) continue;
+      if (out.length >= ${outputLimit}) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) continue;
-      const cs = window.getComputedStyle(el);
+      const cs = el.ownerDocument.defaultView.getComputedStyle(el);
+      let topRect = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      if (frame) {
+        const outer = frame.getBoundingClientRect();
+        if (!(frame.offsetWidth > 0 && frame.offsetHeight > 0))
+          throw new Error("Scoped frame geometry is not actionable");
+        const transform = frame.ownerDocument.defaultView.getComputedStyle(frame).transform;
+        if (transform && transform !== "none") {
+          const matrix = new DOMMatrixReadOnly(transform);
+          if (!matrix.is2D || Math.abs(matrix.b) > 1e-6 || Math.abs(matrix.c) > 1e-6)
+            throw new Error("Rotated or skewed iframe is not supported for query coordinates");
+        }
+        const scaleX = outer.width / frame.offsetWidth, scaleY = outer.height / frame.offsetHeight;
+        if (!(scaleX > 0 && scaleY > 0)) throw new Error("Invalid iframe coordinate transform");
+        topRect = {
+          x: outer.x + (rect.x + frame.clientLeft) * scaleX,
+          y: outer.y + (rect.y + frame.clientTop) * scaleY,
+          width: rect.width * scaleX,
+          height: rect.height * scaleY,
+        };
+      }
       const synth = ${synthesizeSelectorScript()}(el);
       const tagName = el.tagName.toLowerCase();
       const role = el.getAttribute ? (el.getAttribute('role') || (tagName === 'a' && el.href ? 'link' : null)) : null;
@@ -301,15 +493,16 @@ export function queryElementsScript(locator: Locator, maxResults: number): strin
         role: role || undefined,
         name: (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('data-label'))) || undefined,
         selector: { kind: synth.kind, value: synth.selector, confidence: synth.confidence },
-        rect: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
-        center: { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) },
+        ${scope ? `scope: ${JSON.stringify(scope)},` : ""}
+        rect: { x: Math.round(topRect.x), y: Math.round(topRect.y), width: Math.round(topRect.width), height: Math.round(topRect.height) },
+        center: { x: Math.round(topRect.x + topRect.width / 2), y: Math.round(topRect.y + topRect.height / 2) },
         visibility: visible ? 'visible' : 'hidden',
         display: cs.display,
         position: ['static', 'relative', 'absolute', 'fixed', 'sticky'].includes(cs.position) ? cs.position : 'static',
         text: ((el.innerText || el.textContent || '') || '').trim().slice(0, 200) || undefined,
       });
     }
-    return { matches: out, count, truncated: count > ${maxResults} };
+    return { matches: out, count, truncated: count > ${outputLimit} || iterated >= 20000 || nodes.truncated() };
   })()`
 }
 
@@ -435,7 +628,12 @@ export function reactInspectScript(resolveExpr: string) {
 export function isQueryMatch(value: unknown): value is QueryMatch {
   if (typeof value !== "object" || value === null) return false
   const record = value as Record<string, unknown>
-  return typeof record["rect"] === "object" && record["rect"] !== null && typeof record["center"] === "object" && record["center"] !== null
+  return (
+    typeof record["rect"] === "object" &&
+    record["rect"] !== null &&
+    typeof record["center"] === "object" &&
+    record["center"] !== null
+  )
 }
 
 export function toElementState(value: unknown): ElementState {

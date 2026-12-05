@@ -2,7 +2,7 @@ import { describe, expect } from "bun:test"
 import { Project } from "@/project/project"
 import { $ } from "bun"
 import path from "path"
-import { realpath, rm, symlink } from "node:fs/promises"
+import { realpath, rm, stat, symlink } from "node:fs/promises"
 import { tmpdirScoped } from "../fixture/fixture"
 import { GlobalBus } from "../../src/bus/global"
 import { Database } from "@opencode-ai/core/database/database"
@@ -16,6 +16,7 @@ import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { Cause, Effect, Exit, Layer, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { ProjectV2 } from "@opencode-ai/core/project"
+import { AbsolutePath } from "@opencode-ai/core/schema"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { testEffect } from "../lib/effect"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -137,6 +138,28 @@ describe("Project.fromDirectory", () => {
       expect(result.project.id).not.toBe(ProjectV2.ID.global)
       expect(result.project.vcs).toBe("git")
       expect(result.project.worktree).toBe(tmp)
+    }),
+  )
+
+  it.live("reopening a Git project does not rewrite unchanged identity metadata", () =>
+    Effect.gen(function* () {
+      const project = yield* Project.Service
+      const tmp = yield* tmpdirScoped({ git: true })
+      const first = yield* project.fromDirectory(tmp)
+      const marker = path.join(tmp, ".git", "opencode")
+      const original = yield* Effect.promise(() => stat(marker))
+      yield* Effect.sleep("40 millis")
+      const again = yield* project.fromDirectory(tmp)
+      const repeated = yield* Effect.promise(() => stat(marker))
+      expect(again.project.id).toBe(first.project.id)
+      expect(repeated.mtimeMs).toBe(original.mtimeMs)
+
+      // A real identity change still publishes a new value.
+      const other = ProjectV2.ID.make("identity-transition-test")
+      yield* ProjectV2.Service.use((identity) =>
+        identity.commit({ store: AbsolutePath.make(path.join(tmp, ".git")), id: other }),
+      ).pipe(Effect.provide(AppNodeBuilder.build(ProjectV2.node)))
+      expect(yield* Effect.promise(() => Bun.file(marker).text())).toBe(other)
     }),
   )
 

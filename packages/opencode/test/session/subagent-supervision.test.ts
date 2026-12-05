@@ -120,6 +120,64 @@ describe("SubagentSupervision registration and cohort identity", () => {
     }),
   )
 
+  it.instance("does not mix live workers from other supervisors when selecting one parent", () =>
+    Effect.gen(function* () {
+      const service = yield* SubagentSupervision.service
+      const a = SessionID.make("ses_supervisor_A")
+      const b = SessionID.make("ses_supervisor_B")
+      const ours = childID("ses_live_A")
+      const theirs = childID("ses_live_B")
+      yield* registerChild({ supervisorSessionID: a, childSessionID: ours, supervisionGroupID: "sup:shared" })
+      yield* registerChild({ supervisorSessionID: b, childSessionID: theirs, supervisionGroupID: "sup:shared" })
+      const snapshot = yield* service.snapshot({ supervisorSessionID: a })
+      expect(snapshot.supervisorSessionID).toBe(String(a))
+      expect(snapshot.workers.map((row) => row.sessionID)).toEqual([String(ours)])
+    }),
+  )
+
+  it.instance("does not misattribute a shared group-only snapshot to the first parent", () =>
+    Effect.gen(function* () {
+      const service = yield* SubagentSupervision.service
+      const first = SessionID.make("ses_snapshot_collision_first")
+      const second = SessionID.make("ses_snapshot_collision_second")
+      const sharedGroup = "sup:snapshot-same-label"
+      const a = childID("ses_snapshot_worker_one")
+      const b = childID("ses_snapshot_worker_two")
+      yield* registerChild({ supervisorSessionID: first, childSessionID: a, supervisionGroupID: sharedGroup })
+      yield* registerChild({ supervisorSessionID: second, childSessionID: b, supervisionGroupID: sharedGroup })
+      const ambiguous = yield* service.snapshot({ supervisionGroupID: sharedGroup })
+      expect(ambiguous.scopeAmbiguous).toBe(true)
+      expect(ambiguous.supervisorSessionID).toBe("")
+      expect(ambiguous.workers).toEqual([])
+      const resolvedA = yield* service.snapshot({ supervisorSessionID: first, supervisionGroupID: sharedGroup })
+      const resolvedB = yield* service.snapshot({ supervisorSessionID: second, supervisionGroupID: sharedGroup })
+      expect(resolvedA.scopeAmbiguous).toBeUndefined()
+      expect(resolvedB.scopeAmbiguous).toBeUndefined()
+      expect(resolvedA.workers.map((w) => w.sessionID)).toEqual([String(a)])
+      expect(resolvedB.workers.map((w) => w.sessionID)).toEqual([String(b)])
+    }),
+  )
+
+  it.instance("does not mislabel an all-cohort parent snapshot with its first group", () =>
+    Effect.gen(function* () {
+      const service = yield* SubagentSupervision.service
+      const parent = SessionID.make("ses_parent_multi_group")
+      const a = childID("ses_parent_group_one_worker")
+      const b = childID("ses_parent_group_two_worker")
+      yield* registerChild({ supervisorSessionID: parent, childSessionID: a, supervisionGroupID: "sup:first" })
+      yield* registerChild({ supervisorSessionID: parent, childSessionID: b, supervisionGroupID: "sup:second" })
+      const aggregate = yield* service.snapshot({ supervisorSessionID: parent })
+      expect(aggregate.supervisorSessionID).toBe(String(parent))
+      expect(aggregate.workers.map((w) => w.sessionID).sort()).toEqual([String(a), String(b)].sort())
+      expect(aggregate.supervisionGroupID).toBe("")
+      expect(aggregate.multipleGroups).toBe(true)
+      const single = yield* service.snapshot({ supervisorSessionID: parent, supervisionGroupID: "sup:first" })
+      expect(single.supervisionGroupID).toBe("sup:first")
+      expect(single.multipleGroups).toBeUndefined()
+      expect(single.workers.map((w) => w.sessionID)).toEqual([String(a)])
+    }),
+  )
+
   it.instance("exposes the frozen SupervisorRegistryTag seam with register/unregister", () =>
     Effect.gen(function* () {
       const registry = yield* SupervisorRegistryTag
@@ -183,6 +241,124 @@ describe("SubagentSupervision event coalescing and wake behavior", () => {
       // One coalesced wake for the whole burst, not one per change.
       expect(yield* service.wakeCount(group)).toBe(1)
       expect(yield* wake.of(supervisor)).toBe(1)
+    }),
+  )
+
+  it.instance("does not coalesce independent supervisors with the same display group into one wake target", () =>
+    Effect.gen(function* () {
+      const service = yield* SubagentSupervision.service
+      const wake = yield* wakeCounter()
+      const first = SessionID.make("ses_parent_collision_first")
+      const second = SessionID.make("ses_parent_collision_second")
+      const displayGroup = "sup:colliding-assistant-message"
+      const workerA = childID("ses_worker_collision_a")
+      const workerB = childID("ses_worker_collision_b")
+      yield* registerChild({
+        supervisorSessionID: first, childSessionID: workerA, supervisionGroupID: displayGroup,
+      })
+      yield* registerChild({
+        supervisorSessionID: second, childSessionID: workerB, supervisionGroupID: displayGroup,
+      })
+      yield* service.childChanged({ childSessionID: workerA, trigger: "worker_completed" })
+      yield* service.childChanged({ childSessionID: workerB, trigger: "worker_failed" })
+      yield* pollWithTimeout(Effect.gen(function* () {
+        const a = yield* wake.of(first)
+        const b = yield* wake.of(second)
+        return a === 1 && b === 1 ? true : undefined
+      }), "same-named Task cohorts leaked or dropped a supervisor wake")
+      expect(yield* wake.of(first)).toBe(1)
+      expect(yield* wake.of(second)).toBe(1)
+      expect(yield* service.wakeCount(displayGroup)).toBe(2)
+      yield* Effect.sleep("200 millis")
+      expect(yield* wake.of(first)).toBe(1)
+      expect(yield* wake.of(second)).toBe(1)
+    }),
+  )
+
+  it.instance("reassigning a live child cancels the old parent's pending debounce and wakes only its new supervisor", () =>
+    Effect.gen(function* () {
+      const service = yield* SubagentSupervision.service
+      const wake = yield* wakeCounter()
+      const oldParent = SessionID.make("ses_prior_supervisor")
+      const newParent = SessionID.make("ses_new_supervisor")
+      const sharedGroup = "sup:retarget"
+      const child = childID("ses_retargeted_worker")
+      yield* registerChild({ supervisorSessionID: oldParent, childSessionID: child, supervisionGroupID: sharedGroup })
+      yield* service.childChanged({ childSessionID: child, trigger: "worker_tool_failure" })
+      yield* registerChild({ supervisorSessionID: newParent, childSessionID: child, supervisionGroupID: sharedGroup })
+      yield* service.childChanged({ childSessionID: child, trigger: "worker_completed" })
+      yield* pollWithTimeout(Effect.gen(function* () {
+        return (yield* wake.of(newParent)) === 1 ? true : undefined
+      }), "retargeted Task child did not wake new parent")
+      yield* Effect.sleep("250 millis")
+      expect(yield* wake.of(oldParent)).toBe(0)
+      expect(yield* wake.of(newParent)).toBe(1)
+      expect(yield* service.wakeCount(sharedGroup)).toBe(1)
+      const prior = yield* service.snapshot({ supervisorSessionID: oldParent, supervisionGroupID: sharedGroup })
+      const current = yield* service.snapshot({ supervisorSessionID: newParent, supervisionGroupID: sharedGroup })
+      expect(prior.workers.map((w) => w.sessionID)).toEqual([])
+      expect(current.workers.map((w) => w.sessionID)).toEqual([String(child)])
+    }),
+  )
+
+  it.instance("rejects stale parent Task-question notices and coalesces one burst for the exact registered supervisor", () =>
+    Effect.gen(function* () {
+      const service = yield* SubagentSupervision.service
+      const wake = yield* wakeCounter()
+      const parent = SessionID.make("ses_verified_task_parent")
+      const outsider = SessionID.make("ses_wrong_task_parent")
+      const child = childID("ses_verified_task_child")
+      const cohort = "sup:task-question-notification"
+      yield* registerChild({ supervisorSessionID: parent, childSessionID: child, supervisionGroupID: cohort })
+
+      yield* service.notifyTaskQuestion({ childSessionID: child, parentSessionID: outsider })
+      yield* service.notifyTaskQuestion({ childSessionID: "ses_unknown_task_child", parentSessionID: parent })
+      yield* Effect.sleep("280 millis")
+      expect(yield* wake.of(parent)).toBe(0)
+      expect(yield* wake.of(outsider)).toBe(0)
+
+      for (let i = 0; i < 6; i++) {
+        yield* service.notifyTaskQuestion({ childSessionID: child, parentSessionID: parent })
+      }
+      yield* pollWithTimeout(Effect.gen(function* () {
+        return (yield* service.wakeCount(cohort)) === 1 ? true : undefined
+      }), "a burst of accepted Task questions did not wake its exact supervisor")
+      expect(yield* wake.of(parent)).toBe(1)
+      expect(yield* wake.of(outsider)).toBe(0)
+      yield* Effect.sleep("260 millis")
+      expect(yield* service.wakeCount(cohort)).toBe(1)
+    }),
+  )
+
+  it.instance("routes material Task-finding revisions only to the exact registered supervisor and coalesces bursts", () =>
+    Effect.gen(function* () {
+      const service = yield* SubagentSupervision.service
+      const wake = yield* wakeCounter()
+      const parent = SessionID.make("ses_revision_parent")
+      const outsider = SessionID.make("ses_revision_wrong_parent")
+      const child = childID("ses_revision_child")
+      const cohort = "sup:task-finding-revision"
+      yield* registerChild({ supervisorSessionID: parent, childSessionID: child, supervisionGroupID: cohort })
+
+      yield* service.notifyTaskRevision({ childSessionID: child, parentSessionID: outsider })
+      yield* service.notifyTaskRevision({ childSessionID: "ses_unknown_revision_child", parentSessionID: parent })
+      yield* Effect.sleep("280 millis")
+      expect(yield* wake.of(parent)).toBe(0)
+      expect(yield* wake.of(outsider)).toBe(0)
+
+      for (let i = 0; i < 5; i++) {
+        yield* service.notifyTaskRevision({ childSessionID: child, parentSessionID: parent })
+      }
+      yield* pollWithTimeout(Effect.gen(function* () {
+        return (yield* service.wakeCount(cohort)) === 1 ? true : undefined
+      }), "a new Task finding revision did not wake its exact supervisor")
+      expect(yield* wake.of(parent)).toBe(1)
+      expect(yield* wake.of(outsider)).toBe(0)
+      const ingress = yield* SessionIngress.Service
+      const notice = yield* ingress.peek(parent)
+      expect(JSON.stringify(notice)).toContain("worker_task_revision")
+      yield* Effect.sleep("260 millis")
+      expect(yield* service.wakeCount(cohort)).toBe(1)
     }),
   )
 
@@ -438,6 +614,49 @@ describe("SubagentSupervision restart reconstruction", () => {
       // The durable relationship survives even though its description differs
       // from nothing live — restart must never fabricate live execution.
       expect(worker?.runtime).not.toBe("live")
+    }),
+  )
+
+  it.instance("recovers the requested durable cohort after more than 64 unrelated children", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const service = yield* SubagentSupervision.service
+      const parent = yield* sessions.create({ title: "Busy supervisor" })
+      const envelope = (cohort: string, owner = parent.id) =>
+        SubagentSupervisionMetadata.withTaskDelegation({
+          mode: "supervisor",
+          supervisorSessionID: owner,
+          supervisionGroupID: cohort,
+          description: "worker in " + cohort,
+          createdFromMessageID: "msg_origin",
+        })
+      for (let i = 0; i < 68; i++) {
+        yield* sessions.create({
+          parentID: parent.id,
+          title: "unrelated task " + i,
+          metadata: envelope("sup:unrelated"),
+        })
+      }
+      const wrongOwner = yield* sessions.create({
+        parentID: parent.id,
+        title: "claiming someone else's supervisor",
+        metadata: envelope("sup:target", SessionID.make("ses_foreign_supervisor")),
+      })
+      const target = yield* sessions.create({
+        parentID: parent.id,
+        title: "targeted durable cohort",
+        metadata: envelope("sup:target"),
+      })
+      // Simulate a new process: no live registrations remain. The 64-row
+      // presentation cap applies AFTER cohort/owner filtering, not before.
+      const snapshot = yield* service.snapshot({
+        supervisorSessionID: String(parent.id),
+        supervisionGroupID: "sup:target",
+      })
+      expect(snapshot.workers.map((row) => row.sessionID)).toEqual([String(target.id)])
+      expect(snapshot.workers.map((row) => row.sessionID)).not.toContain(String(wrongOwner.id))
+      expect(snapshot.workers[0]?.runtime).toBe("unknown_runtime")
+      expect(snapshot.workers[0]?.state).toBe("unknown_runtime")
     }),
   )
 

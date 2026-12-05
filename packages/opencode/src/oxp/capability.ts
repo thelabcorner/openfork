@@ -35,6 +35,7 @@ import { OxpWeb } from "./web"
 import { OxpMemory } from "./memory"
 import { OxpLsp } from "./lsp"
 import { OxpSqlite } from "./sqlite"
+import { OxpDocker } from "./docker"
 import { OxpSympy } from "./sympy"
 import { OxpOfxp } from "./ofxp"
 import { OxpOfxpSetup } from "./ofxp-setup"
@@ -335,6 +336,7 @@ const layer = Layer.effect(
     const memory = yield* OxpMemory.Service
     const lsp = yield* OxpLsp.Service
     const sqlite = yield* OxpSqlite.Service
+    const docker = yield* OxpDocker.Service
     const sympy = yield* OxpSympy.Service
     const ofxp = yield* OxpOfxp.Service
     const ofxpSetup = yield* OxpOfxpSetup.Service
@@ -342,6 +344,27 @@ const layer = Layer.effect(
     const swarm = yield* OxpSwarm.Service
     const session = yield* OxpSession.Service
     const definitions = new Map<string, Definition>([
+      [
+        "docker",
+        {
+          id: "docker",
+          nativeToolID: "docker",
+          namespace: "openfork",
+          description: OxpProse.capabilityDescription("docker"),
+          authority: "read",
+          authorities: ["read", "process"],
+          exposure: "brokered",
+          load: "lazy",
+          workspaceTier: 3,
+          mutation: "none",
+          schema: OxpDocker.Parameters,
+          execute: (input, signal) =>
+            Schema.decodeUnknownEffect(OxpDocker.Parameters)(input, { onExcessProperty: "error" }).pipe(
+              Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OXP Docker arguments" })),
+              Effect.flatMap((params) => docker.execute(params, signal)),
+            ),
+        },
+      ],
       [
         "archive",
         {
@@ -1512,6 +1535,7 @@ export const node = makeGlobalNode({
     OxpMemory.node,
     OxpLsp.node,
     OxpSqlite.node,
+    OxpDocker.node,
     OxpSympy.node,
     OxpOfxp.node,
     OxpOfxpSetup.node,

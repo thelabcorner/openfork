@@ -11,10 +11,11 @@ import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { SessionContextEpoch } from "@opencode-ai/core/session/context-epoch"
 import { SessionContextEpochState } from "@opencode-ai/core/session/context-epoch-state"
+import { SessionIdentityContext } from "@opencode-ai/core/session/identity-context"
 import { SessionEvent } from "@opencode-ai/core/session/event"
 import { SessionMessage } from "@opencode-ai/core/session/message"
 import { SessionSchema } from "@opencode-ai/core/session/schema"
-import { SessionContextEpochTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { SessionContextEpochTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SystemContext } from "@opencode-ai/core/system-context"
 import { SystemSurface } from "@opencode-ai/core/system-surface"
 import { testEffect } from "./lib/effect"
@@ -169,6 +170,61 @@ describe("SessionContextEpoch SystemSurface bridge", () => {
         surface: { projectionVersion: 1, sections: { [key]: "B" } },
         projection: { historyActive: false },
       })
+    }),
+  )
+
+  it.effect("reconciles identity into an existing Session epoch without seeding history", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const events = yield* EventV2.Service
+      const sessionID = yield* setupSession("identity")
+      const identity = {
+        sessionID,
+        parentSessionID: SessionSchema.ID.make("ses_context_epoch_parent"),
+      }
+      const oldContext = Effect.succeed({ observations: [], order: [] })
+      const currentContext = SystemContext.observeSurface(SessionIdentityContext.make(identity))
+      const expected = SessionIdentityContext.render(identity)
+
+      yield* SessionContextEpoch.initialize(db, oldContext, sessionID)
+      expect(yield* SessionContextEpoch.prepare(db, events, currentContext, sessionID, headOnly)).toEqual({
+        baseline: expected,
+        baselineSeq: -1,
+      })
+      expect(yield* SessionContextEpoch.prepare(db, events, currentContext, sessionID, headOnly)).toEqual({
+        baseline: expected,
+        baselineSeq: -1,
+      })
+
+      const row = yield* db
+        .select()
+        .from(SessionContextEpochTable)
+        .where(eq(SessionContextEpochTable.session_id, sessionID))
+        .get()
+        .pipe(Effect.orDie)
+      const checkpoint = Schema.decodeUnknownSync(SessionContextEpochState.Checkpoint)(row!.snapshot)
+      expect(checkpoint.surface.sections[SystemSurface.Key.make("core/session-identity")]).toBe(expected)
+
+      const messages = yield* db
+        .select({ id: SessionMessageTable.id })
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.session_id, sessionID))
+        .all()
+        .pipe(Effect.orDie)
+      expect(messages).toHaveLength(0)
+
+      const contextUpdates = yield* db
+        .select({ id: EventTable.id })
+        .from(EventTable)
+        .where(
+          and(
+            eq(EventTable.aggregate_id, sessionID),
+            eq(EventTable.type, "session.next.context.updated.1"),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      expect(contextUpdates).toHaveLength(0)
     }),
   )
 

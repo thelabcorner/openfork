@@ -95,12 +95,14 @@ export interface HostCapabilities {
   /** Additive protocol-v2 capability; absent means no live Chrome-extension lane. */
   readonly chrome?: true
   /** Additive protocol-v2 SnapEye capability; `true` is legacy capture/diff. */
-  readonly visual?: true | {
-    readonly schemaVersion: 1
-    readonly snapeyeProtocolVersion: 1
-    readonly operations: readonly ("capture" | "diff" | "record")[]
-    readonly features?: readonly ("history" | "artifact")[]
-  }
+  readonly visual?:
+    | true
+    | {
+        readonly schemaVersion: 1
+        readonly snapeyeProtocolVersion: 1
+        readonly operations: readonly ("capture" | "diff" | "record")[]
+        readonly features?: readonly ("history" | "artifact")[]
+      }
 }
 
 export interface HostGuestState {
@@ -128,7 +130,8 @@ export const principalFromRequest = (request: {
     if (
       request.sessionId !== undefined &&
       (request.principal.kind !== "session" || request.principal.sessionId !== request.sessionId)
-    ) return undefined
+    )
+      return undefined
     return request.principal
   }
   return request.sessionId ? { kind: "session", sessionId: request.sessionId } : undefined
@@ -250,6 +253,9 @@ export interface BrokerRequest {
   readonly requestId: string
   readonly sessionId?: string
   readonly principal?: BrowserPrincipal
+  /** Reserved for broker-originated, bearer-authenticated human assignment.
+   * Native/OXP/OFXP agent dispatch MUST reject this operation. */
+  readonly control?: { readonly kind: "user-assignment" }
   readonly windowId: string
   readonly workspaceId?: string
   readonly directory?: string
@@ -315,7 +321,9 @@ const BrokerResponseSchema = Schema.Union([
     requestId: Schema.String,
     result: Schema.Unknown,
     elapsedMs: Schema.Number,
-    snapshotAfter: Schema.optional(Schema.Struct({ tabId: Schema.String, url: Schema.String, title: Schema.String, readyState: Schema.String })),
+    snapshotAfter: Schema.optional(
+      Schema.Struct({ tabId: Schema.String, url: Schema.String, title: Schema.String, readyState: Schema.String }),
+    ),
   }),
   Schema.Struct({
     ok: Schema.Literal(false),
@@ -419,13 +427,15 @@ export type BrowserErrorClass =
 
 // --- error prose (shared by the typed defaults and dispatch fast-fails) -------
 
-export const TAB_NOT_FOUND_MESSAGE = "This session has no browser tab. Call browser_open to create a tab for this session."
+export const TAB_NOT_FOUND_MESSAGE =
+  "This session has no browser tab. Call browser_open to create a tab for this session."
 export const PERMISSION_DENIED_MESSAGE =
   "This browser tab belongs to another session (or to the user). You may not control it. Claim a user tab with browser_claim, or open your own."
 export const PERMISSION_DENIED_USER_MESSAGE =
   "This browser tab belongs to the user. Claim it with browser_open { tabId, claim: true } or browser_claim."
 export const PERMISSION_DENIED_OTHER_MESSAGE = "This browser tab belongs to another session."
-export const HOST_UNAVAILABLE_MESSAGE = "No live Desktop browser host is registered. Call browser_open to re-establish the browser."
+export const HOST_UNAVAILABLE_MESSAGE =
+  "No live Desktop browser host is registered with this OpenFork sidecar. Start or reconnect the Desktop browser host; browser_open cannot repair a missing host registration."
 
 const ErrorDefaults: Record<BrowserErrorTag, { readonly retryable: boolean; readonly message: string }> = {
   BrowserHostUnavailable: {
@@ -440,7 +450,8 @@ const ErrorDefaults: Record<BrowserErrorTag, { readonly retryable: boolean; read
   BrowserGuestCrashed: { retryable: true, message: "The browser guest crashed. Re-open it with browser_open." },
   BrowserControlInterrupted: {
     retryable: true,
-    message: "Browser control was interrupted (user took control, the connection was superseded, or the operation was aborted). Re-snapshot and retry.",
+    message:
+      "Browser control was interrupted (user took control, the connection was superseded, or the operation was aborted). Re-snapshot and retry.",
   },
   BrowserInvalidSelector: { retryable: false, message: "The selector could not be parsed. Rewrite it and retry." },
   BrowserTargetNotFound: {
@@ -471,7 +482,8 @@ const ErrorDefaults: Record<BrowserErrorTag, { readonly retryable: boolean; read
   },
   BrowserStaleRefError: {
     retryable: true,
-    message: "The element reference is stale (the page changed since the snapshot). Re-snapshot and retry with the new ref.",
+    message:
+      "The element reference is stale (the page changed since the snapshot). Re-snapshot and retry with the new ref.",
   },
   BrowserNotAReactAppError: {
     retryable: false,
@@ -493,22 +505,38 @@ export const BrowserError = {
       ...(input?.certainty === undefined ? {} : { certainty: input.certainty }),
     }
     switch (tag) {
-      case "BrowserHostUnavailable": return new BrowserHostUnavailableError(fields)
-      case "BrowserProtocolMismatch": return new BrowserProtocolMismatchError(fields)
-      case "BrowserTabNotFound": return new BrowserTabNotFoundError(fields)
-      case "BrowserGuestCrashed": return new BrowserGuestCrashedError(fields)
-      case "BrowserControlInterrupted": return new BrowserControlInterruptedError(fields)
-      case "BrowserInvalidSelector": return new BrowserInvalidSelectorError(fields)
-      case "BrowserTargetNotFound": return new BrowserTargetNotFoundError(fields)
-      case "BrowserTimeout": return new BrowserTimeoutError(fields)
-      case "BrowserResultTooLarge": return new BrowserResultTooLargeError(fields)
-      case "BrowserDebuggerConflict": return new BrowserDebuggerConflictError(fields)
-      case "BrowserUnsupportedOperation": return new BrowserUnsupportedOperationError(fields)
-      case "BrowserPermissionDenied": return new BrowserPermissionDeniedError(fields)
-      case "BrowserNotAttached": return new BrowserNotAttachedError(fields)
-      case "BrowserOperationFailed": return new BrowserOperationFailedError(fields)
-      case "BrowserStaleRefError": return new BrowserStaleRefError(fields)
-      case "BrowserNotAReactAppError": return new BrowserNotAReactAppError(fields)
+      case "BrowserHostUnavailable":
+        return new BrowserHostUnavailableError(fields)
+      case "BrowserProtocolMismatch":
+        return new BrowserProtocolMismatchError(fields)
+      case "BrowserTabNotFound":
+        return new BrowserTabNotFoundError(fields)
+      case "BrowserGuestCrashed":
+        return new BrowserGuestCrashedError(fields)
+      case "BrowserControlInterrupted":
+        return new BrowserControlInterruptedError(fields)
+      case "BrowserInvalidSelector":
+        return new BrowserInvalidSelectorError(fields)
+      case "BrowserTargetNotFound":
+        return new BrowserTargetNotFoundError(fields)
+      case "BrowserTimeout":
+        return new BrowserTimeoutError(fields)
+      case "BrowserResultTooLarge":
+        return new BrowserResultTooLargeError(fields)
+      case "BrowserDebuggerConflict":
+        return new BrowserDebuggerConflictError(fields)
+      case "BrowserUnsupportedOperation":
+        return new BrowserUnsupportedOperationError(fields)
+      case "BrowserPermissionDenied":
+        return new BrowserPermissionDeniedError(fields)
+      case "BrowserNotAttached":
+        return new BrowserNotAttachedError(fields)
+      case "BrowserOperationFailed":
+        return new BrowserOperationFailedError(fields)
+      case "BrowserStaleRefError":
+        return new BrowserStaleRefError(fields)
+      case "BrowserNotAReactAppError":
+        return new BrowserNotAReactAppError(fields)
     }
   },
   /** Map a decoded response-envelope error payload onto the typed class. */
@@ -541,7 +569,10 @@ const tabKey = (windowId: string, tabId: string) => `${windowId}#${tabId}`
 // --- pure ownership helpers (unit-tested; shared with the desktop engine) -----
 
 /** Can this controller dispatch to a tab with this owner? (O1/O2/O3) */
-export const canDispatch = (owner: HostOwner, input: BrowserPrincipal | string): "ok" | "other-agent" | "user-owned" => {
+export const canDispatch = (
+  owner: HostOwner,
+  input: BrowserPrincipal | string,
+): "ok" | "other-agent" | "user-owned" => {
   if (owner.kind === "user") return "user-owned"
   return samePrincipal(owner, normalizePrincipal(input)) ? "ok" : "other-agent"
 }
@@ -561,11 +592,7 @@ export const orphanOwnedTabs = (tabs: readonly TabRecord[], sessionId: string): 
   )
 
 /** This session's owned tabs in the window, most-recently-active first. */
-export const sessionTabs = (
-  tabs: readonly TabRecord[],
-  windowId: string,
-  sessionId: string,
-): readonly TabRecord[] =>
+export const sessionTabs = (tabs: readonly TabRecord[], windowId: string, sessionId: string): readonly TabRecord[] =>
   [...tabs]
     .filter((tab) => tab.windowId === windowId && tab.owner.kind === "agent" && tab.owner.sessionId === sessionId)
     .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
@@ -594,19 +621,33 @@ export const supportsVisualOperation = (
 ): boolean => {
   const visual = capabilities.visual
   if (visual === true) return operation === "capture" || operation === "diff"
-  return !!visual && visual.schemaVersion === 1 && visual.snapeyeProtocolVersion === 1 && visual.operations.includes(operation)
+  return (
+    !!visual &&
+    visual.schemaVersion === 1 &&
+    visual.snapeyeProtocolVersion === 1 &&
+    visual.operations.includes(operation)
+  )
 }
 
-export const supportsVisualFeature = (
-  capabilities: HostCapabilities,
-  feature: VisualFeatureCapability,
-): boolean => {
+export const supportsVisualFeature = (capabilities: HostCapabilities, feature: VisualFeatureCapability): boolean => {
   const visual = capabilities.visual
-  return visual !== true && !!visual && visual.schemaVersion === 1 && visual.snapeyeProtocolVersion === 1 && visual.features?.includes(feature) === true
+  return (
+    visual !== true &&
+    !!visual &&
+    visual.schemaVersion === 1 &&
+    visual.snapeyeProtocolVersion === 1 &&
+    visual.features?.includes(feature) === true
+  )
 }
 
 const requestedVisualOperation = (name: string): VisualOperationCapability | undefined =>
-  name === "visual_capture" ? "capture" : name === "visual_diff" ? "diff" : name === "visual_record" ? "record" : undefined
+  name === "visual_capture"
+    ? "capture"
+    : name === "visual_diff"
+      ? "diff"
+      : name === "visual_record"
+        ? "record"
+        : undefined
 
 const requestedVisualFeature = (name: string): VisualFeatureCapability | undefined =>
   name === "visual_history" ? "history" : name === "visual_artifact" ? "artifact" : undefined
@@ -617,6 +658,9 @@ export type ResolveDispatchInput = {
   readonly request: BrokerRequestInput
   readonly windowId: string | undefined
   readonly tabs: readonly TabRecord[]
+  /** Tab identifiers released to human control and awaiting a real user-owned
+   * reassignment. The agent-facing claim/open-with-claim path cannot clear it. */
+  readonly releasedTabs?: ReadonlySet<string>
 }
 
 export type ResolveDispatchResult =
@@ -625,10 +669,24 @@ export type ResolveDispatchResult =
 
 const errorResult = (tag: BrowserErrorTag, message: string): ResolveDispatchResult => ({ kind: "error", tag, message })
 
+/** Only the broker may choose the tab actually sent to Desktop. Both legacy
+ * envelope tabId and operation.input.tabId are accepted, but never let one
+ * authorize a different tab than the other. This is a hard authorization
+ * boundary shared by native V1, OXP, and OFXP browser transports. */
+const INVALID_TAB_ID = Symbol("invalid-browser-tab-id")
+const requestedTab = (request: BrokerRequestInput): string | undefined | typeof INVALID_TAB_ID => {
+  const input = request.operation.input
+  const inner =
+    input && typeof input === "object" && "tabId" in input ? (input as { tabId?: unknown }).tabId : undefined
+  if (inner !== undefined && typeof inner !== "string") return INVALID_TAB_ID
+  if (request.tabId !== undefined && inner !== undefined && request.tabId !== inner) return INVALID_TAB_ID
+  return (inner as string | undefined) ?? request.tabId
+}
+
 /** Window → tab → ownership resolution for an AGENT dispatch. `assign` is a
  * separate user-initiated path (`assign` below). */
 export const resolveDispatch = (input: ResolveDispatchInput): ResolveDispatchResult => {
-  const { request, windowId, tabs } = input
+  const { request, windowId, tabs, releasedTabs } = input
   if (windowId === undefined) return errorResult("BrowserHostUnavailable", HOST_UNAVAILABLE_MESSAGE)
   const principal = principalFromRequest(request)
   if (!principal) return errorResult("BrowserOperationFailed", "Browser request has no valid control principal")
@@ -636,17 +694,31 @@ export const resolveDispatch = (input: ResolveDispatchInput): ResolveDispatchRes
 
   // (1) open: claim-and-navigate, or reuse-or-create (D5/D6)
   if (request.operation.name === "open") {
-    const openInput = request.operation.input as { tabId?: string; claim?: boolean; newTab?: boolean; url: string; waitUntil?: string }
+    const openInput = request.operation.input as {
+      tabId?: string
+      claim?: boolean
+      newTab?: boolean
+      url: string
+      waitUntil?: string
+      lane?: "auto" | "chrome" | "webview"
+    }
+    if (requestedTab(request) === INVALID_TAB_ID)
+      return errorResult("BrowserPermissionDenied", "Conflicting or invalid browser tab identity")
     if (openInput.tabId !== undefined) {
       const tab = windowTabs.find((t) => t.tabId === openInput.tabId)
       if (!tab) return errorResult("BrowserTabNotFound", TAB_NOT_FOUND_MESSAGE)
+      if (tab.owner.kind === "user" && releasedTabs?.has(tabKey(windowId, tab.tabId)))
+        return errorResult("BrowserPermissionDenied", "This tab was released to the human. A new user-authorized assignment is required before reclaiming it.")
       const gate = canDispatch(tab.owner, principal)
       if (gate === "other-agent") return errorResult("BrowserPermissionDenied", PERMISSION_DENIED_OTHER_MESSAGE)
-      if (gate === "user-owned" && openInput.claim !== true) return errorResult("BrowserPermissionDenied", PERMISSION_DENIED_USER_MESSAGE)
+      if (gate === "user-owned" && openInput.claim !== true)
+        return errorResult("BrowserPermissionDenied", PERMISSION_DENIED_USER_MESSAGE)
       // own agent tab, or user tab with claim → host flips owner (claim) then navigates
       return { kind: "forward", windowId, tabId: tab.tabId }
     }
-    if (!openInput.newTab) {
+    // Preserve an explicit browser lane: rewriting to navigate the most recent
+    // tab might otherwise silently switch Chrome↔Electron browser contexts.
+    if (!openInput.newTab && (!openInput.lane || openInput.lane === "auto")) {
       const owned = principalTabs(tabs, windowId, principal)
       if (owned.length > 0) {
         const target = owned[0]!
@@ -664,8 +736,12 @@ export const resolveDispatch = (input: ResolveDispatchInput): ResolveDispatchRes
   // (2) claim: explicit, first-come-wins (D6)
   if (request.operation.name === "claim") {
     const claimInput = request.operation.input as { tabId: string }
+    if (requestedTab(request) === INVALID_TAB_ID)
+      return errorResult("BrowserPermissionDenied", "Conflicting or invalid browser tab identity")
     const tab = windowTabs.find((t) => t.tabId === claimInput.tabId)
     if (!tab) return errorResult("BrowserTabNotFound", TAB_NOT_FOUND_MESSAGE)
+    if (tab.owner.kind === "user" && releasedTabs?.has(tabKey(windowId, tab.tabId)))
+      return errorResult("BrowserPermissionDenied", "This tab was released to the human. A new user-authorized assignment is required before reclaiming it.")
     const gate = canClaim(tab.owner, principal)
     if (gate === "denied") return errorResult("BrowserPermissionDenied", PERMISSION_DENIED_OTHER_MESSAGE)
     // own agent tab → idempotent; user/unowned → host flips (first-come-wins)
@@ -674,7 +750,11 @@ export const resolveDispatch = (input: ResolveDispatchInput): ResolveDispatchRes
 
   // (3) host/project-level forward. Visual history/artifact inspection is
   // scoped by trusted project provenance rather than browser-tab ownership.
-  if (request.operation.name === "status" || request.operation.name === "visual_history" || request.operation.name === "visual_artifact") {
+  if (
+    request.operation.name === "status" ||
+    request.operation.name === "visual_history" ||
+    request.operation.name === "visual_artifact"
+  ) {
     return { kind: "forward", windowId }
   }
 
@@ -690,8 +770,11 @@ export const resolveOwnedTab = (
 ): ResolveDispatchResult => {
   const principal = principalFromRequest(request)
   if (!principal) return errorResult("BrowserOperationFailed", "Browser request has no valid control principal")
-  if (request.tabId !== undefined) {
-    const tab = windowTabs.find((t) => t.tabId === request.tabId)
+  const tabId = requestedTab(request)
+  if (tabId === INVALID_TAB_ID)
+    return errorResult("BrowserPermissionDenied", "Conflicting or invalid browser tab identity")
+  if (tabId !== undefined) {
+    const tab = windowTabs.find((t) => t.tabId === tabId)
     if (!tab) return errorResult("BrowserTabNotFound", TAB_NOT_FOUND_MESSAGE)
     const gate = canDispatch(tab.owner, principal)
     if (gate === "other-agent") return errorResult("BrowserPermissionDenied", PERMISSION_DENIED_OTHER_MESSAGE)
@@ -726,7 +809,10 @@ export interface Interface {
   /** Register or re-register a host connection (last hello wins per windowId). */
   readonly register: (registration: HostRegistration) => Effect.Effect<HostHelloReply>
   /** Forward a broker request to the host: resolve window → tab → ownership (design §4). */
-  readonly dispatch: (request: BrokerRequestInput, options?: { readonly signal?: AbortSignal }) => Effect.Effect<BrokerResponse>
+  readonly dispatch: (
+    request: BrokerRequestInput,
+    options?: { readonly signal?: AbortSignal },
+  ) => Effect.Effect<BrokerResponse>
   /** Fail the in-flight request with that id and fire the host's abort endpoint. */
   readonly abort: (requestId: string) => Effect.Effect<void>
   /** Record a host event (guest crash / state change / stopping / abort ack / tab closed). */
@@ -753,6 +839,9 @@ const layer = Layer.effect(
     const connections = new Map<string, Connection>()
     // Tab mirror: keyed `${windowId}#${tabId}` — routing + ownership cache.
     const tabs = new Map<string, TabRecord>()
+    /** In-memory handoff fences survive status refresh and host re-registration.
+     * No automatic claim or reopen with claim can erase a voluntary release. */
+    const releasedTabs = new Set<string>()
     const events: HostEvent[] = []
 
     const errorResponse = (requestId: string, error: BrokerError, startedAt: number): BrokerResponseError => ({
@@ -787,8 +876,7 @@ const layer = Layer.effect(
       requestId: string,
       startedAt: number,
       error: Pick<BrokerError, "tag" | "message" | "retryable"> & { readonly details?: unknown },
-    ): BrokerResponseError =>
-      errorResponse(requestId, { ...error, certainty: "not_dispatched" }, startedAt)
+    ): BrokerResponseError => errorResponse(requestId, { ...error, certainty: "not_dispatched" }, startedAt)
 
     /**
      * The envelope already reached the host transport and the outcome was lost.
@@ -822,7 +910,8 @@ const layer = Layer.effect(
     }
 
     const liveWindowId = (): string | undefined => {
-      for (const connection of connections.values()) if (connection.status === "live") return connection.registration.windowId
+      for (const connection of connections.values())
+        if (connection.status === "live") return connection.registration.windowId
       return undefined
     }
 
@@ -842,7 +931,7 @@ const layer = Layer.effect(
         active: state.active,
         muted: state.muted,
         owner: state.owner,
-        lastActiveAt: state.active ? Date.now() : existing?.lastActiveAt ?? lastActiveAt ?? Date.now(),
+        lastActiveAt: state.active ? Date.now() : (existing?.lastActiveAt ?? lastActiveAt ?? Date.now()),
       })
     }
 
@@ -858,7 +947,11 @@ const layer = Layer.effect(
         if (record.windowId !== registration.windowId) continue
         const active = record.tabId === activeTabId
         if (active !== record.active) {
-          tabs.set(tabKey(record.windowId, record.tabId), { ...record, active, lastActiveAt: active ? Date.now() : record.lastActiveAt })
+          tabs.set(tabKey(record.windowId, record.tabId), {
+            ...record,
+            active,
+            lastActiveAt: active ? Date.now() : record.lastActiveAt,
+          })
         }
       }
     }
@@ -915,34 +1008,44 @@ const layer = Layer.effect(
         const existing = tabs.get(tabKey(windowId, tabId))
         const active = row["active"] === true
         const readyState =
-          row["readyState"] === "Idle" || row["readyState"] === "Loading" || row["readyState"] === "Success" || row["readyState"] === "LoadFailed"
+          row["readyState"] === "Idle" ||
+          row["readyState"] === "Loading" ||
+          row["readyState"] === "Success" ||
+          row["readyState"] === "LoadFailed"
             ? row["readyState"]
-            : existing?.readyState ?? "Success"
+            : (existing?.readyState ?? "Success")
         const controller =
           row["controller"] === "human" || row["controller"] === "agent" || row["controller"] === "none"
             ? row["controller"]
-            : existing?.controller ?? "none"
+            : (existing?.controller ?? "none")
 
         tabs.set(tabKey(windowId, tabId), {
           windowId,
           tabId,
-          url: typeof row["url"] === "string" ? row["url"] : existing?.url ?? "",
-          title: typeof row["title"] === "string" ? row["title"] : existing?.title ?? "",
+          url: typeof row["url"] === "string" ? row["url"] : (existing?.url ?? ""),
+          title: typeof row["title"] === "string" ? row["title"] : (existing?.title ?? ""),
           readyState,
           controller,
-          zoomFactor: typeof row["zoomFactor"] === "number" ? row["zoomFactor"] : existing?.zoomFactor ?? 1,
-          attached: typeof row["attached"] === "boolean" ? row["attached"] : existing?.attached ?? true,
+          zoomFactor: typeof row["zoomFactor"] === "number" ? row["zoomFactor"] : (existing?.zoomFactor ?? 1),
+          attached: typeof row["attached"] === "boolean" ? row["attached"] : (existing?.attached ?? true),
           active,
           muted: row["muted"] === true,
           owner: row["owner"],
-          lastActiveAt: active ? now : existing?.lastActiveAt ?? now,
+          lastActiveAt: active ? now : (existing?.lastActiveAt ?? now),
         })
       }
 
       // Status is a full snapshot for this host/window. Closed Chrome tabs must
       // not remain in the broker and accidentally stay routable.
       for (const record of [...tabs.values()]) {
-        if (record.windowId === windowId && !seen.has(record.tabId)) tabs.delete(tabKey(windowId, record.tabId))
+        if (record.windowId === windowId && !seen.has(record.tabId)) {
+          tabs.delete(tabKey(windowId, record.tabId))
+          // A missing status row is NOT evidence that a released tab was closed:
+          // the Chrome lane may have temporarily disconnected. Preserve the
+          // no-reclaim fence until an explicit closed/crashed event or verified
+          // human reassignment. Otherwise a transient status gap would let
+          // the former controller silently claim its tab back.
+        }
       }
     }
 
@@ -956,7 +1059,8 @@ const layer = Layer.effect(
 
     /** The open-reuse rewrite: a navigate response normalized into OpenOutput shape. */
     const normalizeOpenFromNavigate = (navResult: unknown, tabId: string, principal: BrowserPrincipal): unknown => {
-      const navigated = (((navResult ?? {}) as Record<string, unknown>)["navigated"] as Record<string, unknown> | undefined) ?? {}
+      const navigated =
+        (((navResult ?? {}) as Record<string, unknown>)["navigated"] as Record<string, unknown> | undefined) ?? {}
       return {
         opened: {
           tabId: typeof navigated["tabId"] === "string" ? navigated["tabId"] : tabId,
@@ -993,14 +1097,19 @@ const layer = Layer.effect(
         existing.status = "live"
         existing.lastSeenAt = Date.now()
         syncGuestSnapshot(registration)
-        return { data: { accepted: true, brokerProtocolVersion: BROWSER_PROTOCOL_VERSION, hostId: registration.hostId } }
+        return {
+          data: { accepted: true, brokerProtocolVersion: BROWSER_PROTOCOL_VERSION, hostId: registration.hostId },
+        }
       }
 
       // New connectionId (or new host) for this window supersedes the old connection.
       if (existing) {
         existing.status = "superseded"
         for (const deferred of existing.inFlight.values()) {
-          yield* Deferred.succeed(deferred, interrupted("superseded", "Browser control was taken over by a newer host connection."))
+          yield* Deferred.succeed(
+            deferred,
+            interrupted("superseded", "Browser control was taken over by a newer host connection."),
+          )
         }
         existing.inFlight.clear()
       }
@@ -1030,7 +1139,9 @@ const layer = Layer.effect(
       if (live.length === 0) return undefined
       const principal = principalFromRequest(request)
       const principalOwned = principal
-        ? [...tabs.values()].filter((record) => samePrincipal(record.owner, principal)).sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+        ? [...tabs.values()]
+            .filter((record) => samePrincipal(record.owner, principal))
+            .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
         : []
       if (principalOwned.length > 0) {
         const connection = connections.get(principalOwned[0]!.windowId)
@@ -1040,7 +1151,9 @@ const layer = Layer.effect(
     }
 
     const fireAbort = (registration: HostRegistration, requestId: string) =>
-      HttpClientRequest.post(`${registration.callbackUrl}${BROKER_ABORT_PATH.replace(":requestId", encodeURIComponent(requestId))}`).pipe(
+      HttpClientRequest.post(
+        `${registration.callbackUrl}${BROKER_ABORT_PATH.replace(":requestId", encodeURIComponent(requestId))}`,
+      ).pipe(
         HttpClientRequest.bearerToken(registration.callbackToken),
         HttpClientRequest.bodyJson({ requestId }),
         Effect.flatMap((request) => http.execute(request)),
@@ -1062,6 +1175,14 @@ const layer = Layer.effect(
           retryable: false,
         })
       }
+      // Agent/OXP/OFXP browser requests must never use the broker's
+      // privileged human reassignment path, regardless of their tab owner.
+      if (request.operation.name === "set_tab_owner" || request.control !== undefined)
+        return notDispatched(requestId, startedAt, {
+          tag: "BrowserPermissionDenied",
+          message: "Human ownership assignment is not an agent-facing browser operation",
+          retryable: false,
+        })
       const connection = resolveWindow(request)
       if (!connection) return unavailable(requestId, startedAt, undefined, "not_dispatched")
 
@@ -1096,7 +1217,7 @@ const layer = Layer.effect(
       }
 
       const windowId = connection.registration.windowId
-      const resolution = resolveDispatch({ request, windowId, tabs: [...tabs.values()] })
+      const resolution = resolveDispatch({ request, windowId, tabs: [...tabs.values()], releasedTabs })
       if (resolution.kind === "error") {
         return notDispatched(requestId, startedAt, {
           tag: resolution.tag,
@@ -1122,10 +1243,7 @@ const layer = Layer.effect(
         HttpClientRequest.bodyJson(envelope),
         Effect.flatMap((httpRequest) => http.execute(httpRequest)),
         Effect.flatMap((response) => HttpClientResponse.schemaBodyJson(BrokerResponseSchema)(response)),
-        Effect.map(
-          (response): Outcome =>
-            response.ok ? { kind: "ok", response } : { kind: "error", response },
-        ),
+        Effect.map((response): Outcome => (response.ok ? { kind: "ok", response } : { kind: "error", response })),
         Effect.catch((cause) => {
           markDead(registration)
           const detail = cause instanceof Error ? cause.message : String(cause)
@@ -1177,12 +1295,35 @@ const layer = Layer.effect(
           const opened = result["opened"] as Record<string, unknown> | undefined
           if (opened !== undefined) mirrorOpenTab(opened, principal, windowId)
         }
-        if (request.operation.name === "claim") {
-          const claimed = result["claimed"] as { tabId?: unknown; owner?: unknown } | undefined
-          if (claimed !== undefined && typeof claimed.tabId === "string" && isHostOwner(claimed.owner)) {
-            const existing = findTabByTabId(claimed.tabId)
+        if (request.operation.name === "claim" || request.operation.name === "release") {
+          const transition = (request.operation.name === "claim" ? result["claimed"] : result["released"]) as
+            { tabId?: unknown; owner?: unknown } | undefined
+          // Release can only return the tab to the user; reject a malformed
+          // host response instead of mirroring a privileged owner transition.
+          const valid = transition !== undefined && typeof transition.tabId === "string" &&
+            isHostOwner(transition.owner) && (request.operation.name !== "release" ||
+              (transition.owner.kind === "user" && transition.tabId === resolution.tabId))
+          if (request.operation.name === "release" && !valid)
+            return {
+              ok: false as const,
+              requestId: response.requestId,
+              elapsedMs: response.elapsedMs,
+              error: {
+                tag: "BrowserOperationFailed" as const,
+                message: "The browser host did not confirm release of the requested tab to the user",
+                retryable: false,
+              },
+            }
+          if (valid) {
+            const existing = findTabByTabId(transition.tabId as string)
             if (existing) {
-              tabs.set(tabKey(existing.windowId, existing.tabId), { ...existing, owner: claimed.owner, lastActiveAt: Date.now() })
+              if (request.operation.name === "release")
+                releasedTabs.add(tabKey(existing.windowId, existing.tabId))
+              tabs.set(tabKey(existing.windowId, existing.tabId), {
+                ...existing,
+                owner: transition.owner as HostOwner,
+                lastActiveAt: Date.now(),
+              })
             }
           }
         }
@@ -1222,7 +1363,10 @@ const layer = Layer.effect(
       }
       if (event.type === "tab.closed" || event.type === "guest.crashed") {
         const existing = findTabByTabId(event.tabId)
-        if (existing) tabs.delete(tabKey(existing.windowId, existing.tabId))
+        if (existing) {
+          tabs.delete(tabKey(existing.windowId, existing.tabId))
+          releasedTabs.delete(tabKey(existing.windowId, existing.tabId))
+        }
         return
       }
       // Host stopping = the whole Desktop host process is going away; all its connections are dead.
@@ -1237,7 +1381,12 @@ const layer = Layer.effect(
       const rows: HostRegistrationInfo[] = []
       for (const connection of connections.values()) {
         const { callbackToken: _token, ...rest } = connection.registration
-        rows.push({ ...rest, status: connection.status, registeredAt: connection.registeredAt, lastSeenAt: connection.lastSeenAt })
+        rows.push({
+          ...rest,
+          status: connection.status,
+          registeredAt: connection.registeredAt,
+          lastSeenAt: connection.lastSeenAt,
+        })
       }
       return rows
     })
@@ -1256,16 +1405,17 @@ const layer = Layer.effect(
         }))
     })
 
-    /** Best-effort mint of a broker control op (set_tab_owner) to the host. */
+    /** Best-effort control for orphan cleanup only. Unlike explicit user
+     * assignment, orphaning cannot block on an absent Desktop host. */
     const forwardControl = (registration: HostRegistration, operation: BrokerOperation) =>
       HttpClientRequest.post(`${registration.callbackUrl}${BROKER_REQUEST_PATH}`).pipe(
         HttpClientRequest.acceptJson,
         HttpClientRequest.bearerToken(registration.callbackToken),
         HttpClientRequest.bodyJson({
           requestId: crypto.randomUUID(),
-          sessionId: "",
+          control: { kind: "user-assignment" },
           windowId: registration.windowId,
-          messageId: "",
+          tabId: (operation.input as SetTabOwnerInput).tabId,
           operation,
           timeoutMs: 5_000,
         } as BrokerRequest),
@@ -1275,28 +1425,119 @@ const layer = Layer.effect(
         Effect.asVoid,
       )
 
+    /** A human assignment is NOT successful until the live host acknowledges
+     * the exact tab and requested owner. A timed-out reply is ambiguous, not a
+     * grant. Never update the agent-facing mirror optimistically. */
+    const forwardConfirmedAssignment = (
+      registration: HostRegistration,
+      tabId: string,
+      owner: HostOwner,
+    ) => Effect.gen(function* () {
+      const requestId = crypto.randomUUID()
+      const envelope: BrokerRequest = {
+        requestId, control: { kind: "user-assignment" }, windowId: registration.windowId,
+        tabId,
+        timeoutMs: 5_000,
+        operation: { name: "set_tab_owner", input: { tabId, owner } },
+      }
+      const response = yield* HttpClientRequest.post(`${registration.callbackUrl}${BROKER_REQUEST_PATH}`).pipe(
+        HttpClientRequest.acceptJson,
+        HttpClientRequest.bearerToken(registration.callbackToken),
+        HttpClientRequest.bodyJson(envelope),
+        Effect.flatMap((httpRequest) => http.execute(httpRequest)),
+        Effect.flatMap((httpResponse) => HttpClientResponse.schemaBodyJson(BrokerResponseSchema)(httpResponse)),
+        Effect.timeoutOrElse({
+          duration: Duration.seconds(5),
+          orElse: () => Effect.fail(new BrowserControlInterruptedError({
+            message: "Human assignment outcome is unconfirmed after host timeout",
+            retryable: false, certainty: "dispatched_unconfirmed",
+          })),
+        }),
+        Effect.mapError((error) => error instanceof BrowserControlInterruptedError ? error :
+          new BrowserControlInterruptedError({
+            message: "Human assignment outcome is unconfirmed because the host response was lost",
+            retryable: false, certainty: "dispatched_unconfirmed",
+          })),
+      )
+      if (response.requestId !== requestId)
+        return yield* new BrowserOperationFailedError({
+          message: "Desktop host returned an assignment acknowledgement for a different request",
+          retryable: false,
+        })
+      if (!response.ok)
+        return yield* BrowserError.make(response.error.tag, response.error)
+      const assigned = (response.result as { assigned?: { tabId?: unknown; owner?: unknown } })?.assigned
+      const sameOwner = assigned && isHostOwner(assigned.owner) &&
+        (owner.kind === "user" && assigned.owner.kind === "user" ||
+          owner.kind === "agent" && assigned.owner.kind === "agent" &&
+          owner.sessionId === assigned.owner.sessionId ||
+          owner.kind === "external" && assigned.owner.kind === "external" &&
+          owner.principalId === assigned.owner.principalId)
+      if (assigned?.tabId !== tabId || !sameOwner)
+        return yield* new BrowserOperationFailedError({
+          message: "Desktop host did not confirm the exact tab and owner selected by the human",
+          retryable: false,
+        })
+    })
+
     /** User-initiated ownership change (D7): ANY owner the user picks. */
     const assign = Effect.fn("BrowserHostBroker.assign")(function* (tabId: string, owner: HostOwner) {
       const record = findTabByTabId(tabId)
       if (!record) return yield* new BrowserTabNotFoundError({ message: "This tab does not exist.", retryable: true })
       const connection = connections.get(record.windowId)
-      if (connection && connection.status === "live") {
-        yield* forwardControl(connection.registration, { name: "set_tab_owner", input: { tabId, owner } })
+      if (!connection || connection.status !== "live")
+        return yield* new BrowserHostUnavailableError({
+          message: "Cannot confirm a human tab assignment without a live Desktop host",
+          retryable: true,
+        })
+      yield* forwardConfirmedAssignment(connection.registration, tabId, owner)
+      const current = tabs.get(tabKey(record.windowId, tabId))
+      if (!current)
+        return yield* new BrowserTabNotFoundError({
+          message: "The tab closed while the human assignment was being confirmed",
+          retryable: false,
+        })
+      // An intervening owner change can supersede the requested assignment.
+      // Do not roll it back using a stale mirror record.
+      if (current.owner.kind !== record.owner.kind ||
+        (current.owner.kind === "agent" && record.owner.kind === "agent" &&
+          current.owner.sessionId !== record.owner.sessionId) ||
+        (current.owner.kind === "external" && record.owner.kind === "external" &&
+          current.owner.principalId !== record.owner.principalId)) {
+        const alreadyConfirmed = current.owner.kind === owner.kind &&
+          (owner.kind === "user" ||
+            owner.kind === "agent" && current.owner.kind === "agent" &&
+            current.owner.sessionId === owner.sessionId ||
+            owner.kind === "external" && current.owner.kind === "external" &&
+            current.owner.principalId === owner.principalId)
+        if (!alreadyConfirmed)
+          return yield* new BrowserControlInterruptedError({
+            message: "Tab owner changed while the human assignment was pending",
+            retryable: false,
+          })
       }
-      tabs.set(tabKey(record.windowId, record.tabId), { ...record, owner, lastActiveAt: Date.now() })
+      tabs.set(tabKey(record.windowId, record.tabId), { ...current, owner, lastActiveAt: Date.now() })
+      if (owner.kind === "user") releasedTabs.add(tabKey(record.windowId, record.tabId))
+      else releasedTabs.delete(tabKey(record.windowId, record.tabId))
       return { tabId, owner }
     })
 
     /** Session-delete orphan (D10): flip every agent(sessionId) tab to user. */
     const orphanSession = Effect.fn("BrowserHostBroker.orphanSession")(function* (sessionId: string) {
-      const owned = [...tabs.values()].filter((record) => record.owner.kind === "agent" && record.owner.sessionId === sessionId)
+      const owned = [...tabs.values()].filter(
+        (record) => record.owner.kind === "agent" && record.owner.sessionId === sessionId,
+      )
       for (const record of owned) {
         const owner: HostOwner = { kind: "user" }
         const connection = connections.get(record.windowId)
         if (connection && connection.status === "live") {
-          yield* forwardControl(connection.registration, { name: "set_tab_owner", input: { tabId: record.tabId, owner } })
+          yield* forwardControl(connection.registration, {
+            name: "set_tab_owner",
+            input: { tabId: record.tabId, owner },
+          })
         }
         tabs.set(tabKey(record.windowId, record.tabId), { ...record, owner })
+        releasedTabs.add(tabKey(record.windowId, record.tabId))
       }
     })
 
@@ -1310,6 +1551,7 @@ const layer = Layer.effect(
         }
         connections.clear()
         tabs.clear()
+        releasedTabs.clear()
       }),
     )
 

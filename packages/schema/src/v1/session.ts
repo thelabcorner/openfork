@@ -733,6 +733,12 @@ const events = {
     schema: {
       sessionID: SessionID,
       info: Info,
+      // Optional exact V1 execution-step origin. Historic events intentionally
+      // omit it and remain on the conservative recovery proof path.
+      execution: optional(Schema.Struct({
+        ownerID: Schema.String,
+        generation: Schema.Number,
+      })),
     },
   }),
   MessageRemoved: define({
@@ -750,6 +756,12 @@ const events = {
       sessionID: SessionID,
       part: Part,
       time: Schema.Finite,
+      /**
+       * Atomic V1 compaction promotion payload. When present, Core persists the
+       * summary assistant and its complete parts in the same transaction as
+       * the marker's pending→committed transition.
+       */
+      promotion: optional(Schema.Struct({ assistant: Assistant, parts: Schema.Array(Part) })),
     },
   }),
   PartRemoved: define({

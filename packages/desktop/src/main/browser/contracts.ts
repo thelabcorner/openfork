@@ -118,6 +118,8 @@ export interface BrokerResponseErrorBody {
   message: string
   retryable: boolean
   details?: Record<string, unknown>
+  /** Non-idempotent call may have reached its website callback. */
+  certainty?: "not_dispatched" | "dispatched_unconfirmed"
 }
 
 // --- wire: host hello / registration / events (protocol group shapes) ---------
@@ -249,6 +251,8 @@ export interface BrokerRequest {
   requestId: string
   sessionId?: string
   principal?: BrowserPrincipal
+  /** Only the loopback-authenticated broker may issue human reassignment. */
+  control?: { kind: "user-assignment" }
   windowId: string
   workspaceId?: string
   directory?: string
@@ -272,6 +276,8 @@ export interface BrowserDispatchContext {
   requestId: string
   /** Canonical controller identity. Host-local UI dispatches intentionally omit it. */
   principal?: BrowserPrincipal
+  /** Internal-only control provenance; never substitute a synthetic Session. */
+  control?: { kind: "user-assignment" }
   /** Native compatibility projection for Session-originated requests. */
   sessionId?: string
   windowId: string
@@ -318,6 +324,7 @@ export interface Locator {
   type: LocatorType
   value: string
   exact?: boolean
+  scope?: { frame?: string; shadowHosts?: string[] }
 }
 
 export interface Coords {
@@ -557,6 +564,7 @@ export type BrowserOperation =
   | { name: "status"; input: StatusInput }
   | { name: "open"; input: OpenInput }
   | { name: "claim"; input: ClaimInput }
+  | { name: "release"; input: ReleaseInput }
   | { name: "set_tab_owner"; input: SetTabOwnerInput }
   | { name: "navigate"; input: NavigateInput }
   | { name: "resize"; input: ResizeInput }
@@ -573,7 +581,10 @@ export type BrowserOperation =
   | { name: "press"; input: PressInput }
   | { name: "scroll"; input: ScrollInput }
   | { name: "evaluate"; input: EvaluateInput }
+  | { name: "webmcp_list"; input: WebMcpListInput }
+  | { name: "webmcp_call"; input: WebMcpCallInput }
   | { name: "wait_for"; input: WaitForInput }
+  | { name: "observe"; input: ObserveInput }
   | { name: "recording_start"; input: RecordingStartInput }
   | { name: "recording_stop"; input: RecordingStopInput }
   | { name: "close"; input: CloseInput }
@@ -603,9 +614,12 @@ export interface StatusInput {
 }
 export interface OpenInput {
   url: string
+  lane?: "auto" | "chrome" | "webview"
   tabId?: string
   claim?: boolean
   newTab?: boolean
+  /** Human-readable, agent-chosen Chrome workflow group title (18 chars displayed). */
+  groupName?: string
   activate?: boolean
   appearance?: Appearance
   timeoutMs?: number
@@ -619,6 +633,13 @@ export interface ClaimOutput {
     tabId: string
     owner: HostOwner
   }
+}
+export interface ReleaseInput {
+  tabId: string
+  timeoutMs?: number
+}
+export interface ReleaseOutput {
+  released: { tabId: string; owner: HostOwner }
 }
 /** Broker-minted control op (from user-initiated assign); never an agent tool. */
 export interface SetTabOwnerInput {
@@ -835,6 +856,58 @@ export interface EvaluateInput {
   timeoutMs?: number
   maxResultBytes?: number
 }
+export interface WebMcpListInput {
+  tabId?: string
+  timeoutMs?: number
+}
+export interface WebMcpCallInput {
+  tabId?: string
+  documentId: string
+  name: string
+  signature: string
+  input: Record<string, unknown>
+  timeoutMs?: number
+}
+export interface WebMcpTool {
+  name: string
+  title?: string
+  description: string
+  signature: string
+  inputSchema: unknown
+  outputSchema?: unknown
+  annotations?: {
+    readOnlyHint?: boolean
+    consequentialHint?: boolean
+    untrustedContentHint?: boolean
+    debugging?: boolean
+  }
+}
+export interface WebMcpListOutput {
+  webmcp: {
+    tabId: string
+    documentId: string
+    url: string
+    origin: string
+    supported: boolean
+    tools: WebMcpTool[]
+    total: number
+    truncated: boolean
+    error?: string
+  }
+}
+export interface WebMcpCallOutput {
+  webmcp: {
+    tabId: string
+    documentId: string
+    url: string
+    origin: string
+    supported: boolean
+    status: "returned" | "unsupported" | "stale-tool" | "registry-error" | "execution-error" | "result-too-large"
+    output: string
+    executionMayHaveOccurred: boolean
+  }
+}
+
 export type WaitForCondition =
   | { type: "selector"; selector: Locator }
   | { type: "text"; text: string; visible?: boolean }
@@ -847,14 +920,26 @@ export interface WaitForInput {
   state?: "visible" | "hidden" | "attached" | "detached"
   timeoutMs?: number
 }
+export interface ObserveInput {
+  action: "start" | "status" | "stop" | "cancel" | "export"
+  tabId?: string
+  kind?: "console" | "network" | "both"
+  captureId?: string
+  filter?: string
+  maxEvents?: number
+  durationMs?: number
+  timeoutMs?: number
+}
 export interface RecordingStartInput {
-  format?: "webm" | "gif"
+  tabId?: string
+  format?: "jpeg-sequence" | "webm" | "gif"
   includeAudio?: boolean
   maxDurationMs?: number
   maxBytes?: number
   timeoutMs?: number
 }
 export interface RecordingStopInput {
+  tabId?: string
   recordingId?: string
   timeoutMs?: number
 }
@@ -881,9 +966,7 @@ export interface AnnotateInput {
   timeoutMs?: number
 }
 export interface QueryInput {
-  selector?: string
-  role?: string
-  text?: string
+  target: Locator
   maxResults?: number
   timeoutMs?: number
 }
@@ -937,7 +1020,7 @@ export interface BrowserState {
   }
   appearance: Appearance
   tabs: RendererGuestTabState[]
-  /** Extension lane (chrome-attach) — optional so protocol version stays 2. */
+  /** Extension lane (chrome-attach) — optional protocol v3 status projection. */
   chrome?: {
     attached: boolean
     activeTabId: string | null
@@ -948,6 +1031,7 @@ export interface BrowserState {
 export interface OpenOutput {
   opened: {
     tabId: string
+    lane?: "chrome" | "webview"
     url: string
     title: string
     readyState: WireGuestTabState["readyState"]
@@ -1156,6 +1240,7 @@ export interface QueryMatch {
   role?: string
   name?: string
   selector?: ElementSelector
+  scope?: Locator["scope"]
   rect: Rect
   center: Coords
   visibility: "visible" | "hidden"
@@ -1224,6 +1309,8 @@ const OPERATION_NAMES: readonly BrowserOperationName[] = [
   "press",
   "scroll",
   "evaluate",
+  "webmcp_list",
+  "webmcp_call",
   "wait_for",
   "recording_start",
   "recording_stop",
@@ -1311,7 +1398,13 @@ export const isBrokerRequest = (value: unknown): value is BrokerRequest => {
           ? { kind: "external", principalId: value.principal.principalId }
           : undefined,
   })
-  if (!principal) return false
+  const internal = isRecord(value.control) && value.control.kind === "user-assignment" &&
+    value.sessionId === undefined && value.principal === undefined &&
+    isRecord(value.operation) && value.operation.name === "set_tab_owner" &&
+    isRecord(value.operation.input) && typeof value.operation.input.tabId === "string" &&
+    value.operation.input.tabId.length > 0 && value.tabId === value.operation.input.tabId
+  if (!principal && !internal) return false
+  if (value.control !== undefined && !internal) return false
   if (typeof value.windowId !== "string" || value.windowId.length === 0) return false
   if (value.messageId !== undefined && (typeof value.messageId !== "string" || value.messageId.length === 0)) return false
   if (value.workspaceId !== undefined && typeof value.workspaceId !== "string") return false

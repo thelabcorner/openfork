@@ -1,6 +1,7 @@
 import type { OxpActivityStatus, OxpInvocationInfo } from "@opencode-ai/sdk/v2/client"
 import type { IconProps } from "@opencode-ai/ui/icon"
 import type { dict } from "@/i18n/en"
+import { safeCapabilityOperation } from "@opencode-ai/core/oxp-activity/capability-operation"
 
 /**
  * Presentation model for the OXP activity transcript.
@@ -15,6 +16,9 @@ import type { dict } from "@/i18n/en"
 export type OxpTextKey = keyof typeof dict
 
 export type OxpPluralKey =
+  | "oxpActivity.batch.read"
+  | "oxpActivity.batch.search"
+  | "oxpActivity.result.capabilities"
   | "oxpActivity.calls"
   | "oxpActivity.concurrent"
   | "oxpActivity.result.edits"
@@ -120,6 +124,60 @@ export function toolStatus(item: Pick<OxpInvocationInfo, "status">) {
   return "completed"
 }
 
+export type BatchFacts = {
+  status?: string
+  requested?: number
+  succeeded?: number
+  failed?: number
+  cancelled?: number
+  skipped?: number
+}
+
+export function batchFacts(item: OxpInvocationInfo, hint?: BatchFacts): BatchFacts {
+  const summary = summaryOf(item)
+  return {
+    status: hint?.status ?? str(summary, "batchStatus"),
+    requested: hint?.requested ?? num(summary, "batchRequested"),
+    succeeded: hint?.succeeded ?? num(summary, "batchSucceeded"),
+    failed: hint?.failed ?? num(summary, "batchFailed"),
+    cancelled: hint?.cancelled ?? num(summary, "batchCancelled"),
+    skipped: hint?.skipped ?? num(summary, "batchSkipped"),
+  }
+}
+
+export function batchHasIssue(item: OxpInvocationInfo, hint?: BatchFacts) {
+  if (item.tool !== "openfork_batch") return false
+  const batch = batchFacts(item, hint)
+  return batch.status === "partial" || batch.status === "failed" || batch.status === "cancelled" ||
+    (batch.failed ?? 0) > 0 || (batch.cancelled ?? 0) > 0
+}
+
+export type BatchComposition = { read: number; search: number }
+
+/** Count submitted children, never execution attempts or ambiguous receipts. */
+export function countBatchTools(value: unknown, expected?: number): BatchComposition | undefined {
+  if (!Array.isArray(value) || value.length === 0 || (expected !== undefined && expected !== value.length)) return
+  const counts = { read: 0, search: 0 }
+  const ids = new Set<string>()
+  for (const entry of value) {
+    const row = asRecord(entry)
+    const id = str(row, "id")
+    const tool = str(row, "tool")
+    if (!id || ids.has(id) || (tool !== "read" && tool !== "find")) return
+    ids.add(id)
+    counts[tool === "read" ? "read" : "search"]++
+  }
+  return counts
+}
+
+export function batchComposition(item: OxpInvocationInfo, hints?: ToolDetailHints) {
+  const summary = summaryOf(item)
+  return hints?.composition ?? countBatchTools(summary?.batchChildren, num(summary, "batchRequested"))
+}
+
+export type CapabilityHints = { namespace?: string; id?: string; action?: string; operation?: string }
+export type ToolDetailHints = { command?: string; query?: string; batch?: BatchFacts; composition?: BatchComposition; capability?: CapabilityHints }
+
 /* ── Safe summary access ─────────────────────────────────────────────────── */
 
 export type SafeSummary = Record<string, unknown>
@@ -193,9 +251,9 @@ export type OxpIcon = IconProps["name"]
  * broker's canonical capability id and present the row as the operation the user
  * actually cares about.
  */
-export function effectiveTool(tool: string, capability?: string) {
-  if (tool !== "capability" || !capability) return tool
-  const head = capability.split(/[./]/)[0] ?? ""
+export function effectiveTool(tool: string, capability?: string, namespace?: string, action?: string) {
+  if (tool !== "capability" || !capability || (namespace !== undefined && namespace !== "openfork") || capability.includes("/") || (action !== undefined && action !== "call")) return tool
+  const head = capability.split(".")[0] ?? ""
   switch (head) {
     case "read":
     case "find":
@@ -225,6 +283,59 @@ export type ToolIdentity = {
   subtitleTruncate?: "start" | "end"
 }
 
+const capabilityIdentities: Readonly<Record<string, { icon: OxpIcon; key: OxpTextKey }>> = {
+  browser: { icon: "window-cursor", key: "oxpActivity.tool.browser" },
+  archive: { icon: "archive", key: "oxpActivity.tool.archive" },
+  download: { icon: "download", key: "oxpActivity.tool.download" },
+  pdf: { icon: "glasses", key: "oxpActivity.tool.pdf" },
+  json: { icon: "code", key: "oxpActivity.tool.json" },
+  lsp: { icon: "code-lines", key: "oxpActivity.tool.lsp" },
+  memory: { icon: "brain", key: "oxpActivity.tool.memory" },
+  sqlite: { icon: "server", key: "oxpActivity.tool.sqlite" },
+  sympy: { icon: "code", key: "oxpActivity.tool.sympy" },
+  ofxp: { icon: "fork", key: "oxpActivity.tool.ofxp" },
+  ofxp_setup: { icon: "settings-gear", key: "oxpActivity.tool.ofxpSetup" },
+  "mcp.manage": { icon: "mcp", key: "oxpActivity.tool.mcpManage" },
+  "file.transfer": { icon: "cloud-upload", key: "oxpActivity.tool.files" },
+  "openfork_session.checkpoint": { icon: "archive", key: "oxpActivity.tool.checkpoint" },
+  openfork_worker: { icon: "subagent", key: "oxpActivity.tool.worker" },
+  openfork_swarm: { icon: "subagent", key: "oxpActivity.tool.swarm" },
+  "runtime.refresh": { icon: "reset", key: "oxpActivity.tool.refresh" },
+  project: { icon: "folder", key: "oxpActivity.tool.project" },
+  refactor: { icon: "code-lines", key: "oxpActivity.tool.refactor" },
+  skill: { icon: "task", key: "oxpActivity.tool.skill" },
+  symbols: { icon: "magnifying-glass-menu", key: "oxpActivity.tool.symbols" },
+  test: { icon: "checklist", key: "oxpActivity.tool.test" },
+  typecheck: { icon: "checklist", key: "oxpActivity.tool.typecheck" },
+  usage: { icon: "usage", key: "oxpActivity.tool.usage" },
+  models: { icon: "models", key: "oxpActivity.tool.models" },
+  web: { icon: "magnifying-glass-menu", key: "oxpActivity.tool.web" },
+  "system-one": { icon: "brain", key: "oxpActivity.tool.systemOne" },
+  schedule: { icon: "task", key: "oxpActivity.tool.schedule" },
+  "schedule.create": { icon: "task", key: "oxpActivity.tool.schedule" },
+  code: { icon: "code", key: "oxpActivity.tool.code" },
+}
+
+function operationLabel(operation: string | undefined) {
+  if (!operation) return undefined
+  const label = operation.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replaceAll("_", " ")
+  return label.charAt(0).toUpperCase() + label.slice(1)
+}
+
+/** Canonical external selectors and vetted structural operations only.
+ * Older captures can enrich the same model once their detail is cached. */
+export function capabilityInfo(item: OxpInvocationInfo, hints?: ToolDetailHints): CapabilityHints {
+  const summary = summaryOf(item)
+  const namespace = str(summary, "namespace") ?? hints?.capability?.namespace
+  const id = str(summary, "capability") ?? hints?.capability?.id
+  const action = item.action ?? str(summary, "action") ?? hints?.capability?.action
+  const operation = (namespace !== undefined && namespace !== "openfork") || (action !== undefined && action !== "call") ? undefined :
+    safeCapabilityOperation(id, str(summary, "capabilityOperation")) ??
+    safeCapabilityOperation(id, hints?.capability?.operation) ??
+    (id ? safeCapabilityOperation(id.split(".")[0], id.split(".").slice(1).join(".")) : undefined)
+  return { id, namespace, action, operation }
+}
+
 /**
  * Identity mirrors the session timeline's own `getToolInfo`: same icon, same
  * word, same truncation rule per family, so a column of OXP rows scans exactly
@@ -234,19 +345,22 @@ export type ToolIdentity = {
  * collapsed row degrades to the working directory rather than forcing an eager
  * fetch for every row on screen.
  */
-export function toolIdentity(item: OxpInvocationInfo, hints?: { command?: string; query?: string }): ToolIdentity {
+export function toolIdentity(item: OxpInvocationInfo, hints?: ToolDetailHints): ToolIdentity {
   const summary = summaryOf(item)
-  const action = item.action ?? str(summary, "action")
-  const tool = effectiveTool(item.tool, str(summary, "capability"))
+  const capability = item.tool === "capability" ? capabilityInfo(item, hints) : undefined
+  const action = capability ? capability.operation : item.action ?? str(summary, "action")
+  const tool = effectiveTool(item.tool, capability?.id, capability?.namespace, capability?.action)
 
   switch (tool) {
+    case "openfork_batch":
+      return { icon: "magnifying-glass-menu", title: t("oxpActivity.tool.batch"), subtitle: item.rootAlias }
     case "read": {
       const path = str(summary, "path")
       const directory = bool(summary, "directory") === true
       return {
         icon: directory ? "bullet-list" : "glasses",
         title: t(directory ? "oxpActivity.tool.list" : "oxpActivity.tool.read"),
-        subtitle: path ?? item.rootAlias,
+        subtitle: path ?? operationLabel(capability?.operation) ?? item.rootAlias,
         subtitleTruncate: "start",
       }
     }
@@ -291,7 +405,7 @@ export function toolIdentity(item: OxpInvocationInfo, hints?: { command?: string
       return {
         icon: "branch",
         title: t("oxpActivity.tool.git"),
-        subtitle: str(summary, "mode") ?? str(summary, "branch") ?? str(summary, "ref") ?? item.rootAlias,
+        subtitle: str(summary, "mode") ?? str(summary, "branch") ?? str(summary, "ref") ?? operationLabel(capability?.operation) ?? item.rootAlias,
       }
     case "openfork_worker": {
       const workers = num(summary, "workerCount")
@@ -318,12 +432,24 @@ export function toolIdentity(item: OxpInvocationInfo, hints?: { command?: string
     case "openai_files":
       return { icon: "cloud-upload", title: t("oxpActivity.tool.files"), subtitle: actionLabel(action) }
     case "capability": {
-      const namespace = str(summary, "namespace")
-      const capability = str(summary, "capability")
+      const info = capability!
+      if (info.action === "list")
+        return { icon: "magnifying-glass-menu", title: t("oxpActivity.tool.capability.list"), subtitle: info.namespace === "mcp" ? "MCP" : "OpenFork" }
+      if (info.action === "describe")
+        return { icon: "glasses", title: t("oxpActivity.tool.capability.describe"), subtitle: info.id ?? (info.namespace === "mcp" ? "MCP" : undefined), subtitleMono: true }
+      if (info.namespace === "mcp" || info.id?.includes("/"))
+        return { icon: "mcp", title: t("oxpActivity.tool.mcp"), subtitle: info.id, subtitleMono: true }
+      const family = info.id && Object.hasOwn(capabilityIdentities, info.id) ? capabilityIdentities[info.id] : undefined
+      if (family)
+        return {
+          icon: family.icon,
+          title: t(family.key),
+          subtitle: operationLabel(info.operation) ?? (info.id === "schedule.create" ? "Create" : undefined),
+        }
       return {
         icon: "mcp",
-        title: t(namespace === "mcp" ? "oxpActivity.tool.mcp" : "oxpActivity.tool.capability"),
-        subtitle: capability ?? actionLabel(action),
+        title: t("oxpActivity.tool.capability"),
+        subtitle: info.id ?? actionLabel(info.action),
         subtitleMono: true,
       }
     }
@@ -349,9 +475,10 @@ export type InvocationFacts = {
  * row otherwise. Mutations report their diff counts instead, which is the same
  * contract the session timeline uses.
  */
-export function invocationFacts(item: OxpInvocationInfo): InvocationFacts {
+export function invocationFacts(item: OxpInvocationInfo, hints?: ToolDetailHints): InvocationFacts {
   const summary = summaryOf(item)
-  const tool = effectiveTool(item.tool, str(summary, "capability"))
+  const capability = item.tool === "capability" ? capabilityInfo(item, hints) : undefined
+  const tool = effectiveTool(item.tool, capability?.id, capability?.namespace, capability?.action)
   const facts: Phrase[] = []
 
   if (item.errorCode) facts.push(text(errorCodeLabel(item.errorCode)))
@@ -366,10 +493,28 @@ export function invocationFacts(item: OxpInvocationInfo): InvocationFacts {
   )
 
   switch (tool) {
+    case "capability": {
+      const count = num(summary, "capabilityCount")
+      if (capability?.action === "list" && count !== undefined && count >= 0)
+        facts.push(plural("oxpActivity.result.capabilities", count))
+      break
+    }
     case "find": {
       const count = num(summary, "count")
       if (count !== undefined)
         facts.push(plural(str(summary, "kind") === "glob" ? "oxpActivity.result.files" : "oxpActivity.result.matches", count))
+      break
+    }
+    case "openfork_batch": {
+      const batch = batchFacts(item, hints?.batch)
+      if (batch.succeeded !== undefined && batch.requested !== undefined)
+        facts.push(t("oxpActivity.batch.succeeded", { count: batch.succeeded, total: batch.requested }))
+      else if (batch.requested !== undefined)
+        facts.push(t("oxpActivity.batch.requested", { count: batch.requested }))
+      for (const kind of ["failed", "cancelled", "skipped"] as const) {
+        const count = batch[kind]
+        if (count !== undefined && count > 0) facts.push(t(`oxpActivity.batch.${kind}`, { count }))
+      }
       break
     }
     case "read": {
@@ -466,7 +611,7 @@ export function matchesFilter(item: OxpInvocationInfo, filter: OxpFilter) {
     case "changes":
       return item.mutationAttempted || item.mutationCommitted
     case "errors":
-      return isFailure(item)
+      return isFailure(item) || batchHasIssue(item)
   }
 }
 
@@ -494,9 +639,17 @@ export function matchesQuery(item: OxpInvocationInfo, query: string) {
     str(summary, "ref"),
     str(summary, "agent"),
     str(summary, "capability"),
+    str(summary, "capabilityOperation"),
     str(summary, "namespace"),
     str(summary, "sessionID"),
     str(summary, "workerID"),
+    str(summary, "batchStatus"),
+    ...(Array.isArray(summary?.batchChildren)
+      ? summary.batchChildren.flatMap((entry) => {
+          const child = asRecord(entry)
+          return [str(child, "id"), str(child, "tool")]
+        })
+      : []),
     ...summaryFiles(summary).map((file) => file.path),
     ...item.links.map((link) => link.label ?? link.ref),
   ]

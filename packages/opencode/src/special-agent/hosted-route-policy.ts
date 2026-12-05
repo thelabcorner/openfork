@@ -7,6 +7,7 @@ const REQUEST_LOCAL_AGENTS: ReadonlySet<string> = new Set([
   "goal-auditor",
   "goal-revisor",
   "spad-auditor",
+  "supervision-auditor",
   "project-copy-name",
 ])
 

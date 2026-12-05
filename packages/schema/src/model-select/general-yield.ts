@@ -21,7 +21,14 @@
 //  - It is pure and browser-safe: no fetch, no storage, no Solid primitives.
 
 import { hasPublishedPricing } from "./badges"
-import { classifyMonetaryClass, compilePricingRegimes, priceWorkload, type ModelCost, type Workload } from "./usage-yield"
+import {
+  classifyMonetaryClass,
+  compilePricingRegimes,
+  priceWorkload,
+  type ModelCost,
+  type TimePricing,
+  type Workload,
+} from "./usage-yield"
 
 /**
  * A workload observation in *token* terms. Structurally compatible with the
@@ -101,6 +108,8 @@ export type GeneralYieldInput = {
   readonly contextLimit?: number
   /** §8 two-tier pricing rows when the catalog publishes them for this model. */
   readonly thresholdPricing?: Array<{ thresholdTokens: number; operator: "<=" | ">"; cost: ModelCost }>
+  /** §9 catalog-decoded time-of-day rows when the model is peak-priced. */
+  readonly timePricing?: TimePricing
 }
 
 /**
@@ -142,7 +151,7 @@ export function evaluateGeneralUsageYield(input: GeneralYieldInput): GeneralYiel
   if (!hasPublishedPricing(input.cost)) return unpaid
   if (!(workload.contextTokens + workload.outputTokens > 0)) return unpaid
 
-  const regimes = compilePricingRegimes(input.model, input.cost, input.thresholdPricing)
+  const regimes = compilePricingRegimes(input.model, input.cost, input.thresholdPricing, input.timePricing)
   const priced = priceWorkload(workload, regimes)
   if (!(priced.expected > 0) || !Number.isFinite(priced.expected)) return unpaid
 
@@ -158,4 +167,17 @@ export function evaluateGeneralUsageYield(input: GeneralYieldInput): GeneralYiel
     status: "priced",
     priced: true,
   }
+}
+
+/**
+ * The single request mix every model is ranked on: the user's own typical request
+ * (the same workload behind the picker's requests-per-$1 figure). Returns
+ * undefined when there is no usable workload, so callers fall back to the
+ * standardized corpus instead of ranking on an empty request.
+ */
+export function generalRankingWorkloads(general: GeneralWorkload | undefined): Workload[] | undefined {
+  if (!general) return undefined
+  const workload = generalPricingWorkload(general)
+  if (!(workload.contextTokens + workload.outputTokens > 0)) return undefined
+  return [workload]
 }

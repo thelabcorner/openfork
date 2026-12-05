@@ -75,6 +75,7 @@ const layer = Layer.effect(
       const result = yield* ExchangeMemory.executeRuntime(params, {
         rootPath: root.canonicalPath,
         signal,
+        discoverySurface: "oxp",
         sessionSearchAuthorized: sessionAdmission !== undefined,
         ...(readOnly
           ? {}

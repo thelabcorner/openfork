@@ -1,13 +1,26 @@
-
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import { randomBytes } from "node:crypto"
+import { OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID, isOxpAttachmentID } from "./attachments"
 
 const FILE_NAME = "oxp-secrets.bin"
 const LINUX_BASIC_TEXT_PREFIX = Buffer.from("v10", "ascii")
 const LINUX_STORAGE_PROBE = "openfork-oxp-safe-storage-probe"
 const REJECTED_CREDENTIAL_INDEX_KEY = "credentialIndexV1"
 const REJECTED_CREDENTIAL_SECRET_PREFIX = "credentialSecret:"
+
+function cloudflareCredentialKeys(attachmentID = OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID) {
+  if (!isOxpAttachmentID(attachmentID) || !attachmentID.startsWith("cloudflare-")) {
+    throw new Error("Invalid OXP Cloudflare attachment ID.")
+  }
+  if (attachmentID === OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID) {
+    return { tunnelToken: "cloudflareTunnelToken", routeToken: "cloudflareRouteToken" }
+  }
+  return {
+    tunnelToken: `cloudflareTunnelToken:${attachmentID}`,
+    routeToken: `cloudflareRouteToken:${attachmentID}`,
+  }
+}
 
 export type SecureStorageStatus = { available: boolean; detail?: string }
 
@@ -32,10 +45,7 @@ function stripRejectedCredentialRegistry(values: Record<string, string>) {
   return { values: next, changed }
 }
 
-export function secureStorageCiphertextIsProtected(
-  encrypted: Buffer,
-  platform: NodeJS.Platform = process.platform,
-) {
+export function secureStorageCiphertextIsProtected(encrypted: Buffer, platform: NodeJS.Platform = process.platform) {
   return platform !== "linux" || !encrypted.subarray(0, LINUX_BASIC_TEXT_PREFIX.length).equals(LINUX_BASIC_TEXT_PREFIX)
 }
 
@@ -96,8 +106,10 @@ export class OxpCredentialStore {
 
   private parse(json: string) {
     const parsed: unknown = JSON.parse(json)
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Stored credential payload is invalid")
-    for (const value of Object.values(parsed)) if (typeof value !== "string") throw new Error("Stored credential payload is invalid")
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+      throw new Error("Stored credential payload is invalid")
+    for (const value of Object.values(parsed))
+      if (typeof value !== "string") throw new Error("Stored credential payload is invalid")
     return parsed as Record<string, string>
   }
 
@@ -154,7 +166,8 @@ export class OxpCredentialStore {
   private async writeAll(values: Record<string, string>) {
     if (!(await this.status()).available) throw new Error("Secure OS credential storage is unavailable.")
     const blob = await this.storage.encryptStringAsync(JSON.stringify(values))
-    if (!secureStorageCiphertextIsProtected(blob, this.platform)) throw new Error("Secure OS credential storage is unavailable.")
+    if (!secureStorageCiphertextIsProtected(blob, this.platform))
+      throw new Error("Secure OS credential storage is unavailable.")
     const temp = `${this.file}.${process.pid}.tmp`
     await fs.mkdir(path.dirname(this.file), { recursive: true })
     await fs.writeFile(temp, blob, { mode: 0o600 })
@@ -166,7 +179,10 @@ export class OxpCredentialStore {
 
   private enqueue<T>(operation: () => Promise<T>) {
     const run = this.queue.then(operation, operation)
-    this.queue = run.then(() => undefined, () => undefined)
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    )
     return run
   }
 
@@ -190,46 +206,91 @@ export class OxpCredentialStore {
     return (await this.getOpenAiApiKey()) !== null
   }
 
-  async getCloudflareTunnelToken() {
-    const value = (await this.readAll()).cloudflareTunnelToken
+  async getCloudflareTunnelToken(attachmentID?: string) {
+    const value = (await this.readAll())[cloudflareCredentialKeys(attachmentID).tunnelToken]
     return value?.trim() || null
   }
 
-  async hasCloudflareTunnelToken() {
-    return (await this.getCloudflareTunnelToken()) !== null
+  async hasCloudflareTunnelToken(attachmentID?: string) {
+    return (await this.getCloudflareTunnelToken(attachmentID)) !== null
   }
 
-  async getCloudflareRouteToken() {
-    const existing = (await this.readAll()).cloudflareRouteToken
+  async getCloudflareRouteToken(attachmentID?: string) {
+    const keys = cloudflareCredentialKeys(attachmentID)
+    const existing = (await this.readAll())[keys.routeToken]
     if (existing) return existing
     const generated = randomBytes(32).toString("base64url")
     await this.enqueue(async () => {
       const current = await this.readAll()
       if (this.cache === null) throw new Error("Secure credential state is unavailable; refusing to overwrite it.")
-      if (current.cloudflareRouteToken) return
-      await this.writeAll({ ...current, cloudflareRouteToken: generated })
+      if (current[keys.routeToken]) return
+      await this.writeAll({ ...current, [keys.routeToken]: generated })
     })
-    return (await this.readAll()).cloudflareRouteToken ?? generated
+    return (await this.readAll())[keys.routeToken] ?? generated
   }
 
-  async getStoredCloudflareRouteToken() {
-    const value = (await this.readAll()).cloudflareRouteToken
+  async getStoredCloudflareRouteToken(attachmentID?: string) {
+    const value = (await this.readAll())[cloudflareCredentialKeys(attachmentID).routeToken]
     return value?.trim() || null
   }
 
   setCloudflareTunnelToken(value: string) {
+    return this.setAttachmentCloudflareTunnelToken(OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID, value)
+  }
+
+  setAttachmentCloudflareTunnelToken(attachmentID: string, value: string) {
+    const key = cloudflareCredentialKeys(attachmentID).tunnelToken
     return this.enqueue(async () => {
       if (!(await this.status()).available) throw new Error("Secure OS credential storage is unavailable.")
       const current = await this.readAll()
       if (this.cache === null) throw new Error("Secure credential state is unavailable; refusing to overwrite it.")
       const next = { ...current }
       const trimmed = value.trim()
-      if (trimmed) next.cloudflareTunnelToken = trimmed
-      else delete next.cloudflareTunnelToken
+      if (trimmed) next[key] = trimmed
+      else delete next[key]
       await this.writeAll(next)
     })
   }
 
+  deleteAttachmentCredentials(attachmentID: string) {
+    const keys = cloudflareCredentialKeys(attachmentID)
+    return this.enqueue(async () => {
+      if (!(await this.status()).available) throw new Error("Secure OS credential storage is unavailable.")
+      const current = await this.readAll()
+      if (this.cache === null) throw new Error("Secure credential state is unavailable; refusing to overwrite it.")
+      const next = { ...current }
+      delete next[keys.tunnelToken]
+      delete next[keys.routeToken]
+      await this.writeAll(next)
+    })
+  }
+
+  restoreAttachmentCredentials(
+    attachmentID: string,
+    credentials: { tunnelToken: string | null; routeToken: string | null },
+  ) {
+    const keys = cloudflareCredentialKeys(attachmentID)
+    if (
+      !credentials ||
+      (credentials.tunnelToken !== null && typeof credentials.tunnelToken !== "string") ||
+      (credentials.routeToken !== null && typeof credentials.routeToken !== "string")
+    ) {
+      throw new Error("Invalid OXP Cloudflare credential snapshot.")
+    }
+    return this.enqueue(async () => {
+      if (!(await this.status()).available) throw new Error("Secure OS credential storage is unavailable.")
+      const current = await this.readAll()
+      if (this.cache === null) throw new Error("Secure credential state is unavailable; refusing to overwrite it.")
+      const next = { ...current }
+      const tunnelToken = credentials.tunnelToken?.trim() ?? ""
+      const routeToken = credentials.routeToken?.trim() ?? ""
+      if (tunnelToken) next[keys.tunnelToken] = tunnelToken
+      else delete next[keys.tunnelToken]
+      if (routeToken) next[keys.routeToken] = routeToken
+      else delete next[keys.routeToken]
+      await this.writeAll(next)
+    })
+  }
 
   setOpenAiApiKey(value: string) {
     return this.enqueue(async () => {

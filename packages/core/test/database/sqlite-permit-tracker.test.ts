@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Effect, Exit, Fiber, Semaphore } from "effect"
+import { Deferred, Effect, Exit, Fiber, Semaphore } from "effect"
 import { makeSqlitePermitTracker } from "../../src/database/sqlite-permit-tracker"
 
 test("timed-out SQLite waiters report the owning permit and the active statement class", async () => {
@@ -89,6 +89,43 @@ test("one contention watcher reports a held connection before timeout, without p
   }))
 })
 
+test("P7 watcher follows queued waiters across permit-owner handoff without a new take event", async () => {
+  const reports: string[] = []
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const permit = makeSqlitePermitTracker(yield* Semaphore.make(1), 2_000, "primary", {
+      firstWarningMs: 15,
+      warn: (snapshot) => Effect.sync(() => { reports.push(snapshot) }),
+    })
+    yield* permit.take
+    const acquiredSecond = yield* Deferred.make<void>()
+    const releaseSecond = yield* Deferred.make<void>()
+    const second = yield* Effect.forkScoped(Effect.gen(function* () {
+      yield* permit.take
+      yield* Deferred.succeed(acquiredSecond, undefined)
+      yield* Deferred.await(releaseSecond)
+      yield* permit.release
+    }))
+    const third = yield* Effect.forkScoped(Effect.gen(function* () {
+      yield* permit.take
+      yield* permit.release
+    }))
+    // The first watcher starts for owner generation 1 while two takers wait.
+    yield* Effect.sleep("35 millis")
+    expect(reports.some((entry) => entry.includes("owner=1"))).toBe(true)
+    // No new take() occurs after this handoff. The same watcher MUST follow
+    // generation 2 because the third taker remains blocked behind it.
+    yield* permit.release
+    yield* Deferred.await(acquiredSecond)
+    yield* Effect.sleep("105 millis")
+    expect(reports.some((entry) => entry.includes("owner=2"))).toBe(true)
+    expect(reports.some((entry) => entry.includes("lane=primary"))).toBe(true)
+    expect(reports.every((entry) => !entry.includes("sessionID"))).toBe(true)
+    yield* Deferred.succeed(releaseSecond, undefined)
+    yield* Fiber.join(second)
+    yield* Fiber.join(third)
+  }).pipe(Effect.timeout("3 seconds"))))
+}, 5_000)
+
 test("diagnostics show the oldest outstanding RPC when multiple statements overlap", async () => {
   await Effect.runPromise(Effect.gen(function* () {
     const permit = makeSqlitePermitTracker(yield* Semaphore.make(1), 25, "primary")
@@ -164,5 +201,29 @@ test("slow SQLite reports stay privacy-safe and deduplicate repeated query finge
     expect(reports[0]).not.toContain("password")
     expect(reports[0]).not.toContain("session_id")
     yield* permit.release
+  }))
+})
+
+test("slow statements report the actual permit wait even without detailed worker timing", async () => {
+  const reports: string[] = []
+  await Effect.runPromise(Effect.gen(function* () {
+    const permit = makeSqlitePermitTracker(yield* Semaphore.make(1), 1_000, "interactive", {
+      slowWarningMs: 10,
+      slowWarn: (snapshot) => Effect.sync(() => { reports.push(snapshot) }),
+    })
+    yield* permit.take
+    const follower = yield* Effect.gen(function* () {
+      yield* permit.take
+      const end = permit.statement("SELECT 1")
+      yield* Effect.sleep(25)
+      end()
+      yield* permit.release
+    }).pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Effect.sleep(60)
+    yield* permit.release
+    yield* Fiber.join(follower)
+    expect(reports).toHaveLength(1)
+    const wait = Number(/permitWaitMs=(\d+)/.exec(reports[0]!)?.[1])
+    expect(wait).toBeGreaterThanOrEqual(40)
   }))
 })

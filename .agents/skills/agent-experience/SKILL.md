@@ -41,6 +41,7 @@ Record every finding as *observed*, *inferred*, *proposed*, or *experimentally v
 ## Tool behavior that prevents wasted work
 
 - **Independent batches:** keep successful siblings and report each failed, skipped, already-satisfied or unknown entry. Retry only failed or absent keys.
+  For external OXP work, ordinary independent ready-to-run reads/searches use the direct `openfork_batch` (or specialized `read.reads` for file windows), not Code Mode unless the user explicitly asks for programmatic execution. Benchmark unprompted agent adoption separately from executor throughput; see `docs/architecture/oxp-autonomous-batching-2026-11-13.md`.
 - **Dependent operations:** prevalidate invariants, use explicit DAG dependencies and enforce atomicity where required. Never generalize independent partial success to financial or destructive writes.
 - **Swarm member/task batches:** stage by failure risk, not a universal fixed count. A small staged batch is often sensible for unknown or fragile model/authority paths; use stable keys, progress receipts and status inspection.
 - **Unknown outcomes:** timeouts/disconnects mean *not observed*, not necessarily *not executed*. Reconcile durable state before replaying a non-idempotent mutation.

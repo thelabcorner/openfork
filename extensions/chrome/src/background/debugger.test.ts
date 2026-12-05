@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { DebuggerManager, type ChromeDebugger, type ChromeRuntime } from "./debugger"
+import { BrowserRestrictedPageError, DebuggerManager, type ChromeDebugger, type ChromeRuntime } from "./debugger"
 
 function event<T extends (...args: any[]) => void>() {
   const listeners = new Set<T>()
@@ -22,6 +22,7 @@ function harness() {
   const detachCallbacks: Array<() => void> = []
   const commands: Array<{ target: unknown; method: string; params: unknown }> = []
   let attachCalls = 0
+  let lastError: { message: string } | undefined
   const api: ChromeDebugger = {
     attach: (_target, _version, cb) => {
       attachCalls++
@@ -36,9 +37,13 @@ function harness() {
     onEvent: events.api,
     onDetach: detaches.api,
   }
-  const runtime: ChromeRuntime = { get lastError() { return undefined } }
+  const runtime: ChromeRuntime = { get lastError() { return lastError } }
   const manager = new DebuggerManager({ debuggerApi: api, runtime })
-  return { manager, events, detaches, attachCallbacks, detachCallbacks, commands, attachCalls: () => attachCalls }
+  return {
+    manager, events, detaches, attachCallbacks, detachCallbacks, commands,
+    attachCalls: () => attachCalls,
+    setLastError: (message?: string) => { lastError = message ? { message } : undefined },
+  }
 }
 
 describe("DebuggerManager optimized attachment lifecycle", () => {
@@ -76,5 +81,28 @@ describe("DebuggerManager optimized attachment lifecycle", () => {
     h.detaches.emit({ tabId: 9 }, "target_closed")
     expect(h.manager.isAttached(9)).toBe(false)
     expect(h.events.count()).toBe(0)
+  })
+
+  test("maps the raw foreign-extension attach error to a non-retryable typed error", async () => {
+    const h = harness()
+    h.setLastError("Cannot access a chrome-extension:// URL of different extension")
+    const attaching = h.manager.attach(15)
+    h.attachCallbacks[0]!()
+    await expect(attaching).rejects.toBeInstanceOf(BrowserRestrictedPageError)
+    await expect(attaching).rejects.toMatchObject({
+      tag: "BrowserUnsupportedOperation", retryable: false,
+    })
+    expect(h.manager.isAttached(15)).toBe(false)
+  })
+
+  test("maps the raw foreign-extension error from sendCommand to a typed error", async () => {
+    const h = harness()
+    const attaching = h.manager.attach(16)
+    h.attachCallbacks[0]!()
+    await attaching
+    h.setLastError("Cannot access a chrome-extension:// URL of different extension")
+    await expect(h.manager.sendCommand(16, "Page.captureScreenshot", {})).rejects.toMatchObject({
+      tag: "BrowserUnsupportedOperation", retryable: false,
+    })
   })
 })

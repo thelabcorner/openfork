@@ -20,7 +20,6 @@
 // stays, but the cheapness sort inside each group is now workload-normalized.
 
 import type { UsageProfile } from "./usage-profile"
-import { DEEPSEEK_PEAK_RATES, isDeepSeekPeakPricedModel } from "./peak-pricing"
 import { freeTierOf, hasPublishedPricing, isUnlimitedModel } from "./badges"
 
 // ---------------------------------------------------------------------------
@@ -142,7 +141,13 @@ function hashCorpus(corpus: Workload[]): string {
 export type ModelCostRates = {
   input: number
   output: number
-  cache: { read: number; write: number }
+  cache: {
+    read: number
+    write: number
+    /** The provider published no discounted re-read price, so the normal input
+     * price was used instead. Ranked as "listed" and shown as an estimate. */
+    readAssumed?: boolean
+  }
 }
 
 export type ModelCost = ModelCostRates & {
@@ -306,22 +311,28 @@ export type PricingRegime =
       tiers: Array<{ thresholdTokens: number; prices: ModelCostRates }>
       over200K?: ModelCostRates
     }
-  // Time regime (§9): only DeepSeek today. Peak/off-peak use the weekly
-  // schedule fraction; expected cost is the time-weighted blend.
+  // Time regime (§9): only models whose published catalog prices vary by
+  // time-of-day. The caller supplies the decoded rows and the peak fraction;
+  // expected cost is the time-weighted blend.
   | { kind: "time"; label: "peak" | "off-peak"; fraction: number; prices: ModelCost }
 
-/** Weekly schedule fraction for DeepSeek (§9: 35 peak hours / 168 = 20.83%) */
-const DEEPSEEK_PEAK_FRACTION = 35 / 168 // ≈0.2083
-const DEEPSEEK_OFF_PEAK_FRACTION = 133 / 168 // ≈0.7917
+/**
+ * Catalog-derived time-of-day pricing. The shared peak-pricing helper produces
+ * these rows from the official Go catalog; this engine never invents the rates.
+ */
+export type TimePricing = {
+  offPeak: ModelCost
+  peak: ModelCost
+  /** Fraction of the week charged at the peak row (0-1). */
+  peakFraction: number
+}
 
 /**
  * Compile the pricing regimes for a model (§8-9, §27).
  *
  * Priority:
- *  1. DeepSeek time regimes — always emits two `time` regimes with schedule
- *     fractions, regardless of the underlying ModelCost snapshot (which only
- *     ever reflects one period). Uses the published DEEPSEEK_PEAK_RATES table
- *     so the expensive half of the week is never hidden.
+ *  1. Explicit catalog time regimes — when the caller supplies decoded
+ *     peak/off-peak rows, emit both with their schedule fractions.
  *  2. Context-threshold regimes — if `thresholdPricing` is provided and contains
  *     two rows for the same normalized model name with distinct thresholds
  *     (e.g. Qwen3.7 Plus ≤256K vs >256K, Grok 4.6 ≤200K vs >200K, GPT 5.6 Luna
@@ -333,25 +344,14 @@ export function compilePricingRegimes(
   model: { id: string; provider: { id: string } },
   baseCost: ModelCost,
   thresholdPricing?: Array<{ thresholdTokens: number; operator: "<=" | ">"; cost: ModelCost }>,
+  timePricing?: TimePricing,
 ): PricingRegime[] {
-  if (isDeepSeekPeakPricedModel(model)) {
-    const rates = DEEPSEEK_PEAK_RATES[model.id]
-    if (rates) {
-      return [
-        {
-          kind: "time",
-          label: "off-peak",
-          fraction: DEEPSEEK_OFF_PEAK_FRACTION,
-          prices: { input: rates["off-peak"].input, output: rates["off-peak"].output, cache: { read: rates["off-peak"].cacheRead, write: 0 } },
-        },
-        {
-          kind: "time",
-          label: "peak",
-          fraction: DEEPSEEK_PEAK_FRACTION,
-          prices: { input: rates.peak.input, output: rates.peak.output, cache: { read: rates.peak.cacheRead, write: 0 } },
-        },
-      ]
-    }
+  if (timePricing && Number.isFinite(timePricing.peakFraction)) {
+    const peak = Math.max(0, Math.min(1, timePricing.peakFraction))
+    return [
+      { kind: "time", label: "off-peak", fraction: 1 - peak, prices: timePricing.offPeak },
+      { kind: "time", label: "peak", fraction: peak, prices: timePricing.peak },
+    ]
   }
   // The vast majority of catalog rows are flat. Avoid allocating a native
   // pricing object, its tier array, and copied cache rates for every model
@@ -426,14 +426,17 @@ export function priceWorkload(
   const timeRegimes = regimes.filter((r): r is Extract<PricingRegime, { kind: "time" }> => r.kind === "time")
   if (timeRegimes.length === 2) {
     const costs = timeRegimes.map((r) => tokenCost(effectiveWorkload, r.prices))
-    const off = timeRegimes.find((r) => r.label === "off-peak")
-    const peak = timeRegimes.find((r) => r.label === "peak")
-    // `costs` is derived from `timeRegimes`, which this branch has already
-    // established holds exactly two entries.
-    const offCost = off ? tokenCost(effectiveWorkload, off.prices) : costs[0]!
-    const peakCost = peak ? tokenCost(effectiveWorkload, peak.prices) : costs[1]!
+    const offCost = costs[0]!
+    const peakCost = costs[1]!
+    // Regime fractions are the catalog schedule shares; normalize defensively so
+    // a malformed pair cannot silently under- or over-count the week.
+    const fraction = timeRegimes[0]!.fraction + timeRegimes[1]!.fraction
+    const expected =
+      fraction > 0
+        ? (costs[0]! * timeRegimes[0]!.fraction + costs[1]! * timeRegimes[1]!.fraction) / fraction
+        : offCost
     return {
-      expected: offCost * DEEPSEEK_OFF_PEAK_FRACTION + peakCost * DEEPSEEK_PEAK_FRACTION,
+      expected,
       best: Math.min(offCost, peakCost),
       worst: Math.max(offCost, peakCost),
       regimeLabel: "time-blended",
@@ -667,6 +670,8 @@ export function evaluateModelUsageYield(
     // Optional threshold-tier pricing looked up from the Go pricing table (§8).
     // When absent, the model is treated as flat.
     thresholdPricing?: Array<{ thresholdTokens: number; operator: "<=" | ">"; cost: ModelCost }>
+    /** Optional catalog-decoded time-of-day rows (§9). When absent, the model is flat. */
+    timePricing?: TimePricing
     // Caller can upgrade openrouter free classification to known if they own a FUT report.
     openRouterFreeKnown?: boolean
     /** Cache hit rate 0-1 (or 0-100) for this provider+model. When available
@@ -724,7 +729,7 @@ export function evaluateModelUsageYield(
   }
 
   // Paid: price every workload in the corpus against the model's regimes (§5.2)
-  const regimes = compilePricingRegimes(model, model.cost, opts?.thresholdPricing)
+  const regimes = compilePricingRegimes(model, model.cost, opts?.thresholdPricing, opts?.timePricing)
 
   const allCosts = corpusBands.corpus.map((w) => priceWorkload(w, regimes, opts?.hitRate).expected)
   const lightCosts = corpusBands.light.map((w) => priceWorkload(w, regimes, opts?.hitRate).expected)

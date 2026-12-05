@@ -82,7 +82,7 @@ function requireTool(catalog: ReadonlyMap<string, Tool.Def>, id: string | undefi
   const target = catalog.get(id)
   if (target) return target
   const available = [...catalog.keys()].sort().join(", ") || "none"
-  throw new Error(`Unknown lazy tool: ${id}. Available lazy tools: ${available}`)
+  throw new Error(`Unknown lazy tool: ${id}. This catalog covers lazy tools only, not every registered or directly exposed tool. Registered lazy tools: ${available}`)
 }
 
 function summary(tool: Tool.Def) {
@@ -125,22 +125,53 @@ export function createToolAccessTool(
           ),
         )
 
+        // Use the root's permission-aware inventory for discovery. The lazy
+        // registry itself describes implementation presence, not eligibility.
+        const inventory = (params.action === "list" || params.action === "describe") && ctx.captureCapabilities
+          ? yield* ctx.captureCapabilities()
+          : undefined
+        const entries = inventory ? new Map(inventory.entries.map((entry) => [entry.identity.ref, entry])) : undefined
+        const availability = (id: string): Capability.Availability | undefined => {
+          const entry = entries?.get(Capability.nativeIdentity(id).ref)
+          if (entries && !entry) {
+            return { direct: false, broker: false, code: false, status: "restricted", reason: "Not present in the current session's capability inventory." }
+          }
+          return entry?.availability
+        }
         if (params.action === "list") {
-          const items = [...catalog.values()]
-            .toSorted((a, b) => a.id.localeCompare(b.id))
+          const sorted = [...catalog.values()].toSorted((a, b) => a.id.localeCompare(b.id))
+          const items = sorted.filter((tool) => availability(tool.id)?.broker !== false)
             .map((tool) => `- ${tool.id}: ${summary(tool)}`)
+          const restricted = sorted.filter((tool) => availability(tool.id)?.broker === false)
+            .map((tool) => `- ${tool.id}: ${availability(tool.id)?.reason ?? "The lazy broker route is restricted in this session."}`)
           return {
             title: "Lazy tools",
-            output:
+            output: [
+              "This catalog lists lazy tools only; direct native tools are not listed here.",
               items.length > 0
-                ? `Available lazy tools:\n${items.join("\n")}\n\nBefore calling a listed tool, use action=describe for its exact instructions, input schema, and current contract.`
-                : "No lazy tools are registered.",
+                ? `Available lazy tools (exact calls remain subject to permission checks):\n${items.join("\n")}\n\nBefore calling an eligible listed tool, use action=describe for its exact instructions, input schema, and current contract.`
+                : "No lazy tools are eligible through this broker.",
+              ...(restricted.length ? [`Restricted lazy tools (do not invoke via another route):\n${restricted.join("\n")}`] : []),
+            ].join("\n\n"),
             metadata: { brokerAction: "list" as const },
           }
         }
 
         const target = requireTool(catalog, params.tool)
         if (params.action === "describe") {
+          const access = availability(target.id)
+          if (access?.broker === false) {
+            return {
+              title: `Restricted ${target.id}`,
+              output: JSON.stringify({
+                tool: target.id,
+                callable: false,
+                availability: access,
+                message: access.reason ?? "The lazy broker route is restricted in this session.",
+              }),
+              metadata: { brokerAction: "describe" as const, tool: target.id },
+            }
+          }
           const parameters = ToolJsonSchema.fromTool(target)
           const descriptor = BrokerContract.describe({
             broker: TOOL_ACCESS_ID,

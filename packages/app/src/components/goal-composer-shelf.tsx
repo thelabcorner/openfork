@@ -28,7 +28,9 @@ import {
 import { showToast } from "@/utils/toast"
 import {
   formatGoalElapsed,
+  goalActiveElapsedMs,
   goalLifecycleAction,
+  isGoalCountingStatus,
   isGoalTerminal,
 } from "./goal-composer-shelf-model"
 import {
@@ -173,11 +175,16 @@ export function GoalComposerShelf(props: Props) {
     if (!value) return
     return goalDisplayStatus(value.status, runtimePhase())
   })
-  const now = useNow(() => !!goal() && !isGoalTerminal(goal()!.status))
+  // Tick only while a durable active segment is open (active/verifying).
+  // Drafts never open one; paused/blocked/terminal freeze at the folded total.
+  const now = useNow(() => {
+    const value = goal()
+    return !!value && isGoalCountingStatus(value.status) && value.time.activeSince != null
+  })
   const elapsed = createMemo(() => {
     const value = goal()
     if (!value) return ""
-    return formatGoalElapsed((number(value.time.completed ?? 0) || now()) - number(value.time.created))
+    return formatGoalElapsed(goalActiveElapsedMs(value, now()))
   })
 
   // A different Goal is a different surface: never inherit the previous one's
@@ -482,31 +489,6 @@ function GoalPanel(props: {
               promptText={props.promptText}
               onRun={props.onRun}
             />
-          </Show>
-
-          <Show when={!draft() && detail().steps.length > 0}>
-            <Disclosure
-              title={language.t("goal.steps")}
-              meta={`${detail().steps.filter((item) => item.status === "completed").length}/${detail().steps.length}`}
-            >
-              <For each={detail().steps}>
-                {(item) => (
-                  <div class="flex min-w-0 items-start gap-2 px-2.5 py-1">
-                    <CriterionIcon
-                      status={item.status === "completed" ? "passed" : item.status === "blocked" ? "failed" : "pending"}
-                    />
-                    <div class="min-w-0 flex-1">
-                      <div class={`truncate ${BODY}`}>{item.title}</div>
-                      <Show when={item.assignedSessionID}>
-                        <div class="truncate text-[9px] leading-[13px] text-v2-text-text-faint">
-                          {language.t("goal.assigned", { session: item.assignedSessionID!.slice(0, 10) })}
-                        </div>
-                      </Show>
-                    </div>
-                  </div>
-                )}
-              </For>
-            </Disclosure>
           </Show>
 
           <Show when={!draft()}>
@@ -1191,25 +1173,6 @@ function createGoalRefine(input: GoalRefineInput) {
   )
 
   return { trigger, busy, commit }
-}
-
-function CriterionIcon(props: { status: "pending" | "passed" | "failed" }) {
-  return (
-    <span
-      class="mt-0.5 grid size-3.5 shrink-0 place-items-center rounded-full border border-v2-border-border-muted text-v2-text-text-faint"
-      classList={{
-        "border-v2-state-fg-success text-v2-state-fg-success": props.status === "passed",
-        "border-v2-state-fg-danger text-v2-state-fg-danger": props.status === "failed",
-      }}
-    >
-      <Show when={props.status === "passed"}>
-        <Icon name="check" size="small" class="size-2.5" />
-      </Show>
-      <Show when={props.status === "failed"}>
-        <Icon name="xmark-small" size="small" class="size-2.5" />
-      </Show>
-    </span>
-  )
 }
 
 /**

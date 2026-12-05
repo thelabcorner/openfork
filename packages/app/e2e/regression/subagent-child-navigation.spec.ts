@@ -7,8 +7,10 @@ const directory = "C:/OpenCode/SubagentNavigation"
 const projectID = "proj_subagent_navigation"
 const parentID = "ses_subagent_parent"
 const childID = "ses_subagent_child"
+const grandchildID = "ses_subagent_grandchild"
 const parentTitle = "Parent session"
 const childTitle = "Subagent child session"
+const grandchildTitle = "Nested subagent session"
 // Child session pages derive their heading from the task part that spawned them.
 const taskDescription = "Inspect child navigation"
 const childPrompt = "Inspect the child navigation flow and report what you find."
@@ -24,6 +26,47 @@ test("navigates to a subagent child session missing from the session list", asyn
   await expectSessionTitle(page, taskDescription)
   await expect(page.getByRole("heading", { name: parentTitle })).toHaveCount(0)
   await expect(page).toHaveURL(new RegExp(`/server/.+/session/${childID}$`))
+
+  const parentTab = titlebarTab(page, parentID)
+  const childTab = titlebarTab(page, childID)
+  await expect(parentTab).toHaveCount(1)
+  await expect(childTab).toHaveCount(1)
+  await expect(parentTab).toHaveAttribute("data-active", "false")
+  await expect(childTab).toHaveAttribute("data-active", "true")
+  await expect(page.locator("[data-titlebar-tab-slot]:visible")).toHaveCount(2)
+  await expect.poll(() => persistedSessionIDs(page)).toEqual([parentID, childID])
+
+  await parentTab.getByRole("link").click()
+  await expect(page).toHaveURL(new RegExp(`/server/.+/session/${parentID}$`))
+  await expect(parentTab).toHaveAttribute("data-active", "true")
+  await childTab.getByRole("link").click()
+  await expect(page).toHaveURL(new RegExp(`/server/.+/session/${childID}$`))
+  await expect(childTab).toHaveAttribute("data-active", "true")
+  await expect(page.locator("[data-titlebar-tab-slot]:visible")).toHaveCount(2)
+  await expect.poll(() => persistedSessionIDs(page)).toEqual([parentID, childID])
+})
+
+test("opens a cold subagent link in its own tab without manufacturing an ancestor tab", async ({ page }) => {
+  await setup(page, undefined, false, [])
+  await page.goto(sessionHref(childID))
+
+  await expect(page).toHaveURL(new RegExp(`/server/.+/session/${childID}$`))
+  await expect(titlebarTab(page, childID)).toHaveAttribute("data-active", "true")
+  await expect(titlebarTab(page, parentID)).toHaveCount(0)
+  await expect(page.locator("[data-titlebar-tab-slot]:visible")).toHaveCount(1)
+  await expect.poll(() => persistedSessionIDs(page)).toEqual([childID])
+})
+
+test("opens a nested subagent in its exact tab instead of its parent or root tab", async ({ page }) => {
+  await setup(page, undefined, false, [])
+  await page.goto(sessionHref(grandchildID))
+
+  await expect(page).toHaveURL(new RegExp(`/server/.+/session/${grandchildID}$`))
+  await expect(titlebarTab(page, grandchildID)).toHaveAttribute("data-active", "true")
+  await expect(titlebarTab(page, childID)).toHaveCount(0)
+  await expect(titlebarTab(page, parentID)).toHaveCount(0)
+  await expect(page.locator("[data-titlebar-tab-slot]:visible")).toHaveCount(1)
+  await expect.poll(() => persistedSessionIDs(page)).toEqual([grandchildID])
 })
 
 test("renders the delegated subagent host prompt in the child timeline", async ({ page }) => {
@@ -31,6 +74,42 @@ test("renders the delegated subagent host prompt in the child timeline", async (
   await openChildFromParent(page)
 
   await expect(page.getByText(childPrompt, { exact: true })).toBeVisible()
+})
+
+test("an ordinary promptable @explore child gets a real composer in its existing tab", async ({ page }) => {
+  await setup(page, undefined, false, [parentID], { humanInterjection: true, agent: "explore" })
+  const requests: Record<string, unknown>[] = []
+  await page.route("**/session/*/prompt_async**", async (route) => {
+    if (
+      route.request().method() !== "POST" ||
+      new URL(route.request().url()).pathname !== `/session/${childID}/prompt_async`
+    ) return route.fallback()
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({ status: 204, headers: { "access-control-allow-origin": "*" } })
+  })
+  await openChildFromParent(page)
+
+  const editor = page.locator('[data-component="prompt-input"][contenteditable="true"]')
+  await expect(editor).toBeVisible()
+  await expect(page.getByText("Subagent sessions cannot be prompted.")).toHaveCount(0)
+  await editor.fill("Continue examining the same delegated task")
+  await expect(editor).toContainText("Continue examining the same delegated task")
+  await expect(titlebarTab(page, childID)).toHaveAttribute("data-active", "true")
+  await page.locator('[data-action="prompt-submit"]').click()
+  await expect.poll(() => requests.length).toBe(1)
+  expect(requests[0]).toMatchObject({
+    agent: "explore",
+    parts: [{ type: "text", text: "Continue examining the same delegated task" }],
+  })
+  await expect(titlebarTab(page, childID)).toHaveAttribute("data-active", "true")
+})
+
+test("a protected special-agent child retains the read-only composer fence", async ({ page }) => {
+  await setup(page, undefined, false, [parentID], { humanInterjection: false, agent: "dreamer" })
+  await openChildFromParent(page)
+
+  await expect(page.getByText("Subagent sessions cannot be prompted.")).toBeVisible()
+  await expect(page.locator('[data-component="prompt-input"][contenteditable="true"]')).toHaveCount(0)
 })
 
 test("shows the not found fallback when the viewed session is deleted", async ({ page }) => {
@@ -49,7 +128,13 @@ test("shows the not found fallback when the viewed session is deleted", async ({
   await expect(page.getByRole("heading", { name: taskDescription })).toHaveCount(0)
 })
 
-async function setup(page: Page, events?: () => EventPayload[], includeChildPrompt = false) {
+async function setup(
+  page: Page,
+  events?: () => EventPayload[],
+  includeChildPrompt = false,
+  initialSessionIDs: readonly string[] = [parentID],
+  childProperties?: Record<string, unknown>,
+) {
   await mockOpenCodeServer(page, {
     directory,
     project: {
@@ -73,7 +158,7 @@ async function setup(page: Page, events?: () => EventPayload[], includeChildProm
       connected: ["opencode"],
       default: { providerID: "opencode", modelID: "claude-opus-4-6" },
     },
-    sessions: [session(parentID, parentTitle, 1700000000000), childSession()],
+    sessions: [session(parentID, parentTitle, 1700000000000), childSession(childProperties), grandchildSession()],
     pageMessages: (sessionID) => ({
       items:
         sessionID === parentID
@@ -100,7 +185,7 @@ async function setup(page: Page, events?: () => EventPayload[], includeChildProm
         }),
       }),
   )
-  await configurePage(page)
+  await configurePage(page, initialSessionIDs)
 }
 
 async function openChildFromParent(page: Page) {
@@ -127,8 +212,12 @@ function session(id: string, title: string, created: number, extra?: Record<stri
   }
 }
 
-function childSession() {
-  return session(childID, childTitle, 1700000001000, { parentID })
+function childSession(extra?: Record<string, unknown>) {
+  return session(childID, childTitle, 1700000001000, { parentID, ...extra })
+}
+
+function grandchildSession() {
+  return session(grandchildID, grandchildTitle, 1700000002000, { parentID: childID })
 }
 
 function parentMessages() {
@@ -219,10 +308,10 @@ function childMessages() {
   ]
 }
 
-async function configurePage(page: Page) {
+async function configurePage(page: Page, sessionIDs: readonly string[]) {
   const server = `http://${process.env.PLAYWRIGHT_SERVER_HOST ?? "127.0.0.1"}:${process.env.PLAYWRIGHT_SERVER_PORT ?? "4096"}`
   await page.addInitScript(
-    ({ directory, server, sessionId }) => {
+    ({ directory, server, sessionIDs }) => {
       localStorage.setItem("settings.v3", JSON.stringify({ general: { newLayoutDesigns: true } }))
       localStorage.setItem(
         "opencode.global.dat:server",
@@ -231,10 +320,28 @@ async function configurePage(page: Page) {
           lastProject: { local: directory },
         }),
       )
-      localStorage.setItem("opencode.window.browser.dat:tabs", JSON.stringify([{ type: "session", server, sessionId }]))
+      localStorage.setItem(
+        "opencode.window.browser.dat:tabs",
+        JSON.stringify(sessionIDs.map((sessionId) => ({ type: "session", server, sessionId }))),
+      )
     },
-    { directory, server, sessionId: parentID },
+    { directory, server, sessionIDs },
   )
+}
+
+function titlebarTab(page: Page, sessionID: string) {
+  return page.locator(`[data-titlebar-tab-slot]:visible:has(a[href="${sessionHref(sessionID)}"])`)
+}
+
+async function persistedSessionIDs(page: Page) {
+  return page.evaluate(() => {
+    const tabs: unknown = JSON.parse(localStorage.getItem("opencode.window.browser.dat:tabs") ?? "[]")
+    if (!Array.isArray(tabs)) return []
+    return tabs.flatMap((tab: unknown) => {
+      if (!tab || typeof tab !== "object" || !("type" in tab) || !("sessionId" in tab)) return []
+      return tab.type === "session" && typeof tab.sessionId === "string" ? [tab.sessionId] : []
+    })
+  })
 }
 
 function sessionHref(sessionID: string) {

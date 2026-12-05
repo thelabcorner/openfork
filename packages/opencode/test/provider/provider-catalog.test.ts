@@ -1,4 +1,4 @@
-import { afterAll, describe, expect } from "bun:test"
+import { afterAll, describe, expect, spyOn } from "bun:test"
 import { Credential } from "@opencode-ai/core/credential"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -113,6 +113,7 @@ const testStateLayer = Layer.effectDiscard(
 const it = testEffect(
   Layer.mergeAll(
     testStateLayer,
+    LayerNode.compile(Auth.node),
     LayerNode.compile(CredentialNode.node),
     LayerNode.compile(ProviderCatalogContributions.node),
     LayerNode.compile(ProviderCatalog.node, [[httpClient, Layer.succeed(HttpClient.HttpClient, client)]]),
@@ -120,6 +121,35 @@ const it = testEffect(
 )
 
 describe("ProviderCatalog T3 account projection", () => {
+  it.effect(
+    "bootstrap-free OpenAI catalog filters flex only for ChatGPT OAuth",
+    Effect.gen(function* () {
+      const catalog = yield* ProviderCatalog.Service
+      const auth = yield* Auth.Service
+      let oauth = true
+      const all = spyOn(auth, "all").mockImplementation(() => Effect.succeed({
+        openai: oauth
+          ? { type: "oauth", access: "test", refresh: "test", expires: Date.now() + 60_000 }
+          : { type: "api", key: "test" },
+      } as any))
+      const config = { provider: { openai: { models: {
+        "catalog-codex-base": { options: {} },
+        "catalog-codex-flex": { options: { serviceTier: "flex" } },
+        "catalog-codex-fast": { options: { serviceTier: "priority" } },
+      } } } }
+      yield* Effect.gen(function* () {
+        const subscription = yield* catalog.list({ directory: "/codex-oauth", config })
+        const subscriptionModels = subscription.all.find((item) => item.id === "openai")?.models
+        expect(subscriptionModels?.["catalog-codex-base"]).toBeDefined()
+        expect(subscriptionModels?.["catalog-codex-flex"]).toBeUndefined()
+        expect(subscriptionModels?.["catalog-codex-fast"]).toBeDefined()
+        oauth = false
+        const api = yield* catalog.list({ directory: "/codex-api", config })
+        expect(api.all.find((item) => item.id === "openai")?.models["catalog-codex-flex"]).toBeDefined()
+      }).pipe(Effect.ensuring(Effect.sync(() => all.mockRestore())))
+    }),
+  )
+
   it.effect(
     "bounds location contributions and keeps revisions monotonic after eviction",
     Effect.gen(function* () {

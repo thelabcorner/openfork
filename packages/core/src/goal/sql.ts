@@ -1,8 +1,16 @@
 import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core"
 import { Goal } from "@opencode-ai/schema/goal"
+import type { ModelV2 } from "../model"
 import { ProjectTable } from "../project/sql"
 import { WorkspaceTable } from "../control-plane/workspace.sql"
 import { SessionTable } from "../session/sql"
+
+/**
+ * Historical-only status shape for archived Goal step rows. Active Goal
+ * contracts no longer expose steps; this physical column remains so old rows
+ * stay readable and losslessly preserved.
+ */
+export type HistoricalStepStatus = "pending" | "active" | "blocked" | "completed" | "cancelled"
 
 export const GoalTable = sqliteTable(
   "goal",
@@ -30,6 +38,8 @@ export const GoalTable = sqliteTable(
       .notNull()
       .$default(() => Date.now()),
     time_completed: integer(),
+    time_active_ms: integer().notNull().default(0),
+    time_active_since: integer(),
   },
   (table) => [
     index("goal_project_status_updated_idx").on(table.project_id, table.status, table.time_updated),
@@ -66,7 +76,7 @@ export const GoalStepTable = sqliteTable(
     position: integer().notNull(),
     title: text().notNull(),
     description: text().notNull(),
-    status: text().$type<Goal.StepStatus>().notNull().default("pending"),
+    status: text().$type<HistoricalStepStatus>().notNull().default("pending"),
     assigned_session_id: text()
       .$type<typeof SessionTable.$inferSelect.id>()
       .references(() => SessionTable.id, { onDelete: "set null" }),
@@ -171,6 +181,20 @@ export const GoalAutomationTable = sqliteTable(
      */
     continuation_expected_user_seq: integer(),
     continuation_prompt: text(),
+    /** A validated auditor decision awaiting Goal reconciliation. Retain it
+     * across interrupted settlement and process restart so recovery does not
+     * regenerate an expensive and potentially different model verdict. */
+    staged_audit: text({ mode: "json" }).$type<{
+      readonly attemptID: string
+      readonly auditorSessionID: string
+      readonly goalRevision: number
+      readonly verdict: Goal.AuditorVerdict
+      readonly model?: ModelV2.Ref
+      readonly origin: "user" | "automatic"
+      readonly reservationID?: string
+      readonly sourceMessageID: string
+      readonly expectedLatestUserSeq?: number
+    }>(),
     time_updated: integer()
       .notNull()
       .$default(() => Date.now()),

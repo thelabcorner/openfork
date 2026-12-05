@@ -329,6 +329,66 @@ it.instance("concurrent ensureRunning callers join one physical Session executio
   }).pipe(Effect.timeout("5 seconds")),
 )
 
+it.instance("a wake during idle settlement cannot execute under a retiring owner", () =>
+  Effect.gen(function* () {
+    const runState = yield* SessionRunState.Service
+    const owner = yield* SessionExecutionOwner.Service
+    const sessionID = SessionID.make("session-owner-settlement-race")
+    yield* seedSession(sessionID)
+
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const lateEntered = yield* Deferred.make<void>()
+    const lateRelease = yield* Deferred.make<void>()
+    const originalRelease = owner.releaseIfDrained
+    let releases = 0
+    const releaseSpy = spyOn(owner, "releaseIfDrained").mockImplementation((token) =>
+      Effect.gen(function* () {
+        if (token.sessionID === sessionID && ++releases === 1) {
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(release)
+        }
+        return yield* originalRelease(token)
+      }),
+    )
+    yield* Effect.addFinalizer(() => Effect.sync(() => releaseSpy.mockRestore()))
+    // Unblock the fixture even if an assertion fails; never leave a test owner
+    // or an uninterruptible finalizer waiting on an abandoned test gate.
+    yield* Effect.addFinalizer(() =>
+      Deferred.succeed(release, undefined).pipe(
+        Effect.andThen(Deferred.succeed(lateRelease, undefined)),
+        Effect.asVoid,
+      ),
+    )
+
+    const first = yield* runState.ensureRunning(sessionID, work, work).pipe(Effect.forkChild)
+    yield* Deferred.await(entered)
+    const old = yield* owner.snapshot(sessionID)
+    let lateGeneration: number | undefined
+    const late = yield* runState.ensureRunning(sessionID, work, Effect.gen(function* () {
+      lateGeneration = (yield* owner.snapshot(sessionID)).generation
+      yield* Deferred.succeed(lateEntered, undefined)
+      yield* Deferred.await(lateRelease)
+      return {} as SessionV1.WithParts
+    })).pipe(Effect.forkChild)
+
+    yield* Effect.sleep("30 millis")
+    const startedBeforeRelease = yield* Deferred.isDone(lateEntered)
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(first)
+    yield* Deferred.await(lateEntered)
+    const during = yield* owner.snapshot(sessionID)
+    yield* Deferred.succeed(lateRelease, undefined)
+    yield* Fiber.join(late)
+
+    expect(startedBeforeRelease).toBe(false)
+    expect(during.ownerID).toBeDefined()
+    expect(lateGeneration).toBe(old.generation + 1)
+    expect(during.generation).toBe(old.generation + 1)
+    expect((yield* owner.snapshot(sessionID)).ownerID).toBeUndefined()
+  }).pipe(Effect.timeout("8 seconds")),
+)
+
 it.instance("pending SessionInput continues under the same durable owner generation before release", () =>
   Effect.gen(function* () {
     const runState = yield* SessionRunState.Service

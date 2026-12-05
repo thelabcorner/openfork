@@ -3,9 +3,10 @@ import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
 import { ProviderIcon } from "@opencode-ai/ui/provider-icon"
 import { toneForRemaining } from "@/utils/limits-format"
 import { useLanguage } from "@/context/language"
-import { DEEPSEEK_PEAK_RATES, deepSeekRatePeriod, isDeepSeekPeakPricedModel, type DeepSeekRate } from "@/utils/model-peak-pricing"
+import { deepSeekRatePeriod, type TimeRegimePricing } from "@/utils/model-peak-pricing"
 import { stripUnlimitedSuffix, hasPublishedPricing } from "@/utils/model-badges"
 import { evaluateGeneralUsageYield } from "@/utils/model-general-yield"
+import { readPriceAssumed } from "@/utils/model-cost"
 import { capacityWindowRange } from "@/utils/model-capacity-window-range"
 import {
   CAPACITY_DASH,
@@ -235,10 +236,16 @@ function InspectorCapacityWindow(props: { view: CapacityWindowView; inferred?: b
           />
         )}
       </Show>
+      <Show when={props.view.totalPoint !== undefined && !props.view.total}>
+        <InspectorRow
+          name={titleLabel()}
+          value={<span>~{formatRequestCount(props.view.totalPoint!, language.intl())}</span>}
+        />
+      </Show>
       <Show when={props.view.remaining}>
         {(range) => (
           <InspectorRow
-            sub={!!props.view.total}
+            sub={!!props.view.total || props.view.totalPoint !== undefined}
             name={leftLabel()}
             title={percent() !== undefined ? `${Math.round(percent()!)}%` : undefined}
             value={
@@ -255,7 +262,7 @@ function InspectorCapacityWindow(props: { view: CapacityWindowView; inferred?: b
       <Show when={percentOnly()}>
         {(share) => (
           <InspectorRow
-            sub={!!props.view.total}
+            sub={!!props.view.total || props.view.totalPoint !== undefined}
             name={leftLabel()}
             value={
               <>
@@ -278,15 +285,14 @@ function InspectorCapacityWindow(props: { view: CapacityWindowView; inferred?: b
 function InspectorCostTable(props: {
   model: ModelInfo
   cost: NonNullable<ModelInfo["cost"]>
+  /** Distinct catalog-decoded peak/off-peak rows; absence means flat pricing. */
+  timePricing?: TimeRegimePricing
   period?: ReturnType<typeof deepSeekRatePeriod>
   /** The cost was borrowed from a sibling provider; mark every figure. */
   inferred?: boolean
 }) {
   const language = useLanguage()
-  const peakRates = () =>
-    isDeepSeekPeakPricedModel({ id: props.model.id, provider: { id: props.model.provider.id ?? "" } })
-      ? DEEPSEEK_PEAK_RATES[props.model.id]
-      : undefined
+  const timePricing = () => props.timePricing
   const currentPeriod = () => props.period ?? deepSeekRatePeriod(new Date())
   const isGenspark = () => props.model.provider.id === "genspark"
   const perMillion = (value: number) => (isGenspark() ? formatCreditsPerMillion(value) : formatCostPerMillion(value))
@@ -299,30 +305,37 @@ function InspectorCostTable(props: {
 
   return (
     <Show
-      when={peakRates()}
+      when={timePricing()}
       fallback={
         <div data-slot="table">
           <span />
           <span data-col="head">{language.t("model.tooltip.cost.perMillion")}</span>
           <span data-col="head">{language.t("model.tooltip.cost.perBillion")}</span>
           <For each={[props.cost.input, props.cost.cache?.read ?? 0, props.cost.output]}>
-            {(value, index) => (
-              <>
-                <span data-col="label">{labels()[index()]}</span>
-                <span data-col="figure">{qualifyInferred(perMillion(value), props.inferred)}</span>
-                <span data-col="figure" data-dim>
-                  {qualifyInferred(perBillion(value), props.inferred)}
-                </span>
-              </>
-            )}
+            {(value, index) => {
+              // A re-read price the provider did not publish is an estimate: the
+              // normal input price stands in for it.
+              const assumed = () => index() === 1 && readPriceAssumed(props.cost)
+              return (
+                <>
+                  <span data-col="label">{labels()[index()]}</span>
+                  <span data-col="figure" title={assumed() ? language.t("model.tooltip.cacheRead.assumedHint") : undefined}>
+                    {qualifyInferred(perMillion(value), props.inferred || assumed())}
+                  </span>
+                  <span data-col="figure" data-dim>
+                    {qualifyInferred(perBillion(value), props.inferred || assumed())}
+                  </span>
+                </>
+              )
+            }}
           </For>
         </div>
       }
     >
       {(rates) => {
         const offPeak = () => currentPeriod() === "off-peak"
-        const pick = (rate: DeepSeekRate, index: number) =>
-          index === 0 ? rate.input : index === 1 ? rate.cacheRead : rate.output
+        const pick = (rate: TimeRegimePricing["offPeak"], index: number) =>
+          index === 0 ? rate.input : index === 1 ? rate.cache.read : rate.output
         return (
           <div data-slot="table">
             <span />
@@ -337,7 +350,7 @@ function InspectorCostTable(props: {
                 <>
                   <span data-col="label">{labels()[index]}</span>
                   <span data-col="figure" data-current={offPeak() || undefined} data-dim={!offPeak() || undefined}>
-                    {formatCostPerMillion(pick(rates()["off-peak"], index))}
+                    {formatCostPerMillion(pick(rates().offPeak, index))}
                   </span>
                   <span data-col="figure" data-current={!offPeak() || undefined} data-dim={offPeak() || undefined}>
                     {formatCostPerMillion(pick(rates().peak, index))}
@@ -393,6 +406,7 @@ export const ModelTooltip: Component<{
     predictiveRange?: ForkCapacityPredictiveRange
     capacityStatus?: "ready" | "learning" | "unavailable" | "unlimited"
     capacityReason?: string
+    economicsBasis?: "official-catalog"
     /**
      * Additive full-window capacity per published window, carried straight off
      * the server projection. The inspector draws the headline range from these
@@ -420,6 +434,8 @@ export const ModelTooltip: Component<{
       remainingCredits: number
     }
   }
+  /** Catalog-decoded peak/off-peak rows; present only for time-priced models. */
+  timePricing?: TimeRegimePricing
   period?: ReturnType<typeof deepSeekRatePeriod>
   /** Optional explicit hit rate 0-1 (or 0-100) for this provider+model. When provided it overrides personal/openrouter lookup. */
   hitRate?: number
@@ -529,7 +545,7 @@ export const ModelTooltip: Component<{
     const windows = usage.capacityWindows ?? []
     const cost = props.model.cost
     const band =
-      cost && hasPublishedPricing(cost) && general && windows.length > 0
+      usage.economicsBasis !== "official-catalog" && cost && hasPublishedPricing(cost) && general && windows.length > 0
         ? capacityWindowRange({
             model: { id: props.model.id, provider: { id: props.model.provider.id ?? "unknown" } },
             cost,
@@ -553,6 +569,7 @@ export const ModelTooltip: Component<{
       estimatedRequests: usage.estimatedRequests,
       predictiveRange: usage.predictiveRange,
       status: usage.capacityStatus,
+      authoritativePoints: usage.economicsBasis === "official-catalog",
     })
   })
 
@@ -644,8 +661,7 @@ export const ModelTooltip: Component<{
       return (props.model.modalities?.input ?? []).filter((value) => value !== "text")
     }
     const reasons = () => (props.model.capabilities ? props.model.capabilities.reasoning : !!props.model.reasoning)
-    const peakPriced = () =>
-      isDeepSeekPeakPricedModel({ id: props.model.id, provider: { id: props.model.provider.id ?? "" } })
+    const peakPriced = () => props.timePricing !== undefined
     const period = () => props.period ?? deepSeekRatePeriod(new Date())
     const unlimitedCapacity = () => props.usage?.capacityStatus === "unlimited"
     // Declared above its first reader: `capacitySource` below draws on it while
@@ -996,6 +1012,7 @@ export const ModelTooltip: Component<{
               <InspectorCostTable
                 model={props.model}
                 cost={props.model.cost!}
+                timePricing={props.timePricing}
                 period={props.period}
                 inferred={pricingInferred()}
               />
@@ -1031,7 +1048,10 @@ export const ModelTooltip: Component<{
             // dash, it just may not impersonate a published one.
             return language.t("model.tooltip.cost", {
               input: qualifyInferred(fmt(props.model.cost?.input ?? 0), pricingInferred()),
-              cached: qualifyInferred(fmt(props.model.cost?.cache?.read ?? 0), pricingInferred()),
+              cached: qualifyInferred(
+                fmt(props.model.cost?.cache?.read ?? 0),
+                pricingInferred() || readPriceAssumed(props.model.cost),
+              ),
               output: qualifyInferred(fmt(props.model.cost?.output ?? 0), pricingInferred()),
             })
           })()}

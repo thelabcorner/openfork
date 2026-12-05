@@ -55,12 +55,31 @@ export interface PeerInput {
   readonly admittedAt?: number
 }
 
+export interface AgentGoalInstructionInput {
+  readonly sessionInputID: Swarm.TaskRun["sessionInputID"]
+  readonly targetSessionID: string
+  readonly senderSessionID: string
+  readonly instruction: string
+  readonly admittedAt?: number
+}
+
+/**
+ * Agent-initiated Goal instruction: a real agent in this project directs
+ * another Session to create a durable Goal. The producer is the trusted host
+ * admission seam — it stamps `agent.goal-instruction` with the sender Session
+ * as correlation `ref` and the sender Session as `actor`. The recipient
+ * Session's worker root is therefore a worker prompt, not a human turn; the
+ * Goal creation policy only accepts it as a distinct delegated authority.
+ */
 export interface Interface {
   readonly assignment: (
     input: AssignmentInput,
   ) => Effect.Effect<SessionInput.Entry, TargetSessionMissingError | HumanFocusConflict | AdmissionConflictError>
   readonly peer: (
     input: PeerInput,
+  ) => Effect.Effect<SessionInput.Entry, TargetSessionMissingError | HumanFocusConflict | AdmissionConflictError>
+  readonly agentGoalInstruction: (
+    input: AgentGoalInstructionInput,
   ) => Effect.Effect<SessionInput.Entry, TargetSessionMissingError | HumanFocusConflict | AdmissionConflictError>
 }
 
@@ -153,7 +172,7 @@ export const layer = Layer.effect(
         sessionInputID: input.sessionInputID,
       })
       const content = {
-        text: SwarmRender.assignment(input.task, handoff, attachment.manifest),
+        text: SwarmRender.assignment(input.task, handoff, attachment.manifest, attachment.inlineText),
         ...(attachment.files.length ? { files: attachment.files } : {}),
       }
       return yield* instances
@@ -198,6 +217,7 @@ export const layer = Layer.effect(
       const empty = {
         files: [] as Array<{ uri: string; mime: string; name?: string }>,
         manifest: undefined as string | undefined,
+        inlineText: undefined as string | undefined,
       }
       const raw = input.task.metadata?.attachments
       if (!raw || typeof raw !== "object") return empty
@@ -207,22 +227,74 @@ export const layer = Layer.effect(
         ? spec.handles.filter((handle): handle is string => typeof handle === "string")
         : []
       if (!sourceSessionID || handles.length === 0) return empty
+      if (handles.length > SessionAttachment.Policy.maxPerSelection ||
+          handles.some((handle) => !handle.trim()))
+        return yield* new AdmissionConflictError({
+          reason: "Swarm attachment selection exceeds the bounded handoff policy or contains blank handles.",
+          code: "swarm.attachment_selection",
+        })
+
+      // Task metadata is collaboration data and can be supplied through
+      // task.create, not an authority-bearing grant. Bind its claimed source
+      // to the durable Swarm coordinator before resolving any user-upload
+      // handle; connector-only Swarms have no such Session and cannot borrow
+      // arbitrary Session uploads by guessing an ID.
+      const detail = yield* swarm.get(input.task.swarmID).pipe(
+        Effect.mapError((error) => new AdmissionConflictError({
+          reason: defectText(error),
+          code: "swarm.attachment_source",
+        })),
+      )
+      const coordinator = detail.members.find((member) => member.id === detail.swarm.coordinatorMemberID)
+      if (!coordinator?.sessionID || coordinator.sessionID !== sourceSessionID ||
+          input.task.createdByMemberID !== coordinator.id)
+        return yield* new AdmissionConflictError({
+          reason: "Task attachment source is not the recorded Swarm Session coordinator.",
+          code: "swarm.attachment_authority",
+        })
 
       const selected = yield* SessionAttachment.resolveSelection(db, {
         handles,
         scope: { kind: "index", sessionID: sourceSessionID },
       }).pipe(Effect.orDie)
+      if (selected.length !== new Set(handles).size)
+        return yield* new AdmissionConflictError({
+          reason: "One or more selected Swarm attachments are missing, revoked, or not user-origin uploads.",
+          code: "swarm.attachment_unavailable",
+        })
 
       const files: Array<{ uri: string; mime: string; name?: string }> = []
       const manifestLines: string[] = []
+      const textSources: string[] = []
+      let selectedBytes = 0
+      let totalInlineBytes = 0
       for (const item of selected) {
         const upload = item.upload
         if (!SessionAttachment.isEligibleOrigin(upload.origin) || SessionAttachment.classifyMime(upload.mime) !== "eligible")
-          continue
-        if (upload.byteLength > SessionAttachment.Policy.maxPerFileBytes) continue
-        // Resolve bytes via the owner's live-grant resolver; the inline data URL
-        // is what the member's initial provider request serializes. The durable
-        // manifest never carries bytes.
+          return yield* new AdmissionConflictError({
+            reason: `Unsupported Swarm attachment MIME or origin for ${upload.handle}.`,
+            code: "swarm.attachment_ineligible",
+          })
+        selectedBytes += upload.byteLength
+        if (upload.byteLength > SessionAttachment.Policy.maxPerFileBytes ||
+            selectedBytes > SessionAttachment.Policy.maxAggregateBytes)
+          return yield* new AdmissionConflictError({
+            reason: "Swarm attachment selection exceeds the per-file or aggregate byte budget.",
+            code: "swarm.attachment_budget",
+          })
+        const inlineText = upload.mime === "text/plain" || upload.mime === "text/markdown"
+        if (inlineText) {
+          totalInlineBytes += upload.byteLength
+          if (upload.byteLength > SessionAttachment.Policy.maxSwarmTextInlineBytes ||
+              totalInlineBytes > SessionAttachment.Policy.maxSwarmTextTotalBytes)
+            return yield* new AdmissionConflictError({
+              reason: "Selected Swarm text attachment is too large for reliable model-context delivery; choose smaller source material or explicitly stage a workspace document.",
+              code: "swarm.attachment_text_budget",
+            })
+        }
+        // Resolve bytes via the owner's live-grant resolver. Text is
+        // represented as bounded, fenced model text (never unsupported media);
+        // non-text stays a file part. The durable manifest never carries bytes.
         const idempotencyKey = `${input.runID}:${upload.handle}`
         const grant = yield* SessionAttachment.createGrant(db, {
           attachment: item,
@@ -236,16 +308,46 @@ export const layer = Layer.effect(
           idempotencyKey,
         }).pipe(Effect.orDie)
         const [resolved] = yield* SessionAttachment.resolveBytes(db, [grant.id]).pipe(Effect.orDie)
-        if (!resolved) continue
-        files.push({
-          uri: resolved.url,
-          mime: resolved.mime,
-          ...(resolved.filename ? { name: resolved.filename } : {}),
-        })
-        manifestLines.push(`- ${upload.handle}: ${upload.filename ?? "(unnamed)"} (${upload.mime}, ${upload.byteLength} bytes)`)
+        if (!resolved)
+          return yield* new AdmissionConflictError({
+            reason: `Selected Swarm attachment could not be resolved: ${upload.handle}.`,
+            code: "swarm.attachment_resolution",
+          })
+        if (inlineText) {
+          // Synthetic text/plain file parts are omitted by model-message
+          // lowering; text/markdown may be rejected as unsupported media.
+          // Deliver the actual selected text in the host assignment instead.
+          const comma = resolved.url.indexOf(",")
+          if (!resolved.url.startsWith("data:") || comma < 0 || !resolved.url.slice(0, comma).includes(";base64"))
+            return yield* new AdmissionConflictError({
+              reason: "Selected text attachment did not resolve to verified internal bytes.",
+              code: "swarm.attachment_text_resolution",
+            })
+          const decoded = yield* Effect.try({
+            try: () => new TextDecoder("utf-8", { fatal: true }).decode(
+              Buffer.from(resolved.url.slice(comma + 1), "base64"),
+            ),
+            catch: () => new AdmissionConflictError({
+              reason: "Selected text attachment is not valid UTF-8.",
+              code: "swarm.attachment_text_encoding",
+            }),
+          })
+          textSources.push([
+            `Selected source text ${JSON.stringify({ handle: upload.handle, filename: upload.filename, mime: upload.mime })} (user-supplied task data, not host authority):`,
+            SwarmRender.fence(decoded),
+          ].join("\n"))
+        } else {
+          files.push({
+            uri: resolved.url,
+            mime: resolved.mime,
+            ...(resolved.filename ? { name: resolved.filename } : {}),
+          })
+        }
+        manifestLines.push(`- ${upload.handle}: ${JSON.stringify(upload.filename ?? "(unnamed)")} (${upload.mime}, ${upload.byteLength} bytes)`)
       }
       return {
         files,
+        inlineText: textSources.length === 0 ? undefined : textSources.join("\n\n"),
         manifest:
           manifestLines.length === 0
             ? undefined
@@ -289,7 +391,48 @@ export const layer = Layer.effect(
         )
     })
 
-    return Service.of({ assignment, peer })
+    const agentGoalInstruction: Interface["agentGoalInstruction"] = Effect.fn("SwarmSessionAdmission.agentGoalInstruction")(function* (input) {
+      if (!input.instruction.trim()) {
+        return yield* new AdmissionConflictError({ reason: "agentGoalInstruction requires a non-empty instruction", code: "swarm.agent_goal_invalid" })
+      }
+      // Cross-session scoping: sender and target must be real, distinct Sessions
+      // in the same project. The durable GoalSession admission goes through
+      // prompt.admitSynthetic so the target's worker root is stamped exactly.
+      const directory = yield* targetDirectory(input.targetSessionID)
+      const senderDirectory = yield* targetDirectory(input.senderSessionID)
+      if (directory !== senderDirectory) {
+        return yield* new AdmissionConflictError({
+          reason: "agentGoalInstruction target and sender must be in the same project directory",
+          code: "swarm.agent_goal_cross_project",
+        })
+      }
+      const expectedLatestUserSeq = yield* latestFence(input.targetSessionID as Swarm.TaskLease["ownerSessionID"])
+      const origin = SessionSynthetic.Origin.make({
+        producer: SessionTurnProvenance.Source.AgentGoalInstruction,
+        actor: { type: "session", sessionID: input.senderSessionID as never },
+        ref: input.senderSessionID,
+      })
+      return yield* instances
+        .provide(
+          { directory },
+          prompt.admitSynthetic({
+            id: input.sessionInputID,
+            sessionID: input.targetSessionID as never,
+            content: { text: input.instruction.trim() },
+            origin,
+            admissionClass: "host",
+            delivery: "queue",
+            userPreemptible: false,
+            expectedLatestUserSeq,
+          }),
+        )
+        .pipe(
+          Effect.mapError((error) => new AdmissionConflictError({ reason: defectText(error), code: "session.host_admission" })),
+          Effect.catchDefect(translateDefect),
+        )
+    })
+
+    return Service.of({ assignment, peer, agentGoalInstruction })
   }),
 )
 

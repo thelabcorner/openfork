@@ -74,6 +74,10 @@ interface Waiter {
 }
 
 const DEFAULT_MAX_RETAINED_BYTES = 64 * 1024 * 1024
+const DEFAULT_MAX_WAITING_INPUT_BYTES = 128 * 1024 * 1024
+// The frame decoder's raw-length pre-cap is 128 MiB. Reserve both stored and
+// decoded bytes, but admit such a value exclusively rather than overcommit.
+const DEFAULT_MAX_SINGLE_RETAINED_BYTES = 256 * 1024 * 1024
 export const DECOMPRESS_POOL_MAX_WAITING_JOBS = 64
 // Safety valve, not a throughput policy: a bounded waiter should normally be
 // admitted as in-flight jobs settle. The deadline only prevents a permanently
@@ -89,6 +93,13 @@ export class DecompressPoolCapacityError extends Error {
   }
 }
 
+export class DecompressWorkerUnavailableError extends Error {
+  constructor(message = "Decompression workers are temporarily unavailable", cause?: unknown) {
+    super(message, { cause })
+    this.name = "DecompressWorkerUnavailableError"
+  }
+}
+
 export class DecompressPool {
   private readonly size: number
   private workers: Worker[] = []
@@ -98,14 +109,20 @@ export class DecompressPool {
   private parseQueue: ParseJob[] = []
   private parseScheduled = false
   private nextId = 1
-  private started = false
   private closed = false
+  private closePromise?: Promise<void>
+  private closeReason = new Error("Decompression pool is closed")
+  private restartWindowStartedAt = performance.now()
+  private restartFailures = 0
+  private static readonly RESTART_WINDOW_MS = 30_000
+  private static readonly MAX_RESTART_FAILURES = 8
   private retainedBytes = 0
   private peakRetainedBytes = 0
   private parsedJobs = 0
   private parseTotalMs = 0
   private parseMaxMs = 0
   private waiters: Waiter[] = []
+  private waitingInputBytes = 0
   private capacityWaits = 0
   private capacityWaitTimeouts = 0
 
@@ -122,6 +139,8 @@ export class DecompressPool {
     // capacity fallback, used by tests and the worst-case benchmark).
     private readonly maxWaitingJobs = DECOMPRESS_POOL_MAX_WAITING_JOBS,
     private readonly capacityWaitMs = DECOMPRESS_POOL_CAPACITY_WAIT_MS,
+    private readonly maxWaitingInputBytes = DEFAULT_MAX_WAITING_INPUT_BYTES,
+    private readonly maxSingleRetainedBytes = maxRetainedBytes,
   ) {
     const cpus = Math.max(1, os.cpus().length)
     this.size = size ?? Math.min(4, Math.max(2, cpus - 1))
@@ -142,6 +161,9 @@ export class DecompressPool {
       inFlightJobs: this.busy.size,
       parseQueuedJobs: this.parseQueue.length,
       waitingJobs: this.waiters.length,
+      waitingInputBytes: this.waitingInputBytes,
+      maxWaitingInputBytes: this.maxWaitingInputBytes,
+      maxSingleRetainedBytes: this.maxSingleRetainedBytes,
       maxWaitingJobs: this.maxWaitingJobs,
       capacityWaits: this.capacityWaits,
       capacityWaitTimeouts: this.capacityWaitTimeouts,
@@ -155,9 +177,27 @@ export class DecompressPool {
   }
 
   private start() {
-    if (this.started) return
-    this.started = true
-    for (let i = 0; i < this.size; i++) this.spawn()
+    if (this.closed) return
+    const now = performance.now()
+    if (now - this.restartWindowStartedAt >= DecompressPool.RESTART_WINDOW_MS) {
+      this.restartWindowStartedAt = now
+      this.restartFailures = 0
+    }
+    while (this.workers.length < this.size) {
+      if (this.restartFailures >= DecompressPool.MAX_RESTART_FAILURES) {
+        if (this.workers.length === 0) void this.close(new DecompressWorkerUnavailableError("Decompression worker restart budget exhausted"))
+        return
+      }
+      try {
+        this.spawn()
+      } catch (error) {
+        this.restartFailures++
+        // A partial pool remains useful. If no worker exists, however, every
+        // admitted owner must settle rather than wait on an impossible queue.
+        if (this.workers.length === 0) void this.close(new DecompressWorkerUnavailableError(error instanceof Error ? error.message : String(error), error))
+        return
+      }
+    }
   }
 
   private spawn() {
@@ -179,8 +219,8 @@ export class DecompressPool {
       this.onError(worker, new Error("decompress-worker response ID mismatch"))
       return
     }
-    this.busy.delete(worker)
     if (res.error) {
+      this.busy.delete(worker)
       // A data error is not a broken worker. Reject only this job, keep the
       // worker idle, and let the caller fail the corrupt row closed. Retiring
       // the whole pool here would turn one bad frame into a process-lifetime
@@ -191,9 +231,12 @@ export class DecompressPool {
       return
     }
     if (res.raw === undefined) {
+      // Keep the active owner in busy until onError retires it. Removing it
+      // first strands the Promise and its retained-byte reservation forever.
       this.onError(worker, new Error("decompress-worker response omitted raw bytes"))
       return
     }
+    this.busy.delete(worker)
     // Output bytes were reserved at admission from the frame's authoritative
     // raw-length header. Do not discover/account them only after several workers
     // have already completed: that would allow the nominal budget to overshoot
@@ -245,8 +288,16 @@ export class DecompressPool {
     const idleIdx = this.idle.indexOf(worker)
     if (idleIdx >= 0) this.idle.splice(idleIdx, 1)
     worker.terminate().catch(() => {})
-    if (!this.closed && this.workers.length < this.size) this.spawn()
-    if (job) this.settle(job, () => job.reject(err))
+    const now = performance.now()
+    if (now - this.restartWindowStartedAt >= DecompressPool.RESTART_WINDOW_MS) {
+      this.restartWindowStartedAt = now
+      this.restartFailures = 0
+    }
+    this.restartFailures++
+    if (job) this.settle(job, () => job.reject(new DecompressWorkerUnavailableError(err instanceof Error ? err.message : String(err), err)))
+    // Never respawn idle failed workers in a self-sustaining error/exit loop.
+    // Only actual queued work or a new submission warrants replacement.
+    if (this.queue.length > 0) this.start()
     this.drain()
   }
 
@@ -268,6 +319,9 @@ export class DecompressPool {
   }
 
   private hasCapacity(retainedBytes: number) {
+    if (retainedBytes > this.maxRetainedBytes) {
+      return retainedBytes <= this.maxSingleRetainedBytes && this.retainedBytes === 0 && this.busy.size === 0 && this.queue.length === 0 && this.parseQueue.length === 0
+    }
     return retainedBytes <= this.maxRetainedBytes && this.retainedBytes + retainedBytes <= this.maxRetainedBytes
   }
 
@@ -280,10 +334,11 @@ export class DecompressPool {
 
   private waitForCapacity(job: Job) {
     if (
-      job.retainedBytes > this.maxRetainedBytes ||
+      job.retainedBytes > this.maxSingleRetainedBytes ||
       this.maxWaitingJobs <= 0 ||
       this.capacityWaitMs <= 0 ||
-      this.waiters.length >= this.maxWaitingJobs
+      this.waiters.length >= this.maxWaitingJobs ||
+      this.waitingInputBytes + job.req.bytes.byteLength > this.maxWaitingInputBytes
     ) {
       job.reject(new DecompressPoolCapacityError())
       return
@@ -295,12 +350,17 @@ export class DecompressPool {
         const index = this.waiters.indexOf(waiter)
         if (index < 0) return
         this.waiters.splice(index, 1)
+        this.waitingInputBytes -= job.req.bytes.byteLength
         this.capacityWaitTimeouts++
         job.reject(new DecompressPoolCapacityError())
+        // Expiring the FIFO head can make smaller followers admissible even
+        // without any new completion. Do not leave free capacity stranded.
+        this.drainWaiters()
       }, this.capacityWaitMs)
       waiter.timer.unref?.()
     }
     this.waiters.push(waiter)
+    this.waitingInputBytes += job.req.bytes.byteLength
     this.drainWaiters()
   }
 
@@ -310,42 +370,55 @@ export class DecompressPool {
       const waiter = this.waiters[0]!
       // Defensive: an oversized waiter can never be admitted and must not
       // head-of-line block admissible jobs behind it.
-      if (waiter.job.retainedBytes > this.maxRetainedBytes) {
+      if (waiter.job.retainedBytes > this.maxSingleRetainedBytes) {
         this.waiters.shift()
+        this.waitingInputBytes -= waiter.job.req.bytes.byteLength
         if (waiter.timer !== undefined) clearTimeout(waiter.timer)
         waiter.job.reject(new DecompressPoolCapacityError())
         continue
       }
       if (!this.hasCapacity(waiter.job.retainedBytes)) break
       this.waiters.shift()
+      this.waitingInputBytes -= waiter.job.req.bytes.byteLength
       if (waiter.timer !== undefined) clearTimeout(waiter.timer)
       this.admit(waiter.job)
     }
   }
 
   submit(bytes: Uint8Array): Promise<{ value: unknown; raw: Uint8Array }> {
-    if (this.closed) return Promise.reject(new Error("Decompression pool is closed"))
+    if (this.closed) return Promise.reject(this.closeReason)
     // postMessage clones the stored input into a worker and the worker transfers
     // one raw output back. Reserve both before dispatch. The caller's original
     // SQLite buffer exists regardless of worker use; this budget tracks the
     // incremental worker/parse retention.
-    const retainedBytes = bytes.byteLength + decodedValueByteLength(bytes)
+    let retainedBytes: number
+    try {
+      retainedBytes = bytes.byteLength + decodedValueByteLength(bytes)
+    } catch (error) {
+      return Promise.reject(error)
+    }
     // A job larger than the whole budget can never be admitted. Reject it
     // immediately instead of arming a capacity timer that must expire.
-    if (retainedBytes > this.maxRetainedBytes) return Promise.reject(new DecompressPoolCapacityError())
+    if (retainedBytes > this.maxSingleRetainedBytes) return Promise.reject(new DecompressPoolCapacityError())
     this.start()
+    if (this.closed) return Promise.reject(this.closeReason)
     return new Promise<{ value: unknown; raw: Uint8Array }>((resolve, reject) => {
       const job: Job = { req: { id: this.nextId++, bytes }, retainedBytes, resolve, reject }
-      if (this.hasCapacity(retainedBytes)) this.admit(job)
+      // Every arrival participates in the same FIFO admission order. Small
+      // jobs cannot starve an older large job by repeatedly bypassing it.
+      if (this.waiters.length === 0 && this.hasCapacity(retainedBytes)) this.admit(job)
       else this.waitForCapacity(job)
     })
   }
 
   /** Tear down all workers (call on shutdown / test teardown). */
-  async close(): Promise<void> {
+  isClosed(): boolean { return this.closed }
+
+  close(error = new Error("Decompression pool is closed")): Promise<void> {
+    if (this.closePromise) return this.closePromise
     this.closed = true
+    this.closeReason = error
     const workers = this.workers
-    const error = new Error("Decompression pool is closed")
     for (const job of this.busy.values()) this.settle(job, () => job.reject(error))
     for (const job of this.queue) this.settle(job, () => job.reject(error))
     for (const item of this.parseQueue) this.settle(item.job, () => item.job.reject(error))
@@ -359,29 +432,23 @@ export class DecompressPool {
     this.queue = []
     this.parseQueue = []
     this.waiters = []
+    this.waitingInputBytes = 0
     this.parseScheduled = false
     this.retainedBytes = 0
-    this.started = false
-    await Promise.all(workers.map((w) => w.terminate().catch(() => {})))
+    this.closePromise = Promise.all(workers.map((w) => w.terminate().catch(() => {}))).then(() => {})
+    return this.closePromise
   }
 }
 
-let pool: DecompressPool | undefined
-let poolDisabled = false
-let poolClosing: Promise<void> | undefined
-let inlineFallbacks = 0
-let inlineFallbackTotalMs = 0
-let inlineFallbackMaxMs = 0
-let workerDataErrors = 0
-let workerInfrastructureErrors = 0
-
-/** Query without creating the pool, workers or any database/runtime owner. */
-export function decompressPoolStats() {
-  const stats = pool?.stats() ?? {
+function emptyPoolStats() {
+  return {
     queuedJobs: 0,
     inFlightJobs: 0,
     parseQueuedJobs: 0,
     waitingJobs: 0,
+    waitingInputBytes: 0,
+    maxWaitingInputBytes: DEFAULT_MAX_WAITING_INPUT_BYTES,
+    maxSingleRetainedBytes: DEFAULT_MAX_SINGLE_RETAINED_BYTES,
     maxWaitingJobs: DECOMPRESS_POOL_MAX_WAITING_JOBS,
     capacityWaits: 0,
     capacityWaitTimeouts: 0,
@@ -392,47 +459,11 @@ export function decompressPoolStats() {
     parseTotalMs: 0,
     parseMaxMs: 0,
   }
-  return {
-    ...stats,
-    poolDisabled: Number(poolDisabled),
-    inlineFallbacks,
-    inlineFallbackTotalMs: Math.round(inlineFallbackTotalMs),
-    inlineFallbackMaxMs: Math.round(inlineFallbackMaxMs),
-    workerDataErrors,
-    workerInfrastructureErrors,
-  }
-}
-
-function getPool(): DecompressPool {
-  if (!pool) pool = new DecompressPool()
-  return pool
 }
 
 function decodeSynchronously(bytes: Uint8Array) {
   const raw = decodeValueBytesRaw(bytes)
   return { value: JSON.parse(decoder.decode(raw)), raw }
-}
-
-function decodeInlineFallback(bytes: Uint8Array) {
-  // Count only exceptional worker fallbacks; small frames deliberately use a
-  // synchronous fast path and should not pay timing overhead on every read.
-  const start = performance.now()
-  try {
-    return decodeSynchronously(bytes)
-  } finally {
-    const elapsed = Math.max(0, performance.now() - start)
-    inlineFallbacks++
-    inlineFallbackTotalMs += elapsed
-    inlineFallbackMaxMs = Math.max(inlineFallbackMaxMs, elapsed)
-  }
-}
-
-function disablePool() {
-  if (poolDisabled) return
-  poolDisabled = true
-  const closing = pool
-  pool = undefined
-  if (closing) poolClosing = closing.close().catch(() => {})
 }
 
 function reconstructWorkerError(error: { name: string; message: string }) {
@@ -452,7 +483,7 @@ function reconstructWorkerError(error: { name: string; message: string }) {
 /**
  * Corrupt frame / malformed JSON is data failure, not evidence that worker
  * execution is broken. Fail this value closed and keep the pool for healthy
- * rows. Only infrastructure failure retires the pool for the process.
+ * rows. Worker transport faults have a separate typed infrastructure error.
  */
 function isDataError(error: unknown): boolean {
   return (
@@ -462,51 +493,99 @@ function isDataError(error: unknown): boolean {
   )
 }
 
-/**
- * Async, worker-pooled `decodeValueBytesObject`. Returns the same
- * `{ value, raw }` as the sync path. Used by the read path when
- * `OPENCODE_SEAL_WORKERS` is on and the payload is large enough that the
- * worker round-trip beats a main-thread decompress.
- */
-export async function decompressValueAsync(bytes: Uint8Array): Promise<{ value: unknown; raw: Uint8Array }> {
-  // Centralize the worker admission policy here. Callers such as semantic
-  // backfill used to send every tiny frame through a worker while the event read
-  // path independently kept a 64 KiB threshold. One owner prevents those paths
-  // from drifting and makes small-frame decode a sync fast path. The threshold
-  // is on the DECODED length so a tiny compressed frame that expands to a jumbo
-  // JSON value cannot bypass the pool.
-  if (!shouldUseDecompressPool(bytes)) return decodeSynchronously(bytes)
-  if (poolDisabled) return decodeInlineFallback(bytes)
-  try {
-    return await getPool().submit(bytes)
-  } catch (error) {
-    // Capacity is ordinary backpressure, not evidence that worker packaging or
-    // execution is broken. Decode this one value synchronously and keep the pool
-    // available for later jumbo values.
-    if (error instanceof DecompressPoolCapacityError) return decodeInlineFallback(bytes)
-    // Corrupt frame or malformed JSON is a data defect. Re-throw it without
-    // retiring the pool: one bad row must not force every later jumbo read onto
-    // the main thread for the lifetime of the process.
-    if (isDataError(error)) {
-      workerDataErrors++
-      throw error
+/** One process-local lifecycle and admission authority. Ordinary pressure must
+ * never escape the byte budget by doing jumbo decompression on the host thread.
+ * Reads are pure, so one infrastructure retry is safe; a dead generation is
+ * retired once and recreated on demand after cooldown, not on an idle timer. */
+export class DecompressPoolOwner {
+  private pool?: DecompressPool
+  private closing?: Promise<void>
+  private retryAt = 0
+  private workerDataErrors = 0
+  private workerInfrastructureErrors = 0
+  private workerCapacityErrors = 0
+  private workerRetries = 0
+
+  constructor(
+    private readonly createPool = () => new DecompressPool(undefined, undefined, undefined, undefined, undefined, undefined, DEFAULT_MAX_WAITING_INPUT_BYTES, DEFAULT_MAX_SINGLE_RETAINED_BYTES),
+    private readonly now = () => performance.now(),
+    private readonly cooldownMs = 30_000,
+  ) {}
+
+  stats() {
+    return {
+      ...(this.pool?.stats() ?? emptyPoolStats()),
+      poolDisabled: Number(Boolean(this.closing) || this.now() < this.retryAt),
+      // Compatibility scalars: jumbo inline fallback has been removed.
+      inlineFallbacks: 0,
+      inlineFallbackTotalMs: 0,
+      inlineFallbackMaxMs: 0,
+      workerDataErrors: this.workerDataErrors,
+      workerInfrastructureErrors: this.workerInfrastructureErrors,
+      workerCapacityErrors: this.workerCapacityErrors,
+      workerRetries: this.workerRetries,
     }
-    // Retrieval correctness cannot depend on worker packaging. If a production
-    // worker infrastructure fails, permanently retire the pool for this process
-    // and decode on the caller rather than surfacing a false data-corruption
-    // error. There is no unbounded retry loop.
-    workerInfrastructureErrors++
-    disablePool()
-    return decodeInlineFallback(bytes)
+  }
+
+  private acquire(): DecompressPool {
+    if (this.closing || this.now() < this.retryAt) throw new DecompressWorkerUnavailableError()
+    if (!this.pool) {
+      try { this.pool = this.createPool() }
+      catch (error) {
+        this.retryAt = this.now() + this.cooldownMs
+        throw new DecompressWorkerUnavailableError(undefined, error)
+      }
+    }
+    return this.pool
+  }
+
+  private retire(pool: DecompressPool, cooldown: boolean): Promise<void> {
+    // A late failure from an old generation must not retire its successor.
+    if (this.pool !== pool) return this.closing ?? Promise.resolve()
+    this.pool = undefined
+    if (cooldown) this.retryAt = this.now() + this.cooldownMs
+    const closing = pool.close().catch(() => {})
+    this.closing = closing
+    void closing.then(() => { if (this.closing === closing) this.closing = undefined })
+    return closing
+  }
+
+  async decode(bytes: Uint8Array): Promise<{ value: unknown; raw: Uint8Array }> {
+    if (!shouldUseDecompressPool(bytes)) return decodeSynchronously(bytes)
+    const pool = this.acquire()
+    for (let attempt = 0; ; attempt++) {
+      try { return await pool.submit(bytes) }
+      catch (error) {
+        if (error instanceof DecompressPoolCapacityError) {
+          this.workerCapacityErrors++
+          throw error
+        }
+        if (isDataError(error)) {
+          this.workerDataErrors++
+          throw error
+        }
+        this.workerInfrastructureErrors++
+        if (pool.isClosed()) {
+          await this.retire(pool, true)
+          throw error
+        }
+        if (attempt >= 1 || this.pool !== pool) throw error
+        this.workerRetries++
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    this.retryAt = 0
+    const pool = this.pool
+    if (pool) await this.retire(pool, false)
+    else if (this.closing) await this.closing
   }
 }
 
-/** Close the worker pool (idempotent). Exposed for shutdown / test teardown. */
-export async function decompressPoolClose(): Promise<void> {
-  const closing = pool
-  pool = undefined
-  if (closing) await closing.close()
-  if (poolClosing) await poolClosing
-  poolClosing = undefined
-  poolDisabled = false
-}
+const owner = new DecompressPoolOwner()
+
+/** Query without constructing workers or any database/runtime owner. */
+export function decompressPoolStats() { return owner.stats() }
+export function decompressValueAsync(bytes: Uint8Array) { return owner.decode(bytes) }
+export function decompressPoolClose(): Promise<void> { return owner.close() }

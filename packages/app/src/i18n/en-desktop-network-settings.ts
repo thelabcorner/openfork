@@ -29,19 +29,22 @@ export const desktopNetworkSettingsDict = {
     "Local projects already added to OpenFork are automatically approved and kept synchronized with OXP. Add extra folders here only when you want ChatGPT to access something outside your OpenFork project list.",
   "settings.oxp.folders.add": "Add extra folder",
   "settings.oxp.folders.empty": "No folders approved",
-  "settings.oxp.folders.emptyDescription": "Add a project in OpenFork or approve an extra folder to create the local boundary ChatGPT is allowed to address.",
+  "settings.oxp.folders.emptyDescription":
+    "Add a project in OpenFork or approve an extra folder to create the local boundary ChatGPT is allowed to address.",
   "settings.oxp.folders.alias": "Folder alias",
   "settings.oxp.folders.rename": "Rename alias",
   "settings.oxp.folders.reveal": "Show in folder",
   "settings.oxp.folders.remove": "Remove folder",
   "settings.oxp.folders.projectManaged": "Synced project",
-  "settings.oxp.folders.projectManagedDescription": "This folder is automatically approved because it is in the OpenFork project selector. Remove the project there to revoke the automatic approval.",
+  "settings.oxp.folders.projectManagedDescription":
+    "This folder is automatically approved because it is in the OpenFork project selector. Remove the project there to revoke the automatic approval.",
   "settings.oxp.capabilities.title": "Augmentation capabilities",
   "settings.oxp.capabilities.description":
     "Only capabilities with a live OXP execution surface can be enabled. Planned authorities are shown for architecture visibility but are not callable.",
   "settings.oxp.capability.planned": "Not available yet",
   "settings.oxp.capability.read.title": "Read and search",
-  "settings.oxp.capability.read.description": "Read files, search content, and inspect project structure and metadata inside approved folders.",
+  "settings.oxp.capability.read.description":
+    "Read files, search content, and inspect project structure and metadata inside approved folders.",
   "settings.oxp.capability.code.title": "Code Mode",
   "settings.oxp.capability.code.description":
     "Run confined JavaScript/TypeScript orchestration. Every capability called from Code still requires its own OXP authority.",
@@ -49,34 +52,47 @@ export const desktopNetworkSettingsDict = {
   "settings.oxp.capability.automation.description":
     "Allow ChatGPT through OXP to create durable Scheduled Tasks inside approved folders. This can cause future unattended model execution and is disabled by default.",
   "settings.oxp.capability.write.title": "Edit files",
-  "settings.oxp.capability.write.description": "Allow verified file edits, patches, and approved file ingress inside approved folders.",
+  "settings.oxp.capability.write.description":
+    "Allow verified file edits, patches, and approved file ingress inside approved folders.",
   "settings.oxp.capability.process.title": "Processes",
   "settings.oxp.capability.process.description": "Allow OXP-owned local process execution inside approved folders.",
   "settings.oxp.capability.git.title": "Git",
   "settings.oxp.capability.git.description": "Allow typed Git operations inside approved repository folders.",
   "settings.oxp.capability.integrations.title": "Integrations",
-  "settings.oxp.capability.integrations.description": "Allow progressive discovery and execution of OpenFork-managed external MCP tools.",
+  "settings.oxp.capability.integrations.description":
+    "Allow progressive discovery and execution of OpenFork-managed external MCP tools.",
+  "settings.oxp.capability.ofxpManagement.title": "Set up OFXP on this machine",
+  "settings.oxp.capability.ofxpManagement.description":
+    "Allow the OXP agent to enable this installed OpenFork host's dedicated OFXP listener, discover nearby OpenFork peers, and initiate a time-limited pairing ceremony. It cannot install OpenFork, control another host's OFXP, confirm trust, approve roots, or grant peer capabilities.",
   "settings.oxp.capability.browser.title": "Browser",
-  "settings.oxp.capability.browser.description": "Allow ChatGPT through OXP to control the shared Desktop browser. OXP gets its own connector-owned tabs; user and Session-owned tabs remain isolated unless explicitly claimed.",
+  "settings.oxp.capability.browser.description":
+    "Allow ChatGPT through OXP to control the shared Desktop browser. OXP gets its own connector-owned tabs; user and Session-owned tabs remain isolated unless explicitly claimed.",
   "settings.oxp.capability.filesReceive.title": "Receive files",
-  "settings.oxp.capability.filesReceive.description": "Allow ChatGPT-native and OpenAI Files API content to be atomically saved into approved folders. Also requires Edit files.",
+  "settings.oxp.capability.filesReceive.description":
+    "Allow ChatGPT-native and OpenAI Files API content to be atomically saved into approved folders. Also requires Edit files.",
   "settings.oxp.capability.filesSend.title": "Send files",
-  "settings.oxp.capability.filesSend.description": "Allow stable regular files from approved folders to be uploaded to the OpenAI Files API. Also requires Read and search.",
+  "settings.oxp.capability.filesSend.description":
+    "Allow stable regular files from approved folders to be uploaded to the OpenAI Files API. Also requires Read and search.",
   "settings.oxp.agentSupport.title": "Agent support",
   "settings.oxp.agentSupport.description":
     "Configure live OXP supervision, request mediation, delegated-worker authority, and the defaults used when a delegation does not explicitly choose a model or agent.",
   "settings.oxp.agentSupport.sessions.title": "Supervise existing sessions",
   "settings.oxp.agentSupport.globalUsage.title": "Share global usage analytics",
-  "settings.oxp.agentSupport.globalUsage.description": "Allow OXP to read aggregate model, cost and activity usage across projects. Off by default; this does not grant session, filesystem or process access.",
-  "settings.oxp.agentSupport.sessions.description": "Allow ChatGPT to inspect and control existing OpenFork sessions within the selected session authority scope.",
+  "settings.oxp.agentSupport.globalUsage.description":
+    "Allow OXP to read aggregate model, cost and activity usage across projects. Off by default; this does not grant session, filesystem or process access.",
+  "settings.oxp.agentSupport.sessions.description":
+    "Allow ChatGPT to inspect and control existing OpenFork sessions within the selected session authority scope.",
   "settings.oxp.agentSupport.sessions.scope.title": "Session access",
-  "settings.oxp.agentSupport.sessions.scope.description": "All native sessions includes sessions outside approved project roots. Filesystem and process tools retain separate approved-root boundaries.",
+  "settings.oxp.agentSupport.sessions.scope.description":
+    "All native sessions includes sessions outside approved project roots. Filesystem and process tools retain separate approved-root boundaries.",
   "settings.oxp.agentSupport.sessions.scope.roots": "Approved project roots",
   "settings.oxp.agentSupport.sessions.scope.all": "All native sessions",
   "settings.oxp.agentSupport.requests.title": "Mediate permission and question requests",
-  "settings.oxp.agentSupport.requests.description": "Allow ChatGPT to mediate native Permission and Question requests for authorized sessions.",
+  "settings.oxp.agentSupport.requests.description":
+    "Allow ChatGPT to mediate native Permission and Question requests for authorized sessions.",
   "settings.oxp.agentSupport.delegation.title": "Delegate to workers",
-  "settings.oxp.agentSupport.delegation.description": "Allow ChatGPT to create real subordinate OpenFork worker sessions in approved roots.",
+  "settings.oxp.agentSupport.delegation.description":
+    "Allow ChatGPT to create real subordinate OpenFork worker sessions in approved roots.",
   "settings.oxp.agentSupport.defaultModel.title": "Default delegated-worker model",
   "settings.oxp.agentSupport.defaultModel.description":
     "Used for new OXP workers when the delegation does not explicitly select a model. This is a preference, not an allowlist; explicit valid selections still win.",
@@ -88,21 +104,27 @@ export const desktopNetworkSettingsDict = {
   "settings.oxp.agentSupport.defaultAgent.none": "Choose an agent",
   "settings.oxp.agentSupport.defaultAgent.native": "native default",
   "settings.oxp.agentSupport.nested.title": "Allow nested delegation",
-  "settings.oxp.agentSupport.nested.description": "Allow delegated OXP workers to create their own subordinate workers while this authority is enabled.",
+  "settings.oxp.agentSupport.nested.description":
+    "Allow delegated OXP workers to create their own subordinate workers while this authority is enabled.",
   "settings.oxp.tunnel.title": "OpenAI Secure MCP Tunnel",
   "settings.oxp.cloudflare.title": "Cloudflare Tunnel backup",
-  "settings.oxp.cloudflare.description": "An optional, independent connection to ChatGPT. Both tunnels can remain online; choose which connector to use in ChatGPT.",
+  "settings.oxp.cloudflare.description":
+    "An optional, independent connection to ChatGPT. Both tunnels can remain online; choose which connector to use in ChatGPT.",
   "settings.oxp.cloudflare.hostname.title": "Public hostname",
-  "settings.oxp.cloudflare.hostname.description": "Route your remotely managed Cloudflare Tunnel hostname to http://127.0.0.1:42991.",
+  "settings.oxp.cloudflare.hostname.description":
+    "Route your remotely managed Cloudflare Tunnel hostname to http://127.0.0.1:42991.",
   "settings.oxp.cloudflare.hostnamePlaceholder": "mcp.example.com",
   "settings.oxp.cloudflare.tokenTitle": "Cloudflare Tunnel token",
-  "settings.oxp.cloudflare.token.description": "Stored securely on this device. Leave blank to keep the existing token.",
+  "settings.oxp.cloudflare.token.description":
+    "Stored securely on this device. Leave blank to keep the existing token.",
   "settings.oxp.cloudflare.connection.title": "Backup connection",
-  "settings.oxp.cloudflare.connection.description": "Save the hostname and token before connecting. Stopping the backup does not affect the OpenAI tunnel.",
+  "settings.oxp.cloudflare.connection.description":
+    "Save the hostname and token before connecting. Stopping the backup does not affect the OpenAI tunnel.",
   "settings.oxp.cloudflare.save": "Save settings",
   "settings.oxp.cloudflare.saved": "Cloudflare Tunnel settings saved",
   "settings.oxp.cloudflare.url.title": "ChatGPT connector URL",
-  "settings.oxp.cloudflare.url.description": "Add this as a separate MCP connector in ChatGPT. This is not an automatic failover connection.",
+  "settings.oxp.cloudflare.url.description":
+    "Add this as a separate MCP connector in ChatGPT. This is not an automatic failover connection.",
   "settings.oxp.cloudflare.tokenPlaceholder": "Paste remotely managed tunnel token",
   "settings.oxp.cloudflare.tokenSaved": "Saved securely — enter a new token to replace it",
   "settings.oxp.cloudflare.connect": "Start backup",
@@ -110,16 +132,56 @@ export const desktopNetworkSettingsDict = {
   "settings.oxp.cloudflare.copyUrl": "Copy backup URL",
   "settings.oxp.cloudflare.copiedUrl": "Cloudflare backup URL copied",
   "settings.oxp.cloudflare.clearToken": "Remove saved tunnel token",
-  "settings.oxp.tunnel.description": "Configure the first-party secure tunnel ChatGPT uses to reach this desktop. Secret material never enters renderer persistence.",
+  "settings.oxp.tunnel.description":
+    "Configure the first-party secure tunnel ChatGPT uses to reach this desktop. Secret material never enters renderer persistence.",
+  "settings.oxp.attachments.title": "Transport attachments",
+  "settings.oxp.attachments.description":
+    "Each attachment is an independent tunnel to the same OXP authority. Use a distinct OpenAI tunnel ID or Cloudflare hostname for each connector.",
+  "settings.oxp.attachments.summary": "{{active}} of {{total}} attachments active",
+  "settings.oxp.attachments.empty": "No transport attachments",
+  "settings.oxp.attachments.emptyDescription":
+    "Add an OpenAI Secure MCP Tunnel or Cloudflare Tunnel to connect ChatGPT.",
+  "settings.oxp.attachments.addOpenai": "Add OpenAI tunnel",
+  "settings.oxp.attachments.addCloudflare": "Add Cloudflare Tunnel",
+  "settings.oxp.attachments.kind.openai": "OpenAI Secure MCP Tunnel",
+  "settings.oxp.attachments.kind.cloudflare": "Cloudflare Tunnel",
+  "settings.oxp.attachments.label": "Attachment name",
+  "settings.oxp.attachments.labelPlaceholder": "My connector",
+  "settings.oxp.attachments.autoConnect": "Connect automatically",
+  "settings.oxp.attachments.edit": "Edit attachment",
+  "settings.oxp.attachments.delete": "Delete attachment",
+  "settings.oxp.attachments.deleteConfirm":
+    "Delete {{name}}? This removes only this transport and its saved Cloudflare credentials.",
+  "settings.oxp.attachments.saved": "Transport attachment saved",
+  "settings.oxp.attachments.deleted": "Transport attachment deleted",
+  "settings.oxp.attachments.secretCleared": "Saved attachment credential removed",
+  "settings.oxp.attachments.url.title": "ChatGPT connector URL",
+  "settings.oxp.attachments.url.description":
+    "Available only while this Cloudflare attachment is connected and verified.",
+  "settings.oxp.attachments.copyUrl": "Copy connector URL",
+  "settings.oxp.attachments.copiedUrl": "Cloudflare connector URL copied",
+  "settings.oxp.attachments.error": "Could not update the transport attachment.",
+  "settings.oxp.attachments.error.duplicateTunnel": "Another attachment already uses this OpenAI tunnel ID.",
+  "settings.oxp.attachments.error.duplicateHostname": "Another attachment already uses this Cloudflare hostname.",
+  "settings.oxp.attachments.error.invalid": "Enter a valid attachment name, tunnel ID, or Cloudflare hostname.",
+  "settings.oxp.attachments.error.limit": "The maximum number of transport attachments has been reached.",
+  "settings.oxp.attachments.error.notFound":
+    "This transport attachment no longer exists. Refresh the settings and try again.",
+  "settings.oxp.attachments.error.malformed":
+    "The saved transport attachment state is invalid. Repair it before continuing.",
   "settings.oxp.endpoint.ready": "Endpoint ready",
   "settings.oxp.endpoint.notReady": "Endpoint stopped",
   "settings.oxp.tunnel.id.title": "Tunnel ID",
-  "settings.oxp.tunnel.id.description": "The OpenAI tunnel identifier assigned to this connector. Expected format: tunnel_ followed by 32 hexadecimal characters.",
+  "settings.oxp.tunnel.id.description":
+    "The OpenAI tunnel identifier assigned to this connector. Expected format: tunnel_ followed by 32 hexadecimal characters.",
   "settings.oxp.tunnel.id.placeholder": "tunnel_…",
   "settings.oxp.openai.apiKey.title": "OpenAI API key",
-  "settings.oxp.openai.apiKey.description": "One OXP credential shared by the Secure MCP Tunnel and OpenAI API capabilities such as Files. Stored in OS-backed secure storage; it is never persisted by the renderer or placed on the tunnel command line. Restricted keys must authorize every OXP OpenAI endpoint you enable.",
-  "settings.oxp.openai.apiKey.unavailable": "OS-backed secure storage is unavailable, so the OXP OpenAI credential cannot be saved.",
-  "settings.oxp.openai.apiKey.unreadable": "The existing encrypted OXP credential state cannot be decrypted by this OS account. Reset it before saving a new key. Reset removes only the unreadable OXP credential state.",
+  "settings.oxp.openai.apiKey.description":
+    "One OXP credential shared by the Secure MCP Tunnel and OpenAI API capabilities such as Files. Stored in OS-backed secure storage; it is never persisted by the renderer or placed on the tunnel command line. Restricted keys must authorize every OXP OpenAI endpoint you enable.",
+  "settings.oxp.openai.apiKey.unavailable":
+    "OS-backed secure storage is unavailable, so the OXP OpenAI credential cannot be saved.",
+  "settings.oxp.openai.apiKey.unreadable":
+    "The existing encrypted OXP credential state cannot be decrypted by this OS account. Reset it before saving a new key. Reset removes only the unreadable OXP credential state.",
   "settings.oxp.openai.apiKey.placeholder": "sk-…",
   "settings.oxp.openai.apiKey.replacePlaceholder": "Saved — enter a new key to replace it",
   "settings.oxp.openai.apiKeySaved": "OXP OpenAI API key saved securely",
@@ -127,32 +189,43 @@ export const desktopNetworkSettingsDict = {
   "settings.oxp.openai.apiKey.reset": "Reset unreadable credentials",
   "settings.oxp.openai.apiKey.resetSuccess": "Unreadable OXP credential state reset",
   "settings.oxp.lifecycle.title": "Background behavior",
-  "settings.oxp.lifecycle.description": "Choose when the desktop keeps the connector available without requiring an open settings window.",
+  "settings.oxp.lifecycle.description":
+    "Choose when the desktop keeps the connector available without requiring an open settings window.",
   "settings.oxp.lifecycle.autoConnect.title": "Connect automatically",
-  "settings.oxp.lifecycle.autoConnect.description": "Bring the secure tunnel online automatically after the desktop runtime is ready.",
+  "settings.oxp.lifecycle.autoConnect.description":
+    "Bring the secure tunnel online automatically after the desktop runtime is ready.",
   "settings.oxp.lifecycle.launchAtLogin.title": "Start when I sign in",
-  "settings.oxp.lifecycle.launchAtLogin.description": "Register OpenFork to start for this user when the operating system signs in.",
+  "settings.oxp.lifecycle.launchAtLogin.description":
+    "Register OpenFork to start for this user when the operating system signs in.",
   "settings.oxp.lifecycle.startHidden.title": "Start hidden",
-  "settings.oxp.lifecycle.startHidden.description": "Start the desktop without opening a window when launch-at-login is enabled.",
+  "settings.oxp.lifecycle.startHidden.description":
+    "Start the desktop without opening a window when launch-at-login is enabled.",
   "settings.oxp.lifecycle.closeToTray.title": "Keep running when the window closes",
-  "settings.oxp.lifecycle.closeToTray.description": "Closing the window keeps OXP available in the background instead of quitting the desktop runtime.",
+  "settings.oxp.lifecycle.closeToTray.description":
+    "Closing the window keeps OXP available in the background instead of quitting the desktop runtime.",
   "settings.oxp.migration.title": "Standalone localMCP migration",
-  "settings.oxp.migration.description": "Bring approved folders, capability grants, tunnel identity, and background preferences into OpenFork without copying standalone credentials.",
+  "settings.oxp.migration.description":
+    "Bring approved folders, capability grants, tunnel identity, and background preferences into OpenFork without copying standalone credentials.",
   "settings.oxp.migration.state.imported": "Imported",
   "settings.oxp.migration.state.retired": "Standalone disabled",
   "settings.oxp.migration.import.title": "Import localMCP configuration",
-  "settings.oxp.migration.import.description": "Auto-import finds the standalone localMCP-chat.json in its app-data folder. Manual import lets you choose it yourself. OXP revalidates every folder and imports only documented non-secret settings; API keys are never copied.",
+  "settings.oxp.migration.import.description":
+    "Auto-import finds the standalone localMCP-chat.json in its app-data folder. Manual import lets you choose it yourself. OXP revalidates every folder and imports only documented non-secret settings; API keys are never copied.",
   "settings.oxp.migration.import.auto": "Auto-import",
   "settings.oxp.migration.import.manual": "Manual import",
   "settings.oxp.migration.importedToast": "localMCP configuration imported",
   "settings.oxp.migration.retire.title": "Disable standalone auto-start",
-  "settings.oxp.migration.retire.ready": "OXP has a verified live tunnel. You can now turn off the imported standalone connector's automatic startup and connection preferences.",
-  "settings.oxp.migration.retire.blocked": "Available only after importing localMCP and establishing a verified live OXP tunnel connection.",
-  "settings.oxp.migration.retire.retired": "The imported standalone configuration no longer requests launch-at-login, hidden startup, auto-connect, or close-to-tray behavior.",
+  "settings.oxp.migration.retire.ready":
+    "OXP has a verified live tunnel. You can now turn off the imported standalone connector's automatic startup and connection preferences.",
+  "settings.oxp.migration.retire.blocked":
+    "Available only after importing localMCP and establishing a verified live OXP tunnel connection.",
+  "settings.oxp.migration.retire.retired":
+    "The imported standalone configuration no longer requests launch-at-login, hidden startup, auto-connect, or close-to-tray behavior.",
   "settings.oxp.migration.retire.action": "Disable standalone",
   "settings.oxp.migration.retiredToast": "Standalone localMCP automatic startup disabled",
   "settings.oxp.activity.title": "Activity and diagnostics",
-  "settings.oxp.activity.description": "Inspect a compact, non-secret summary of connector health and recent OXP activity.",
+  "settings.oxp.activity.description":
+    "Inspect a compact, non-secret summary of connector health and recent OXP activity.",
   "settings.oxp.activity.export": "Export diagnostics",
   "settings.oxp.activity.exported": "OXP diagnostics exported",
   "settings.oxp.activity.handshake": "Last verified handshake",
@@ -218,7 +291,8 @@ export const desktopNetworkSettingsDict = {
   "settings.ofxp.peers.description":
     "Trusted identity is durable, but access is not implied. Expand a peer to manage its explicit inbound authority and approved roots.",
   "settings.ofxp.peers.empty": "No trusted peers yet",
-  "settings.ofxp.peers.emptyDescription": "Enable the network, discover another OpenFork runtime, and verify a pairing code to establish trust.",
+  "settings.ofxp.peers.emptyDescription":
+    "Enable the network, discover another OpenFork runtime, and verify a pairing code to establish trust.",
   "settings.ofxp.peers.identityChanged": "Identity changed",
   "settings.ofxp.peers.authorized": "Authorized",
   "settings.ofxp.peers.expired": "Expired",
@@ -256,11 +330,10 @@ export const desktopNetworkSettingsDict = {
   "settings.ofxp.activity.commit.idempotent": "Idempotent mutation",
   "settings.ofxp.activity.commit.nonIdempotent": "Non-idempotent mutation",
   "settings.ofxp.activity.commit.durableStart": "Durable start",
-  "settings.ofxp.presets.title": "Authority preset",
-  "settings.ofxp.presets.description": "Presets only set the granular controls below; they do not create a separate permission layer.",
+  "settings.ofxp.presets.title": "Reset peer access",
+  "settings.ofxp.presets.description":
+    "Clear all grants for this peer. Messaging and worker delegation are not available in this OFXP runtime.",
   "settings.ofxp.presets.none": "No access",
-  "settings.ofxp.presets.messaging": "Messaging only",
-  "settings.ofxp.presets.collaborate": "Collaborate",
   "settings.ofxp.roots.title": "Approved roots",
   "settings.ofxp.roots.description":
     "Only explicit roots are addressable by this peer. Canonical host paths stay local; the peer receives stable aliases instead.",
@@ -274,37 +347,55 @@ export const desktopNetworkSettingsDict = {
   "settings.ofxp.roots.approveProject": "Approve project",
   "settings.ofxp.roots.addFolder": "Add folder",
   "settings.ofxp.capabilities.title": "Capability authority",
-  "settings.ofxp.capabilities.description": "Each control grants this peer one directional capability. Everything remains denied by default.",
+  "settings.ofxp.capabilities.description":
+    "Each control grants this peer one directional capability. Everything remains denied by default.",
   "settings.ofxp.capability.read.title": "Read and search",
-  "settings.ofxp.capability.read.description": "Allow this peer to read, search, and inspect content inside its approved roots.",
+  "settings.ofxp.capability.read.description":
+    "Allow this peer to read, search, and inspect content inside its approved roots.",
   "settings.ofxp.capability.code.title": "Code Mode",
-  "settings.ofxp.capability.code.description": "Allow confined JavaScript/TypeScript orchestration. Every capability called from Code still requires its own peer grant.",
+  "settings.ofxp.capability.code.description":
+    "Allow confined JavaScript/TypeScript orchestration. Every capability called from Code still requires its own peer grant.",
   "settings.ofxp.capability.write.title": "Edit files",
   "settings.ofxp.capability.write.description": "Allow this peer to create and modify files inside its approved roots.",
   "settings.ofxp.capability.git.title": "Git",
-  "settings.ofxp.capability.git.description": "Allow this peer to invoke the typed Git capability inside approved repositories.",
+  "settings.ofxp.capability.git.description":
+    "Allow this peer to invoke the typed Git capability inside approved repositories.",
   "settings.ofxp.capability.process.title": "Processes",
-  "settings.ofxp.capability.process.description": "Allow this peer to execute approved local processes scoped to approved roots.",
+  "settings.ofxp.capability.process.description":
+    "Allow this peer to execute approved local processes scoped to approved roots.",
   "settings.ofxp.capability.integrations.title": "Integrations",
-  "settings.ofxp.capability.integrations.description": "Allow this peer to discover and invoke OpenFork-managed external integrations when policy permits.",
+  "settings.ofxp.capability.integrations.description":
+    "Allow this peer to discover and invoke OpenFork-managed external integrations when policy permits.",
   "settings.ofxp.capability.browser.title": "Browser",
-  "settings.ofxp.capability.browser.description": "Allow this peer to use the OpenFork browser capability under its normal ownership boundaries.",
+  "settings.ofxp.capability.browser.description":
+    "Allow this peer to use the OpenFork browser capability under its normal ownership boundaries.",
   "settings.ofxp.capability.filesReceive.title": "Receive files",
-  "settings.ofxp.capability.filesReceive.description": "Allow files supplied by this peer to enter approved roots through the bounded file-ingress surface.",
+  "settings.ofxp.capability.filesReceive.description":
+    "Allow files supplied by this peer to enter approved roots through the bounded file-ingress surface.",
   "settings.ofxp.capability.filesSend.title": "Send files",
-  "settings.ofxp.capability.filesSend.description": "Allow this peer to retrieve eligible files from approved roots through the bounded file-egress surface.",
+  "settings.ofxp.capability.filesSend.description":
+    "Allow this peer to retrieve eligible files from approved roots through the bounded file-egress surface.",
   "settings.ofxp.capability.automation.title": "Scheduled automation",
-  "settings.ofxp.capability.automation.description": "Allow this peer to create or manage supported durable automation inside approved roots.",
+  "settings.ofxp.capability.automation.description":
+    "Allow this peer to create or manage supported durable automation inside approved roots.",
   "settings.ofxp.capability.messaging.title": "Peer messaging",
-  "settings.ofxp.capability.messaging.description": "Allow this peer to exchange OFXP messages with this runtime when the messaging plane is available.",
+  "settings.ofxp.capability.messaging.unavailable":
+    "Unavailable: this runtime has no durable peer-message dispatcher, so no message actions are advertised or executed.",
   "settings.ofxp.capability.supervision.title": "Session supervision",
-  "settings.ofxp.capability.supervision.description": "Allow supervision of existing sessions only when their targets resolve under approved roots.",
+  "settings.ofxp.capability.supervision.description":
+    "Allow inspection and basic lifecycle controls for existing sessions only when their targets resolve under approved roots.",
+  "settings.ofxp.capability.sessionControl.title": "Session control",
+  "settings.ofxp.capability.sessionControl.description":
+    "Allow this peer to select the model, steer, send prompts to, wait for turns from, promote running subagent jobs, update todos on, and delete existing sessions under approved roots. Session supervision must also be enabled.",
   "settings.ofxp.capability.requests.title": "Request supervision",
-  "settings.ofxp.capability.requests.description": "Allow this peer to mediate supported permission and question requests for authorized sessions.",
+  "settings.ofxp.capability.requests.description":
+    "Allow this peer to list and settle Permission or Question requests in approved-root Sessions. Session supervision must also be enabled.",
   "settings.ofxp.capability.delegation.title": "Worker delegation",
-  "settings.ofxp.capability.delegation.description": "Allow this peer to start subordinate OpenFork workers in approved roots.",
+  "settings.ofxp.capability.delegation.unavailable":
+    "Unavailable: OFXP has no peer-owned durable worker lifecycle. OXP connector workers are not exposed as remote peer workers.",
   "settings.ofxp.capability.nested.title": "Nested delegation",
-  "settings.ofxp.capability.nested.description": "Allow workers delegated by this peer to create subordinate workers when all other authority checks permit it.",
+  "settings.ofxp.capability.nested.unavailable":
+    "Unavailable: nested worker delegation is denied because remote worker ownership is not implemented.",
   "settings.ofxp.revoke.title": "Revoke peer trust",
   "settings.ofxp.revoke.description":
     "Immediately deny this identity and remove it from active trusted peers. Its stored authority can no longer be used; pairing the identity again resets grants and approved roots to deny-by-default.",
@@ -312,10 +403,12 @@ export const desktopNetworkSettingsDict = {
   "settings.ofxp.revoke.confirm": "Confirm revoke",
   "settings.ofxp.revoke.revoked": "Peer trust revoked",
   "settings.ofxp.nearby.title": "Nearby OpenFork runtimes",
-  "settings.ofxp.nearby.description": "Link-local discovery shows untrusted OFXP candidates only. Discovery is not authorization.",
+  "settings.ofxp.nearby.description":
+    "Link-local discovery shows untrusted OFXP candidates only. Discovery is not authorization.",
   "settings.ofxp.nearby.degraded": "Discovery degraded",
   "settings.ofxp.nearby.disabled": "Network disabled",
-  "settings.ofxp.nearby.disabledDescription": "Enable OpenFork Network to listen for OFXP and discover peers on the local network.",
+  "settings.ofxp.nearby.disabledDescription":
+    "Enable OpenFork Network to listen for OFXP and discover peers on the local network.",
   "settings.ofxp.nearby.empty": "No nearby peers found",
   "settings.ofxp.nearby.emptyDescription": "OpenFork will keep observing the local network while OFXP is enabled.",
   "settings.ofxp.nearby.peer": "Peer {{id}}",

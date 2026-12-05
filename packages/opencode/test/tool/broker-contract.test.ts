@@ -6,6 +6,7 @@ import { Plugin } from "@/plugin"
 import { createToolAccessTool } from "@/tool/access"
 import { withContractedBrokerArgsSchema } from "@/tool/broker-args"
 import { BrokerContract } from "@/tool/broker-contract"
+import * as Capability from "@/tool/capability"
 import { MessageID, SessionID } from "@/session/schema"
 import type { Tool } from "@/tool/tool"
 
@@ -260,6 +261,48 @@ describe("compressed tool broker contract", () => {
     })
     expect(canonical.protocol).toBe("capability-descriptor-v1")
     expect(canonical.invocation.contractField).toBeUndefined()
+  })
+
+  test("lazy broker identifies restricted registered tools without supplying invocation contracts", async () => {
+    const target: Tool.Def = {
+      id: "restricted_example",
+      description: "Read one thing",
+      parameters: Schema.Struct({ path: Schema.String }),
+      execute: () => Effect.die("restricted leaf must not execute"),
+    }
+    const broker = createToolAccessTool([target], {
+      trigger: () => Effect.void,
+    } as unknown as Plugin.Interface)
+    const registration: Capability.Registration = {
+      identity: Capability.nativeIdentity(target.id),
+      kind: "lazy",
+      description: target.description,
+      inputSchema: { type: "object" },
+      invokeSemantic: () => Effect.die("restricted leaf must not execute"),
+      authorize: () => Effect.void,
+      authorityBinding: "test",
+      classifyWorkspaceMutation: () => false,
+      codeCallable: true,
+      lifetime: "inline",
+      availability: { direct: false, broker: false, code: false, status: "restricted", reason: "Session policy restricts this tool." },
+    }
+    const ctx: Tool.Context = {
+      sessionID: SessionID.make("ses_broker_restricted"),
+      messageID: MessageID.make("msg_broker_restricted"),
+      agent: "build",
+      abort: new AbortController().signal,
+      messages: [],
+      metadata: () => Effect.void,
+      ask: () => Effect.void,
+      captureCapabilities: () => Effect.succeed({ generation: "restricted", entries: [registration] }),
+    }
+    const list = await Effect.runPromise(broker.execute({ action: "list" }, ctx))
+    expect(list.output).toContain("Restricted lazy tools")
+    expect(list.output).toContain("restricted_example")
+    const result = JSON.parse((await Effect.runPromise(broker.execute({ action: "describe", tool: target.id }, ctx))).output)
+    expect(result.callable).toBe(false)
+    expect(result.contract).toBeUndefined()
+    expect(result.message).toContain("Session policy restricts")
   })
 
   test("lazy broker describe output carries the canonical envelope", async () => {

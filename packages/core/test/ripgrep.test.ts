@@ -23,9 +23,18 @@ describe("Ripgrep", () => {
           yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "node_modules", "pkg", "index.js"), "ignored\n"))
           yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "src", "index.js"), "included\n"))
 
-          const files = yield* (yield* Ripgrep.Service).find({ cwd: tmp.path, pattern: "*", limit: 10 })
+          let coverage: Ripgrep.Coverage | undefined
+          const files = yield* (yield* Ripgrep.Service).find({
+            cwd: tmp.path,
+            pattern: "*",
+            limit: 10,
+            onCoverage: (value) => {
+              coverage = value
+            },
+          })
           expect(files.map((item) => item.path)).toContain(RelativePath.make("src/index.js"))
           expect(files.map((item) => item.path)).not.toContain(RelativePath.make("node_modules/pkg/index.js"))
+          expect(coverage?.bounded).toBeUndefined()
         }),
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),
@@ -127,7 +136,27 @@ describe("Ripgrep", () => {
           expect(matches).toHaveLength(1)
           expect(matches[0]?.entry.path).toBe(RelativePath.make("minified.js"))
           expect(matches[0]?.text.length).toBeLessThanOrEqual(2_003)
+          expect(matches[0]?.text).toContain("NEEDLE")
+          expect(matches[0]?.previewColumn).toBe(69801)
+          expect(matches[0]?.previewTruncated).toBe(true)
         }),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+  it.live("reports omitted oversized matching records without fabricating absence", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.gen(function* () {
+        yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "huge.txt"), "x".repeat(4 * 1024 * 1024) + "NEEDLE\nNEEDLE visible\n"))
+        const ripgrep = yield* Ripgrep.Service
+        let coverage: Ripgrep.Coverage | undefined
+        const rows = yield* ripgrep.grep({ cwd: tmp.path, pattern: "NEEDLE", limit: 10, onCoverage: (value) => { coverage = value } })
+        expect(rows.map((row) => row.line)).toEqual([2])
+        expect(coverage).toEqual({ omittedRecords: 1, processPartial: false })
+        const absent = yield* ripgrep.grep({ cwd: tmp.path, pattern: "xNEEDLE", literal: true, limit: 10, onCoverage: (value) => { coverage = value } })
+        expect(absent).toEqual([])
+        expect(coverage).toEqual({ omittedRecords: 1, processPartial: false })
+      }),
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),
   )

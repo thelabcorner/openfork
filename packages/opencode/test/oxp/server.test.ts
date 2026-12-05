@@ -592,6 +592,57 @@ describe("OxpServer", () => {
   )
 
   it.live(
+    "rejects retired Goal step inputs at the real MCP dispatcher before Session control",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const roots = yield* OxpRoot.Service
+      const server = yield* OxpServer.Service
+      yield* config.setEnabled(true)
+      yield* config.setGrant({ sessionSupervision: "approved-roots" })
+      const root = yield* roots.approve(suite)
+      const endpoint = yield* server.start()
+      const client = new ModernClient(
+        { name: "oxp-retired-goal-step", version: "1.0.0" },
+        { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+      )
+      try {
+        yield* Effect.promise(() => client.connect(new ModernStreamableHTTPClientTransport(new URL(endpoint.url))))
+        const stepID = "gst_retired_mcp_fixture"
+        for (const goal of [
+          { action: "claim_step", stepID, expectedRevision: 1 },
+          { action: "release_step", stepID, expectedRevision: 1 },
+          { action: "progress", stepID, stepStatus: "completed", expectedRevision: 1 },
+          { action: "add_evidence", stepID, expectedRevision: 1, evidence: { type: "test", summary: "Legacy step proof" } },
+          { action: "create", objective: "Old duplicate plan", steps: [{ title: "Retired step" }] },
+          { action: "update", expectedRevision: 1, steps: [{ title: "Retired step" }] },
+        ]) {
+          const rejected = yield* Effect.promise(() => client.callTool({
+            name: "openfork_session",
+            arguments: { action: "goal", sessionID: "ses_retired_step_fixture", rootID: root.id, goal },
+          }))
+          expect(rejected.isError, JSON.stringify(goal)).toBe(true)
+          expect(rejected.structuredContent, JSON.stringify(goal)).toMatchObject({
+            error: { code: "OXP_INVALID_ARGUMENT", retryable: false },
+          })
+        }
+        // Valid objective-level evidence passes argument admission, then fails
+        // normally because the fixture Session does not exist.
+        const valid = yield* Effect.promise(() => client.callTool({
+          name: "openfork_session",
+          arguments: { action: "goal", sessionID: "ses_retired_step_fixture", rootID: root.id,
+            goal: { action: "add_evidence", expectedRevision: 1, evidence: { type: "test", summary: "Whole objective proof" } } },
+        }))
+        expect(valid.isError).toBe(true)
+        expect(valid.structuredContent).toMatchObject({ error: { code: "OXP_NOT_FOUND" } })
+      } finally {
+        yield* Effect.promise(() => client.close().catch(() => undefined))
+        yield* Effect.promise(() => endpoint.stop({ forceAfterMs: 1_000 }))
+      }
+    }),
+    { timeout: 20_000 },
+  )
+
+  it.live(
     "executes brokered Code Mode end-to-end over the real OXP MCP transport",
     Effect.gen(function* () {
       const config = yield* OxpConfig.Service
@@ -857,6 +908,15 @@ describe("OxpServer", () => {
           surfaceFingerprint: OxpSurface.FINGERPRINT,
         }).id
 
+        const infoDiagnostics = yield* Effect.promise(() =>
+          client.callTool({ name: "openfork_info", arguments: { action: "diagnostics" } }),
+        )
+        expect(infoDiagnostics.isError).not.toBe(true)
+        const infoObservation = (infoDiagnostics.structuredContent as {
+          data?: { parentToolObservation?: { parentEpochs: number } }
+        }).data?.parentToolObservation
+        expect(infoObservation?.parentEpochs).toBeGreaterThanOrEqual(0)
+
         // This diagnostic read is authorized by the secret local OXP endpoint
         // itself and remains available when config-backed authority checks fail.
         yield* config.setEnabled(false)
@@ -874,6 +934,12 @@ describe("OxpServer", () => {
         const report = diagnostics.structuredContent as {
           data?: {
             incidents?: Array<{ id: string; errorName: string }>
+            parentToolObservation?: {
+              parentEpochs: number
+              conversationCorrelatedCalls: number
+              unattributedParentCalls: number
+              successfulCallStartMilestones: Record<"25m" | "30m" | "45m" | "60m" | "90m", number>
+            }
             latency?: {
               toolCall: { count: number; p95UpperMs?: number }
               dispatch: { count: number }
@@ -889,6 +955,13 @@ describe("OxpServer", () => {
         expect(report.data?.latency?.activityBegin.count).toBe(0)
         expect(report.data?.latency?.mcpTransport.count).toBeGreaterThanOrEqual(1)
         expect(report.data?.latency?.toolCall.p95UpperMs).toBeGreaterThan(0)
+        // The opt-in diagnostic projection exposes aggregates, never identities
+        // or a fabricated ChatGPT turn/lease duration.
+        expect(report.data?.parentToolObservation?.unattributedParentCalls).toBeGreaterThanOrEqual(1)
+        expect(report.data?.parentToolObservation?.successfulCallStartMilestones).toMatchObject({
+          "25m": 0, "30m": 0, "45m": 0, "60m": 0, "90m": 0,
+        })
+        expect(JSON.stringify(report.data?.parentToolObservation)).not.toContain("private error detail")
         expect(JSON.stringify(diagnostics)).not.toContain("private error detail must not be returned")
       } finally {
         yield* Effect.promise(() => client.close().catch(() => undefined))
@@ -1293,6 +1366,34 @@ describe("OxpServer", () => {
         expect(after.batchChildErrors).toBe(before.batchChildErrors + 1)
         expect(JSON.stringify(result)).not.toContain(rootDir)
 
+        // Exercise recovery instructions against the actual direct tool rather
+        // than merely testing the existence of a JSON field.
+        yield* Effect.promise(() => fs.writeFile(path.join(rootDir, "large.txt"),
+          Array.from({ length: 600 }, (_, index) => `witness-${index + 1} ${"x".repeat(320)}`).join("\n") + "\n"))
+        const clipped = yield* Effect.promise(() => client.callTool({
+          name: "openfork_batch",
+          arguments: { rootID: root.id, calls: [
+            { id: "large", tool: "read", args: { path: "large.txt", offset: 11, limit: 200 } },
+            { id: "small", tool: "read", args: { path: "a.txt" } },
+            { id: "absent", tool: "read", args: { path: "not-there.txt" } },
+          ] },
+        }))
+        expect(clipped.isError).not.toBe(true)
+        const recovery = (clipped.structuredContent as { data?: { results: Array<{
+          id: string; status: string; output?: string; metadata?: Record<string, unknown>;
+          retry?: { tool: string; args: Record<string, unknown>; reason: string }
+        }> } }).data?.results
+        expect(recovery?.map((item) => item.status)).toEqual(["success", "success", "error"])
+        const receipt = recovery![0]!
+        expect(receipt.metadata).toMatchObject({ offset: 11, batchProjectionTruncated: true, retryOffset: 11 })
+        expect(receipt.metadata?.nextOffset).toBeUndefined()
+        expect(receipt.retry?.args.offset).toBe(11)
+        expect(receipt.retry?.args.limit).toBe(receipt.metadata?.recommendedLimit)
+        expect(recovery![1]!.output).toContain("batch-mcp-alpha")
+        const replay = yield* Effect.promise(() => client.callTool({ name: receipt.retry!.tool, arguments: receipt.retry!.args }))
+        expect(replay.isError).not.toBe(true)
+        expect(JSON.stringify(replay)).toContain("11: witness-11")
+
         const unauthorized = yield* Effect.promise(() => client.callTool({
           name: "openfork_batch",
           arguments: {
@@ -1357,6 +1458,53 @@ describe("OxpServer", () => {
       }
     }),
     { timeout: 30_000 },
+  )
+
+  it.live(
+    "admits and settles concurrent real read workloads rather than only info/status reads",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const roots = yield* OxpRoot.Service
+      const server = yield* OxpServer.Service
+      const rootDir = path.join(suite, "concurrent-history-reads")
+      yield* Effect.promise(() => fs.mkdir(rootDir))
+      yield* Effect.promise(() => fs.writeFile(path.join(rootDir, "source.txt"), "concurrent-history-content\\n"))
+      const root = yield* roots.approve(rootDir)
+      yield* config.setEnabled(true)
+      yield* config.setGrant({ read: true })
+      const endpoint = yield* server.start()
+      const client = new ModernClient(
+        { name: "oxp-batch-history-pressure", version: "1.0.0" },
+        { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+      )
+      try {
+        yield* Effect.promise(() => client.connect(new ModernStreamableHTTPClientTransport(new URL(endpoint.url))))
+        const before = server.metrics()
+        let observed = 0
+        for (const count of [1, 3, 6, 8, 16]) {
+          const outcomes = yield* Effect.promise(() => Promise.all(
+            Array.from({ length: count }, (_, index) => client.callTool({
+              name: "read",
+              arguments: { rootID: root.id, path: "source.txt", offset: 1, limit: 10 },
+              _meta: { "openai/session": "oxp-batch-history-pressure-" + index },
+            })),
+          ))
+          for (const outcome of outcomes) {
+            expect(outcome.isError).not.toBe(true)
+            expect(JSON.stringify(outcome)).toContain("concurrent-history-content")
+          }
+          observed += count
+        }
+        const after = server.metrics()
+        expect(after.calls - before.calls).toBe(observed)
+        expect((after.latency?.activityBegin.count ?? 0) - (before.latency?.activityBegin.count ?? 0)).toBe(observed)
+        expect((after.latency?.activitySettle.count ?? 0) - (before.latency?.activitySettle.count ?? 0)).toBe(observed)
+      } finally {
+        yield* Effect.promise(() => client.close().catch(() => undefined))
+        yield* Effect.promise(() => endpoint.stop({ forceAfterMs: 1_000 }))
+      }
+    }),
+    { timeout: 45_000 },
   )
 
   it.live(

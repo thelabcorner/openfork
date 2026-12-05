@@ -237,6 +237,15 @@ export function resolvePluginProviders(input: {
   return result
 }
 
+/**
+ * `claude` is the CLI-owned subscription provider; `claude-api` is the distinct
+ * API-key provider and `claude-code` is the external plugin. Only the exact
+ * native ID may relay an account-wide CLI sign-out.
+ */
+export function isNativeClaudeLogoutTarget(provider: string | undefined): boolean {
+  return provider?.trim().toLowerCase() === "claude"
+}
+
 export const ProvidersCommand = cmd({
   command: "providers",
   aliases: ["auth"],
@@ -504,6 +513,39 @@ export const ProvidersLogoutCommand = effectCmd({
     const modelsDev = yield* ModelsDev.Service
 
     UI.empty()
+
+    // The native Claude subscription has no OpenFork-stored credential. Its
+    // account belongs to the official CLI, so an explicit logout must run the
+    // CLI's own sign-out rather than deleting an unrelated auth.json entry.
+    if (isNativeClaudeLogoutTarget(args.provider)) {
+      const [{ resolveCliPath }, claudeAuth, claudeProcess] = yield* Effect.promise(() =>
+        Promise.all([
+          import("@/claude/availability"),
+          import("@/claude/auth"),
+          import("@/claude/process"),
+        ]),
+      )
+      const binaryPath = resolveCliPath()
+      if (!binaryPath) {
+        return yield* fail(
+          "Claude Code CLI (`claude`) not found — install it or run `npm install -g @anthropic-ai/claude-code`.",
+        )
+      }
+      const result = yield* cliTry("Failed to sign out Claude CLI: ", () =>
+        claudeAuth.logoutCli(binaryPath, { process: claudeProcess.nodeProcessPort }),
+      )
+      if (!result.ok) return yield* fail(result.message ?? "Claude CLI sign-out failed")
+      // Clear only a legacy/native placeholder entry; never touch `claude-api`
+      // or `claude-code`. CLI-owned credentials are never read or edited here.
+      yield* authSvc.remove("claude").pipe(Effect.ignore)
+      yield* Prompt.log.info(
+        "The Claude CLI account is shared by Claude Subscription and the external claude-code plugin.",
+      )
+      yield* Prompt.log.success("Claude CLI signed out")
+      yield* Prompt.outro("Done")
+      return
+    }
+
     const credentials: Array<[string, Auth.Info]> = Object.entries(yield* Effect.orDie(authSvc.all()))
     yield* Prompt.intro("Remove credential")
     if (credentials.length === 0) {

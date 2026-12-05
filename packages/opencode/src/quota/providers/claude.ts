@@ -1,4 +1,4 @@
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -6,14 +6,22 @@ import type { Auth } from "@/auth"
 import { HttpClient } from "effect/unstable/http"
 import { buildResult, toTimestamp, toUsageWindow } from "../format"
 import type { Adapter } from "../registry"
-import { authKey } from "./key"
-import { fetchJson, NEXT_REFRESH_NOW, outcomeError } from "./http"
-import { loadPersistentQuotaEntry, savePersistentQuotaEntry } from "../persistent-cache"
+import { fetchJson, hasMeasurement, layerErrorOntoLastGood, outcomeError } from "./http"
+import {
+  fingerprintQuotaCredential,
+  loadPersistentQuotaEntry,
+  persistentQuotaEntryMatchesCredential,
+  savePersistentQuotaEntry,
+  type PersistentQuotaEntry,
+} from "../persistent-cache"
 
 /**
  * Claude (Anthropic) account quota. Ported from OpenChamber (MIT).
  */
 const ALIASES = ["claude", "claude-code", "claude-api", "anthropic"]
+/** Auth aliases whose OAuth access token may be a real usage credential. */
+const OAUTH_ALIASES = ["claude", "claude-code", "anthropic"]
+const SIGN_IN_MARKERS = new Set(["claude", "claude-cli"])
 const NAME = "Claude"
 const USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 const USAGE_CACHE_TTL_MS = 300_000
@@ -21,10 +29,10 @@ const CLAUDE_429_DEFAULT_MS = 300_000
 const CLAUDE_429_MAX_MS = 3_600_000
 
 /**
- * External-readonly credential resolution, faithful to OpenChamber's
- * claude/auth.js: auth.json aliases first, then CLAUDE_CODE_OAUTH_TOKEN,
- * then Claude Code's own credential file (~/.claude/.credentials.json).
- * NEVER refreshes or writes — refreshing would sign Claude Code out.
+ * External-readonly credential resolution: a legacy auth.json OAuth access
+ * token first, then Claude Code's own env token or credential file. The native
+ * provider's sign-in marker and API keys are never usage credentials.
+ * NEVER refreshes or writes - refreshing would sign Claude Code out.
  */
 export function parseClaudeCredentials(text: string): string | undefined {
   try {
@@ -72,17 +80,45 @@ async function readExternalAccessToken(): Promise<string | undefined> {
   return undefined
 }
 
+/**
+ * The native provider stores a CLI sign-in marker in legacy Auth, not a usable
+ * OAuth token. Ignore API keys and markers; the CLI credential file remains the
+ * authoritative source for subscription usage.
+ */
+function usableOAuthAccess(info: Auth.Info | undefined): string | undefined {
+  if (!info || info.type !== "oauth") return undefined
+  const access = info.access?.trim()
+  if (!access || SIGN_IN_MARKERS.has(access)) return undefined
+  return access
+}
+
+const authOAuthAccess = (auth: Auth.Interface) =>
+  Effect.gen(function* () {
+    for (const alias of OAUTH_ALIASES) {
+      const info = Option.getOrUndefined(yield* Effect.option(auth.get(alias)))
+      const access = usableOAuthAccess(info)
+      if (access) return { id: alias, key: access }
+    }
+    return undefined
+  })
+
 export const claude = (http: HttpClient.HttpClient, auth: Auth.Interface): Adapter => {
   let cached: { accessToken: string; fetchedAt: number; result: ReturnType<typeof buildResult> } | undefined
+  let lastGood: ReturnType<typeof buildResult> | undefined
+  let lastGoodAccessToken: string | undefined
   let cooldownUntil = 0
-  // Hydrate from persistent file (survives restart) - lazy, token-agnostic stale
+  let persisted: PersistentQuotaEntry<ReturnType<typeof buildResult>> | undefined
   try {
-    const persisted = loadPersistentQuotaEntry<ReturnType<typeof buildResult>>("claude")
-    if (persisted) {
-      cached = { accessToken: "persisted", fetchedAt: persisted.fetchedAt, result: persisted.result as ReturnType<typeof buildResult> }
-      cooldownUntil = persisted.cooldownUntil
-    }
+    persisted = loadPersistentQuotaEntry<ReturnType<typeof buildResult>>("claude")
   } catch {}
+  const persist = (attemptedAt: number, result: ReturnType<typeof buildResult>, cdUntil: number, accessToken: string) => {
+    try {
+      savePersistentQuotaEntry("claude", attemptedAt, result, cdUntil, {
+        credentialKey: fingerprintQuotaCredential(accessToken),
+        ...(hasMeasurement(result) ? { measuredAt: result.fetchedAt } : {}),
+      })
+    } catch {}
+  }
 
   return {
     id: "claude",
@@ -92,46 +128,70 @@ export const claude = (http: HttpClient.HttpClient, auth: Auth.Interface): Adapt
       Effect.gen(function* () {
         // Claude Code is a machine account, not an openfork.json provider.
         // Presence of its local OAuth credential is sufficient to show the card.
-        if ((yield* Effect.promise(readExternalAccessToken)) !== undefined) return true
-        return yield* Effect.map(authKey(auth, ALIASES), (key) => key !== undefined)
+        if ((yield* authOAuthAccess(auth)) !== undefined) return true
+        return (yield* Effect.promise(readExternalAccessToken)) !== undefined
       }),
     fetch: () =>
       Effect.gen(function* () {
-        const resolved = yield* authKey(auth, ALIASES)
-        const accessToken = resolved?.key ?? (yield* Effect.promise(readExternalAccessToken))
+        const accessToken =
+          (yield* authOAuthAccess(auth))?.key ?? (yield* Effect.promise(readExternalAccessToken))
         if (!accessToken) {
+          cached = undefined
+          lastGood = undefined
+          lastGoodAccessToken = undefined
+          persisted = undefined
+          cooldownUntil = 0
           return buildResult({ providerId: "claude", providerName: NAME, ok: false, configured: false, error: "Not configured" })
         }
 
+        if (persisted) {
+          const entry = persisted
+          persisted = undefined
+          if (persistentQuotaEntryMatchesCredential(entry, accessToken)) {
+            cached = { accessToken, fetchedAt: entry.fetchedAt, result: entry.result }
+            if (hasMeasurement(entry.result)) {
+              lastGood = entry.result
+              lastGoodAccessToken = accessToken
+            }
+            cooldownUntil = entry.cooldownUntil
+          }
+        }
+        if (lastGoodAccessToken && lastGoodAccessToken !== accessToken) {
+          lastGood = undefined
+          lastGoodAccessToken = undefined
+        }
         const now = Date.now()
         if (cached && cached.accessToken !== accessToken) {
-          if (cached.accessToken === "persisted") {
-            cached.accessToken = accessToken
-          } else {
-            cached = undefined
-            cooldownUntil = 0
-          }
+          cached = undefined
+          cooldownUntil = 0
         }
         if (cached && cached.accessToken === accessToken && now - cached.fetchedAt < USAGE_CACHE_TTL_MS)
           return { ...cached.result, nextRefreshAt: nextRefreshAtOf(cached.fetchedAt, cooldownUntil) }
+        // A persisted 429 backoff must never pin the card red forever: a
+        // restart reloads cooldownUntil from disk, so a stale backoff (older
+        // than its own window) is discarded and the check retried instead of
+        // re-serving the cached throttling error indefinitely. The max 429
+        // backoff is CLAUDE_429_MAX_MS, so anything older is definitionally
+        // stale.
         if (now < cooldownUntil) {
-          if (cached?.result) return { ...cached.result, nextRefreshAt: nextRefreshAtOf(cached.fetchedAt, cooldownUntil) }
-          return buildResult({
-            providerId: "claude",
-            providerName: NAME,
-            ok: false,
-            configured: true,
-            error: "Rate limited (429) — Anthropic is throttling usage checks",
-            nextRefreshAt: cooldownUntil,
-          })
+          if (cached?.result && !claudeBackoffStale(cached.fetchedAt, now)) {
+            return { ...cached.result, nextRefreshAt: nextRefreshAtOf(cached.fetchedAt, cooldownUntil) }
+          }
+          cached = undefined
+          cooldownUntil = 0
         }
 
         const outcome = yield* fetchJson(http, USAGE_URL, accessToken, { "anthropic-beta": "oauth-2025-04-20" })
         if (outcome.ok) {
-          const result = parseUsage(outcome.body)
+          const parsed = parseUsage(outcome.body)
+          const result = parsed.ok ? parsed : layerErrorOntoLastGood(parsed, lastGood)
           cached = { accessToken, fetchedAt: Date.now(), result }
+          if (parsed.ok && hasMeasurement(parsed)) {
+            lastGood = parsed
+            lastGoodAccessToken = accessToken
+          }
           cooldownUntil = 0
-          try { savePersistentQuotaEntry("claude", cached.fetchedAt, result, cooldownUntil) } catch {}
+          persist(cached.fetchedAt, result, cooldownUntil, accessToken)
           return { ...result, nextRefreshAt: nextRefreshAtOf(cached.fetchedAt, cooldownUntil) }
         }
         if (outcome.error === "status" && outcome.status === 429) {
@@ -139,32 +199,44 @@ export const claude = (http: HttpClient.HttpClient, auth: Auth.Interface): Adapt
           const capped =
             retryMs !== undefined ? Math.min(Math.max(retryMs, 1000), CLAUDE_429_MAX_MS) : CLAUDE_429_DEFAULT_MS
           cooldownUntil = Date.now() + capped
-          const errorResult = buildResult({
+          // Keep the genuine-429 marker and backoff expiry on the same envelope
+          // as the last-good measurement so the card reads as "retrying with
+          // cached limits", not as an error-only blank state.
+          const retryAt = new Date(cooldownUntil)
+          const errorResult = layerErrorOntoLastGood(buildResult({
             providerId: "claude",
             providerName: NAME,
             ok: false,
             configured: true,
-            error: outcomeError(outcome),
+            error: `Rate limited (429) — Anthropic is throttling usage checks, retrying at ${retryAt.toLocaleTimeString()}`,
             nextRefreshAt: cooldownUntil,
-          })
+          }), lastGood)
           cached = { accessToken, fetchedAt: Date.now(), result: errorResult }
-          try { savePersistentQuotaEntry("claude", cached.fetchedAt, errorResult, cooldownUntil) } catch {}
+          persist(cached.fetchedAt, errorResult, cooldownUntil, accessToken)
           return errorResult
         }
-        const result = buildResult({
+        const error = buildResult({
           providerId: "claude",
           providerName: NAME,
           ok: false,
           configured: true,
           error: outcomeError(outcome),
-          nextRefreshAt: NEXT_REFRESH_NOW,
         })
+        const result = layerErrorOntoLastGood(error, lastGood)
         cached = { accessToken, fetchedAt: Date.now(), result }
-        try { savePersistentQuotaEntry("claude", cached.fetchedAt, result, 0) } catch {}
-        // Non-429 errors don't impose cooldown — next call after TTL will retry.
-        return result
+        persist(cached.fetchedAt, result, 0, accessToken)
+        return { ...result, nextRefreshAt: nextRefreshAtOf(cached.fetchedAt, 0) }
       }),
   }
+}
+
+/**
+ * True when a cached 429 backoff is older than any backoff this adapter can
+ * issue, so it must be a stale persisted entry (e.g. reloaded from disk after
+ * a restart long after the window passed) rather than a live throttle.
+ */
+export function claudeBackoffStale(fetchedAt: number, now = Date.now()): boolean {
+  return now - fetchedAt >= CLAUDE_429_MAX_MS
 }
 
 /**

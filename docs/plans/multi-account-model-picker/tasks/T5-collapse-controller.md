@@ -16,7 +16,7 @@ account suffix currently multiplies all of them.
 ## Files to touch
 
 - NEW `packages/app/src/components/dialog-select-model-accounts.ts` — `collapseAccountVariants`,
-  `expandForQuery`, `groupForModelID`, `variantForPolicy` (all pure).
+  `expandForQuery`, `groupForModelID`, `variantForAccount` (all pure).
 - NEW `packages/app/src/components/dialog-select-model-accounts.test.ts`.
 - EDIT `packages/app/src/components/dialog-select-model.tsx` — controller wiring only.
 - EDIT `packages/app/src/context/models.tsx` — stale-key pruning extended to orphaned
@@ -33,7 +33,7 @@ account suffix currently multiplies all of them.
 3. Expose from the controller:
    - `groupOf(item): ModelGroup | undefined` (Map lookup, one memo),
    - `variants(item): AccountVariant[]`,
-   - `selectVariant(item, accountID | policy)` — the single entry point the submenu will use
+   - `selectVariant(item, accountID)` — the single entry point the submenu will use
      in T6, so selection logic lives in the controller, not the view.
 4. Rework `favorites()`/`recents()` (`:1146-1163`) to map a favorited/recent *variant* id to
    its group, dedupe, and carry the pinned account id along for the chip.

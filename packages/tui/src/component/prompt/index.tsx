@@ -58,6 +58,7 @@ import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
+import { isInteractiveChildSession, promptRequestIdentity } from "../../util/session-promptability"
 
 registerOpencodeSpinner()
 
@@ -158,6 +159,10 @@ export function Prompt(props: PromptProps) {
   const route = useRoute()
   const project = useProject()
   const sync = useSync()
+  const taskChild = createMemo(() => {
+    const worker = props.sessionID ? sync.session.get(props.sessionID) : undefined
+    return isInteractiveChildSession(worker) ? worker : undefined
+  })
   const tuiConfig = useTuiConfig()
   const dialog = useDialog()
   const toast = useToast()
@@ -211,7 +216,14 @@ export function Prompt(props: PromptProps) {
   const workspace = usePromptWorkspace(props.sessionID)
   const move = usePromptMove({ projectID: project.project, sessionID: () => props.sessionID })
   const [cursorVersion, setCursorVersion] = createSignal(0)
-  const currentProviderLabel = createMemo(() => local.model.parsed().provider)
+  const currentProviderLabel = createMemo(() => taskChild()?.model?.providerID ?? local.model.parsed().provider)
+  const promptAgentName = createMemo(() => taskChild()?.agent ?? local.agent.current()?.name)
+  const promptModelLabel = createMemo(() => {
+    const model = taskChild()?.model
+    if (!model) return local.model.parsed().model
+    return sync.data.provider.find((item) => item.id === model.providerID)?.models[model.id]?.name ?? model.id
+  })
+  const promptVariant = createMemo(() => taskChild()?.model?.variant ?? local.model.variant.current())
   const hasRightContent = createMemo(() => Boolean(props.right))
 
   function promptModelWarning() {
@@ -963,15 +975,16 @@ export function Prompt(props: PromptProps) {
     if (workspace.creating() || move.creating()) return false
     if (auto()?.visible) return false
     if (!store.prompt.input) return false
+    const child = taskChild()
     const agent = local.agent.current()
-    if (!agent) return false
+    if (!agent && !child) return false
     const trimmed = store.prompt.input.trim()
     if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
       void exit()
       return true
     }
     const selectedModel = local.model.current()
-    if (!selectedModel) {
+    if (!selectedModel && !child) {
       void promptModelWarning()
       return false
     }
@@ -995,6 +1008,7 @@ export function Prompt(props: PromptProps) {
     let sessionID = props.sessionID
     let finishMoveProgress = false
     if (sessionID == null) {
+      if (!agent || !selectedModel) return false
       const selectedWorkspace = workspace.selection()
       const workspaceID = selectedWorkspace?.type === "existing" ? selectedWorkspace.workspaceID : undefined
 
@@ -1062,6 +1076,14 @@ export function Prompt(props: PromptProps) {
         : []
 
     if (store.mode === "shell") {
+      if (child) {
+        // A Task child can receive ordinary human messages, not an
+        // out-of-band shell/command bypassing the bound Task agent.
+        setStore("mode", "normal")
+        toast.show({ variant: "warning", message: "Send a normal prompt to this Task child; shell mode is unavailable." })
+        return false
+      }
+      if (!agent || !selectedModel) return false
       move.startSubmit()
       void sdk.client.session.shell({
         sessionID,
@@ -1074,9 +1096,11 @@ export function Prompt(props: PromptProps) {
       })
       setStore("mode", "normal")
     } else if (
+      !child &&
       inputText.startsWith("/") &&
       sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))
     ) {
+      if (!agent || !selectedModel) return false
       move.startSubmit()
       // Parse command from first line, preserve multi-line content in arguments
       const firstLineEnd = inputText.indexOf("\n")
@@ -1100,10 +1124,11 @@ export function Prompt(props: PromptProps) {
         .prompt(
           {
             sessionID,
-            ...selectedModel,
-            agent: agent.name,
-            model: selectedModel,
-            variant,
+            // The backend binds the authenticated Task-child agent and
+            // original model/account route when no explicit model is passed.
+            // Do not leak the TUI's unrelated primary-agent model into a
+            // child's first human follow-up as an implicit override.
+            ...promptRequestIdentity({ session: child, agent: agent?.name, model: selectedModel, variant }),
             parts: [
               ...editorParts,
               {
@@ -1293,22 +1318,23 @@ export function Prompt(props: PromptProps) {
   const highlight = createMemo(() => {
     if (leader()) return theme.border
     if (store.mode === "shell") return theme.primary
-    const agent = local.agent.current()
+    const agent = promptAgentName()
     if (!agent) return theme.border
-    return local.agent.color(agent.name)
+    return local.agent.color(agent)
   })
 
   const showVariant = createMemo(() => {
+    if (taskChild()) return !!taskChild()?.model?.variant && taskChild()?.model?.variant !== "default"
     const variants = local.model.variant.list()
     if (variants.length === 0) return false
     const current = local.model.variant.current()
     return !!current
   })
 
-  const agentMetaAlpha = createFadeIn(() => !!local.agent.current(), animationsEnabled)
-  const modelMetaAlpha = createFadeIn(() => !!local.agent.current() && store.mode === "normal", animationsEnabled)
+  const agentMetaAlpha = createFadeIn(() => !!promptAgentName(), animationsEnabled)
+  const modelMetaAlpha = createFadeIn(() => !!promptAgentName() && store.mode === "normal", animationsEnabled)
   const variantMetaAlpha = createFadeIn(
-    () => !!local.agent.current() && store.mode === "normal" && showVariant(),
+    () => !!promptAgentName() && store.mode === "normal" && showVariant(),
     animationsEnabled,
   )
   const borderHighlight = createMemo(() => tint(theme.border, highlight(), agentMetaAlpha()))
@@ -1448,13 +1474,13 @@ export function Prompt(props: PromptProps) {
             />
             <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between">
               <box flexDirection="row" gap={1}>
-                <Show when={local.agent.current()} fallback={<box height={1} />}>
-                  {(agent) => (
+                <Show when={promptAgentName()} fallback={<box height={1} />}>
+                  {(agentName) => (
                     <>
                       <text fg={fadeColor(highlight(), agentMetaAlpha())}>
-                        {store.mode === "shell" ? "Shell" : Locale.titlecase(agent().name)}
+                        {store.mode === "shell" ? "Shell" : Locale.titlecase(agentName())}
                       </text>
-                      <Show when={store.mode === "normal" && local.permission.mode === "auto"}>
+                      <Show when={store.mode === "normal" && !taskChild() && local.permission.mode === "auto"}>
                         <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
                       </Show>
                       <Show when={store.mode === "normal"}>
@@ -1464,14 +1490,14 @@ export function Prompt(props: PromptProps) {
                             flexShrink={0}
                             fg={fadeColor(leader() ? theme.textMuted : theme.text, modelMetaAlpha())}
                           >
-                            {local.model.parsed().model}
+                            {promptModelLabel()}
                           </text>
                           <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
                           <Show when={showVariant()}>
                             <text fg={fadeColor(theme.textMuted, variantMetaAlpha())}>·</text>
                             <text>
                               <span style={{ fg: fadeColor(theme.warning, variantMetaAlpha()), bold: true }}>
-                                {local.model.variant.current()}
+                                  {promptVariant()}
                               </span>
                             </text>
                           </Show>

@@ -105,6 +105,21 @@ export function isGoalAuthorizationTurn(message: SessionMessage.Message): messag
 }
 
 /**
+ * Agent-originated Goal instruction: a trusted host Synthetic root that carries
+ * an explicit agent instruction to create a Goal. This is a distinct authority
+ * from a human turn — it never impersonates a user turn — and only the
+ * `agent.goal-instruction` producer qualifies.
+ */
+export function isAgentGoalInstructionTurn(message: SessionMessage.Message): boolean {
+  if (message.type !== "user" && message.type !== "synthetic") return false
+  const provenance = resolve(message)
+  if (!provenance || provenance.confidence !== "explicit") return false
+  if (provenance.owner !== "host") return false
+  if (Shared.isHistorical(provenance)) return false
+  return provenance.source === Shared.Source.AgentGoalInstruction
+}
+
+/**
  * Resolve a message's already-flattened canonical worker root without scanning
  * history. A root User owns itself; a derived host turn names its root directly.
  */

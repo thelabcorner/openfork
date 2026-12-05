@@ -163,3 +163,56 @@ describe("SessionV2.history", () => {
     }),
   )
 })
+
+describe("SessionV2 transcript read lane", () => {
+  it.effect("leases the scan reader for paginated messages and their cursor projection", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const withScanDb = database.withScanDb
+      expect(withScanDb).toBeDefined()
+      let leased = 0
+      const workloads: Array<string | undefined> = []
+      database.withScanDb = (read, options) => {
+        leased++
+        workloads.push(options?.workload)
+        return withScanDb!(read, options)
+      }
+      try {
+        const session = yield* SessionV2.Service
+        const created = yield* session.create({ location })
+        yield* session.switchAgent({ sessionID: created.id, agent: "one" })
+        yield* session.switchAgent({ sessionID: created.id, agent: "two" })
+        const first = yield* session.messages({ sessionID: created.id, limit: 1 })
+        const second = yield* session.messages({
+          sessionID: created.id,
+          limit: 1,
+          cursor: { id: first[0]!.id, direction: "next" },
+        })
+        expect(first).toHaveLength(1)
+        expect(second).toHaveLength(1)
+        expect(first[0]?.id).not.toBe(second[0]?.id)
+        expect(leased).toBe(2)
+        const latest = yield* session.timelineMessages({ sessionID: created.id, limit: 1 })
+        const older = yield* session.timelineMessages({
+          sessionID: created.id,
+          limit: 1,
+          cursor: { id: latest.data[0]!.id, direction: "next" },
+        })
+        const unbounded = yield* session.timelineMessages({ sessionID: created.id })
+        const ascending = yield* session.timelineMessages({ sessionID: created.id, limit: 1, order: "asc" })
+        const oversized = yield* session.timelineMessages({ sessionID: created.id, limit: 201 })
+        expect(latest.data).toEqual(first)
+        expect(older.data).toEqual(second)
+        expect(unbounded.data).toEqual([...first, ...second])
+        expect(ascending.data).toEqual(second)
+        expect(oversized.data).toEqual(unbounded.data)
+        expect(workloads).toEqual([
+          "session-history", "session-history", "interactive-timeline", "session-history", "session-history",
+          "session-history", "session-history",
+        ])
+      } finally {
+        database.withScanDb = withScanDb
+      }
+    }),
+  )
+})

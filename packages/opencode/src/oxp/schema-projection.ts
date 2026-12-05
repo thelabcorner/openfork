@@ -234,6 +234,50 @@ export function definitionInputSchema(
   } as Tool["inputSchema"]
 }
 
+/** ChatGPT fileParams fields must be direct file-object schemas.
+ * Effect projects optional values as anyOf:[T,null] although the runtime
+ * Schema.optional rejects explicit null. Restrict normalization to the
+ * explicitly advertised file input fields and fail closed on schema drift.
+ */
+export function chatGptFileParamsInputSchema(
+  input: Tool["inputSchema"],
+  fileParams: readonly string[],
+): Tool["inputSchema"] {
+  if (!fileParams.length) return input
+  const record = (value: unknown, label: string): Record<string, unknown> => {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error("Invalid ChatGPT file parameter " + label)
+    return value as Record<string, unknown>
+  }
+  const nonNullable = (value: unknown, type: "object" | "string", label: string) => {
+    const item = record(value, label)
+    if (item.type === type && item.anyOf === undefined) return item
+    if (!Array.isArray(item.anyOf) || item.anyOf.length !== 2)
+      throw new Error("Invalid ChatGPT file parameter " + label + ": unexpected wrapper")
+    const matching = item.anyOf.filter((branch) => record(branch, label).type === type)
+    const nulls = item.anyOf.filter((branch) => record(branch, label).type === "null")
+    if (matching.length !== 1 || nulls.length !== 1)
+      throw new Error("Invalid ChatGPT file parameter " + label + ": unexpected nullable union")
+    const { anyOf: _anyOf, ...annotations } = item
+    return { ...annotations, ...record(matching[0], label) }
+  }
+  const document = record(input, "root")
+  if (document.type !== "object") throw new Error("ChatGPT file parameter root must be an object")
+  const properties = { ...record(document.properties, "root.properties") }
+  for (const name of fileParams) {
+    const file = nonNullable(properties[name], "object", name)
+    const fields = { ...record(file.properties, name + ".properties") }
+    for (const key of ["download_url", "file_id", "mime_type", "file_name"] as const)
+      fields[key] = nonNullable(fields[key], "string", name + "." + key)
+    const required = file.required
+    if (!Array.isArray(required) || required.length !== 2 ||
+      !required.includes("download_url") || !required.includes("file_id"))
+      throw new Error("Invalid ChatGPT file parameter " + name + ": unexpected required properties")
+    properties[name] = { ...file, properties: fields }
+  }
+  return { ...document, properties } as Tool["inputSchema"]
+}
+
 /**
  * Select one *structurally proven* action branch from a discriminated union.
  * This is a true executable input schema, not a lossy documentation summary:

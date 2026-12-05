@@ -48,7 +48,11 @@ export function projectError(error: import("./error").OxpError.Error): ErrorProj
   return Object.freeze({
     code: error._tag,
     message: error.message,
-    retryable: retryable.has(error._tag),
+    retryable: retryable.has(error._tag) || (
+      error._tag === "OXP_HISTORY_UNAVAILABLE" &&
+      error.metadata?.dispatchAttempted === false &&
+      error.metadata?.transientContention === true
+    ),
     ...(error.metadata ? { metadata: error.metadata } : {}),
   })
 }

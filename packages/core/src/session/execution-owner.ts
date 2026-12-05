@@ -16,10 +16,10 @@ import { DirectoryActivityLeaseTable } from "../directory-activity-lease.sql"
 import { makeGlobalNode } from "../effect/app-node"
 import { belongsToCurrentProcess, RuntimeOwner } from "../runtime-owner"
 import { RuntimeOwnerTable } from "../runtime-owner.sql"
-import { SessionExecutionOwnerTable } from "./execution-owner.sql"
+import { SessionExecutionOwnerTable, SessionExecutionGenerationProtocolTable } from "./execution-owner.sql"
 import { SessionSchema } from "./schema"
 import { SessionLegacyToolIndex } from "./legacy-tool-index"
-import { SessionInputTable, SessionMessageTable, SessionMessageToolOverlayTable, SessionTable } from "./sql"
+import { MessageTable, SessionInputTable, SessionMessageTable, SessionMessageToolOverlayTable, SessionTable } from "./sql"
 
 export type InterruptReason = "operator" | "pause" | "handoff" | "shutdown" | "recovery"
 
@@ -109,6 +109,7 @@ export type AcquireResult =
 
 export type ReleaseResult = "released" | "continue" | "stale"
 export type ExactReleaseResult = Exclude<ReleaseResult, "continue">
+export type RecoveryCompletionResult = ExactReleaseResult | "effect-unknown"
 export type RecoveryClaimResult =
   | { readonly state: "idle"; readonly snapshot: Snapshot }
   | {
@@ -181,7 +182,7 @@ export interface Interface {
    * recovery owner that proved quiescence. Pending SessionInput is preserved;
    * the next activation acquires generation + 1.
    */
-  readonly completeRecovery: (token: RecoveryToken) => Effect.Effect<ExactReleaseResult>
+  readonly completeRecovery: (token: RecoveryToken) => Effect.Effect<RecoveryCompletionResult>
   /**
    * Releases only this process's exact recovery claim. It never clears the old
    * execution owner or advances the Session generation.
@@ -296,34 +297,33 @@ export const reconcileDeadOwnersAtStartup = Effect.fn("SessionExecutionOwner.rec
         candidates.push(row)
       }
 
-      // Tool-effect fencing is a per-session fact, but startup discovers it
-      // for a bounded page. Batch these indexed lookups so dead-owner recovery
-      // does not issue two round trips per candidate session.
+      // Startup can reclaim ONLY transcript-empty generations. Every current
+      // and historical tool effect is attached to a transcript message, and
+      // the exact CAS below rechecks message absence against concurrent writes.
+      // First exclude transcript-bearing candidates using the small indexed
+      // message projections: scanning their legacy Part JSON is both redundant
+      // and extremely costly on long-lived, multi-gigabyte histories.
       const candidateIDs = candidates.map((row) => SessionSchema.ID.make(row.session_id))
-      const sessionsWithCurrentTools = new Set<string>(
-        candidateIDs.length === 0
-          ? []
-          : (yield* readDb
-              .selectDistinct({ sessionID: SessionMessageTable.session_id })
-              .from(SessionMessageTable)
-              .innerJoin(
-                SessionMessageToolOverlayTable,
-                eq(SessionMessageToolOverlayTable.message_id, SessionMessageTable.id),
-              )
-              .where(
-                and(
-                  inArray(SessionMessageTable.session_id, candidateIDs),
-                  eq(SessionMessageTable.type, "assistant"),
-                  isNull(SessionMessageToolOverlayTable.settlement_event_id),
-                ),
-              )
-              .all()
-              .pipe(Effect.orDie)).map((row) => row.sessionID),
-      )
-      const sessionsWithLegacyTools = yield* SessionLegacyToolIndex.unsettledSessions(readDb, candidateIDs)
+      const sessionsWithTranscripts = new Set<string>()
+      if (candidateIDs.length > 0) {
+        const current = yield* readDb
+          .selectDistinct({ sessionID: SessionMessageTable.session_id })
+          .from(SessionMessageTable)
+          .where(inArray(SessionMessageTable.session_id, candidateIDs))
+          .all()
+          .pipe(Effect.orDie)
+        const legacy = yield* readDb
+          .selectDistinct({ sessionID: MessageTable.session_id })
+          .from(MessageTable)
+          .where(inArray(MessageTable.session_id, candidateIDs))
+          .all()
+          .pipe(Effect.orDie)
+        for (const row of current) sessionsWithTranscripts.add(row.sessionID)
+        for (const row of legacy) sessionsWithTranscripts.add(row.sessionID)
+      }
 
       for (const row of candidates) {
-        if (sessionsWithCurrentTools.has(row.session_id) || sessionsWithLegacyTools.has(row.session_id)) continue
+        if (sessionsWithTranscripts.has(row.session_id)) continue
         // Startup has no event projector/recovery claim with which to close an
         // abandoned assistant turn. It may clear only a *transcript-empty
         // Session*. A time_created/acquired_at comparison is not sufficient
@@ -368,6 +368,18 @@ export const reconcileDeadOwnersAtStartup = Effect.fn("SessionExecutionOwner.rec
               sql`NOT EXISTS (
                 SELECT 1 FROM message AS pending_generation_v1
                 WHERE pending_generation_v1.session_id = ${row.session_id}
+              )`,
+              // Malformed cross-session part associations and detached tool
+              // identity records must fail closed even if the parent message
+              // tables contain no addressed rows. Both probes are indexed and
+              // avoid parsing arbitrary historical JSON.
+              sql`NOT EXISTS (
+                SELECT 1 FROM part AS pending_generation_part
+                WHERE pending_generation_part.session_id = ${row.session_id}
+              )`,
+              sql`NOT EXISTS (
+                SELECT 1 FROM session_v1_tool_call AS pending_generation_call
+                WHERE pending_generation_call.session_id = ${row.session_id}
               )`,
             ))
             .returning({ sessionID: SessionExecutionOwnerTable.session_id })
@@ -868,13 +880,38 @@ const layer = Layer.effect(
     })
 
     const completeRecovery = Effect.fn("SessionExecutionOwner.completeRecovery")(function* (token: RecoveryToken) {
-      const released = yield* withNativeBeginRetry(control)
+      // The final negative proof MUST be inside the same IMMEDIATE transaction
+      // as the owner CAS. A second process can otherwise publish a pending V1
+      // or current tool between the caller's last hazard read and this release.
+      // Do not mark the generation idle while any such evidence exists.
+      const result = yield* withNativeBeginRetry(control)
         .transaction(
           (tx) =>
-            tx
-              .update(SessionExecutionOwnerTable)
-              .set({
-owner_id: null,
+            Effect.gen(function* () {
+              const held = yield* tx.select({ generation: SessionExecutionOwnerTable.generation })
+                .from(SessionExecutionOwnerTable)
+                .where(and(
+                  eq(SessionExecutionOwnerTable.session_id, token.sessionID),
+                  eq(SessionExecutionOwnerTable.owner_id, token.ownerID),
+                  eq(SessionExecutionOwnerTable.generation, token.generation),
+                  eq(SessionExecutionOwnerTable.recovery_owner_id, token.recoveryOwnerID),
+                )).get().pipe(Effect.orDie)
+              if (!held) return "stale" as const
+
+              const currentTool = yield* tx.select({ id: SessionMessageToolOverlayTable.message_id })
+                .from(SessionMessageToolOverlayTable)
+                .innerJoin(SessionMessageTable, eq(SessionMessageTable.id, SessionMessageToolOverlayTable.message_id))
+                .where(and(
+                  eq(SessionMessageTable.session_id, token.sessionID),
+                  eq(SessionMessageTable.type, "assistant"),
+                  isNull(SessionMessageToolOverlayTable.settlement_event_id),
+                )).limit(1).get().pipe(Effect.orDie)
+              if (currentTool || (yield* SessionLegacyToolIndex.hasUnsettled(tx, token.sessionID)))
+                return "effect-unknown" as const
+
+              const released = yield* tx.update(SessionExecutionOwnerTable)
+                .set({
+                  owner_id: null,
                   acquired_at: null,
                   interrupt_generation: null,
                   interrupt_reason: null,
@@ -882,22 +919,22 @@ owner_id: null,
                   recovery_owner_id: null,
                   recovery_started_at: null,
                 })
-              .where(
-                and(
+                .where(and(
                   eq(SessionExecutionOwnerTable.session_id, token.sessionID),
                   eq(SessionExecutionOwnerTable.owner_id, token.ownerID),
                   eq(SessionExecutionOwnerTable.generation, token.generation),
                   eq(SessionExecutionOwnerTable.recovery_owner_id, token.recoveryOwnerID),
-                ),
-              )
-              .returning({ sessionID: SessionExecutionOwnerTable.session_id })
-              .get()
-              .pipe(Effect.orDie),
+                ))
+                .returning({ sessionID: SessionExecutionOwnerTable.session_id })
+                .get().pipe(Effect.orDie)
+              return released ? ("released" as const) : ("stale" as const)
+            }),
           { behavior: "immediate" },
-        )
-        .pipe(Effect.orDie)
-      yield* releaseRecoveryRetention(token)
-      return released ? ("released" as const) : ("stale" as const)
+        ).pipe(Effect.orDie)
+      // Keep the recovery owner's heartbeat/retention alive if a late tool
+      // appeared; a later verified containment can continue on this claim.
+      if (result !== "effect-unknown") yield* releaseRecoveryRetention(token)
+      return result
     })
 
     const tryAcquire = Effect.fn("SessionExecutionOwner.tryAcquire")(function* (sessionID: SessionSchema.ID) {
@@ -1014,6 +1051,17 @@ owner_id: null,
                         .pipe(Effect.orDie)
                       if (!inserted)
                         return yield* Effect.die("Failed to acquire Session execution owner for " + sessionID)
+                      // Source protocol is stamped in the SAME BEGIN IMMEDIATE
+                      // transaction as generation admission. A crash leaves
+                      // either both records or neither. Older binaries simply
+                      // do not create one on their later generations.
+                      yield* tx.insert(SessionExecutionGenerationProtocolTable).values({
+                        session_id: sessionID,
+                        generation: inserted.generation,
+                        owner_id: runtime.id,
+                        writer_protocol: 1,
+                        acquired_at: now,
+                      }).run().pipe(Effect.orDie)
                       return { state: "acquired" as const, row: inserted }
                     }
 
@@ -1051,6 +1099,13 @@ owner_id: null,
                       if (!raced) return yield* Effect.die("Session execution owner disappeared for " + sessionID)
                       return { state: "busy" as const, row: raced }
                     }
+                    yield* tx.insert(SessionExecutionGenerationProtocolTable).values({
+                      session_id: sessionID,
+                      generation: updated.generation,
+                      owner_id: runtime.id,
+                      writer_protocol: 1,
+                      acquired_at: now,
+                    }).run().pipe(Effect.orDie)
                     return { state: "acquired" as const, row: updated }
                   }),
                 { behavior: "immediate" },

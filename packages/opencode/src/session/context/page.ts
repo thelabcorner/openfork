@@ -61,7 +61,8 @@ export const readPage = Effect.fn("ContextLedgerPage.readPage")(function* (input
   if (!Number.isInteger(limit) || limit < 1 || limit > PAGE_MAX)
     return yield* Effect.die(new Error("Invalid Context page size"))
   const after = decode(input.cursor)
-  const { readDb } = yield* Database.Service
+  const database = yield* Database.Service
+  const { readDb } = database
   if (after && after.sessionID !== input.sessionID)
     return yield* Effect.die(new Error("Context page cursor belongs to another session"))
   // Durable event sequence fences every producer-owned projection update.
@@ -142,7 +143,10 @@ export const readPage = Effect.fn("ContextLedgerPage.readPage")(function* (input
     }
   }
 
-  return yield* readDb.transaction((tx) =>
+  // Chronological ledger pagination can hydrate legacy JSON across several
+  // statements. Its snapshot belongs on the leased analytics connection,
+  // separate from interactive point reads and session navigation.
+  const chronological = (reader: Database.DatabaseShape) => reader.transaction((tx) =>
     Effect.gen(function* () {
       const revision = yield* revisionFrom(input.sessionID, tx)
       if (revision !== initialRevision)
@@ -184,4 +188,5 @@ export const readPage = Effect.fn("ContextLedgerPage.readPage")(function* (input
       }
     }), { behavior: "deferred" },
   )
+  return yield* (database.withScanDb ? database.withScanDb(chronological) : chronological(readDb))
 })

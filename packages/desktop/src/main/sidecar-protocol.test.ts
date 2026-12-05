@@ -18,6 +18,7 @@ const state = (): SidecarOxpState => ({
     write: false,
     process: false,
     code: false,
+    ofxpManagement: false,
     git: false,
     integrations: false,
     browser: false,
@@ -94,6 +95,7 @@ describe("desktop sidecar protocol", () => {
     })
     expect(parseSidecarGrantPatch({ read: true, arbitrary: true })).toBeUndefined()
     expect(parseSidecarGrantPatch({ code: true })).toEqual({ code: true })
+    expect(parseSidecarGrantPatch({ ofxpManagement: true })).toEqual({ ofxpManagement: true })
     expect(
       parseSidecarCommand({
         type: "oxp-request",
@@ -288,7 +290,7 @@ describe("desktop sidecar protocol", () => {
       }),
     ).toBe(true)
 
-    const { code: _legacyCode, ...legacyGrant } = value.grant
+    const { code: _legacyCode, ofxpManagement: _legacyOfxpManagement, ...legacyGrant } = value.grant
     expect(isSidecarOxpState({ ...value, grant: legacyGrant })).toBe(true)
     expect(isSidecarMessage({ type: "oxp-state", state: { ...value, grant: legacyGrant } })).toBe(true)
 

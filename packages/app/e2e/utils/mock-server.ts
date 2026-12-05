@@ -469,6 +469,10 @@ export function currentSession(session: { id: string } & Record<string, unknown>
     // both protocol families without producing a directory-less tab/session.
     slug: session.slug ?? session.id,
     parentID: session.parentID,
+    // Mirrors Session.Info's derived human-interjection capability. Omitting
+    // this from mocks falsely renders every ordinary Task child read-only,
+    // even when the test fixture marks it eligible to receive human turns.
+    humanInterjection: session.humanInterjection === true,
     projectID: session.projectID ?? "project",
     ...(workspaceID ? { workspaceID } : {}),
     directory,
@@ -508,6 +512,7 @@ export function flatSession(session: { id: string } & Record<string, unknown>, f
     directory: base.location.directory,
     path: base.subpath,
     parentID: base.parentID,
+    humanInterjection: base.humanInterjection,
     cost: base.cost,
     tokens: base.tokens,
     time: base.time,

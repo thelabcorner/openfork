@@ -68,6 +68,31 @@ function apply(state: ReplayMessage, event: { seq: number; type: string; data: D
       state.parts.clear()
     }
   } else if (event.type === tracked.partUpdated) {
+    // Atomic V1 compaction promotion carries the assistant message and its
+    // complete parts inside one durable marker event. Replay the promoted
+    // message from that payload; it has no separate MessageUpdated event by
+    // design, because speculative output must not become visible before the
+    // marker transaction commits.
+    const promotion = data.promotion as { assistant?: unknown; parts?: unknown } | undefined
+    if (promotion && promotion.assistant && validMessage(promotion.assistant)) {
+      const assistant = promotion.assistant as SessionV1.Info
+      if (assistant.id === messageID && assistant.sessionID === sessionID) {
+        state.info = assistant
+        if (Array.isArray(promotion.parts)) {
+          for (const candidate of promotion.parts) {
+            if (!validPart(candidate)) {
+              anomalies.push("malformed-part-event")
+              continue
+            }
+            if (candidate.sessionID !== sessionID) {
+              anomalies.push("foreign-part-owner")
+              continue
+            }
+            if (candidate.messageID === messageID) state.parts.set(candidate.id, candidate)
+          }
+        }
+      }
+    }
     const part = data.part as SessionV1.Part | undefined
     if (!part || !validPart(part)) {
       anomalies.push("malformed-part-event")

@@ -1,0 +1,433 @@
+{
+  "formatVersion": 1,
+  "tables": [
+    "event",
+    "event_compaction",
+    "event_payload_chunk",
+    "event_payload_contract",
+    "event_payload_meta",
+    "event_semantic",
+    "event_sequence",
+    "event_value",
+    "event_value_dependency",
+    "oxp_correlation_ref",
+    "oxp_history_outbox",
+    "oxp_history_payload",
+    "oxp_history_payload_snapshot",
+    "oxp_invocation",
+    "oxp_invocation_detail",
+    "oxp_invocation_link",
+    "oxp_parent_activity",
+    "semantic_aggregate",
+    "semantic_entity"
+  ],
+  "statements": [
+    {
+      "kind": "table",
+      "name": "event",
+      "sql": "CREATE TABLE `event` (\n          `id` text PRIMARY KEY,\n          `aggregate_id` text NOT NULL,\n          `seq` integer NOT NULL,\n          `type` text NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_event_aggregate_id_event_sequence_aggregate_id_fk` FOREIGN KEY (`aggregate_id`) REFERENCES `event_sequence`(`aggregate_id`) ON DELETE CASCADE\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "event_compaction",
+      "sql": "CREATE TABLE event_compaction (\n    aggregate_id TEXT PRIMARY KEY,\n    bitmap BLOB NOT NULL,\n    compacted_count INTEGER NOT NULL DEFAULT 0,\n    time_updated INTEGER NOT NULL,\n    FOREIGN KEY (aggregate_id) REFERENCES event_sequence(aggregate_id) ON DELETE CASCADE\n  ) WITHOUT ROWID"
+    },
+    {
+      "kind": "table",
+      "name": "event_payload_chunk",
+      "sql": "CREATE TABLE `event_payload_chunk` (\n          `payload_id` text NOT NULL,\n          `chunk_index` integer NOT NULL,\n          `text` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `stage_token` text,\n          `reclaim_token` text,\n          `utf16_units` integer,\n          `utf8_bytes` integer,\n          CONSTRAINT `event_payload_chunk_pk` PRIMARY KEY(`payload_id`, `chunk_index`)\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "event_payload_contract",
+      "sql": "CREATE TABLE `event_payload_contract` (\n          `id` integer PRIMARY KEY,\n          `enabled` integer DEFAULT 0 NOT NULL,\n          `contract_version` integer DEFAULT 3 NOT NULL,\n          `activated_at` integer,\n          CONSTRAINT \"event_payload_contract_id_check\" CHECK(\"id\" = 1),\n          CONSTRAINT \"event_payload_contract_enabled_check\" CHECK(\"enabled\" in (0, 1)),\n          CONSTRAINT \"event_payload_contract_version_check\" CHECK(\"contract_version\" = 3),\n          CONSTRAINT \"event_payload_contract_activation_check\" CHECK((\"enabled\" = 0 and \"activated_at\" is null) or (\"enabled\" = 1 and \"activated_at\" is not null))\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "event_payload_meta",
+      "sql": "CREATE TABLE `event_payload_meta` (\n          `payload_id` text PRIMARY KEY,\n          `chunk_count` integer NOT NULL,\n          `refs` integer DEFAULT 0 NOT NULL,\n          `time_touched` integer NOT NULL,\n          `state` text DEFAULT 'legacy' NOT NULL,\n          `stage_token` text,\n          `stage_generation` integer DEFAULT 0 NOT NULL,\n          `stage_expires_at` integer,\n          `pin_token` text,\n          `pin_generation` integer,\n          `pin_expires_at` integer,\n          `reclaim_token` text,\n          `reclaim_expires_at` integer,\n          `content_sha256` text,\n          `content_bytes` integer,\n          `ready_at` integer,\n          `ready_origin` text,\n          `last_claim_token` text,\n          `last_decrement_token` text\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "event_semantic",
+      "sql": "CREATE TABLE event_semantic (\n      aggregate_key INTEGER NOT NULL,\n      seq INTEGER NOT NULL,\n      kind INTEGER NOT NULL,\n      entity_key INTEGER NOT NULL,\n      proven INTEGER NOT NULL DEFAULT 0,\n      PRIMARY KEY (aggregate_key, seq),\n      FOREIGN KEY (aggregate_key) REFERENCES semantic_aggregate(aggregate_key) ON DELETE CASCADE,\n      FOREIGN KEY (entity_key) REFERENCES semantic_entity(entity_key) ON DELETE CASCADE\n    ) WITHOUT ROWID"
+    },
+    {
+      "kind": "table",
+      "name": "event_sequence",
+      "sql": "CREATE TABLE `event_sequence` (\n          `aggregate_id` text PRIMARY KEY,\n          `seq` integer NOT NULL,\n          `owner_id` text\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "event_value",
+      "sql": "CREATE TABLE `event_value` (\n          `aggregate_id` text NOT NULL,\n          `value_id` text NOT NULL,\n          `sha256` text NOT NULL,\n          `raw_len` integer NOT NULL,\n          `bytes` blob NOT NULL,\n          `refs` integer DEFAULT 1 NOT NULL,\n          `time_promoted` integer NOT NULL,\n          CONSTRAINT `event_value_pk` PRIMARY KEY(`aggregate_id`, `value_id`)\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "event_value_dependency",
+      "sql": "CREATE TABLE event_value_dependency (\n        aggregate_id TEXT NOT NULL,\n        value_id TEXT NOT NULL,\n        base_value_id TEXT NOT NULL,\n        PRIMARY KEY (aggregate_id, value_id),\n        FOREIGN KEY (aggregate_id, value_id)\n          REFERENCES event_value(aggregate_id, value_id) ON DELETE CASCADE,\n        FOREIGN KEY (aggregate_id, base_value_id)\n          REFERENCES event_value(aggregate_id, value_id) ON DELETE NO ACTION\n      ) WITHOUT ROWID"
+    },
+    {
+      "kind": "table",
+      "name": "oxp_correlation_ref",
+      "sql": "CREATE TABLE `oxp_correlation_ref` (\n          `scheme` text NOT NULL,\n          `digest` text NOT NULL,\n          `activity_id` text NOT NULL,\n          `scope` text NOT NULL,\n          `first_seen_at` integer NOT NULL,\n          `last_seen_at` integer NOT NULL,\n          CONSTRAINT `oxp_correlation_ref_pk` PRIMARY KEY(`scheme`, `digest`),\n          CONSTRAINT `fk_oxp_correlation_ref_activity_id_oxp_parent_activity_id_fk` FOREIGN KEY (`activity_id`) REFERENCES `oxp_parent_activity`(`id`) ON DELETE CASCADE\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "oxp_history_outbox",
+      "sql": "CREATE TABLE `oxp_history_outbox` (\n          `seq` integer PRIMARY KEY AUTOINCREMENT,\n          `activity_id` text NOT NULL,\n          `invocation_id` text NOT NULL,\n          `kind` text NOT NULL,\n          `event_id` text NOT NULL,\n          `event_type` text NOT NULL,\n          `event_version` integer NOT NULL,\n          `canonical_version` integer DEFAULT 1 NOT NULL,\n          `digest_algorithm` text DEFAULT 'sha256' NOT NULL,\n          `payload_digest` text NOT NULL,\n          `payload_bytes` integer NOT NULL,\n          `payload_storage` text NOT NULL,\n          `payload_inline` blob,\n          `payload_ref` text,\n          `status` text DEFAULT 'pending' NOT NULL,\n          `attempts` integer DEFAULT 0 NOT NULL,\n          `next_attempt_at` integer DEFAULT 0 NOT NULL,\n          `created_at` integer NOT NULL,\n          `published_at` integer,\n          `event_seq` integer,\n          `quarantined_at` integer,\n          `last_failure_code` text,\n          CONSTRAINT `fk_oxp_history_outbox_activity_id_oxp_parent_activity_id_fk` FOREIGN KEY (`activity_id`) REFERENCES `oxp_parent_activity`(`id`) ON DELETE RESTRICT,\n          CONSTRAINT `fk_oxp_history_outbox_invocation_id_oxp_invocation_id_fk` FOREIGN KEY (`invocation_id`) REFERENCES `oxp_invocation`(`id`) ON DELETE RESTRICT,\n          CONSTRAINT `fk_oxp_history_outbox_payload_ref_oxp_history_payload_snapshot_payload_id_fk` FOREIGN KEY (`payload_ref`) REFERENCES `oxp_history_payload_snapshot`(`payload_id`) ON DELETE RESTRICT,\n          CONSTRAINT \"oxp_history_outbox_identity_check\" CHECK(length(\"event_id\") > 0 AND length(\"event_type\") > 0),\n          CONSTRAINT \"oxp_history_outbox_kind_check\" CHECK(\"kind\" IN ('admitted', 'settled')),\n          CONSTRAINT \"oxp_history_outbox_status_check\" CHECK(\"status\" IN ('pending', 'published', 'quarantined')),\n          CONSTRAINT \"oxp_history_outbox_algorithm_check\" CHECK(\"digest_algorithm\" = 'sha256'),\n          CONSTRAINT \"oxp_history_outbox_storage_enum_check\" CHECK(\"payload_storage\" IN ('inline', 'content_addressed')),\n          CONSTRAINT \"oxp_history_outbox_versions_check\" CHECK(\"event_version\" > 0 AND \"canonical_version\" > 0),\n          CONSTRAINT \"oxp_history_outbox_attempts_check\" CHECK(\"attempts\" >= 0 AND \"next_attempt_at\" >= 0),\n          CONSTRAINT \"oxp_history_outbox_created_check\" CHECK(\"created_at\" > 0),\n          CONSTRAINT \"oxp_history_outbox_digest_check\" CHECK(length(\"payload_digest\") = 64 AND \"payload_digest\" NOT GLOB '*[^0-9a-f]*'),\n          CONSTRAINT \"oxp_history_outbox_storage_check\" CHECK((\"payload_storage\" = 'inline' AND \"payload_inline\" IS NOT NULL AND \"payload_ref\" IS NULL) OR (\"payload_storage\" = 'content_addressed' AND \"payload_ref\" IS NOT NULL AND \"payload_inline\" IS NULL)),\n          CONSTRAINT \"oxp_history_outbox_inline_check\" CHECK(\"payload_inline\" IS NULL OR (typeof(\"payload_inline\") = 'blob' AND \"payload_bytes\" = length(\"payload_inline\") AND \"payload_bytes\" BETWEEN 1 AND 65536)),\n          CONSTRAINT \"oxp_history_outbox_content_check\" CHECK(\"payload_storage\" <> 'content_addressed' OR (\"payload_bytes\" > 65536 AND \"payload_bytes\" <= 1048576 AND \"payload_ref\" = 'sha256:' || \"payload_digest\")),\n          CONSTRAINT \"oxp_history_outbox_status_timestamp_check\" CHECK((\n                (\"status\" = 'pending' AND \"published_at\" IS NULL AND \"event_seq\" IS NULL AND \"quarantined_at\" IS NULL AND (\n                  (\"attempts\" = 0 AND \"last_failure_code\" IS NULL AND \"next_attempt_at\" = 0) OR\n                  (\"attempts\" > 0 AND \"last_failure_code\" IS NOT NULL AND \"next_attempt_at\" > 0)\n                ))\n                OR (\"status\" = 'published' AND \"published_at\" IS NOT NULL AND \"event_seq\" IS NOT NULL AND \"quarantined_at\" IS NULL AND \"last_failure_code\" IS NULL)\n                OR (\"status\" = 'quarantined' AND \"quarantined_at\" IS NOT NULL AND \"last_failure_code\" IS NOT NULL AND \"published_at\" IS NULL AND \"event_seq\" IS NULL)\n              )),\n          CONSTRAINT \"oxp_history_outbox_failure_code_check\" CHECK(\"last_failure_code\" IS NULL OR (length(\"last_failure_code\") BETWEEN 1 AND 64 AND \"last_failure_code\" NOT GLOB '*[^A-Za-z0-9_.:-]*'))\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "oxp_history_payload",
+      "sql": "CREATE TABLE `oxp_history_payload` (\n          `invocation_id` text PRIMARY KEY,\n          `activity_id` text NOT NULL,\n          `admitted_seq` integer,\n          `settled_seq` integer,\n          `request_provenance` text DEFAULT 'original' NOT NULL,\n          `outcome_provenance` text DEFAULT 'original' NOT NULL,\n          `request_state` text DEFAULT 'inline' NOT NULL,\n          `outcome_state` text DEFAULT 'inline' NOT NULL,\n          `truncated` integer DEFAULT false NOT NULL,\n          `redacted` integer DEFAULT false NOT NULL,\n          `media_omitted` integer DEFAULT false NOT NULL,\n          `migrated_from` text,\n          CONSTRAINT `fk_oxp_history_payload_invocation_id_oxp_invocation_id_fk` FOREIGN KEY (`invocation_id`) REFERENCES `oxp_invocation`(`id`) ON DELETE CASCADE\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "oxp_history_payload_snapshot",
+      "sql": "CREATE TABLE `oxp_history_payload_snapshot` (\n          `payload_id` text PRIMARY KEY,\n          `payload_bytes` integer NOT NULL,\n          `payload` blob NOT NULL,\n          `refs` integer DEFAULT 0 NOT NULL,\n          `created_at` integer NOT NULL,\n          `retired_at` integer,\n          `last_failure_code` text,\n          CONSTRAINT \"oxp_history_payload_snapshot_id_check\" CHECK(length(\"payload_id\") = 71 AND substr(\"payload_id\", 1, 7) = 'sha256:' AND substr(\"payload_id\", 8) NOT GLOB '*[^0-9a-f]*'),\n          CONSTRAINT \"oxp_history_payload_snapshot_bytes_check\" CHECK(\"payload_bytes\" > 65536 AND \"payload_bytes\" <= 1048576),\n          CONSTRAINT \"oxp_history_payload_snapshot_blob_check\" CHECK(typeof(\"payload\") = 'blob'),\n          CONSTRAINT \"oxp_history_payload_snapshot_length_check\" CHECK(length(\"payload\") = \"payload_bytes\"),\n          CONSTRAINT \"oxp_history_payload_snapshot_refs_check\" CHECK(\"refs\" >= 0),\n          CONSTRAINT \"oxp_history_payload_snapshot_retired_check\" CHECK(\"retired_at\" IS NULL OR \"refs\" = 0),\n          CONSTRAINT \"oxp_history_payload_snapshot_created_check\" CHECK(\"created_at\" > 0),\n          CONSTRAINT \"oxp_history_payload_snapshot_failure_code_check\" CHECK(\"last_failure_code\" IS NULL OR (length(\"last_failure_code\") BETWEEN 1 AND 64 AND \"last_failure_code\" NOT GLOB '*[^A-Za-z0-9_.:-]*'))\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "oxp_invocation",
+      "sql": "CREATE TABLE `oxp_invocation` (\n          `id` text PRIMARY KEY,\n          `activity_id` text NOT NULL,\n          `host_run_id` text NOT NULL,\n          `observed_epoch` integer,\n          `plane` text NOT NULL,\n          `tool` text NOT NULL,\n          `action` text,\n          `root_id` text,\n          `root_alias` text,\n          `status` text DEFAULT 'running' NOT NULL,\n          `error_code` text,\n          `mutation_attempted` integer DEFAULT false NOT NULL,\n          `mutation_committed` integer DEFAULT false NOT NULL,\n          `safe_summary` text,\n          `context_request_chars` integer,\n          `context_request_source` text,\n          `context_request_schema` text,\n          `context_result_chars` integer,\n          `context_result_source` text,\n          `context_result_schema` text,\n          `time_started` integer NOT NULL,\n          `time_completed` integer,\n          CONSTRAINT `fk_oxp_invocation_activity_id_oxp_parent_activity_id_fk` FOREIGN KEY (`activity_id`) REFERENCES `oxp_parent_activity`(`id`) ON DELETE CASCADE\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "oxp_invocation_detail",
+      "sql": "CREATE TABLE `oxp_invocation_detail` (\n          `invocation_id` text PRIMARY KEY,\n          `request` text,\n          `outcome` text,\n          CONSTRAINT `fk_oxp_invocation_detail_invocation_id_oxp_invocation_id_fk` FOREIGN KEY (`invocation_id`) REFERENCES `oxp_invocation`(`id`) ON DELETE CASCADE\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "oxp_invocation_link",
+      "sql": "CREATE TABLE `oxp_invocation_link` (\n          `invocation_id` text NOT NULL,\n          `kind` text NOT NULL,\n          `ref` text NOT NULL,\n          `label` text,\n          `relation` text NOT NULL,\n          CONSTRAINT `oxp_invocation_link_pk` PRIMARY KEY(`invocation_id`, `kind`, `ref`, `relation`),\n          CONSTRAINT `fk_oxp_invocation_link_invocation_id_oxp_invocation_id_fk` FOREIGN KEY (`invocation_id`) REFERENCES `oxp_invocation`(`id`) ON DELETE CASCADE\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "oxp_parent_activity",
+      "sql": "CREATE TABLE `oxp_parent_activity` (\n          `id` text PRIMARY KEY,\n          `title` text,\n          `title_user_set` integer DEFAULT false NOT NULL,\n          `first_seen_at` integer NOT NULL,\n          `last_seen_at` integer NOT NULL,\n          `call_count` integer DEFAULT 0 NOT NULL,\n          `failure_count` integer DEFAULT 0 NOT NULL,\n          `augmentation_calls` integer DEFAULT 0 NOT NULL,\n          `supervision_calls` integer DEFAULT 0 NOT NULL,\n          `delegation_calls` integer DEFAULT 0 NOT NULL,\n          `observed_epoch_count` integer DEFAULT 0 NOT NULL,\n          `last_tool` text,\n          `last_root_alias` text,\n          `time_archived` integer\n        )"
+    },
+    {
+      "kind": "table",
+      "name": "semantic_aggregate",
+      "sql": "CREATE TABLE semantic_aggregate (\n      aggregate_key INTEGER PRIMARY KEY,\n      aggregate_id TEXT NOT NULL UNIQUE,\n      FOREIGN KEY (aggregate_id) REFERENCES event_sequence(aggregate_id) ON DELETE CASCADE\n    )"
+    },
+    {
+      "kind": "table",
+      "name": "semantic_entity",
+      "sql": "CREATE TABLE semantic_entity (\n      entity_key INTEGER PRIMARY KEY,\n      aggregate_key INTEGER NOT NULL,\n      kind INTEGER NOT NULL,\n      entity_id TEXT NOT NULL,\n      parent_id TEXT,\n      UNIQUE (aggregate_key, kind, entity_id),\n      FOREIGN KEY (aggregate_key) REFERENCES semantic_aggregate(aggregate_key) ON DELETE CASCADE\n    )"
+    },
+    {
+      "kind": "index",
+      "name": "event_aggregate_seq_idx",
+      "sql": "CREATE UNIQUE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`)"
+    },
+    {
+      "kind": "index",
+      "name": "event_aggregate_type_seq_idx",
+      "sql": "CREATE INDEX `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`)"
+    },
+    {
+      "kind": "index",
+      "name": "event_payload_chunk_time_created_idx",
+      "sql": "CREATE INDEX `event_payload_chunk_time_created_idx` ON `event_payload_chunk` (`time_created`)"
+    },
+    {
+      "kind": "index",
+      "name": "event_payload_meta_orphan_idx",
+      "sql": "CREATE INDEX `event_payload_meta_orphan_idx` ON `event_payload_meta` (`refs`,`time_touched`)"
+    },
+    {
+      "kind": "index",
+      "name": "event_payload_meta_state_reclaim_expires_idx",
+      "sql": "CREATE INDEX `event_payload_meta_state_reclaim_expires_idx` ON `event_payload_meta` (`state`,`reclaim_expires_at`)"
+    },
+    {
+      "kind": "index",
+      "name": "event_payload_meta_state_refs_pin_expires_idx",
+      "sql": "CREATE INDEX `event_payload_meta_state_refs_pin_expires_idx` ON `event_payload_meta` (`state`,`refs`,`pin_expires_at`)"
+    },
+    {
+      "kind": "index",
+      "name": "event_payload_meta_state_refs_touched_idx",
+      "sql": "CREATE INDEX `event_payload_meta_state_refs_touched_idx` ON `event_payload_meta` (`state`,`refs`,`time_touched`)"
+    },
+    {
+      "kind": "index",
+      "name": "event_payload_meta_state_stage_expires_idx",
+      "sql": "CREATE INDEX `event_payload_meta_state_stage_expires_idx` ON `event_payload_meta` (`state`,`stage_expires_at`)"
+    },
+    {
+      "kind": "index",
+      "name": "event_semantic_entity_latest_idx",
+      "sql": "CREATE INDEX event_semantic_entity_latest_idx\n      ON event_semantic (entity_key, seq DESC)"
+    },
+    {
+      "kind": "index",
+      "name": "event_semantic_scan_idx",
+      "sql": "CREATE INDEX event_semantic_scan_idx\n      ON event_semantic (aggregate_key, kind, seq, entity_key)"
+    },
+    {
+      "kind": "index",
+      "name": "event_value_agg_sha_idx",
+      "sql": "CREATE UNIQUE INDEX `event_value_agg_sha_idx` ON `event_value` (`aggregate_id`,`sha256`)"
+    },
+    {
+      "kind": "index",
+      "name": "event_value_dependency_base_idx",
+      "sql": "CREATE INDEX event_value_dependency_base_idx\n        ON event_value_dependency (aggregate_id, base_value_id)"
+    },
+    {
+      "kind": "index",
+      "name": "idx_event_seal_candidates_v2",
+      "sql": "CREATE INDEX idx_event_seal_candidates_v2\n      ON event (aggregate_id, seq)\n      WHERE typeof(data) = 'text' AND length(data) >= 512"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_correlation_ref_activity_idx",
+      "sql": "CREATE INDEX `oxp_correlation_ref_activity_idx` ON `oxp_correlation_ref` (`activity_id`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_history_outbox_canonical_event_id_idx",
+      "sql": "CREATE UNIQUE INDEX `oxp_history_outbox_canonical_event_id_idx` ON `oxp_history_outbox` (`event_id`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_history_outbox_canonical_invocation_kind_idx",
+      "sql": "CREATE UNIQUE INDEX `oxp_history_outbox_canonical_invocation_kind_idx` ON `oxp_history_outbox` (`invocation_id`,`kind`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_history_outbox_canonical_payload_ref_idx",
+      "sql": "CREATE INDEX `oxp_history_outbox_canonical_payload_ref_idx` ON `oxp_history_outbox` (`payload_ref`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_history_outbox_canonical_pending_activity_idx",
+      "sql": "CREATE INDEX `oxp_history_outbox_canonical_pending_activity_idx` ON `oxp_history_outbox` (`activity_id`,`seq`) WHERE \"oxp_history_outbox\".\"status\" = 'pending'"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_history_outbox_canonical_pending_due_idx",
+      "sql": "CREATE INDEX `oxp_history_outbox_canonical_pending_due_idx` ON `oxp_history_outbox` (`next_attempt_at`,`seq`) WHERE \"oxp_history_outbox\".\"status\" = 'pending'"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_history_outbox_canonical_quarantined_idx",
+      "sql": "CREATE INDEX `oxp_history_outbox_canonical_quarantined_idx` ON `oxp_history_outbox` (`quarantined_at`,`seq`) WHERE \"oxp_history_outbox\".\"status\" = 'quarantined'"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_history_outbox_canonical_status_published_idx",
+      "sql": "CREATE INDEX `oxp_history_outbox_canonical_status_published_idx` ON `oxp_history_outbox` (`status`,`published_at`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_history_payload_activity_idx",
+      "sql": "CREATE INDEX `oxp_history_payload_activity_idx` ON `oxp_history_payload` (`activity_id`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_history_payload_snapshot_refs_retired_idx",
+      "sql": "CREATE INDEX `oxp_history_payload_snapshot_refs_retired_idx` ON `oxp_history_payload_snapshot` (`refs`,`retired_at`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_invocation_activity_host_epoch_idx",
+      "sql": "CREATE INDEX `oxp_invocation_activity_host_epoch_idx` ON `oxp_invocation` (`activity_id`,`host_run_id`,`observed_epoch`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_invocation_activity_started_idx",
+      "sql": "CREATE INDEX `oxp_invocation_activity_started_idx` ON `oxp_invocation` (`activity_id`,`time_started`,`id`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_invocation_activity_status_started_idx",
+      "sql": "CREATE INDEX `oxp_invocation_activity_status_started_idx` ON `oxp_invocation` (`activity_id`,`status`,`time_started`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_invocation_link_invocation_ref_idx",
+      "sql": "CREATE UNIQUE INDEX `oxp_invocation_link_invocation_ref_idx` ON `oxp_invocation_link` (`invocation_id`, `kind`, `ref`, `relation`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_invocation_link_ref_idx",
+      "sql": "CREATE INDEX `oxp_invocation_link_ref_idx` ON `oxp_invocation_link` (`kind`,`ref`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_invocation_started_idx",
+      "sql": "CREATE INDEX `oxp_invocation_started_idx` ON `oxp_invocation` (`time_started`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_invocation_status_host_idx",
+      "sql": "CREATE INDEX `oxp_invocation_status_host_idx` ON `oxp_invocation` (`status`,`host_run_id`)"
+    },
+    {
+      "kind": "index",
+      "name": "oxp_parent_activity_last_seen_idx",
+      "sql": "CREATE INDEX `oxp_parent_activity_last_seen_idx` ON `oxp_parent_activity` (`time_archived`,`last_seen_at`,`id`)"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_chunk_delete_guard",
+      "sql": "CREATE TRIGGER event_payload_chunk_delete_guard\nBEFORE DELETE ON event_payload_chunk\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NOT (\n  EXISTS (\n    SELECT 1 FROM event_payload_meta\n    WHERE payload_id = OLD.payload_id\n      AND state = 'reclaiming'\n      AND reclaim_token IS NOT NULL\n      AND OLD.reclaim_token IS reclaim_token\n  )\n  OR EXISTS (\n    SELECT 1 FROM event_payload_meta\n    WHERE payload_id = OLD.payload_id\n      AND state = 'staging'\n      AND OLD.stage_token IS NULL\n  )\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_chunk CHECK delete requires current reclaim token or pre-adoption cleanup');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_chunk_insert_guard",
+      "sql": "CREATE TRIGGER event_payload_chunk_insert_guard\nBEFORE INSERT ON event_payload_chunk\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NOT (\n  EXISTS (\n    SELECT 1 FROM event_payload_meta\n    WHERE payload_id = NEW.payload_id\n      AND state = 'staging'\n      AND refs = 0\n      AND stage_token IS NOT NULL\n      AND NEW.stage_token IS stage_token\n      AND NEW.reclaim_token IS NULL\n      AND NEW.chunk_index >= 0\n      AND NEW.chunk_index < chunk_count\n      AND NEW.utf16_units BETWEEN 1 AND 262144\n      AND NEW.utf8_bytes BETWEEN 1 AND 786432\n      AND length(CAST(NEW.text AS BLOB)) = NEW.utf8_bytes\n  )\n  AND NOT EXISTS (\n    SELECT 1 FROM event_payload_chunk\n    WHERE payload_id = NEW.payload_id AND chunk_index = NEW.chunk_index\n  )\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_chunk CHECK insert requires current staging token and bounds');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_chunk_update_guard",
+      "sql": "CREATE TRIGGER event_payload_chunk_update_guard\nBEFORE UPDATE ON event_payload_chunk\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NOT (\n  NEW.payload_id IS OLD.payload_id\n  AND NEW.chunk_index IS OLD.chunk_index\n  AND NEW.text IS OLD.text\n  AND NEW.time_created IS OLD.time_created\n  AND (\n    (NEW.utf16_units IS OLD.utf16_units AND NEW.utf8_bytes IS OLD.utf8_bytes)\n    OR (\n      OLD.utf16_units IS NULL\n      AND OLD.utf8_bytes IS NULL\n      AND NEW.utf16_units BETWEEN 1 AND 262144\n      AND NEW.utf8_bytes BETWEEN 1 AND 786432\n      AND length(CAST(NEW.text AS BLOB)) = NEW.utf8_bytes\n    )\n  )\n  AND (\n    EXISTS (\n      SELECT 1 FROM event_payload_meta\n      WHERE payload_id = NEW.payload_id\n        AND state = 'staging'\n        AND refs = 0\n        AND stage_token IS NOT NULL\n        AND NEW.stage_token IS stage_token\n        AND NEW.reclaim_token IS OLD.reclaim_token\n    )\n    OR EXISTS (\n      SELECT 1 FROM event_payload_meta\n      WHERE payload_id = NEW.payload_id\n        AND state = 'reclaiming'\n        AND reclaim_token IS NOT NULL\n        AND NEW.reclaim_token IS reclaim_token\n        AND NEW.stage_token IS OLD.stage_token\n    )\n  )\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_chunk CHECK content is immutable; only current token adoption is allowed');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_contract_activation_guard",
+      "sql": "CREATE TRIGGER event_payload_contract_activation_guard\nBEFORE UPDATE ON event_payload_contract\nFOR EACH ROW\nWHEN NEW.id IS NOT OLD.id\n  OR NEW.contract_version IS NOT OLD.contract_version\n  OR (OLD.enabled = 1 AND NEW.enabled = 0)\n  OR (NEW.enabled = 0 AND NEW.activated_at IS NOT NULL)\n  OR (NEW.enabled = 1 AND NEW.activated_at IS NULL)\n  OR (OLD.enabled = 1 AND NEW.enabled = 1 AND NEW.activated_at IS NOT OLD.activated_at)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_contract activation is one-shot and irreversible');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_contract_no_delete",
+      "sql": "CREATE TRIGGER event_payload_contract_no_delete\nBEFORE DELETE ON event_payload_contract\nFOR EACH ROW\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_contract rows are never deletable');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_contract_no_replace",
+      "sql": "CREATE TRIGGER event_payload_contract_no_replace\nBEFORE INSERT ON event_payload_contract\nFOR EACH ROW\nWHEN EXISTS (SELECT 1 FROM event_payload_contract WHERE id = NEW.id)\n  OR NEW.id IS NOT 1\n  OR NEW.enabled IS NOT 0\n  OR NEW.activated_at IS NOT NULL\n  OR NEW.contract_version IS NOT 3\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_contract CHECK existing row is not replaceable');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_delete_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_delete_guard\nBEFORE DELETE ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NOT (\n  OLD.state = 'reclaiming'\n  AND NOT EXISTS (SELECT 1 FROM event_payload_chunk WHERE payload_id = OLD.payload_id)\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK delete requires reclaiming and no chunks');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_insert_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_insert_guard\nBEFORE INSERT ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND (\n  EXISTS (SELECT 1 FROM event_payload_meta WHERE payload_id = NEW.payload_id)\n  OR NEW.state IS NOT 'staging'\n  OR NEW.chunk_count <= 0\n  OR NEW.refs IS NOT 0\n  OR NEW.stage_token IS NULL\n  OR NEW.stage_generation < 1\n  OR NEW.stage_expires_at IS NULL\n  OR NEW.pin_token IS NOT NULL OR NEW.pin_generation IS NOT NULL OR NEW.pin_expires_at IS NOT NULL\n  OR NEW.reclaim_token IS NOT NULL OR NEW.reclaim_expires_at IS NOT NULL\n  OR NEW.content_sha256 IS NOT NULL OR NEW.content_bytes IS NOT NULL OR NEW.ready_at IS NOT NULL OR NEW.ready_origin IS NOT NULL\n  OR NEW.last_claim_token IS NOT NULL OR NEW.last_decrement_token IS NOT NULL\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK new rows must be staging refs=0 with token');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_legacy_corrupt_refs_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_legacy_corrupt_refs_guard\nBEFORE UPDATE OF state, refs ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NEW.state = 'legacy_corrupt' AND NEW.refs = 0\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK zero-ref legacy corruption is quarantined');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_legacy_ready_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_legacy_ready_guard\nBEFORE UPDATE OF state ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND OLD.state = 'legacy' AND NEW.state = 'ready' AND (\n  NEW.ready_origin IS NOT 'verified_legacy'\n  OR NEW.content_sha256 IS NULL\n  OR NEW.content_bytes IS NULL\n  OR NEW.content_sha256 IS NOT NEW.payload_id\n  OR NEW.refs IS NOT OLD.refs\n  OR NEW.chunk_count IS NOT OLD.chunk_count\n  OR NEW.stage_token IS NULL\n  OR NEW.stage_generation <= OLD.stage_generation\n  OR NEW.ready_at IS NULL\n  OR (NEW.refs = 0 AND (NEW.pin_token IS NULL OR NEW.pin_generation IS NULL OR NEW.pin_expires_at IS NULL))\n  OR (SELECT count(*) FROM event_payload_chunk WHERE payload_id = NEW.payload_id) IS NOT NEW.chunk_count\n  OR EXISTS (\n    SELECT 1 FROM event_payload_chunk\n    WHERE payload_id = NEW.payload_id\n      AND (chunk_index < 0 OR chunk_index >= NEW.chunk_count OR stage_token IS NOT NULL OR reclaim_token IS NOT NULL)\n  )\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK verified_legacy promotion descriptor');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_legacy_staging_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_legacy_staging_guard\nBEFORE UPDATE OF state ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND OLD.state = 'legacy' AND NEW.state = 'staging' AND OLD.refs <> 0\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK live legacy refs>0 cannot enter staging');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_pin_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_pin_guard\nBEFORE UPDATE OF pin_token, pin_generation, pin_expires_at ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1\n  AND (NEW.pin_token IS NOT NULL OR NEW.pin_generation IS NOT NULL OR NEW.pin_expires_at IS NOT NULL)\n  AND NOT (\n    NEW.state = 'ready' AND NEW.refs = 0\n    AND NEW.pin_token IS NOT NULL AND NEW.pin_generation IS NOT NULL AND NEW.pin_expires_at IS NOT NULL\n  )\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK pin is only valid for ready refs=0');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_quarantine_refs_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_quarantine_refs_guard\nBEFORE UPDATE OF state, refs ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NEW.state IN ('quarantined', 'reclaiming') AND NEW.refs <> 0\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK quarantined/reclaiming rows must have refs=0');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_ready_freeze",
+      "sql": "CREATE TRIGGER event_payload_meta_ready_freeze\nBEFORE UPDATE OF payload_id, chunk_count, content_sha256, content_bytes, ready_origin ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND OLD.state = 'ready' AND (\n  NEW.payload_id IS NOT OLD.payload_id\n  OR NEW.chunk_count IS NOT OLD.chunk_count\n  OR NEW.content_sha256 IS NOT OLD.content_sha256\n  OR NEW.content_bytes IS NOT OLD.content_bytes\n  OR NEW.ready_origin IS NOT OLD.ready_origin\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK ready descriptor is frozen');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_ready_origin_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_ready_origin_guard\nBEFORE UPDATE OF ready_origin ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NEW.ready_origin IS NOT NULL AND NEW.ready_origin NOT IN ('staged', 'verified_legacy')\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK invalid ready_origin');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_reclaim_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_reclaim_guard\nBEFORE UPDATE OF reclaim_token, reclaim_expires_at ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1\n  AND (NEW.reclaim_token IS NOT NULL OR NEW.reclaim_expires_at IS NOT NULL)\n  AND NEW.state IS NOT 'reclaiming'\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK reclaim fields require reclaiming');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_reclaiming_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_reclaiming_guard\nBEFORE UPDATE OF state ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NEW.state = 'reclaiming' AND (\n  NEW.refs IS NOT 0 OR NEW.reclaim_token IS NULL OR NEW.reclaim_expires_at IS NULL\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK reclaiming requires refs=0 and lease');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_reclaiming_required_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_reclaiming_required_guard\nBEFORE UPDATE OF reclaim_token, reclaim_expires_at ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND OLD.state = 'reclaiming' AND (\n  NEW.reclaim_token IS NULL OR NEW.reclaim_expires_at IS NULL\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK reclaiming requires a live lease');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_refs_decrement_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_refs_decrement_guard\nBEFORE UPDATE OF refs ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NEW.refs < OLD.refs AND (\n  NEW.refs < 0\n  OR NEW.last_decrement_token IS NULL\n  OR NEW.last_decrement_token IS OLD.last_decrement_token\n  OR NEW.time_touched IS NULL\n  OR NEW.time_touched <= OLD.time_touched\n  OR NEW.pin_token IS NOT NULL OR NEW.pin_generation IS NOT NULL OR NEW.pin_expires_at IS NOT NULL\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK refs decrement requires fresh decrement token and clear pin');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_refs_increment_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_refs_increment_guard\nBEFORE UPDATE OF refs ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NEW.refs > OLD.refs AND (\n  OLD.state IS NOT 'ready'\n  OR NEW.refs <> OLD.refs + 1\n  OR NEW.last_claim_token IS NULL\n  OR NEW.last_claim_token IS OLD.last_claim_token\n  OR NEW.pin_token IS NOT NULL OR NEW.pin_generation IS NOT NULL OR NEW.pin_expires_at IS NOT NULL\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK refs increment requires ready claim token');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_stage_generation_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_stage_generation_guard\nBEFORE UPDATE OF stage_generation ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NEW.stage_generation < OLD.stage_generation\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK stage_generation cannot decrease');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_staging_ready_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_staging_ready_guard\nBEFORE UPDATE OF state ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND OLD.state = 'staging' AND NEW.state = 'ready' AND (\n  NEW.refs IS NOT 0\n  OR NEW.ready_origin IS NOT 'staged'\n  OR NEW.content_sha256 IS NULL\n  OR NEW.content_bytes IS NULL\n  OR NEW.content_sha256 IS NOT NEW.payload_id\n  OR NEW.stage_token IS NULL\n  OR NEW.stage_token IS NOT OLD.stage_token\n  OR NEW.stage_generation IS NOT OLD.stage_generation\n  OR NEW.ready_at IS NULL\n  OR (NEW.refs = 0 AND (NEW.pin_token IS NULL OR NEW.pin_generation IS NULL OR NEW.pin_expires_at IS NULL))\n  OR (SELECT count(*) FROM event_payload_chunk WHERE payload_id = NEW.payload_id) IS NOT NEW.chunk_count\n  OR EXISTS (\n    SELECT 1 FROM event_payload_chunk\n    WHERE payload_id = NEW.payload_id\n      AND (\n        chunk_index < 0\n        OR chunk_index >= NEW.chunk_count\n        OR stage_token IS NOT NEW.stage_token\n        OR reclaim_token IS NOT NULL\n        OR utf16_units IS NULL\n        OR utf8_bytes IS NULL\n      )\n  )\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK staged ready descriptor');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_staging_takeover_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_staging_takeover_guard\nBEFORE UPDATE OF state, stage_token, stage_generation ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND OLD.state = 'staging' AND NEW.state = 'staging' AND (\n  NEW.refs IS NOT 0\n  OR NEW.stage_token IS NULL\n  OR NEW.stage_token IS OLD.stage_token\n  OR NEW.stage_generation <= OLD.stage_generation\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK staging takeover requires a new generation');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_state_values",
+      "sql": "CREATE TRIGGER event_payload_meta_state_values\nBEFORE UPDATE OF state ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NEW.state NOT IN (\n  'legacy', 'staging', 'ready', 'staging_corrupt', 'legacy_corrupt', 'quarantined', 'reclaiming'\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK invalid state');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "event_payload_meta_transition_guard",
+      "sql": "CREATE TRIGGER event_payload_meta_transition_guard\nBEFORE UPDATE OF state ON event_payload_meta\nFOR EACH ROW\nWHEN coalesce((SELECT enabled FROM event_payload_contract WHERE id = 1), 1) = 1 AND NEW.state IS NOT OLD.state AND NOT (\n  (OLD.state = 'legacy' AND NEW.state IN ('ready', 'staging', 'legacy_corrupt', 'quarantined', 'reclaiming'))\n  OR (OLD.state = 'staging' AND NEW.state IN ('ready', 'staging', 'staging_corrupt', 'quarantined', 'reclaiming'))\n  OR (OLD.state = 'ready' AND NEW.state = 'reclaiming')\n  OR (OLD.state = 'legacy_corrupt' AND NEW.state = 'quarantined')\n  OR (OLD.state IN ('staging_corrupt', 'legacy_corrupt', 'quarantined') AND NEW.state = 'reclaiming')\n  OR (OLD.state = 'reclaiming' AND NEW.state = 'reclaiming')\n)\nBEGIN\n  SELECT RAISE(ABORT, 'event_payload_meta CHECK invalid state transition');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "oxp_history_outbox_content_bytes_insert",
+      "sql": "CREATE TRIGGER oxp_history_outbox_content_bytes_insert\nBEFORE INSERT ON oxp_history_outbox\nFOR EACH ROW\nWHEN NEW.payload_storage = 'content_addressed'\n  AND NOT EXISTS (\n    SELECT 1 FROM oxp_history_payload_snapshot\n    WHERE payload_id = NEW.payload_ref AND payload_bytes = NEW.payload_bytes\n  )\nBEGIN\n  SELECT RAISE(ABORT, 'oxp_history_outbox CHECK content byte length must match the snapshot');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "oxp_history_outbox_identity_immutable",
+      "sql": "CREATE TRIGGER oxp_history_outbox_identity_immutable\nBEFORE UPDATE OF activity_id, invocation_id, kind, event_id, event_type, event_version, canonical_version, digest_algorithm, payload_digest, payload_bytes, payload_storage, payload_inline, payload_ref, created_at ON oxp_history_outbox\nFOR EACH ROW\nWHEN NEW.activity_id IS NOT OLD.activity_id\n  OR NEW.invocation_id IS NOT OLD.invocation_id\n  OR NEW.kind IS NOT OLD.kind\n  OR NEW.event_id IS NOT OLD.event_id\n  OR NEW.event_type IS NOT OLD.event_type\n  OR NEW.event_version IS NOT OLD.event_version\n  OR NEW.canonical_version IS NOT OLD.canonical_version\n  OR NEW.digest_algorithm IS NOT OLD.digest_algorithm\n  OR NEW.payload_digest IS NOT OLD.payload_digest\n  OR NEW.payload_bytes IS NOT OLD.payload_bytes\n  OR NEW.payload_storage IS NOT OLD.payload_storage\n  OR NEW.payload_inline IS NOT OLD.payload_inline\n  OR NEW.payload_ref IS NOT OLD.payload_ref\n  OR NEW.created_at IS NOT OLD.created_at\nBEGIN\n  SELECT RAISE(ABORT, 'oxp_history_outbox CHECK identity columns are immutable');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "oxp_history_payload_snapshot_immutable_update",
+      "sql": "CREATE TRIGGER oxp_history_payload_snapshot_immutable_update\nBEFORE UPDATE OF payload_id, payload_bytes, payload, created_at ON oxp_history_payload_snapshot\nFOR EACH ROW\nWHEN NEW.payload_id IS NOT OLD.payload_id\n  OR NEW.payload_bytes IS NOT OLD.payload_bytes\n  OR NEW.payload IS NOT OLD.payload\n  OR NEW.created_at IS NOT OLD.created_at\nBEGIN\n  SELECT RAISE(ABORT, 'oxp_history_payload_snapshot CHECK identity columns are immutable');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "oxp_history_payload_snapshot_no_delete_referenced",
+      "sql": "CREATE TRIGGER oxp_history_payload_snapshot_no_delete_referenced\nBEFORE DELETE ON oxp_history_payload_snapshot\nFOR EACH ROW\nWHEN EXISTS (SELECT 1 FROM oxp_history_outbox WHERE payload_ref = OLD.payload_id)\nBEGIN\n  SELECT RAISE(ABORT, 'oxp_history_payload_snapshot CHECK referenced snapshot cannot be deleted');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "name": "oxp_history_payload_snapshot_retired_reuse",
+      "sql": "CREATE TRIGGER oxp_history_payload_snapshot_retired_reuse\nBEFORE UPDATE OF refs, retired_at ON oxp_history_payload_snapshot\nFOR EACH ROW\nWHEN OLD.retired_at IS NOT NULL AND NEW.refs > OLD.refs AND NEW.retired_at IS NOT NULL\nBEGIN\n  SELECT RAISE(ABORT, 'oxp_history_payload_snapshot CHECK clear retired_at before incrementing refs');\nEND"
+    }
+  ],
+  "initialEventPayloadContract": {
+    "id": 1,
+    "enabled": 0,
+    "contract_version": 3,
+    "activated_at": null
+  },
+  "schemaDigest": "07b281b5cf24adf7944f1c2c609f7278916b50c9248c38575784147cab989f14"
+}

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { CodeMode, Tool as CodeModeTool, ToolSchema, toolError } from "@opencode-ai/codemode"
 import { Cause, Effect, Exit } from "effect"
 import { Permission } from "@/permission"
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Plugin } from "@/plugin"
 import { Snapshot } from "@/snapshot"
 import { ToolInterrupt } from "@/tool/interrupt"
@@ -115,6 +116,8 @@ export type SearchItem = {
   readonly capabilityKind: Capability.Kind
   readonly description: string
   readonly callable: boolean
+  readonly availability?: Capability.Availability
+  readonly diagnostic?: { readonly kind: string; readonly message: string }
 }
 
 export type SearchResponse = {
@@ -123,6 +126,7 @@ export type SearchResponse = {
   readonly items: readonly SearchItem[]
   readonly remaining: number
   readonly next: string | null
+  readonly restricted?: readonly SearchItem[]
 }
 
 export type DescribeItem = SearchItem & {
@@ -265,8 +269,12 @@ const toSearchItem = (entry: Capability.Registration): SearchItem => ({
   kind: entry.kind === "saved" ? "saved" : "capability",
   ref: entry.identity.ref,
   capabilityKind: entry.kind,
-  description: entry.description,
-  callable: entry.codeCallable,
+  description: entry.availability?.status === "restricted"
+    ? entry.description.split("\n", 1)[0]!
+    : entry.description,
+  callable: Capability.availableToCode(entry),
+  ...(entry.availability ? { availability: entry.availability } : {}),
+  ...(entry.diagnostic ? { diagnostic: entry.diagnostic } : {}),
 })
 
 export function search(
@@ -294,7 +302,7 @@ export function search(
       .filter((entry) => {
         if (target === "saved") return entry.kind === "saved"
         if (target === "capabilities") return entry.kind !== "saved"
-        return entry.codeCallable
+        return Capability.availableToCode(entry)
       })
       .map((entry) => ({ entry, score: score(entry, query) }))
       .filter((item) => query.trim().length === 0 || item.score > 0)
@@ -314,12 +322,25 @@ export function search(
 
   const page = entries.slice(offset, offset + limit)
   const nextOffset = offset + page.length
+  // Exact lookup of a restricted tool must not look like a missing tool.
+  const exact = query.trim().toLowerCase()
+  const restricted = target === "callable" && exact
+    ? inventory.entries
+        .filter((entry) =>
+          entry.availability?.status === "restricted" &&
+          !Capability.availableToCode(entry) &&
+          (entry.identity.ref.toLowerCase() === exact ||
+            entry.identity.segments.at(-1)?.toLowerCase() === exact))
+        .slice(0, 4)
+        .map(toSearchItem)
+    : []
   return {
     ok: true,
     generation: inventory.generation,
     items: page,
     remaining: Math.max(0, entries.length - nextOffset),
     next: nextOffset < entries.length ? cursorEncode(inventory.generation, nextOffset) : null,
+    ...(restricted.length ? { restricted } : {}),
   }
 }
 
@@ -335,7 +356,9 @@ export function describe(inventory: Capability.Inventory, ref: string): Describe
   const item: DescribeItem = {
     ...toSearchItem(entry),
     signature: `declare function call(ref: ${refLiteral}, input: ${input}): Promise<${output}>;`,
-    example: `const result = await call(${refLiteral}, /* input */)`,
+    example: Capability.availableToCode(entry)
+      ? `const result = await call(${refLiteral}, /* input */)`
+      : entry.availability?.reason ?? entry.diagnostic?.message ?? "This capability is not callable through Code.",
     inputSchema: entry.inputSchema,
     ...(entry.outputSchema === undefined ? {} : { outputSchema: entry.outputSchema }),
     ...(entry.diagnostic ? { diagnostic: entry.diagnostic } : {}),
@@ -369,7 +392,14 @@ export function toCanonicalDescriptor(item: DescribeItem): BrokerContract.Canoni
 }
 
 const safeLeafFailure = (cause: unknown) =>
-  toolError(cause instanceof Error ? cause.message : "Capability call failed", cause)
+  toolError(
+    cause instanceof PermissionV1.DeniedError
+      ? "Capability denied by the active permission policy. Do not retry via another route."
+      : cause instanceof CapabilityInvocationGateway.CapabilityRestrictedError
+        ? `${cause.message} Do not retry via another route.`
+        : cause instanceof Error ? cause.message : "Capability call failed",
+    cause,
+  )
 
 function programValue(result: Tool.ExecuteResult, collect: (attachment: Attachment) => void): unknown {
   const attachments = result.attachments ?? []
@@ -402,7 +432,7 @@ const diagnostic = (value: CodeMode.Diagnostic): CodeError.Detail => {
     case "TimeoutExceeded":
       return { kind: "Timeout", message: value.message, recovery: "Reduce the work performed in one Code run or delegate long-lived work to a host capability." }
     case "ToolFailure":
-      return { kind: "CapabilityFailed", message: value.message, recovery: "Handle the capability failure in program try/catch or revise the call and rerun." }
+      return { kind: "CapabilityFailed", message: value.message, recovery: "For permission or availability restrictions, do not retry or change invocation routes. Otherwise handle the failure in program try/catch or revise the input according to the reported cause." }
     case "ExecutionFailure":
       return { kind: "InternalRuntimeError", message: value.message, recovery: "Inspect the program and rerun; if the failure persists without program cause, inspect host diagnostics." }
   }

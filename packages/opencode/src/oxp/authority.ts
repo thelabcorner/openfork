@@ -82,6 +82,7 @@ export function classify(plane: OxpSchema.Plane, operation: string): OxpSchema.A
     operation === "lsp" ||
     operation === "memory.read" ||
     operation === "sqlite.read" ||
+    operation === "docker.read" ||
     operation === "refactor.read" ||
     operation === "json.read" ||
     operation === "test.list" ||

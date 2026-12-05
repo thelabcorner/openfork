@@ -79,17 +79,20 @@ const layer = Layer.effect(
 
       const peerID = yield* requireValue(input.peerID, "peerID", input.action)
       if (input.action === "roots") {
+        yield* authority.revalidate(admission, "network")
         const response = yield* runtime.remoteRoots(peerID, signal).pipe(Effect.mapError((error) => mapError(error, signal)))
         yield* authority.revalidate(admission, "egress")
         return { title: "Remote OFXP roots", output: JSON.stringify(response), structured: response, metadata: { action: input.action, peerID } }
       }
       if (input.action === "list") {
+        yield* authority.revalidate(admission, "network")
         const response = yield* runtime.remoteCapabilities(peerID, input.rootID, signal).pipe(Effect.mapError((error) => mapError(error, signal)))
         yield* authority.revalidate(admission, "egress")
         return { title: "Remote OFXP capabilities", output: JSON.stringify(response), structured: response, metadata: { action: input.action, peerID } }
       }
       if (input.action === "receipt") {
         const invocationID = yield* requireValue(input.invocationID, "invocationID", input.action)
+        yield* authority.revalidate(admission, "network")
         const response = yield* runtime.remoteReceipt(peerID, invocationID, signal).pipe(
           Effect.mapError((error) => mapError(error, signal)),
         )
@@ -104,6 +107,7 @@ const layer = Layer.effect(
 
       const capability = yield* requireValue(input.capability, "capability", input.action)
       if (input.action === "describe") {
+        yield* authority.revalidate(admission, "network")
         const response = yield* runtime.describeRemoteCapability(peerID, capability, signal).pipe(Effect.mapError((error) => mapError(error, signal)))
         yield* authority.revalidate(admission, "egress")
         return { title: `Describe remote ${capability}`, output: JSON.stringify(response), structured: response, metadata: { action: input.action, peerID, capability } }
@@ -116,6 +120,7 @@ const layer = Layer.effect(
       })
       const state = yield* config.get()
       const invocationID = input.invocationID ?? Ofxp.InvocationID.create()
+      yield* authority.revalidate(admission, "network")
       const response = yield* runtime.invokeRemoteCapability(
         {
           peerID,
@@ -149,6 +154,9 @@ const layer = Layer.effect(
         output: response.result.output,
         structured: response,
         attachments: response.result.attachments,
+        ...(response.result.media?.length ? { mediaContent: response.result.media.map(image => ({
+          type: "image" as const, mimeType: image.mimeType, data: image.data,
+        })) } : {}),
         metadata: {
           action: input.action,
           peerID,

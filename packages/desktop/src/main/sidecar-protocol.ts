@@ -6,6 +6,8 @@ export type SidecarOxpGrant = {
   code?: boolean
   /** Added compatibly: older resident sidecars omit this and therefore mean false. */
   globalUsageAnalytics?: boolean
+  /** Added compatibly: older resident sidecars omit this and therefore mean false. */
+  ofxpManagement?: boolean
   git: boolean
   integrations: boolean
   browser: boolean
@@ -115,6 +117,8 @@ export type OxpSidecarRequest =
   | { action: "set-openai-api-key"; value?: string }
   | { action: "import-legacy-config"; plan: SidecarLegacyImport }
 
+import { parseCompletionParentRequest, isCompletionTicket, isCompletionReceipt, type CompletionParentRequest, type CompletionParentResult } from "./completion-control-contract"
+
 export type SidecarCommand =
   | {
       type: "start"
@@ -130,6 +134,7 @@ export type SidecarCommand =
    */
   | { type: "oxp-runtime-accept"; trialID: string }
   | { type: "oxp-request"; id: number; request: OxpSidecarRequest }
+  | { type: "completion-control"; id: number; request: CompletionParentRequest }
 
 export type SidecarMessage =
   | { type: "runtime-info"; nodeVersion: string; arch: string; heapLimitMiB: number }
@@ -146,6 +151,8 @@ export type SidecarMessage =
   | { type: "oxp-response"; id: number; ok: false; error: { message: string; code?: string } }
   | { type: "oxp-agent-catalog-response"; id: number; ok: true; catalog: SidecarOxpAgentCatalog }
   | { type: "oxp-agent-catalog-response"; id: number; ok: false; error: { message: string; code?: string } }
+  | { type: "completion-control-response"; id: number; ok: true; result: CompletionParentResult }
+  | { type: "completion-control-response"; id: number; ok: false }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -305,6 +312,7 @@ const grantKeys = new Set<keyof SidecarOxpGrant>([
   "requestSupervision",
   "delegation",
   "nestedDelegation",
+  "ofxpManagement",
 ])
 
 function isGrantValue(key: keyof SidecarOxpGrant, value: unknown) {
@@ -350,7 +358,7 @@ export function isSidecarOxpGrant(value: unknown): value is SidecarOxpGrant {
   if (!isRecord(value)) return false
   if (Object.keys(value).some((key) => !grantKeys.has(key as keyof SidecarOxpGrant))) return false
   return [...grantKeys].every((key) =>
-    key === "code" || key === "globalUsageAnalytics"
+    key === "code" || key === "globalUsageAnalytics" || key === "ofxpManagement"
       ? value[key] === undefined || isGrantValue(key, value[key])
       : key in value && isGrantValue(key, value[key]),
   )
@@ -430,6 +438,12 @@ export function isSidecarOxpState(value: unknown): value is SidecarOxpState {
 
 export function parseSidecarCommand(value: unknown): SidecarCommand | undefined {
   if (!isRecord(value) || typeof value.type !== "string") return
+  if (value.type === "completion-control") {
+    if (Object.keys(value).length !== 3 || !Number.isSafeInteger(value.id) || Number(value.id) < 1) return
+    const request = parseCompletionParentRequest(value.request)
+    if (!request) return
+    return { type: "completion-control", id: value.id as number, request }
+  }
   if (value.type === "stop") return { type: "stop" }
   if (value.type === "oxp-runtime-accept") {
     if (typeof value.trialID !== "string" || !UUID.test(value.trialID)) return
@@ -557,6 +571,12 @@ export function parseSidecarCommand(value: unknown): SidecarCommand | undefined 
 
 export function isSidecarMessage(value: unknown): value is SidecarMessage {
   if (!isRecord(value) || typeof value.type !== "string") return false
+  if (value.type === "completion-control-response") {
+    if (!Number.isSafeInteger(value.id) || Number(value.id) < 1) return false
+    if (value.ok === false) return Object.keys(value).length === 3
+    return value.ok === true && Object.keys(value).length === 4 &&
+      (value.result === null || isCompletionTicket(value.result) || isCompletionReceipt(value.result))
+  }
   if (value.type === "runtime-info") {
     return isBoundedString(value.nodeVersion, 32) && isBoundedString(value.arch, 16) &&
       Number.isSafeInteger(value.heapLimitMiB) && Number(value.heapLimitMiB) >= 1_024 && Number(value.heapLimitMiB) <= 131_072

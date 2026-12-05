@@ -87,6 +87,20 @@ describe("Config", () => {
     }),
   )
 
+  it.effect("keeps background compaction opt-in and preserves explicit enablement", () =>
+    Effect.sync(() => {
+      expect(Schema.decodeUnknownSync(ConfigV1.Info)({}).experimental?.background_compaction).toBeUndefined()
+      expect(
+        Schema.decodeUnknownSync(ConfigV1.Info)({ experimental: { background_compaction: false } }).experimental
+          ?.background_compaction,
+      ).toBe(false)
+      expect(
+        Schema.decodeUnknownSync(ConfigV1.Info)({ experimental: { background_compaction: true } }).experimental
+          ?.background_compaction,
+      ).toBe(true)
+    }),
+  )
+
   it.effect("migrates arbitrary v1 configuration into valid v2 configuration", () =>
     Effect.sync(() => {
       FastCheck.assert(

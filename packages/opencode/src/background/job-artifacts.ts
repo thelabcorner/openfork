@@ -576,6 +576,109 @@ export const readJobArtifact = typedEffectFn(Effect.fn("JobArtifacts.readJobArti
   return undefined
 }))
 
+export const MAX_JOB_LOG_PAGE_BYTES = 32 * 1024
+export const MAX_JOB_LOG_LINE_SCAN_BYTES = 8 * 1024 * 1024
+
+type LogPage =
+  | { state: "missing" }
+  | { state: "past-end" | "scan-limit"; snapshotBytes: number }
+  | { state: "ok"; text: string; startByteOffset: number; endByteOffset: number; snapshotBytes: number; more: boolean; lossy: boolean }
+
+// A byte cursor can resume in the middle of a long line without reading the
+// entire log or discarding its suffix. Never split a valid UTF-8 code point.
+function utf8PageEnd(bytes: Buffer, end: number): number {
+  let lead = end - 1
+  while (lead >= 0 && end - lead <= 3 && (bytes[lead]! & 0xc0) === 0x80) lead--
+  if (lead < 0) return end
+  const value = bytes[lead]!
+  const width = value >= 0xc2 && value <= 0xdf ? 2 : value >= 0xe0 && value <= 0xef ? 3 : value >= 0xf0 && value <= 0xf4 ? 4 : 1
+  return width > end - lead ? lead : end
+}
+
+/** Read only a canonical job log, with bounded memory and seek/scan work. */
+export function readJobLogPage(
+  id: string,
+  logPath: string,
+  options: { offset?: number; byteOffset?: number; limit?: number; maxBytes?: number; signal?: AbortSignal },
+): Effect.Effect<LogPage, Error> {
+  return Effect.tryPromise({
+    try: async (fiberSignal) => {
+      const checkAbort = () => {
+        fiberSignal.throwIfAborted()
+        options.signal?.throwIfAborted()
+      }
+      checkAbort()
+      const paths = artifactPaths(id)
+      const canonical = [paths.logPath, paths.legacyLogPath].find((file) => samePath(file, logPath))
+      if (!canonical) throw new ArtifactError("path-mismatch", "Job log path does not match its canonical id")
+      if (options.offset !== undefined && options.byteOffset !== undefined) throw new Error("read accepts either offset (lines) or byteOffset, not both")
+      const offset = Math.max(1, options.offset ?? 1)
+      const limit = Math.min(2000, options.limit ?? 2000)
+      const maxBytes = Math.min(MAX_JOB_LOG_PAGE_BYTES, options.maxBytes ?? MAX_JOB_LOG_PAGE_BYTES)
+      const start = options.byteOffset ?? 0
+      if (![offset, limit, maxBytes, start].every(Number.isSafeInteger) || limit < 1 || maxBytes < 4 || start < 0) {
+        throw new Error("Job log offsets and limits must be safe integers; maxBytes must be at least 4")
+      }
+      const directory = path.dirname(canonical)
+      const dirInfo = await lstatOptionalNode(directory)
+      if (!dirInfo) return { state: "missing" }
+      assertRealDirectory(dirInfo, directory)
+      const before = await lstatOptionalNode(canonical)
+      if (!before) return { state: "missing" }
+      assertRegularFile(before, canonical)
+      const handle = await nodeFs.open(canonical, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      try {
+        const opened = await handle.stat()
+        assertRegularFile(opened, canonical)
+        if (before.dev !== opened.dev || before.ino !== opened.ino) throw new ArtifactError("changed", "Job log changed before it was opened")
+        const snapshotBytes = opened.size
+        let position = start
+        if (options.byteOffset === undefined && offset > 1) {
+          let line = 1
+          const scratch = Buffer.allocUnsafe(MAX_JOB_LOG_PAGE_BYTES)
+          const scanEnd = Math.min(snapshotBytes, MAX_JOB_LOG_LINE_SCAN_BYTES)
+          while (position < scanEnd && line < offset) {
+            checkAbort()
+            const { bytesRead } = await handle.read(scratch, 0, Math.min(scratch.length, scanEnd - position), position)
+            if (!bytesRead) throw new ArtifactError("changed", "Job log shrank during line seek")
+            let i = 0
+            for (; i < bytesRead && line < offset; i++) if (scratch[i] === 10) line++
+            position += i
+          }
+          if (line < offset) return { state: scanEnd < snapshotBytes ? "scan-limit" : "past-end", snapshotBytes }
+        }
+        if (position > snapshotBytes) return { state: "past-end", snapshotBytes }
+        const buffer = Buffer.allocUnsafe(Math.min(maxBytes, snapshotBytes - position))
+        let size = 0
+        while (size < buffer.length) {
+          checkAbort()
+          const { bytesRead } = await handle.read(buffer, size, buffer.length - size, position + size)
+          if (!bytesRead) throw new ArtifactError("changed", "Job log shrank during page read")
+          size += bytesRead
+        }
+        let lines = 0
+        let end = 0
+        for (; end < size && lines < limit; end++) if (buffer[end] === 10) lines++
+        if (position + end < snapshotBytes) end = utf8PageEnd(buffer, end)
+        const after = await handle.stat()
+        assertRegularFile(after, canonical)
+        if (after.size < snapshotBytes) throw new ArtifactError("changed", "Job log shrank during page read")
+        checkAbort()
+        const bytes = buffer.subarray(0, end)
+        const text = bytes.toString("utf8")
+        return {
+          state: "ok", text, startByteOffset: position, endByteOffset: position + end,
+          snapshotBytes, more: position + end < snapshotBytes,
+          lossy: !Buffer.from(text, "utf8").equals(bytes),
+        }
+      } finally {
+        await handle.close()
+      }
+    },
+    catch: asError,
+  })
+}
+
 export const listJobArtifactFiles = typedEffectFn(Effect.fn("JobArtifacts.listJobArtifactFiles")(function* (fs: FSUtil.Interface) {
   const files: string[] = []
   for (const directory of ARTIFACT_DIRECTORIES) {

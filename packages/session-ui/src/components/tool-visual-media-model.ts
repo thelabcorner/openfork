@@ -97,10 +97,41 @@ function artifactSource(
   return { key: id, kind, artifact: request }
 }
 
+/**
+ * Since the screenshot pixels moved out of `metadata.data` into the tool part's
+ * `attachments`, prefer a `data:<mime>;base64,...` file attachment. The legacy
+ * `metadata.data` shape is still accepted so old persisted tool parts render.
+ */
+function screenshotSource(
+  metadata: Record<string, unknown>,
+  attachments: unknown,
+): VisualMediaSource | undefined {
+  if (Array.isArray(attachments)) {
+    for (const value of attachments) {
+      const attachment = record(value)
+      if (attachment?.type !== "file") continue
+      const mime = text(attachment.mime)
+      const url = text(attachment.url)
+      if (!mime || !mime.startsWith("image/") || !url) continue
+      const prefix = `data:${mime};base64,`
+      if (!url.startsWith(prefix) || url.length === prefix.length) continue
+      // Keep the full data URL — ToolVisualMedia renders it as an <img> src
+      // without copying/decoding base64 on every render.
+      return { key: "screenshot", kind: "screenshot", inline: { mime, url } }
+    }
+  }
+  // Legacy persisted parts stored raw base64 (no data: prefix) in metadata.
+  const mime = text(metadata.mime)
+  const data = text(metadata.data)
+  if (!mime?.startsWith("image/") || !data) return
+  return { key: "screenshot", kind: "screenshot", inline: { mime, data } }
+}
+
 export function visualToolPresentation(
   tool: string,
   rawInput: Record<string, unknown>,
   metadata: Record<string, unknown>,
+  attachments?: unknown,
 ): VisualToolPresentation | undefined {
   const op = operation(tool, metadata)
   if (!op) return
@@ -109,14 +140,8 @@ export function visualToolPresentation(
   const dimensions = imageDimensions(metadata)
 
   if (op === "screenshot") {
-    const mime = text(metadata.mime)
-    const data = text(metadata.data)
-    if (!mime?.startsWith("image/") || !data) return
-    const source: VisualMediaSource = {
-      key: "screenshot",
-      kind: "screenshot",
-      inline: { mime, data },
-    }
+    const source = screenshotSource(metadata, attachments)
+    if (!source) return
     return {
       kind: "screenshot",
       origin: "browser",

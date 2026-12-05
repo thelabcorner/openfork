@@ -1,10 +1,12 @@
 #!/usr/bin/env bun
 
+import { $ } from "bun"
 import { Script } from "@opencode-ai/script"
 import { existsSync, promises as fs, readdirSync, statSync } from "node:fs"
 import path from "path"
 import { fileURLToPath } from "url"
 import manifest from "../../../keep-manifest.json"
+import { fingerprintInputs, readStamp, saveStamp } from "../../../script/build-cache"
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -16,6 +18,7 @@ const outFile = path.join(dir, "dist/node/node.js")
 const compressWorkerFile = path.join(dir, "dist/node/compress-worker.js")
 const decompressWorkerFile = path.join(dir, "dist/node/decompress-worker.js")
 const stampFile = path.join(dir, "dist/node/.build-stamp")
+const cacheFile = path.join(dir, "dist/node/.source-build-cache.json")
 const artifactLockFile = path.join(dir, "dist/node/.oxp-runtime-refresh.lock")
 const buildLockOwner = `build:${process.pid}`
 // Preview Script.version values contain the current UTC minute. That value is
@@ -39,9 +42,15 @@ if (!(await acquireBuildLock())) {
 }
 
 try {
-  if (process.env.OPENCODE_FORCE_NODE_BUILD !== "1" && (await isFresh())) {
+  const sourceFingerprint = await fingerprintInputs(inputRoots(), stamp)
+  if (process.env.OPENCODE_FORCE_NODE_BUILD !== "1" && (await isFresh(sourceFingerprint))) {
     console.log("Build skipped (up to date)")
   } else {
+    // The executable embeds the static OXP manifest beside the live schema
+    // owner. Catch drift before building a sidecar that would reject every
+    // first OXP tool call after its listener starts.
+    await $`bun run script/generate-oxp-transport-manifest.ts --check`
+
     const generated = await import("./generate.ts")
 
     await buildOrThrow({
@@ -90,6 +99,13 @@ try {
     })
 
     await Bun.write(stampFile, stamp)
+    if ((await fingerprintInputs(inputRoots(), stamp)) !== sourceFingerprint) {
+      throw new Error("Node sidecar sources changed during compilation; refusing to cache a mixed build")
+    }
+    await saveStamp(cacheFile, {
+      revision: 1, fingerprint: sourceFingerprint,
+      artifactHash: await fingerprintInputs([outFile, compressWorkerFile, decompressWorkerFile]),
+    })
     console.log("Build complete")
   }
 } finally {
@@ -154,12 +170,13 @@ function processAlive(pid: number) {
   }
 }
 
-async function isFresh() {
+async function isFresh(sourceFingerprint: string) {
   const outputs = [outFile, compressWorkerFile, decompressWorkerFile]
   if (outputs.some((file) => !existsSync(file)) || !existsSync(stampFile)) return false
   if ((await Bun.file(stampFile).text()) !== stamp) return false
-  const oldestOutput = Math.min(...outputs.map((file) => statSync(file).mtimeMs))
-  return inputRoots().every((root) => newestMtime(root) <= oldestOutput)
+  const saved = await readStamp(cacheFile)
+  if (saved?.fingerprint !== sourceFingerprint || !saved.artifactHash) return false
+  return saved.artifactHash === await fingerprintInputs(outputs)
 }
 
 async function buildOrThrow(options: Parameters<typeof Bun.build>[0]) {
@@ -178,15 +195,23 @@ async function buildOrThrow(options: Parameters<typeof Bun.build>[0]) {
 }
 
 function inputRoots() {
-  return [
+  const root = path.join(dir, "../..")
+  const packages = path.join(root, "packages")
+  const excluded = new Set(["app", "desktop", "mobile"])
+  const roots = [
     path.join(dir, "src"),
     path.join(dir, "script"),
     path.join(dir, "package.json"),
-    path.join(dir, "../core/src"),
-    path.join(dir, "../protocol/src"),
-    path.join(dir, "../plugin/src"),
     path.join(dir, "../../bun.lock"),
+    path.join(dir, "../../package.json"),
+    path.join(dir, "../../keep-manifest.json"),
+    path.join(dir, "../../script/build-cache.ts"),
   ]
+  for (const item of readdirSync(packages, { withFileTypes: true })) {
+    if (!item.isDirectory() || excluded.has(item.name) || item.name === "opencode") continue
+    roots.push(path.join(packages, item.name, "package.json"), path.join(packages, item.name, "src"))
+  }
+  return roots
 }
 
 function newestMtime(root: string) {

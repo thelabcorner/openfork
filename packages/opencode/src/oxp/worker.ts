@@ -98,12 +98,39 @@ export const Parameters = Schema.Struct({
 })
 export type Input = Schema.Schema.Type<typeof Parameters>
 
+/** Narrow read-only delegated-worker actions reviewed for private-ledger P8.5. */
+export type ClaimWorkerAction = "get" | "result" | "wait"
+export interface ClaimWorkerIdentity {
+  readonly workerID: string
+  readonly rootID: string
+  readonly connectorID: string
+  readonly canonicalPath: string
+  readonly directory: string
+  readonly workspaceID?: string
+  readonly createdAt: number
+  readonly principalRef: string
+  readonly invocationRef: string
+  readonly parentWorkerID?: string
+  readonly agent: string
+  readonly nestedDelegation: boolean
+}
+
 export interface ParentSession {
   readonly ref: string
   readonly title?: string
 }
 
 export interface Interface {
+  /**
+   * P8.5 SOURCE-ONLY: attest the actual durable OXP-delegated worker and its
+   * approved-root grant, without reading results or invoking a worker control.
+   * The private-ledger verifier calls this independently before and after CAS.
+   */
+  readonly attestReadClaim: (
+    action: ClaimWorkerAction,
+    workerID: string,
+    rootID?: OxpSchema.RootID,
+  ) => Effect.Effect<ClaimWorkerIdentity, OxpError.Error>
   readonly execute: (
     input: Input,
     signal?: AbortSignal,
@@ -386,6 +413,36 @@ const layer = Layer.effect(
         })
       }
       return yield* workerAdmission(row, operation, rootID)
+    })
+
+    const attestReadClaim: Interface["attestReadClaim"] = Effect.fnUntraced(function* (
+      action, workerID, rootID,
+    ) {
+      const target = yield* getWorker(workerID, "worker." + action, rootID)
+      const checked = yield* authority.revalidate(target.admission, "delegate")
+      const approvedRoot = checked.root
+      if (!approvedRoot || checked.connectorID !== target.identity.connectorID ||
+          String(target.row.id) !== workerID || target.origin.rootRef !== approvedRoot.root.id) {
+        return yield* new OxpError.NotFound({
+          detail: "Delegated worker is not available to this OXP principal",
+        })
+      }
+      // No result read, Session mutation, or worker lifecycle call occurs in
+      // this proof. Never return caller rootID as a substitute for owner root.
+      return {
+        workerID: target.row.id,
+        rootID: approvedRoot.root.id,
+        connectorID: checked.connectorID,
+        canonicalPath: approvedRoot.canonicalPath,
+        directory: target.row.directory,
+        workspaceID: target.row.workspaceID,
+        createdAt: target.row.createdAt,
+        principalRef: target.origin.principalRef,
+        invocationRef: target.origin.invocationRef,
+        parentWorkerID: target.origin.parentWorkerID,
+        agent: target.origin.agent,
+        nestedDelegation: target.origin.nestedDelegation,
+      }
     })
 
     const runtimeTarget = (
@@ -958,6 +1015,9 @@ const layer = Layer.effect(
           input.rootID,
         )
         if (input.action === "get") {
+          // Recheck at data egress: a worker/root/connector grant can revoke
+          // after the durable Session lookup, before its details are returned.
+          yield* authority.revalidate(target.admission, "egress")
           const result = projectWorker(target.row, target.origin, target.admission)
           return {
             title: "OpenFork delegated worker",
@@ -1124,6 +1184,11 @@ const layer = Layer.effect(
               : mapControlError(error),
           ),
         )
+        if (input.action === "wait" || input.action === "result") {
+          // Control may await a long-running native Session. A pre-CLAIM check
+          // or initial getWorker admission cannot authorize delayed egress.
+          yield* authority.revalidate(target.admission, "egress")
+        }
         if (input.action === "cancel" && signal?.aborted) {
           return yield* new OxpError.Cancelled({
             detail:
@@ -1500,7 +1565,7 @@ const layer = Layer.effect(
         }),
       )
 
-    return Service.of({ execute })
+    return Service.of({ execute, attestReadClaim })
   }),
 )
 

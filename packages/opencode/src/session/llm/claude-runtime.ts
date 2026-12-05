@@ -25,6 +25,7 @@ import { SessionID } from "@/session/schema"
 import { shouldEnableClaudeFirstParty } from "@/plugin/shared"
 import { ClaudeAgentRuntime, type RuntimeTimeouts, type SdkMcpToolDefinition, type TurnOutcome } from "@/claude/runtime"
 import { defaultSdkLoader } from "@/claude/availability"
+import { checkClaudeSubscriptionTurn } from "@/claude/auth-preflight"
 import type { AssistantEvent, ContentBlock, RuntimeEvent } from "@/claude/events"
 import {
   apiRetryNote,
@@ -33,7 +34,8 @@ import {
   finishReasonForClaude,
   refusalText,
 } from "@/claude/failure"
-import { claudeFallbackCatalogID, modelNameFromId } from "@/claude/models"
+import { claudeFallbackCatalogID, claudeRuntimeModelSelection, modelNameFromId } from "@/claude/models"
+import { MCP_DESCRIPTION_LIMIT } from "@/claude/env"
 import { BridgeStore, completeEffect, parkEffect, validateScope, type BridgeRequest, type Scope } from "@/claude/bridge"
 import { StreamText } from "../stream-text"
 import { healLegacyFindCall, isCanonicalFindToolMap } from "./tool-call-heal"
@@ -46,6 +48,7 @@ import {
   makeMemoryStorage,
   modelFamilyOf,
   rebindBindingModel,
+  removeBinding,
   resolveResumeEffect,
   saveBinding,
   type BindingStorage,
@@ -131,6 +134,25 @@ export function resetSharedState(): void {
 
 // ── Input shape ──
 
+/**
+ * A genuine-user message that became durable while this Claude turn was in
+ * flight. The session owner reads it from the durable V1 message store; the
+ * adapter treats it as transport input and never mutates durable state.
+ */
+export interface ClaudeSteeringMessage {
+  readonly id: string
+  readonly text: string
+}
+
+/**
+ * Explicit read-only handoff from the Session owner. The source may return a
+ * message at most once per adapter turn; the adapter additionally deduplicates
+ * by id so repeated tool settlements cannot resend it.
+ */
+export interface ClaudeSteeringSource {
+  readonly read: (input: { readonly signal: AbortSignal }) => Promise<readonly ClaudeSteeringMessage[]>
+}
+
 export interface StreamInput {
   readonly sessionID: string
   readonly system: readonly string[]
@@ -164,16 +186,126 @@ export interface StreamInput {
   readonly transcriptExists?: (claudeSessionID: string, cwd?: string) => Promise<boolean>
   /** Verify a pinned transcript leaf before using Agent SDK resumeSessionAt. */
   readonly transcriptHasEntry?: (claudeSessionID: string, uuid: string, cwd?: string) => Promise<boolean>
+  /**
+   * Optional mid-turn user-message handoff. Only a resumable Session turn may
+   * consume it: maintenance/derived turns must never absorb user steer input.
+   */
+  readonly steering?: ClaudeSteeringSource
 }
 
 const MCP_SERVER_NAME = PRODUCT_SLUG
 const MCP_TOOL_PREFIX = `mcp__${MCP_SERVER_NAME}__`
 const MCP_CALL_CLAIM_TIMEOUT_MS = 10_000
+const STEERING_MAX_MESSAGES = 4
+const STEERING_MAX_TEXT_CHARS = 32_000
+const STEERING_TOTAL_TEXT_CHARS = 64_000
+const STEERING_READ_TIMEOUT_MS = 2_000
+
+async function readSteeringBounded(
+  source: ClaudeSteeringSource,
+  signal: AbortSignal,
+): Promise<readonly ClaudeSteeringMessage[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  const timeout = new Promise<readonly ClaudeSteeringMessage[]>((resolve) => {
+    timer = setTimeout(() => resolve([]), STEERING_READ_TIMEOUT_MS)
+    timer.unref?.()
+  })
+  const aborted = new Promise<readonly ClaudeSteeringMessage[]>((resolve) => {
+    if (signal.aborted) return resolve([])
+    onAbort = () => resolve([])
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([source.read({ signal }), timeout, aborted])
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (onAbort) signal.removeEventListener("abort", onAbort)
+  }
+}
+
+const AGENT_LIST_MARKERS = [
+  "Available subagents:",
+  "Available agent types and the tools they have access to:",
+] as const
+
+/**
+ * Claude Code cuts MCP descriptions at the CLI limit. If the description
+ * exceeds it, put the subagent list first so the agent roster still reaches
+ * Claude; otherwise leave the tool's own wording untouched.
+ */
+export function fitClaudeToolDescription(description: string, limit = MCP_DESCRIPTION_LIMIT): string {
+  if (description.length <= limit) return description
+  for (const marker of AGENT_LIST_MARKERS) {
+    const at = description.indexOf(marker)
+    if (at <= 0) continue
+    const agents = description.slice(at).trim()
+    const guidance = description.slice(0, at).trim()
+    return guidance ? `${agents}\n\n${guidance}` : agents
+  }
+  return description
+}
 
 type JsonSchemaNode = boolean | Record<string, unknown>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function schemaTypes(schema: JsonSchemaNode | undefined): string[] {
+  if (!isRecord(schema)) return []
+  const type = schema.type
+  if (typeof type === "string") return [type]
+  if (Array.isArray(type)) return type.filter((value): value is string => typeof value === "string")
+  const variants = [schema.anyOf, schema.oneOf].find(Array.isArray)
+  if (!variants) return []
+  const types = variants.map((variant) =>
+    variant === true || variant === false || isRecord(variant) ? schemaTypes(variant) : [],
+  )
+  return types.some((entry) => entry.length === 0) ? [] : types.flat()
+}
+
+/**
+ * Claude can encode a scalar/JSON argument as a string ("true", "300000",
+ * a JSON array) even when the schema does not accept a string. Decode it only
+ * when the declared type cannot accept the string; otherwise validation owns
+ * the value.
+ */
+export function coerceClaudeToolArgument(value: unknown, schema: JsonSchemaNode | undefined): unknown {
+  if (typeof value !== "string") return value
+  const types = schemaTypes(schema)
+  if (types.length === 0 || types.includes("string")) return value
+  const text = value.trim()
+  if (types.includes("boolean") && (text === "true" || text === "false")) return text === "true"
+  if ((types.includes("number") || types.includes("integer")) && text !== "") {
+    const number = Number(text)
+    if (Number.isFinite(number) && (types.includes("number") || Number.isInteger(number))) return number
+  }
+  if (types.includes("null") && text === "null") return null
+  if (types.includes("array") || types.includes("object")) {
+    try {
+      const parsed = JSON.parse(text)
+      if (Array.isArray(parsed) ? types.includes("array") : parsed !== null && typeof parsed === "object" && types.includes("object")) {
+        return parsed
+      }
+    } catch {
+      // Not a JSON encoding of the declared type; validation will reject it.
+    }
+  }
+  return value
+}
+
+/** Coerce string-encoded top-level fields before bridge validation/execution. */
+export function coerceClaudeToolArguments(input: unknown, schema: JsonSchemaNode | undefined): unknown {
+  if (!isRecord(input) || !isRecord(schema) || !isRecord(schema.properties)) return input
+  const properties = schema.properties
+  let changed = false
+  const entries = Object.entries(input).map(([key, value]) => {
+    const next = coerceClaudeToolArgument(value, properties[key] as JsonSchemaNode | undefined)
+    if (next !== value) changed = true
+    return [key, next] as const
+  })
+  return changed ? Object.fromEntries(entries) : input
 }
 
 function jsonSchemaOfTool(tool: Tool): JsonSchemaNode {
@@ -233,8 +365,13 @@ function zodFromJsonSchema(schema: JsonSchemaNode): any {
       )
       const shape = Object.fromEntries(
         Object.entries(properties).map(([name, value]) => {
-          const property = zodFromJsonSchema(value as JsonSchemaNode)
-          return [name, required.has(name) ? property : z.optional(property)]
+          const declared = value as JsonSchemaNode
+          const property = zodFromJsonSchema(declared)
+          const types = schemaTypes(declared)
+          const field = types.length > 0 && !types.includes("string")
+            ? z.preprocess((candidate) => coerceClaudeToolArgument(candidate, declared), property)
+            : property
+          return [name, required.has(name) ? field : z.optional(field)]
         }),
       )
       result = z.object(shape)
@@ -258,8 +395,13 @@ function sdkInputShape(tool: Tool): Record<string, unknown> {
     )
     return Object.fromEntries(
       Object.entries(properties).map(([name, value]) => {
-        const property = zodFromJsonSchema(value as JsonSchemaNode)
-        return [name, required.has(name) ? property : z.optional(property)]
+        const declared = value as JsonSchemaNode
+        const property = zodFromJsonSchema(declared)
+        const types = schemaTypes(declared)
+        const field = types.length > 0 && !types.includes("string")
+          ? z.preprocess((candidate) => coerceClaudeToolArgument(candidate, declared), property)
+          : property
+        return [name, required.has(name) ? field : z.optional(field)]
       }),
     )
   }
@@ -457,13 +599,16 @@ export type SdkUserPrompt = {
   readonly type: "user"
   readonly message: { readonly role: "user"; readonly content: string | readonly unknown[] }
   readonly parent_tool_use_id: null
+  /** Claude Code delivers `next` after the running tool result, not as tool output. */
+  readonly priority?: "next"
 }
 
-export function sdkUserPrompt(content: string | readonly unknown[]): SdkUserPrompt {
+export function sdkUserPrompt(content: string | readonly unknown[], priority?: "next"): SdkUserPrompt {
   return {
     type: "user",
     message: { role: "user", content },
     parent_tool_use_id: null,
+    ...(priority ? { priority } : {}),
   }
 }
 
@@ -676,8 +821,23 @@ export function userHistoryFingerprints(messages: readonly ModelMessage[]): stri
       .replace(SYSTEM_REMINDER_BLOCK, " ")
       .replace(/\s+/g, " ")
       .trim()
-    const identity = text || (messageHasAttachments(message.content) ? "\u0000attachments" : "")
+    let identity = text || (messageHasAttachments(message.content) ? "\u0000attachments" : "")
     if (!identity) continue
+    // MessageV2 serializes a promoted OpenFork compaction checkpoint as a
+    // synthetic user prompt followed by the host-generated assistant summary.
+    // The user marker ("What did we do so far?") is identical across every
+    // compaction. Ignoring the following summary could accidentally match a
+    // previous Claude transcript when a new special agent rewrites the
+    // checkpoint with different content. Include its digest in the boundary.
+    // A literal human question with this wording also gets this conservative
+    // fingerprint; at worst it forces a safe history transfer on changed prose.
+    if (text === "What did we do so far?" && messages[i + 1]?.role === "assistant") {
+      const summary = messageText(messages[i + 1]!)
+      if (summary.trim()) {
+        identity += "\u0000checkpoint-summary:" +
+          createHash("sha256").update(summary).digest("hex").slice(0, 24)
+      }
+    }
     fingerprints.push(createHash("sha1").update(identity).digest("hex").slice(0, 16))
   }
   return fingerprints
@@ -804,6 +964,13 @@ function toolUseOf(block: ContentBlock): ResolvedToolUse | undefined {
 }
 
 function consumeCompletedPartial(state: PartialStreamState, type: PartialTextBlock["type"], text: string): boolean {
+  // Claude Agent SDK may emit its complete assistant content snapshot BEFORE
+  // content_block_stop for the same block. The text has already streamed to
+  // the host, even though it has not yet moved to state.completed. Re-emitting
+  // the snapshot doubles the visible answer/thinking and splits text parts.
+  for (const block of state.blocks.values()) {
+    if (block.type === type && block.text.toString() === text) return true
+  }
   const index = state.completed.findIndex((block) => block.type === type && block.text.toString() === text)
   if (index < 0) return false
   state.completed.splice(index, 1)
@@ -813,6 +980,12 @@ function consumeCompletedPartial(state: PartialStreamState, type: PartialTextBlo
 function emitPartialStreamEvent(out: PushChannel<LLMEvent>, event: unknown, state: PartialStreamState): void {
   if (!isRecord(event)) return
   const type = event.type
+  // Each model response has its own streaming reconciliation window. A prior
+  // response that said "OK" must not swallow a later unstreamed "OK".
+  if (type === "message_start" && state.blocks.size === 0) {
+    state.completed.length = 0
+    return
+  }
   const index = typeof event.index === "number" ? event.index : undefined
   if (type === "content_block_start" && index !== undefined && isRecord(event.content_block)) {
     const blockType = event.content_block.type
@@ -994,6 +1167,24 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
       directory: context.directory,
       cwd: context.directory,
     }
+    // Production subscription turns revalidate the CLI account before
+    // transcript resume, tool registration or SDK inference. An injected
+    // runtime is a deterministic test seam; only real host-owned runs take
+    // this read-only CLI admission path.
+    const admission = input.runtime ? undefined : await checkClaudeSubscriptionTurn()
+    if (admission && !admission.allowed) {
+      const message = admission.reason === "not-subscribed"
+        ? "Claude Subscription requires a Claude plan signed in through the Claude CLI (claude auth login --claudeai); API-key and cloud-routed accounts belong to their own providers."
+        : admission.reason === "missing-cli"
+          ? "Claude Code CLI is not installed or cannot be located."
+          : admission.reason === "unsupported-cli"
+            ? "Claude Code CLI 2.1.248 or later is required for literal user prompts. Run `claude update` before starting an OpenFork Claude Subscription turn."
+            : admission.reason === "cli-version-unavailable"
+              ? "OpenFork could not verify the installed Claude Code CLI version. Retry when the CLI is accessible."
+              : "Claude CLI subscription status could not be verified. Retry after confirming the CLI login."
+      out.push(LLMEvent.providerError({ message, retryable: admission.reason === "auth-status-unavailable" || admission.reason === "cli-version-unavailable" }))
+      return
+    }
     const store = input.store ?? defaultStore()
     cleanupStore = store
     const bindings = input.bindings ?? defaultBindings()
@@ -1001,7 +1192,17 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
     const bridgeSessionID =
       continuity === "session" ? input.sessionID : `${input.sessionID}:claude-isolated:${randomUUID()}`
     cleanupSessionID = bridgeSessionID
-    const settings = { model: input.modelID, provider: input.providerID }
+    const runtimeModel = claudeRuntimeModelSelection(input.modelID)
+    // Account changes invalidate a resumable Claude transcript before it can
+    // silently continue under a different subscription identity. This is a
+    // non-secret digest, not an authentication token.
+    const settings = {
+      model: runtimeModel.modelID,
+      provider: input.providerID,
+      ...(admission?.allowed && admission.accountFingerprint
+        ? { accountFingerprint: admission.accountFingerprint }
+        : {}),
+    }
     const priorMessages = priorMessagesOfCurrentTurn(input.messages)
     const historyFingerprints = userHistoryFingerprints(input.messages)
     const priorHistoryFingerprints = userHistoryFingerprints(priorMessages)
@@ -1023,7 +1224,7 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
                 worktree: ownerScope.worktree,
                 directory: ownerScope.directory,
                 cwd: ownerScope.cwd,
-                modelFamily: modelFamilyOf(input.modelID),
+                modelFamily: modelFamilyOf(runtimeModel.modelID),
                 settingsDigest: hashSettings(settings),
                 transcriptExists: true,
               },
@@ -1048,6 +1249,40 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
     })
 
     sdkIn = new PushChannel<SdkUserPrompt>()
+    // Mid-turn steering is a transport-only handoff. Durable user messages are
+    // owned by the Session layer; this adapter only forwards the exact ids it
+    // has not already sent through the SDK input stream.
+    const steering = continuity === "session" ? input.steering : undefined
+    const deliveredSteering = new Set<string>()
+    let steeringTextChars = 0
+    let steeringTail: Promise<void> = Promise.resolve()
+    const deliverSteering = (): Promise<void> => {
+      if (!steering || input.abort.aborted) return Promise.resolve()
+      const next = steeringTail.then(async () => {
+        if (input.abort.aborted || deliveredSteering.size >= STEERING_MAX_MESSAGES) return
+        let messages: readonly ClaudeSteeringMessage[]
+        try {
+          messages = await readSteeringBounded(steering, input.abort)
+        } catch {
+          // Steering is optional. A read failure must never fail the tool turn.
+          return
+        }
+        for (const message of messages) {
+          if (input.abort.aborted || deliveredSteering.size >= STEERING_MAX_MESSAGES) return
+          if (deliveredSteering.has(message.id)) continue
+          const text = message.text.trim()
+          if (!text || text.length > STEERING_MAX_TEXT_CHARS) continue
+          if (steeringTextChars + text.length > STEERING_TOTAL_TEXT_CHARS) return
+          deliveredSteering.add(message.id)
+          steeringTextChars += text.length
+          // `priority: "next"` is the SDK's own ordering contract: the CLI
+          // injects this as a real user message after the running tool result.
+          sdkIn!.push(sdkUserPrompt(text, "next"))
+        }
+      })
+      steeringTail = next.catch(() => {})
+      return steeringTail
+    }
     const runtime =
       input.runtime ??
       new ClaudeAgentRuntime({
@@ -1068,8 +1303,8 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
       const callID = toolUse.id
       const healed = healLegacyFindCall(toolUse.name, toolUse.input, input.tools)
       const name = canonicalToolName(healed.name, input.tools) ?? healed.name
-      const callInput = healed.input
-      const failTool = (message: string): SdkToolResult => {
+      const failTool = async (message: string): Promise<SdkToolResult> => {
+        await deliverSteering()
         out.push(LLMEvent.toolError({ id: callID, name, message }))
         if (!mcpRegistered) {
           sdkIn!.push(sdkUserPrompt([{ type: "tool_result", tool_use_id: callID, is_error: true, content: message }]))
@@ -1084,6 +1319,8 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
       if (!Object.prototype.hasOwnProperty.call(input.tools, name) || !/^[a-zA-Z0-9._:-]+$/.test(name)) {
         return failTool(`tool not available: ${name}`)
       }
+      const resolvedTool = input.tools[name]
+      const callInput = coerceClaudeToolArguments(healed.input, jsonSchemaOfTool(resolvedTool))
       const request: BridgeRequest = {
         callID,
         tool: name,
@@ -1144,13 +1381,12 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
       let outputText: string
       let rawToolOutput: unknown
       try {
-        const tool = input.tools[name]
-        if (!tool.execute) throw new Error(`tool has no execute handler: ${name}`)
+        if (!resolvedTool.execute) throw new Error(`tool has no execute handler: ${name}`)
         const raw = await runClaudeToolBounded({
           timeoutMs: store.get(callID)?.timeoutMs ?? 120_000,
           signals: signal === input.abort ? [input.abort] : [input.abort, signal],
           onTimeout: () => { store.timeout(callID) },
-          run: (toolSignal) => tool.execute!(callInput, {
+          run: (toolSignal) => resolvedTool.execute!(callInput, {
             toolCallId: callID,
             messages: input.messages as ModelMessage[],
             abortSignal: toolSignal,
@@ -1167,12 +1403,14 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
         try {
           await runPromise(completeEffect(store, callID, { callID, status: "error", error: message }))
         } catch {}
+        await deliverSteering()
         out.push(LLMEvent.toolError({ id: callID, name, message }))
         if (!mcpRegistered) {
           sdkIn!.push(sdkUserPrompt([{ type: "tool_result", tool_use_id: callID, is_error: true, content: message }]))
         }
         return sdkToolResult(message, true)
       }
+      await deliverSteering()
       out.push(
         LLMEvent.toolResult({
           id: callID,
@@ -1196,7 +1434,7 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
       .filter(([name]) => name !== "invalid")
       .map(([name, tool]) => ({
         name,
-        description: String(tool.description ?? `OpenFork ${name}`),
+        description: fitClaudeToolDescription(String(tool.description ?? `OpenFork ${name}`)),
         inputSchema: sdkInputShape(tool),
         handler: async (args: unknown, extra: unknown) => {
           const signal =
@@ -1251,7 +1489,13 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
 
     const partial: PartialStreamState = { blocks: new Map(), completed: [], sequence: 0 }
     let lastLeafUuid: string | undefined
-    let effectiveModelID = input.modelID
+    let unexpectedClaudeCompaction = false
+    // SDK usage-window data is non-secret metadata, not a credential. Preserve
+    // it on canonical host events instead of polling CLI OAuth credential files.
+    let rateLimitMetadata: { claude: { rateLimit: {
+      status?: string; rateLimitType?: string; resetsAt?: number
+    } } } | undefined
+    let effectiveModelID = runtimeModel.modelID
     const seenSystemNotes = new Set<string>()
     const emitSystemNote = (
       text: string,
@@ -1271,11 +1515,22 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
       const transport = event.event
       const leaf = mainChainUuid(event)
       if (leaf) lastLeafUuid = leaf
+      if (transport.type === "rate_limit_event" && "rate_limit_info" in transport) {
+        if (transport.rate_limit_info) rateLimitMetadata = { claude: { rateLimit: transport.rate_limit_info } }
+        return
+      }
       if (transport.type === "stream_event" && "event" in transport) {
         emitPartialStreamEvent(out, transport.event, partial)
         return
       }
-      if (transport.type === "system" && "subtype" in transport) {
+       if (transport.type === "system" && "subtype" in transport) {
+        if (transport.subtype === "compact_boundary") {
+          // This MUST be impossible under our dual SDK/CLI disable settings.
+          // A silently compacted Claude transcript is no longer equivalent
+          // to OpenFork's chosen special-agent checkpoint and must not resume.
+          unexpectedClaudeCompaction = true
+          return
+        }
         if (transport.subtype === "api_retry") {
           emitSystemNote(apiRetryNote(transport), `api-retry:${transport.attempt ?? "?"}`)
           return
@@ -1285,7 +1540,7 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
           return
         }
         if (transport.subtype === "model_refusal_fallback") {
-          const original = transport.original_model ?? input.modelID
+          const original = transport.original_model ?? runtimeModel.modelID
           const fallback = transport.fallback_model
           if (!fallback) return
           const target = claudeFallbackCatalogID(fallback, original)
@@ -1343,10 +1598,12 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
         },
         (toolUse) => {
           const healed = healLegacyFindCall(toolUse.name, toolUse.input, input.tools)
+          const name = canonicalToolName(healed.name, input.tools) ?? healed.name
+          const tool = input.tools[name]
           return {
             ...toolUse,
-            name: canonicalToolName(healed.name, input.tools) ?? healed.name,
-            input: healed.input,
+            name,
+            input: coerceClaudeToolArguments(healed.input, tool ? jsonSchemaOfTool(tool) : undefined),
           }
         },
         partial,
@@ -1359,7 +1616,12 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
 
     const outcome: TurnOutcome = await runtime.run({
       prompt: sdkIn.iterable,
-      model: input.modelID,
+      model: runtimeModel.modelID,
+      // Maintenance turns must not spend extra usage on fast mode.
+      fastMode: continuity === "session" ? runtimeModel.fast : false,
+      ...(admission?.allowed && admission.accountFingerprint
+        ? { accountFingerprint: admission.accountFingerprint }
+        : {}),
       effort: input.effort,
       resume: resumeSessionID,
       resumeSessionAt: decision.resumeSessionAt,
@@ -1371,7 +1633,7 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
       toolAliases: toolAliases(input.tools),
        // Structured instruction owners prevent double-injecting CLAUDE.md or
        // the default Claude Code preset while preserving custom OpenFork agents.
-       systemPromptAppend: [input.agentPrompt?.trim(), input.userSystem?.trim(), runtimeInstructions(input.modelID, input.effort)]
+       systemPromptAppend: [input.agentPrompt?.trim(), input.userSystem?.trim(), runtimeInstructions(runtimeModel.modelID, input.effort)]
          .filter((text): text is string => Boolean(text))
          .join("\n\n"),
       onMcpToolsRegistered: (registered) => {
@@ -1379,18 +1641,30 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
       },
     })
 
+    await steeringTail.catch(() => {})
     sdkIn.end()
 
     // Settle eager tool tasks before the terminal events.
     await Promise.allSettled([...pending])
 
-    // Transcript authority is independent from turn success. A provider
-    // failure can happen after Claude has already written durable main-chain
-    // state (notably an auto-compaction summary or an interrupted tool
-    // marker). The binding was validated before the turn and resumeSessionAt
-    // pins future work to our observed leaf, so terminal provider status is
-    // not a reason to invalidate it. Only transcript/history validation in
-    // resolveResumeEffect owns binding invalidation.
+    // Claude compaction must never create an alternative context history.
+    // If the CLI violated our disable controls, remove only OpenFork's
+    // resumability pointer, NOT Claude's on-disk transcripts or host history.
+    // A later turn will reconstruct context from the host checkpoint.
+    if (unexpectedClaudeCompaction) {
+      if (continuity === "session") {
+        await runPromise(removeBinding(bindings, ownerScope.projectID, input.sessionID))
+      }
+      out.push(LLMEvent.providerError({
+        message: "Claude Code unexpectedly compacted its transcript; OpenFork discarded that external resume binding. The host conversation remains intact. Retry from OpenFork history.",
+        retryable: false,
+      }))
+      return
+    }
+
+    // A provider failure may still leave a durable interrupted-tool marker.
+    // Provided no CLI compaction occurred, the validated transcript leaf can
+    // remain usable; only binding/history validation owns normal invalidation.
     const observedLeafUuid = outcome.leafUuid ?? lastLeafUuid
     const observedSessionID = outcome.sessionID ?? resumeSessionID
     if (continuity === "session" && observedSessionID) {
@@ -1406,16 +1680,16 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
               directory: ownerScope.directory,
               cwd: ownerScope.cwd,
               modelID: effectiveModelID,
-              settings: { model: effectiveModelID, provider: input.providerID },
+              settings: { ...settings, model: effectiveModelID },
               leafUuid: observedLeafUuid,
               turnBoundary: currentBoundary,
             })
       const binding =
-        effectiveModelID === input.modelID
+        effectiveModelID === runtimeModel.modelID
           ? advanced
           : rebindBindingModel(advanced, effectiveModelID, {
+              ...settings,
               model: effectiveModelID,
-              provider: input.providerID,
             })
       // resolveResumeEffect already persists any start-of-turn boundary
       // mutation. If settlement observed no new leaf/model state, preserve the
@@ -1425,16 +1699,19 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
     }
 
     if (outcome.status === "completed") {
-      // The Agent SDK reports Anthropic's non-cached input separately from
-      // cache read/write tokens. Preserve the breakdown and derive an inclusive
-      // input total once from the final turn result (never sum it with per-call
-      // assistant snapshots). Thinking is a subset of output, not extra tokens.
+      // A terminal SDK result aggregates all Anthropic calls of a tool-heavy
+      // turn. That total is billing information, NOT the current prompt's
+      // context occupancy: use the last non-replay assistant API response for
+      // input/cache tokens when available. Keep the terminal output total and
+      // thinking subset, and fall back to terminal input on older SDKs that
+      // omit per-response usage.
       const rawUsage = outcome.usage
+      const promptUsage = outcome.lastPromptUsage ?? rawUsage
       const validToken = (n: number | undefined): number | undefined =>
         n !== undefined && Number.isFinite(n) && n >= 0 ? n : undefined
-      const nonCached = validToken(rawUsage?.input_tokens)
-      const cacheRead = validToken(rawUsage?.cache_read_input_tokens)
-      const cacheWrite = validToken(rawUsage?.cache_creation_input_tokens)
+      const nonCached = validToken(promptUsage?.input_tokens)
+      const cacheRead = validToken(promptUsage?.cache_read_input_tokens)
+      const cacheWrite = validToken(promptUsage?.cache_creation_input_tokens)
       const outputTokens = validToken(rawUsage?.output_tokens)
       const thinkingTokens = validToken(rawUsage?.thinking_tokens)
       const hasInput = nonCached !== undefined || cacheRead !== undefined || cacheWrite !== undefined
@@ -1449,8 +1726,8 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
           }
         : undefined
       const reason = outcome.isError ? ("error" as const) : finishReasonForClaude(outcome.stopReason)
-      out.push(LLMEvent.stepFinish({ index: 0, reason, ...(usage ? { usage } : {}) }))
-      out.push(LLMEvent.finish({ reason, ...(usage ? { usage } : {}) }))
+       out.push(LLMEvent.stepFinish({ index: 0, reason, ...(usage ? { usage } : {}), ...(rateLimitMetadata ? { providerMetadata: rateLimitMetadata } : {}) }))
+       out.push(LLMEvent.finish({ reason, ...(usage ? { usage } : {}), ...(rateLimitMetadata ? { providerMetadata: rateLimitMetadata } : {}) }))
     } else {
       // Cancellation ends the stream quietly, matching AI SDK abort semantics.
       if (outcome.status !== "cancelled") {
@@ -1462,6 +1739,7 @@ async function drive(input: StreamInput, out: PushChannel<LLMEvent>): Promise<vo
             message: msg,
             ...(kind === "context_overflow" ? { classification: "context-overflow" as const } : {}),
             retryable: kind === "overloaded",
+            ...(rateLimitMetadata ? { providerMetadata: rateLimitMetadata } : {}),
           }),
         )
       }

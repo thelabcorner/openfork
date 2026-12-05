@@ -17,6 +17,9 @@ import { createColumnSort } from "@/components/usage/usage-sort"
 import { topRanked } from "@/components/usage/usage-top-ranked"
 import { sortedUsagePrefix } from "@/components/usage/usage-prefix-sort"
 import { sortByCheapness, type CheapnessModel } from "@/utils/model-cost"
+import { rankingWorkloadsFor } from "@/utils/model-ranking"
+import { useForkUsage } from "@/context/fork-usage"
+import { usePersonalUsage } from "@/context/personal-usage"
 import type { UsageValuation } from "./use-usage-valuation"
 import { DetailRows, EmptyLine, Panel, RankRow, RuleGrid, Stat } from "./usage-page-primitives"
 
@@ -74,6 +77,18 @@ export function UsagePageModels(props: {
   providerName: (id: string) => string
 }) {
   const language = useLanguage()
+  let forkUsage: ReturnType<typeof useForkUsage> | undefined
+  try {
+    forkUsage = useForkUsage()
+  } catch {
+    forkUsage = undefined
+  }
+  let personal: ReturnType<typeof usePersonalUsage> | undefined
+  try {
+    personal = usePersonalUsage()
+  } catch {
+    personal = undefined
+  }
 
   // Subsidy is reported per (provider, model, variant) usage row; a group can
   // span several of those, so roll them back up on the group's own provider
@@ -135,7 +150,11 @@ export function UsagePageModels(props: {
         }
       )
     })
-    return sortByCheapness(candidates, undefined, undefined, undefined, props.valuation.mergedFallback())
+    return sortByCheapness(candidates, {
+      workloads: rankingWorkloadsFor(forkUsage?.commonGeneralUsage()?.workload),
+      pricingFallback: props.valuation.mergedFallback(),
+      recorded: personal?.personalCosts(),
+    })
       .map((model) => byKey.get(`${model.provider.id}:${model.id}`))
       .filter((row): row is ModelRow => !!row)
       .slice(0, LEADERBOARD_SIZE)

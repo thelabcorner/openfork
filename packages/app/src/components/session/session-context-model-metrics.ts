@@ -29,10 +29,44 @@ export type CostBreakdown = {
   total: number
 }
 
+export type ModelContextAccountMetrics = Pick<
+  ModelContextMetrics,
+  | "providerID"
+  | "modelID"
+  | "messageCount"
+  | "toolCallCount"
+  | "input"
+  | "output"
+  | "reasoning"
+  | "cacheRead"
+  | "cacheWrite"
+  | "total"
+  | "cost"
+  | "freeMessageCount"
+  | "freeTokens"
+  | "cacheHitPercent"
+  | "tokensPerSecond"
+  | "generatedSeconds"
+  | "toolSeconds"
+  | "ttftSeconds"
+  | "upstreamTTFTSeconds"
+  | "firstMessageTime"
+  | "lastMessageTime"
+  | "costRate"
+  | "costBreakdown"
+  | "cacheSavings"
+> & {
+  accountID: string
+}
+
 export type ModelContextMetrics = {
   key: string
   providerID: string
   modelID: string
+  /** Distinct committed provider accounts that settled generations for this model. */
+  accountIDs?: string[]
+  /** Per-key settled metrics, keyed by committed account route. */
+  accountDetails?: ModelContextAccountMetrics[]
   providerLabel: string
   modelLabel: string
   messageCount: number
@@ -574,6 +608,52 @@ export function aggregateSessionContextByModel(
  * Unlike aggregateSessionContextByModel(), this never inspects client message
  * or part stores: virtualization/pagination cannot change the result.
  */
+const toAccountMetrics = (
+  detail: NonNullable<UsageSessionContextResponse["history"]["models"][number]["accountDetails"]>[number],
+  costRate: ModelCostRate | undefined,
+): ModelContextAccountMetrics => {
+  const generatedSeconds = detail.generatedMs / 1000
+  const total =
+    detail.tokens.input +
+    detail.tokens.output +
+    detail.tokens.reasoning +
+    detail.tokens.cacheRead +
+    detail.tokens.cacheWrite
+  return {
+    accountID: detail.accountID,
+    providerID: detail.providerID,
+    modelID: detail.modelID,
+    messageCount: detail.messages,
+    toolCallCount: detail.toolCalls,
+    input: detail.tokens.input,
+    output: detail.tokens.output,
+    reasoning: detail.tokens.reasoning,
+    cacheRead: detail.tokens.cacheRead,
+    cacheWrite: detail.tokens.cacheWrite,
+    total,
+    cost: detail.cost,
+    freeMessageCount: detail.freeMessages,
+    freeTokens: detail.freeTokens,
+    cacheHitPercent: cacheHitPercent(detail.tokens.cacheRead, detail.tokens.input),
+    tokensPerSecond: tokensPerSecond(detail.tokens.output + detail.tokens.reasoning, generatedSeconds),
+    generatedSeconds,
+    toolSeconds: detail.toolMs / 1000,
+    ttftSeconds: detail.ttftRecords > 0 ? detail.ttftMs / detail.ttftRecords / 1000 : null,
+    upstreamTTFTSeconds:
+      detail.upstreamTTFTRecords > 0 ? detail.upstreamTTFTMs / detail.upstreamTTFTRecords / 1000 : null,
+    firstMessageTime: detail.firstMessageTime,
+    lastMessageTime: detail.lastMessageTime,
+    costRate,
+    costBreakdown: costBreakdown(costRate, {
+      input: detail.tokens.input,
+      output: detail.tokens.output,
+      cacheRead: detail.tokens.cacheRead,
+      cacheWrite: detail.tokens.cacheWrite,
+    }),
+    cacheSavings: cacheSavings(costRate, detail.tokens.cacheRead),
+  }
+}
+
 export function projectSessionContextHistory(history: UsageSessionContextResponse["history"]): SessionModelBreakdown {
   const models: ModelContextMetrics[] = history.models.map((model) => {
     const generatedSeconds = model.generatedMs / 1000
@@ -587,6 +667,10 @@ export function projectSessionContextHistory(history: UsageSessionContextRespons
       key: `${model.providerID}:${model.modelID}`,
       providerID: model.providerID,
       modelID: model.modelID,
+      ...(model.accountIDs?.length ? { accountIDs: model.accountIDs } : {}),
+      ...(model.accountDetails?.length
+        ? { accountDetails: model.accountDetails.map((detail) => toAccountMetrics(detail, model.costRate)) }
+        : {}),
       providerLabel: model.providerName || model.providerID,
       modelLabel: model.modelName || model.modelID,
       messageCount: model.messages,

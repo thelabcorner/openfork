@@ -467,15 +467,24 @@ export function message(msgs: ModelMessage[], model: Provider.Model, options: Re
   msgs = unsupportedParts(msgs, model)
   msgs = normalizeMessages(msgs, model, options)
   // Hosted Muse encrypted reasoning is bound to an upstream caller. Crouton
-  // Alpha's opaque Go Responses reasoning has the same cross-turn replay
-  // constraint. Remove provider-private reasoning only from stateless hosted
-  // wire requests, never from durable history; retain tool call/result causality.
+  // Alpha also produces opaque Go Responses reasoning state: continuing after a
+  // tool call has been observed to fail with a provider 400 when replaying it.
+  // Preserve the durable transcript, but remove provider-private reasoning only
+  // from the stateless hosted wire request, while retaining tool call/result
+  // causality and normalizing intermediate commentary before calls.
   const isHostedResponses = model.providerID === "opencode" || model.providerID === "opencode-go"
   const isHostedPrivateReasoningModel = isMuseModel(model) || model.api.id === "crouton-alpha-free"
   if (options.store !== true && isHostedResponses && isHostedPrivateReasoningModel) {
-    msgs = msgs.flatMap((msg) => {
-      if (msg.role !== "assistant" || !Array.isArray(msg.content)) return [msg]
-      const content = msg.content.filter((part) => part.type !== "reasoning")
+    msgs = msgs.flatMap((msg): ModelMessage[] => {
+      if (msg.role !== "assistant") return [msg]
+      // A failed or interrupted generation may persist an empty text-only
+      // assistant turn. The stateless Muse/Crouton Responses serializer cannot
+      // replay a message with no output items; omit it from the wire request
+      // without altering the stored transcript or the surrounding tool turns.
+      if (typeof msg.content === "string") return msg.content.trim() ? [msg] : []
+      const content = msg.content.filter(
+        (part) => part.type !== "reasoning" && !(part.type === "text" && part.text.trim().length === 0),
+      )
       if (content.length === 0) return []
       const firstCall = content.findIndex((part) => part.type === "tool-call")
       if (firstCall < 0) return content.length === msg.content.length ? [msg] : [{ ...msg, content }]

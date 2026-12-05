@@ -15,26 +15,37 @@ function before(text: string, first: string, second: string) {
 describe("revision draft ownership architecture", () => {
   test("Prompt transfers ownership only after its canonical draft is durable", async () => {
     const text = await source("src/components/prompt-input-v2.tsx")
-    const send = text.slice(text.indexOf("const send = async"), text.indexOf("const run = async", text.indexOf("const send = async")))
-    before(send, "await props.controller.flushDraft()", "consumeArtifact(result.artifactID)")
+    const send = text.slice(text.indexOf("const send = async"), text.indexOf("const run =", text.indexOf("const send = async")))
+    before(send, "await props.controller.flushDraft()", "consumeArtifact(result.artifactID, flow.server)")
     expect(send).toContain("if (changed(flow))")
-    expect(text).toContain("targetKey() !== flow.target.key")
-    expect(text).toContain("artifact.key !== targetKey()")
+    expect(text).toContain("!isOwner(flow.server, flow.directory, flow.target.key)")
+    expect(text).toContain("isOwner(server, directory, artifact.key)")
 
     const applyRecovered = text.slice(
       text.indexOf("const applyRecovered = async"),
-      text.indexOf("createEffect(() =>", text.indexOf("const applyRecovered = async")),
+      text.indexOf("const recoverPendingArtifact", text.indexOf("const applyRecovered = async")),
     )
-    before(applyRecovered, "await props.controller.flushDraft()", "await consumeArtifact(artifact.id)")
+    before(applyRecovered, "await props.controller.flushDraft()", "await consumeArtifact(artifact.id, server)")
 
     const recovery = text.slice(
       text.indexOf("const structurallyApplied ="),
       text.indexOf("const changed =", text.indexOf("const structurallyApplied =")),
     )
     expect(recovery).toContain("promptRevisionArtifactIsApplied")
-    before(recovery, "await props.controller.flushDraft()", "await consumeArtifact(artifact.id)")
+    before(recovery, "await props.controller.flushDraft()", "await consumeArtifact(artifact.id, server)")
     expect(recovery).toContain("consumeIfEqual: false")
     expect(recovery).not.toContain('if (decision === "consume")')
+  })
+
+  test("Prompt composer observes a server-owned operation and publishes a complete draft", async () => {
+    const text = await source("src/components/prompt-input-v2.tsx")
+    const sdk = await source("src/context/server-sdk.tsx")
+    expect(sdk).toContain("createPromptRevisionOperations")
+    expect(text).toContain("server.promptRevisions.start(")
+    expect(text).toContain("waitForPromptRevision(operation,")
+    expect(text).not.toContain(".api.promptRevisor.revise(")
+    expect(text).not.toContain("promptRevisionPrefix(")
+    expect(text).toContain("props.controller.onInput(prompt, next, prompt.length)")
   })
 
   test("Goal transfers ownership only after each durable Goal mutation succeeds", async () => {

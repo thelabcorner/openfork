@@ -13,6 +13,11 @@ const dir = path.resolve(__dirname, "..")
 
 process.chdir(dir)
 
+// The executable embeds the static OXP manifest beside the live schema owner.
+// Refuse to produce a binary when those two artifacts drift; otherwise the
+// listener starts successfully and every first tool call fails at runtime.
+await $`bun run script/generate-oxp-transport-manifest.ts --check`
+
 const generated = await import("./generate.ts")
 
 import { Script } from "@opencode-ai/script"

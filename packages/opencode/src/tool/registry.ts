@@ -6,12 +6,16 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { RipgrepBinary } from "@opencode-ai/core/ripgrep/binary"
 import { PlanExitTool } from "./plan"
 import { Session } from "@/session/session"
+import * as TaskAvailability from "@/session/task-availability"
+import { Agent as AgentContract } from "@opencode-ai/schema/agent"
 import { QuestionTool } from "./question"
 import { ShellTool } from "./shell"
 import { EditTool } from "./edit"
 import { FindTool } from "./find"
 import { ReadTool } from "./read"
 import { TaskTool } from "./task"
+import { TaskFeedbackTool } from "./task-feedback"
+import { TaskFeedback } from "@opencode-ai/core/session/task-feedback"
 import { Database } from "@opencode-ai/core/database/database"
 import { TodoWriteTool } from "./todo"
 import { WebTool } from "./web"
@@ -26,6 +30,8 @@ import { BackgroundTool } from "./background"
 import { MemoryTool } from "./memory"
 import { DreamTool } from "./dream"
 import { SqliteTool } from "./sqlite"
+import { DockerTool } from "./docker"
+import { DockerProcess } from "@/docker/process"
 import { GitTool } from "./git"
 import { GithubTool } from "./github"
 import { QuotaTool } from "./quota"
@@ -112,6 +118,7 @@ import * as SavedCapability from "@/code/saved-capability"
 import type { SessionID } from "@/session/schema"
 import { Quota } from "@/quota/quota"
 import { Usage } from "@/usage/usage"
+import { SessionTelemetry } from "@opencode-ai/core/session/telemetry"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 
 export function webSearchEnabled(
@@ -156,9 +163,11 @@ const snapshotReadOnlyTools = new Set([
   "symbols",
   "sympy",
   "lsp",
+  "docker",
   // Delegators do not own the leaf operation lifetime. Their nested tools are
   // independently guarded at the same registry boundary.
   "task",
+  "task_feedback", // Session/Task-only DB feedback; no project filesystem mutation.
   "session",
   "goal",
   "scheduled_task",
@@ -328,13 +337,17 @@ function searchGeneration(entries: readonly Capability.Registration[]) {
     hash.update(entry.description)
     hash.update("\0")
     hash.update(entry.codeCallable ? "1" : "0")
+    hash.update("\0")
+    hash.update(JSON.stringify(entry.availability ?? null))
+    hash.update("\0")
+    hash.update(JSON.stringify(entry.diagnostic ?? null))
     hash.update("\xff")
   }
   return `search:${hash.digest("hex")}`
 }
 
 function providerPolicy(toolID: string, ruleset: PermissionV1.Ruleset): PermissionV1.Rule {
-  const owner = providerPermissionOwners[toolID]
+  const owner = Object.hasOwn(providerPermissionOwners, toolID) ? providerPermissionOwners[toolID] : undefined
   if (owner) {
     const ownerPolicy = Permission.evaluate(owner, "*", ruleset)
     if (ownerPolicy.action === "deny") return ownerPolicy
@@ -348,6 +361,39 @@ function providerPolicy(toolID: string, ruleset: PermissionV1.Ruleset): Permissi
       pattern: "*",
     }
   )
+}
+
+/** Discovery describes the same effective entry policy that invocation checks.
+ * "Eligible" is not approval of every possible argument; leaves may still ask
+ * or deny based on their narrower permissions.
+ */
+export function nativeAvailability(
+  id: string,
+  lazy: boolean,
+  codeCallable: boolean,
+  ruleset: PermissionV1.Ruleset,
+  turnTools?: Record<string, boolean>,
+  additionalRestriction?: string,
+  argumentScoped = false,
+): Capability.Availability {
+  const policy = providerPolicy(id, ruleset)
+  const disabled = Permission.disabled([id, TOOL_ACCESS_ID, "code"], ruleset)
+  const denied = (!argumentScoped && policy.action === "deny") || disabled.has(id)
+  const turnDisabled = turnTools?.[id] === false
+  const restricted = denied || turnDisabled || !!additionalRestriction
+  return {
+    direct: !restricted && !lazy && id !== "invalid",
+    broker: !restricted && lazy && !disabled.has(TOOL_ACCESS_ID) &&
+      providerPolicy(TOOL_ACCESS_ID, ruleset).action !== "deny" && turnTools?.[TOOL_ACCESS_ID] !== false,
+    code: !restricted && codeCallable && !disabled.has("code") &&
+      providerPolicy("code", ruleset).action !== "deny" && turnTools?.code !== false,
+    status: restricted ? "restricted" : policy.action === "ask" || argumentScoped ? "may-require-approval" : "eligible",
+    ...(restricted ? {
+      reason: additionalRestriction ?? (turnDisabled
+        ? `The current turn disables ${id}. Do not use an alternate invocation route.`
+        : `Effective session permissions restrict ${id}. Do not attempt alternate invocation routes; continue with eligible tools or request an authorized policy change.`),
+    } : {}),
+  }
 }
 
 export interface Interface {
@@ -365,6 +411,8 @@ export interface Interface {
     modelID: ModelV2.ID
     agent: Agent.Info
     permission?: PermissionV1.Ruleset
+    turnTools?: Record<string, boolean>
+    taskRestriction?: string | null
     /** Real provider-root session; required for physical-scope saved overlays. */
     sessionID?: SessionID
   }) => Effect.Effect<Capability.Inventory>
@@ -403,6 +451,7 @@ const layer = Layer.effect(
 
     const invalid = yield* InvalidTool
     const task = yield* TaskTool
+    const taskFeedback = yield* TaskFeedbackTool
     const read = yield* ReadTool
     const question = yield* QuestionTool
     const todo = yield* TodoWriteTool
@@ -423,6 +472,7 @@ const layer = Layer.effect(
     const memorytool = yield* MemoryTool
     const dreamtool = yield* DreamTool
     const sqlitetool = yield* SqliteTool
+    const dockertool = yield* DockerTool
     const gittool = yield* GitTool
     const githubtool = yield* GithubTool
     const quotaTool = yield* QuotaTool
@@ -471,6 +521,7 @@ const layer = Layer.effect(
           edit: Tool.init(edit),
           write: Tool.init(writetool),
           task: Tool.init(task),
+          taskFeedback: Tool.init(taskFeedback),
           web: Tool.init(webtool),
           todo: Tool.init(todo),
           skill: Tool.init(skilltool),
@@ -482,6 +533,7 @@ const layer = Layer.effect(
           memory: Tool.init(memorytool),
           dream: Tool.init(dreamtool),
           sqlite: Tool.init(sqlitetool),
+          docker: Tool.init(dockertool),
           git: Tool.init(gittool),
           github: Tool.init(githubtool),
           quota: Tool.init(quotaTool),
@@ -539,6 +591,7 @@ const layer = Layer.effect(
             tool.edit,
             tool.write,
             tool.task,
+            tool.taskFeedback,
             tool.web,
             tool.todo,
             tool.skill,
@@ -550,6 +603,7 @@ const layer = Layer.effect(
             tool.memory,
             tool.dream,
             tool.sqlite,
+            tool.docker,
             tool.git,
             tool.github,
             tool.quota,
@@ -620,10 +674,11 @@ const layer = Layer.effect(
       return (yield* all()).map((tool) => tool.id)
     })
 
-    const describeTask = Effect.fn("ToolRegistry.describeTask")(function* (agent: Agent.Info) {
-      const items = (yield* agents.list()).filter((item) => item.mode !== "primary")
+    const describeTask = Effect.fn("ToolRegistry.describeTask")(function* (input: { agent: Agent.Info; permission?: PermissionV1.Ruleset }) {
+      const ruleset = Permission.merge(input.agent.permission, input.permission ?? [])
+      const items = (yield* agents.list()).filter((item) => item.mode !== "primary" && !AgentContract.isSpecialAgentID(item.name))
       const filtered = items.filter(
-        (item) => Permission.evaluate("task", item.name, agent.permission).action !== "deny",
+        (item) => Permission.evaluate("task", item.name, ruleset).action !== "deny",
       )
       const list = filtered.toSorted((a, b) => a.name.localeCompare(b.name))
       const description = list
@@ -632,12 +687,12 @@ const layer = Layer.effect(
             `- ${item.name}: ${item.description ?? "This subagent should only be called manually by the user."}`,
         )
         .join("\n")
-      return ["Available agent types and the tools they have access to:", description].join("\n")
+      return ["Available agent types and the tools they have access to:", description || "None.", "Exact targets remain subject to session and permission checks."].join("\n")
     })
 
     const shapeDefinition = Effect.fn("ToolRegistry.shapeDefinition")(function* (
       tool: Tool.Def,
-      input: { agent: Agent.Info },
+      input: { agent: Agent.Info; permission?: PermissionV1.Ruleset },
     ) {
       const output = {
         description: tool.description,
@@ -652,7 +707,7 @@ const layer = Layer.effect(
       return {
         description: [
           output.description,
-          tool.id === TaskTool.id ? yield* describeTask(input.agent) : undefined,
+          tool.id === TaskTool.id ? yield* describeTask(input) : undefined,
         ]
           .filter(Boolean)
           .join("\n"),
@@ -664,6 +719,20 @@ const layer = Layer.effect(
     const capabilities: Interface["capabilities"] = Effect.fn("ToolRegistry.capabilities")(function* (input) {
       const current = yield* readState()
       const dreamer = input.agent.name === "dreamer"
+      const ruleset = Permission.merge(input.agent.permission, input.permission ?? [])
+      let taskRestriction = input.taskRestriction ?? undefined
+      if (input.taskRestriction === undefined && input.sessionID && !dreamer) {
+        taskRestriction = yield* Effect.gen(function* () {
+          const current = yield* session.get(input.sessionID!)
+          return yield* TaskAvailability.restriction({
+            ruleset,
+            turnTools: input.turnTools,
+            session: current,
+            sessions: session,
+            maxDepth: (yield* config.get()).subagent_depth ?? 1,
+          })
+        }).pipe(Effect.catch(() => Effect.succeed("Task lineage could not be verified.")))
+      }
       const candidates = selectModelTools([...current.builtin, ...current.custom], input, true)
         .filter((tool) => !dreamer || dreamerAllows(tool.id))
       const nativeEntries = yield* Effect.forEach(
@@ -680,6 +749,7 @@ const layer = Layer.effect(
           const initialized = Tool.hasSemantic(tool)
           const identity = Capability.nativeIdentity(tool.id)
           const owner = providerPermissionOwners[tool.id]
+          const codeCallable = initialized && !nonCodeCallableTools.has(tool.id)
 
           return {
             identity,
@@ -699,7 +769,8 @@ const layer = Layer.effect(
             },
             authorityBinding: `native:${tool.id}`,
             classifyWorkspaceMutation: (args) => toolMayMutateWorkspace(tool.id, args),
-            codeCallable: initialized && !nonCodeCallableTools.has(tool.id),
+            codeCallable,
+            availability: nativeAvailability(tool.id, isLazyTool(tool), codeCallable, ruleset, input.turnTools, tool.id === "task" ? taskRestriction : undefined),
             lifetime: capabilityLifetime(tool.id),
           } satisfies Capability.Registration
         }),
@@ -785,6 +856,10 @@ const layer = Layer.effect(
         authorityBinding: "native:mcp.manage",
         classifyWorkspaceMutation: () => false,
         codeCallable: true,
+        availability: {
+          ...nativeAvailability("mcp.manage", true, true, ruleset, input.turnTools, undefined, true),
+          broker: false,
+        },
         lifetime: "inline",
       }
 
@@ -854,6 +929,10 @@ const layer = Layer.effect(
           authorityBinding: `mcp:${Capability.encodeSegment(entry.server)}`,
           classifyWorkspaceMutation: () => true,
           codeCallable: !collision,
+          availability: {
+            ...nativeAvailability(permissionKey, true, !collision, ruleset, input.turnTools),
+            broker: false,
+          },
           lifetime: "inline",
           ...(collision
             ? {
@@ -883,6 +962,10 @@ const layer = Layer.effect(
                 .join(",")}`,
               classifyWorkspaceMutation: () => false,
               codeCallable: true,
+              availability: {
+                ...nativeAvailability(definition.id, false, true, ruleset, input.turnTools, undefined, true),
+                broker: false,
+              },
               lifetime: "inline",
             }))
 
@@ -914,11 +997,14 @@ const layer = Layer.effect(
       const savedEntries = SavedCapability.registrations(
         savedItems,
         baseEntries,
-        savedContext
-          ? { resolveExact: (selector) => savedCatalog.resolve(savedContext!, selector) }
-          : {},
+        {
+          ...(savedContext ? { resolveExact: (selector: string) => savedCatalog.resolve(savedContext!, selector) } : {}),
+          discoveryRuleset: ruleset,
+          codeRouteEnabled: nativeAvailability("code", false, false, ruleset, input.turnTools).direct,
+        },
       )
       const entries = [...baseEntries, ...savedEntries]
+      const searchFingerprint = searchGeneration(entries)
       const refs = new Set<string>()
       for (const entry of entries) {
         if (refs.has(entry.identity.ref)) {
@@ -928,8 +1014,8 @@ const layer = Layer.effect(
       }
 
       return {
-        generation: `registry:${current.generation}:${input.providerID}:${input.modelID}:mcp:${fingerprint([...exactMcp.flatMap((entry) => [entry.server, entry.def.name, entry.def.description ?? "", JSON.stringify(entry.def.inputSchema), JSON.stringify(entry.def.outputSchema ?? null)]), ...resourceServers.map((server) => `resource:${server}`)])}:saved:${fingerprint(savedItems.flatMap((item) => [item.handle, item.manifest?.descriptorFingerprint ?? "", item.admitted ? "1" : "0", item.diagnostic?.kind ?? "", item.diagnostic?.message ?? ""]))}`,
-        searchGeneration: searchGeneration(entries),
+        generation: `registry:${current.generation}:${input.providerID}:${input.modelID}:mcp:${fingerprint([...exactMcp.flatMap((entry) => [entry.server, entry.def.name, entry.def.description ?? "", JSON.stringify(entry.def.inputSchema), JSON.stringify(entry.def.outputSchema ?? null)]), ...resourceServers.map((server) => `resource:${server}`)])}:saved:${fingerprint(savedItems.flatMap((item) => [item.handle, item.manifest?.descriptorFingerprint ?? "", item.admitted ? "1" : "0", item.diagnostic?.kind ?? "", item.diagnostic?.message ?? ""]))}:${searchFingerprint}`,
+        searchGeneration: searchFingerprint,
         entries: Object.freeze(entries),
         byRef: new Map(entries.map((entry) => [entry.identity.ref, entry] as const)),
       } satisfies Capability.Inventory
@@ -1026,8 +1112,10 @@ export const node = LayerNode.make({
     ToolInterrupt.node,
     MCP.node,
     Database.node,
+    TaskFeedback.node,
     Quota.node,
     Usage.node,
+    SessionTelemetry.node,
     ModelsDev.node,
     Checkpoint.readNode,
     Snapshot.node,
@@ -1042,6 +1130,7 @@ export const node = LayerNode.make({
     Ripgrep.node,
     Symbols.node,
     RipgrepBinary.node,
+    DockerProcess.node,
     BrokerClient.node,
     OfxpRuntime.node,
     Memory.node,

@@ -8,6 +8,7 @@ import path from "path"
 import { Config } from "@/config/config"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellTool } from "../../src/tool/shell"
+import { nativeIdentity, type Registration } from "@/tool/capability"
 import { Filesystem } from "@/util/filesystem"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
 import { Agent } from "../../src/agent/agent"
@@ -187,6 +188,115 @@ const mustTruncate = (result: {
 }
 
 describe("tool.shell", () => {
+  each("Git tool preference is guidance-only, respects availability, and preserves real shell fallback", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+        const registration = (name: "git" | "github"): Registration => ({
+          identity: nativeIdentity(name),
+          kind: name === "git" ? "native" : "lazy",
+          description: "test capability",
+          inputSchema: { type: "object" },
+          invokeSemantic: () => Effect.die(new Error("routing must not invoke another tool")),
+          authorize: () => Effect.void,
+          authorityBinding: `native:${name}`,
+          classifyWorkspaceMutation: () => false,
+          codeCallable: true,
+          lifetime: "inline",
+        })
+        const entries = [registration("git"), registration("github")]
+        let captures = 0
+        const available: Tool.Context = {
+          ...capture(requests),
+          permissionRuleset: [{ permission: "*", pattern: "*", action: "allow" }],
+          captureCapabilities: () => Effect.sync(() => {
+            captures++
+            return { generation: "shell-routing-test", entries }
+          }),
+        }
+        const git = yield* run({ command: "git status", timeout: 10000 }, available)
+        expect(git.metadata).toMatchObject({ advisory: "git-preferred", commandExecuted: false })
+        expect(git.metadata.exit).toBeUndefined()
+        const remote = yield* run({ command: "gh pr list" }, available)
+        expect(remote.metadata).toMatchObject({ advisory: "github-preferred", commandExecuted: false })
+        expect(remote.metadata.exit).toBeUndefined()
+        expect(captures).toBe(2)
+        expect(requests).toHaveLength(0)
+        const forced = yield* run({ command: "git rev-parse --is-inside-work-tree", forceShell: true }, available)
+        expect(forced.metadata.exit).toBe(0)
+        expect(forced.output).toContain("true")
+        expect(captures).toBe(2)
+        expect(requests.length).toBeGreaterThan(0)
+        const missing = yield* run({ command: "git rev-parse --is-inside-work-tree" }, {
+          ...available,
+          captureCapabilities: () => Effect.succeed({ generation: "no-git", entries: [] }),
+        })
+        expect(missing.metadata.exit).toBe(0)
+        const denied = yield* run({ command: "git rev-parse --is-inside-work-tree" }, {
+          ...available,
+          permissionRuleset: [
+            { permission: "*", pattern: "*", action: "allow" },
+            { permission: "git", pattern: "*", action: "deny" },
+          ],
+        })
+        expect(denied.metadata.exit).toBe(0)
+        const compound = yield* run({ command: "git rev-parse --is-inside-work-tree | " + (PS.has(sh()) ? "Write-Output" : sh() === "cmd" ? "findstr true" : "cat") }, available)
+        expect(compound.metadata.advisory).toBeUndefined()
+        expect(compound.metadata.exit).toBe(0)
+      }),
+    ),
+  )
+
+  each("Docker tool preference is advisory and never executes a daemon operation in this test", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+        const registration: Registration = {
+          identity: nativeIdentity("docker"),
+          kind: "lazy",
+          description: "test Docker capability",
+          inputSchema: { type: "object" },
+          invokeSemantic: () => Effect.die(new Error("routing must not invoke Docker")),
+          authorize: () => Effect.void,
+          authorityBinding: "native:docker",
+          classifyWorkspaceMutation: () => false,
+          codeCallable: true,
+          lifetime: "inline",
+        }
+        const deniedShell = new Error("fixture blocks actual shell execution")
+        const available: Tool.Context = {
+          ...capture(requests, deniedShell),
+          permissionRuleset: [{ permission: "*", pattern: "*", action: "allow" }],
+          captureCapabilities: () => Effect.succeed({ generation: "docker-routing-test", entries: [registration] }),
+        }
+        const result = yield* run({ command: "docker compose ps" }, available)
+        expect(result.metadata).toMatchObject({ advisory: "docker-preferred", commandExecuted: false })
+        expect(result.metadata.exit).toBeUndefined()
+        expect(requests).toHaveLength(0)
+        const denied = {
+          ...available,
+          permissionRuleset: [
+            { permission: "*", pattern: "*", action: "allow" as const },
+            { permission: "docker", pattern: "*", action: "deny" as const },
+          ],
+        }
+        const missing = {
+          ...available,
+          captureCapabilities: () => Effect.succeed({ generation: "no-docker", entries: [] }),
+        }
+        for (const context of [denied, missing]) {
+          const blocked = yield* fail({ command: "docker compose ps" }, context)
+          expect(blocked.message).toContain(deniedShell.message)
+        }
+        const forced = yield* fail({ command: "docker compose ps", forceShell: true }, available)
+        expect(forced.message).toContain(deniedShell.message)
+        expect(requests.length).toBeGreaterThan(0)
+      }),
+    ),
+  )
+
   each("basic", () =>
     runIn(
       projectRoot,

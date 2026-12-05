@@ -86,7 +86,7 @@ const layer = Layer.effect(Service, Effect.gen(function* () {
       ...(target ? { usage: { source: "authorized-session-settled-usage", sessionID: target.row.id, window: "session-lifetime" } } : {}),
     }
     const list = result.action !== "providers" ? result.models.map((m) =>
-      `${m.providerID}/${m.modelID} | ${m.name} | ctx=${m.context ?? "?"}${m.usageMessages === undefined ? "" : ` | session turns=${m.usageMessages}`}`
+      `${m.providerID}/${m.modelID} | ${m.name} | ctx=${m.context ?? "?"}${m.usageMessages === undefined ? "" : ` | session turns=${m.usageMessages}`} | variants=${m.variants.length ? m.variants.join(",") : "none"}`
     ) : result.providers.map((p) => `${p.providerID}: ${p.models} models`)
     return {
       title: "Models catalog",

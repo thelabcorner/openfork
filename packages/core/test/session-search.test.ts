@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import os from "node:os"
+import path from "node:path"
+import { randomUUID } from "node:crypto"
 import { DateTime, Effect, Layer, Schema } from "effect"
 import { eq, sql } from "drizzle-orm"
 import { AgentV2 } from "@opencode-ai/core/agent"
@@ -42,19 +45,27 @@ const projects = Layer.succeed(
     commit: () => Effect.void,
   }),
 )
+const isolatedDb = () =>
+  Layer.suspend(() => Database.layerFromPath(path.join(os.tmpdir(), `openfork-search-${randomUUID()}.db`)))
 const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([Database.node, EventV2.node, SessionProjector.node, SessionStore.node, SessionV2.node]),
     [
       [ProjectV2.node, projects],
       [SessionExecution.node, SessionExecution.noopLayer],
+      // Isolated per-run database: this suite seeds the global project row and
+      // asserts exact result sets, so it must not share the developer DB.
+      [Database.node, isolatedDb()],
     ],
   ),
 )
 const itWithoutSession = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([Database.node, EventV2.node, SessionProjector.node, SessionStore.node]),
-    [[ProjectV2.node, projects]],
+    [
+      [ProjectV2.node, projects],
+      [Database.node, isolatedDb()],
+    ],
   ),
 )
 

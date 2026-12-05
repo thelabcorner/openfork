@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs"
 import path from "node:path"
 import { write as writeLog } from "../logging"
+import { isValidTunnelID } from "./attachments"
 import { tunnelLaunchSpec } from "./tunnel-contract"
 import {
   startTunnelSupervisor,
@@ -12,8 +13,6 @@ import {
 
 export { TunnelError }
 export type { OxpTunnelReport, OxpTunnelState, TunnelHandle }
-
-const TUNNEL_ID = /^tunnel_[0-9a-f]{32}$/
 
 async function locateTunnelClient() {
   const executable = process.platform === "win32" ? "tunnel-client.exe" : "tunnel-client"
@@ -37,7 +36,7 @@ export async function startOpenAiTunnel(input: {
 }): Promise<TunnelHandle> {
   const binary = await locateTunnelClient()
   if (!binary) throw new TunnelError("OpenAI tunnel-client is not installed in this OpenFork build.")
-  if (!TUNNEL_ID.test(input.tunnelID)) throw new TunnelError("Enter a valid OpenAI Secure MCP Tunnel ID.")
+  if (!isValidTunnelID(input.tunnelID)) throw new TunnelError("Enter a valid OpenAI Secure MCP Tunnel ID.")
   if (!input.apiKey.trim()) throw new TunnelError("Save an OXP OpenAI API key before connecting.")
 
   writeLog("oxp", "starting OpenAI Secure MCP Tunnel", { label: input.label })

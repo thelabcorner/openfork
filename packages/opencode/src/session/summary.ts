@@ -1,9 +1,11 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer, Context, Schema } from "effect"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Database } from "@opencode-ai/core/database/database"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Snapshot } from "@/snapshot"
 import { Session } from "./session"
+import { MessageV2 } from "./message-v2"
 import { SessionID, MessageID } from "./schema"
 import { Config } from "@/config/config"
 
@@ -78,25 +80,30 @@ const layer = Layer.effect(
     const snapshot = yield* Snapshot.Service
     const events = yield* EventV2Bridge.Service
     const config = yield* Config.Service
+    const database = yield* Database.Service
 
     const computeDiff = Effect.fn("SessionSummary.computeDiff")(function* (input: { messages: SessionV1.WithParts[] }) {
-      let from: string | undefined
-      let to: string | undefined
-      for (const item of input.messages) {
-        if (!from) {
-          for (const part of item.parts) {
-            if (part.type === "step-start" && part.snapshot) {
-              from = part.snapshot
-              break
-            }
-          }
-        }
-        for (const part of item.parts) {
-          if (part.type === "step-finish" && part.snapshot) to = part.snapshot
-        }
-      }
+      const { from, to } = MessageV2.snapshotBounds((function* () {
+        for (const item of input.messages) yield* item.parts
+      })())
       if (from && to) return yield* snapshot.diffFull(from, to)
       return []
+    })
+
+    const settleTurn = Effect.fnUntraced(function* (input: {
+      sessionID: SessionID
+      messageID: MessageID
+    }) {
+      const { target, from, to } = yield* MessageV2.turnSnapshotEnvelope(input).pipe(
+        Effect.provideService(Database.Service, database), Effect.orDie,
+      )
+      // Diff ownership follows the structural V1 turn parent, so a host-owned
+      // synthetic role=user continuation may legitimately own an assistant
+      // diff. This is not a human/user attribution check.
+      if (!target) return
+      const msgDiffs = from && to ? yield* snapshot.diffFull(from, to) : []
+      target.summary = { ...target.summary, diffs: msgDiffs }
+      yield* sessions.updateMessage(target)
     })
 
     const summarize = Effect.fn("SessionSummary.summarize")(function* (input: {
@@ -113,29 +120,16 @@ const layer = Layer.effect(
       })
       yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: [] })
       if ((yield* config.get()).snapshot === false) return
-      const all = yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
-      if (!all.length) return
-
-      const messages = all.filter(
-        (m) => m.info.id === input.messageID || (m.info.role === "assistant" && m.info.parentID === input.messageID),
-      )
-      const target = messages.find((m) => m.info.id === input.messageID)
-      // Diff ownership follows the structural V1 turn parent, so a host-owned
-      // synthetic role=user continuation may legitimately own an assistant
-      // diff. This is not a human/user attribution check.
-      if (!target || target.info.role !== "user") return
-      const msgDiffs = yield* computeDiff({ messages })
-      target.info.summary = { ...target.info.summary, diffs: msgDiffs }
-      yield* sessions.updateMessage(target.info)
+      yield* settleTurn(input)
     })
 
     const diff = Effect.fn("SessionSummary.diff")(function* (input: { sessionID: SessionID; messageID?: MessageID }) {
       if (!input.messageID) return []
-      const message = (yield* sessions.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)).find(
-        (item) => item.info.id === input.messageID,
-      )
-      if (!message || message.info.role !== "user") return []
-      const diffs = message.info.summary?.diffs ?? []
+      // The selected message ID is already known. Reading the entire history
+      // on every diff inspector request hydrates unrelated tool/Part payloads.
+      const message = yield* sessions.messageInfo({ sessionID: input.sessionID, messageID: input.messageID })
+      if (!message || message.role !== "user") return []
+      const diffs = message.summary?.diffs ?? []
       return diffs.map((item) => {
         if (item.file === undefined) return item
         const file = unquoteGitPath(item.file)
@@ -157,7 +151,7 @@ export type DiffInput = Schema.Schema.Type<typeof DiffInput>
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [Session.node, Snapshot.node, EventV2Bridge.node, Config.node],
+  deps: [Session.node, Snapshot.node, EventV2Bridge.node, Config.node, Database.node],
 })
 
 export * as SessionSummary from "./summary"

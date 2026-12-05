@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { SqlitePermitObservations } from "@opencode-ai/core/database/sqlite-permit-observations"
 
 const CAPACITY = 64
 const MAX_STACK_FRAMES = 12
@@ -32,6 +33,8 @@ export interface Incident {
   readonly errorCode?: string
   readonly message: string
   readonly frames: readonly string[]
+  /** Captured AT error time, not a later stale SQL-owner guess. */
+  readonly sqlitePermitOwners?: SqlitePermitObservations.Snapshot
 }
 
 interface Store {
@@ -170,6 +173,18 @@ export function record(input: {
   readonly surfaceFingerprint?: string
 }): Incident {
   const error = errorFields(input.cause)
+  // A failed OXP history admission can finish AFTER its permit holder has
+  // released. Freeze the exact current owner in this bounded incident instead
+  // of querying SQLite when the user eventually reads diagnostics.
+  let sqlitePermitOwners: SqlitePermitObservations.Snapshot | undefined
+  if (input.phase === "activity_recording") {
+    try {
+      const captured = SqlitePermitObservations.snapshot(6)
+      if (captured.tracked > 0) sqlitePermitOwners = captured
+    } catch {
+      // Diagnostics must not mask the incident being recorded.
+    }
+  }
   const incident: Incident = Object.freeze({
     id: randomUUID(),
     at: Date.now(),
@@ -184,6 +199,7 @@ export function record(input: {
     ...(error.errorCode ? { errorCode: error.errorCode } : {}),
     message: error.message,
     frames: Object.freeze(safeFrames(error.stack)),
+    ...(sqlitePermitOwners ? { sqlitePermitOwners } : {}),
   })
   store.rows.push(incident)
   if (store.rows.length > CAPACITY) store.rows.splice(0, store.rows.length - CAPACITY)

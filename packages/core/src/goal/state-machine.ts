@@ -25,7 +25,9 @@ const transitions: Readonly<Record<Goal.Status, Readonly<Partial<Record<Action, 
     fail: "failed",
   },
   paused: { resume: "active", cancel: "cancelled", fail: "failed" },
-  blocked: { resume: "active", cancel: "cancelled", fail: "failed" },
+  // A blocked Goal may correct its blocker reason without releasing its gate.
+  // Goal.transition still enforces expectedRevision and records the self-transition.
+  blocked: { block: "blocked", resume: "active", cancel: "cancelled", fail: "failed" },
   verifying: { verification_pass: "completed", verification_fail: "active", cancel: "cancelled", fail: "failed" },
   completed: {},
   cancelled: {},

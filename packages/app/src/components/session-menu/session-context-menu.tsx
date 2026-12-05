@@ -12,11 +12,16 @@ import { useForkUsage } from "@/context/fork-usage"
 import { accountShortLabel, splitMultiAccountModelID } from "@/utils/model-account-identity"
 import { showToast } from "@/utils/toast"
 import { stopSession } from "@/utils/session-stop"
+import { resumeSession } from "@/utils/session-resume"
 import { tabSessionState } from "../titlebar-tab-state"
 import {
+  beginTitleRegeneration,
+  endTitleRegeneration,
   isTitleRegenerationPending,
   sessionApiOf,
 } from "../titlebar-tab-actions"
+import { notifySessionTabsRemoved } from "@/components/titlebar-session-events"
+import { commitSessionComposerModel } from "@/context/local"
 import { createSessionMenuModel, type SessionMenuWhere } from "./session-menu-model"
 import { createSessionTitleRegeneration } from "../session-title-regeneration"
 import type { MenuSectionDef } from "./menu-model"
@@ -222,13 +227,21 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
     const id = sessionID()
     const a = api()
     if (!id || !a) return
-    void a.pause({ sessionID: id })
+    void a.pause({ sessionID: id }).catch((error) => showToast({
+      variant: "error",
+      title: language.t("common.requestFailed"),
+      description: error instanceof Error ? error.message : String(error),
+    }))
   }
   const resume = () => {
     const id = sessionID()
     const a = api()
     if (!id || !a) return
-    void a.resume({ sessionID: id })
+    void resumeSession(a, id).catch((error) => showToast({
+      variant: "error",
+      title: language.t("common.requestFailed"),
+      description: error instanceof Error ? error.message : String(error),
+    }))
   }
   const titleRegeneration = createSessionTitleRegeneration({
     sessionID,
@@ -561,6 +574,7 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
   const groupMenuState = createMemo(() => {
     const ctx = serverCtx()
     const members = groupMembers()
+    pinVersion()
     const permissionState = props.server && permission ? permission.ensureServerState(props.server) : undefined
     const permissionMembers = members.filter((member) => !!member.directory)
     const permissionReady = permissionState?.ready() ?? false
@@ -587,8 +601,12 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
         permissionMembers.length > 0 &&
         permissionMembers.every((member) => permissionState?.isAutoAccepting(member.id, member.directory)),
       titlePending: groupTitlePending(),
+      titlesPending: members.filter((member) => isTitleRegenerationPending(member.id)).length,
+      allPinned: members.length > 0 && members.every((member) => isSessionPinned(member.id)),
     }
   })
+
+  const isUserGroup = createMemo(() => props.isGroup && groupEntry()?.kind === "user")
 
   const currentVariant = createMemo(() => props.session?.model?.variant ?? undefined)
   // The session stores an account-qualified id ("deepseek-v4.1-flash@zen-889db3308123").
@@ -673,6 +691,27 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
       const current = m.current() ?? promptFromSession(props.session)
       if (!current) return
       m.set({ providerID: current.providerID, modelID: current.modelID, variant: variant ?? null })
+      await ps.flush()
+      // A thinking-effort change is a composer model change too. Commit it
+      // through the same recent / variant handling the composer picker uses.
+      const sid = sessionID()
+      const directory = props.session?.directory
+      const ctx = serverCtx()
+      if (sid && directory && ctx) {
+        commitSessionComposerModel({
+          scope: ctx.sdk.scope,
+          directory,
+          sessionID: sid,
+          model: {
+            providerID: current.providerID,
+            modelID: current.modelID,
+            variant: current.variant ?? undefined,
+            routeIntent: current.routeIntent,
+          },
+          variant,
+          recent: true,
+        })
+      }
       showToast({ title: language.t("command.model.variant.cycle"), variant: "success" })
     })
   }
@@ -699,7 +738,7 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
     result: { total: number; succeeded: number; failed: number },
   ) =>
     showToast({
-      title: language.t(titleKey),
+      title: language.t(titleKey, { count: result.succeeded }),
       description: language.t(
         result.failed > 0 ? "sessionGroup.action.partial" : "sessionGroup.action.success",
         result.failed > 0
@@ -745,7 +784,7 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
     const current = api()
     if (!current) return
     const targets = groupMembers().filter((member) => tabSessionState(serverCtx(), member.id) === "paused")
-    runGroupMenuAction("sessionGroup.resumeAll.done", targets, (member) => current.resume({ sessionID: member.id }))
+    runGroupMenuAction("sessionGroup.resumeAll.done", targets, (member) => resumeSession(current, member.id))
   }
 
   const regenerateGroupTitle = () => {
@@ -804,6 +843,220 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
       ),
       description: language.t("sessionGroup.action.success", { count: targets.length }),
       variant: "success",
+    })
+  }
+
+  const regenerateTitlesAll = () => {
+    const current = api()
+    if (!current) return
+    const targets = groupMembers().filter((member) => !isTitleRegenerationPending(member.id))
+    runGroupMenuAction("sessionGroup.regenerateTitles.done", targets, async (member) => {
+      beginTitleRegeneration(member.id)
+      try {
+        await current.regenerateTitle({ sessionID: member.id })
+      } finally {
+        endTitleRegeneration(member.id)
+      }
+    })
+  }
+
+  const togglePinAll = () => {
+    const members = groupMembers()
+    if (members.length === 0) return
+    const pin = !groupMenuState().allPinned
+    for (const member of members) {
+      if (isSessionPinned(member.id) !== pin) toggleSessionPin(member.id)
+    }
+    setPinVersion((value) => value + 1)
+    showToast({ title: language.t(pin ? "sessionGroup.pinAll" : "sessionGroup.unpinAll"), variant: "success" })
+  }
+
+  const copyGroupId = () => {
+    const id = props.groupId
+    if (!id || typeof navigator === "undefined" || !navigator.clipboard) return
+    void navigator.clipboard
+      .writeText(id)
+      .then(() => showToast({ title: language.t("sessionGroup.copyId.done"), variant: "success" }))
+      .catch(() => showToast({ title: language.t("sessionGroup.copyId.failed"), variant: "error" }))
+  }
+
+  const exportAll = () => {
+    const ctx = serverCtx()
+    const group = groupEntry()
+    if (!ctx || !group) return
+    const ids = groupMembers().map((member) => member.id)
+    if (ids.length === 0) return
+    void holdSurface(async () => {
+      try {
+        const { fetchSessionExport, downloadSessionExport } = await loadSessionExportRuntime()
+        const exports: unknown[] = []
+        const failed: string[] = []
+        for (let i = 0; i < ids.length; i += 3) {
+          const batch = ids.slice(i, i + 3)
+          const settled = await Promise.all(
+            batch.map((id) => fetchSessionExport({ sessionID: id, client: ctx.sdk.client }).catch(() => undefined)),
+          )
+          settled.forEach((data, index) => {
+            if (data) exports.push(data)
+            else failed.push(batch[index])
+          })
+        }
+        if (exports.length === 0) throw new Error("No sessions could be exported")
+        const slug =
+          group.name
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/gi, "-")
+            .replace(/^-+|-+$/g, "") || group.id
+        const saved = await downloadSessionExport(
+          `${slug}-sessions.json`,
+          { group: { id: group.id, name: group.name }, sessions: exports },
+          platform.compressExport?.bind(platform),
+        )
+        showToast({
+          title: language.t("sessionGroup.exportAll.done", { count: exports.length }),
+          description:
+            failed.length > 0
+              ? language.t("sessionGroup.exportAll.partial", { count: exports.length, failed: failed.length })
+              : saved,
+          variant: failed.length > 0 ? "error" : "success",
+        })
+      } catch (err) {
+        showToast({
+          title: language.t("sessionGroup.exportAll.failed"),
+          description: err instanceof Error ? err.message : undefined,
+          variant: "error",
+        })
+      }
+    })
+  }
+
+  const compactAll = () => {
+    const ctx = serverCtx()
+    if (!ctx) return
+    const targets = groupMembers().filter((member) => !!promptFromSession(member.session))
+    const sessionAPI = ctx.sdk.api.session as unknown as {
+      compact: (input: { sessionID: string; model: { providerID: string; modelID: string } }) => Promise<unknown>
+    }
+    runGroupMenuAction("sessionGroup.compactAll.done", targets, (member) => {
+      const model = promptFromSession(member.session)!
+      return sessionAPI.compact({
+        sessionID: member.id,
+        model: { providerID: model.providerID, modelID: model.modelID },
+      })
+    })
+  }
+
+  const openAll = () => {
+    const server = props.server
+    if (!server) return
+    const ids = groupMembers().map((member) => member.id)
+    if (ids.length === 0) return
+    let first = true
+    for (const id of ids) {
+      const tab = tabs.addSessionTab({ server, sessionId: id })
+      if (first) {
+        tabs.select(tab)
+        first = false
+      }
+    }
+  }
+
+  const openAllInBackground = () => {
+    const server = props.server
+    if (!server) return
+    const ids = groupMembers().map((member) => member.id)
+    if (ids.length === 0) return
+    tabs.addSessionTabs({ server, sessionIds: ids })
+    showToast({ title: language.t("sessionGroup.openAllInBackground", { count: ids.length }), variant: "success" })
+  }
+
+  const selectVariantAll = (variant: string | undefined) => {
+    const ctx = serverCtx()
+    if (!ctx) return
+    const members = groupMembers().filter((member) => !!member.directory)
+    if (members.length === 0) return
+    void holdSurface(async () => {
+      const { createPromptSession } = await loadPromptRuntime()
+      if (!owner) return
+      const result = await runGroupAction(members, async (member) => {
+        const prompt = runWithOwner(owner, () =>
+          createPromptSession(ctx.sdk.scope, { dir: base64Encode(member.directory!), id: member.id }),
+        )
+        if (!prompt) throw new Error("Prompt session is unavailable")
+        await prompt.ready.promise
+        const current = prompt.model.current() ?? promptFromSession(member.session)
+        if (!current) throw new Error("Model is unavailable")
+        prompt.model.set({ providerID: current.providerID, modelID: current.modelID, variant: variant ?? null })
+        await prompt.flush()
+        // Composer parity: apply the same recent / variant handling used by the
+        // composer picker to every member, not just the prompt draft.
+        commitSessionComposerModel({
+          scope: ctx.sdk.scope,
+          directory: member.directory!,
+          sessionID: member.id,
+          model: {
+            providerID: current.providerID,
+            modelID: current.modelID,
+            variant: current.variant ?? undefined,
+            routeIntent: current.routeIntent,
+          },
+          variant,
+          recent: true,
+        })
+      })
+      showToast({
+        title: language.t("sessionGroup.variantAll.done", { count: result.succeeded }),
+        description:
+          result.failed > 0
+            ? language.t("sessionGroup.action.partial", {
+                succeeded: result.succeeded,
+                count: result.total,
+                failed: result.failed,
+              })
+            : undefined,
+        variant: result.failed > 0 ? "error" : "success",
+      })
+    })
+  }
+
+  const ungroupAll = () => {
+    const groupID = props.groupId
+    if (!groupID) return
+    const locked = new Set(groupEntry()?.sessions.filter((member) => member.locked).map((member) => member.id) ?? [])
+    const targets = groupMembers().filter((member) => !locked.has(member.id))
+    runGroupMenuAction("sessionGroup.ungroupAll.done", targets, (member) =>
+      sessionGroups.removeSessionFromGroup({ groupId: groupID, sessionId: member.id }),
+    )
+  }
+
+  const deleteGroup = () => {
+    const groupID = props.groupId
+    if (!groupID) return
+    void sessionGroups
+      .deleteGroup(groupID)
+      .then(() => showToast({ title: language.t("sessionGroup.delete.done"), variant: "success" }))
+      .catch((error: unknown) =>
+        showToast({
+          title: language.t("sessionGroup.delete"),
+          description: error instanceof Error ? error.message : undefined,
+          variant: "error",
+        }),
+      )
+  }
+
+  const archiveAll = () => {
+    const ctx = serverCtx()
+    const server = props.server
+    if (!ctx || !server) return
+    const targets = groupMembers().filter((member) => !!member.directory && member.session?.time?.archived == null)
+    runGroupMenuAction("sessionGroup.archiveAll.done", targets, async (member) => {
+      const directory = member.directory!
+      await ctx.sdk.client.session.update({
+        sessionID: member.id,
+        directory,
+        time: { archived: Date.now() },
+      })
+      notifySessionTabsRemoved({ server, directory, sessionIDs: [member.id] })
     })
   }
 
@@ -982,8 +1235,19 @@ export function SessionContextMenu(props: SessionContextMenuProps) {
         regenerateGroupTitle:
           props.isGroup && groupEntry()?.kind !== "swarm" && groupEntry() ? regenerateGroupTitle : undefined,
         changeModelAll: props.isGroup && groupMembers().some((member) => !!member.session?.directory) ? changeModel : undefined,
+        selectVariantAll: props.isGroup && serverCtx() ? selectVariantAll : undefined,
         toggleAutoAcceptAll: props.isGroup && permission ? toggleAutoAcceptAll : undefined,
         pokeAll: props.isGroup && serverCtx() ? pokeAll : undefined,
+        regenerateTitlesAll: props.isGroup && api() ? regenerateTitlesAll : undefined,
+        togglePinAll: props.isGroup ? togglePinAll : undefined,
+        copyGroupId: props.isGroup && !!props.groupId ? copyGroupId : undefined,
+        exportAll: props.isGroup && serverCtx() ? exportAll : undefined,
+        compactAll: props.isGroup && serverCtx() ? compactAll : undefined,
+        openAll: props.isGroup && !!props.server ? openAll : undefined,
+        openAllInBackground: props.isGroup && !!props.server ? openAllInBackground : undefined,
+        ungroupAll: props.isGroup && isUserGroup() ? ungroupAll : undefined,
+        deleteGroup: props.isGroup && isUserGroup() ? deleteGroup : undefined,
+        archiveAll: props.isGroup && isUserGroup() && serverCtx() ? archiveAll : undefined,
         renameGroup:
           props.isGroup && groupEntry()?.kind !== "swarm" && groupEntry() ? renameGroup : undefined,
         addSessions: props.isGroup && props.where === "group-tab" ? addSessions : undefined,

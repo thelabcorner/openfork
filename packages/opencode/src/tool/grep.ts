@@ -16,6 +16,9 @@ export const Parameters = Schema.Struct({
   include: Schema.optional(Schema.String).annotate({
     description: 'File pattern to include in the search (e.g. "*.js", "*.{ts,tsx}")',
   }),
+  syntax: Schema.optional(Schema.Literals(["literal", "regex"])).annotate({ description: "Regex by default; literal for exact text." }),
+  offset: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100000 }))).annotate({ description: "Zero-based result offset; copy nextOffset to continue the same live query." }),
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1000 }))).annotate({ description: "Maximum results (default 100)." }),
 })
 
 export const GrepTool = Tool.define(
@@ -26,14 +29,8 @@ export const GrepTool = Tool.define(
     return {
       description: DESCRIPTION,
       parameters: Parameters,
-      execute: (params: { pattern: string; path?: string; include?: string }, ctx: Tool.Context) =>
+      execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
-          const empty = {
-            title: params.pattern,
-            metadata: { matches: 0, truncated: false },
-            output: "No files found",
-            data: { matches: [] as ReadonlyArray<FileSearch.GrepRow>, total: 0, truncated: false },
-          }
           if (!params.pattern) {
             throw new Error("pattern is required")
           }
@@ -46,6 +43,7 @@ export const GrepTool = Tool.define(
               pattern: params.pattern,
               path: params.path,
               include: params.include,
+              syntax: params.syntax ?? "regex",
             },
           })
 
@@ -61,18 +59,15 @@ export const GrepTool = Tool.define(
 
           const result = yield* FileSearch.grep(
             { fs, ripgrep },
-            { path: requested, pattern: params.pattern, include: params.include, signal: ctx.abort },
+            { path: requested, pattern: params.pattern, include: params.include, literal: params.syntax === "literal", offset: params.offset, limit: params.limit, signal: ctx.abort },
           )
-          if (result.rows.length === 0) return empty
-
-          const truncated = result.truncated
           const rows = result.rows
-
-          if (rows.length === 0) return empty
-
+          const coverageIncomplete = FileSearch.incomplete(result.coverage)
+          const truncated = result.truncated || coverageIncomplete
           const total = rows.length
-          const hasMore = truncated
-          const output = [`Found ${total} matches${hasMore ? " (more matches available)" : ""}`]
+          const hasMore = result.truncated
+          const offset = params.offset ?? 0
+          const output = [total ? `Found ${total} matches${hasMore ? " (more matches available)" : ""}` : coverageIncomplete ? "No matches returned in the scanned portion" : offset > 0 ? "No further matches found at this offset" : "No files found"]
 
           let current = ""
           for (const match of rows) {
@@ -81,24 +76,31 @@ export const GrepTool = Tool.define(
               current = match.path
               output.push(`${match.path}:`)
             }
-            output.push(`  Line ${match.line}: ${match.text}`)
+            output.push(`  Line ${match.line}: ${FileSearch.previewText(match)}`)
           }
 
-          if (truncated) {
+          if (hasMore) {
             output.push("")
-            output.push("(Results truncated. Consider using a more specific path or pattern.)")
+            output.push(`(Results truncated. Use offset=${offset + total} with the same query to continue.)`)
           }
+          if (coverageIncomplete) output.push("", FileSearch.coverageNote(result.coverage))
 
           return {
             title: params.pattern,
             metadata: {
               matches: total,
               truncated,
+              coverage: result.coverage,
+              coverageIncomplete,
+              complete: !truncated,
+              offset,
+              hasMore,
+              ...(hasMore ? { nextOffset: offset + total, continuationRequiresCompletePage: true } : {}),
             },
             output: output.join("\n"),
             // Structured owner: an internal caller composes over `data` instead of
             // reparsing the model-facing rendering.
-            data: { matches: rows, total, truncated },
+            data: { matches: rows, total, truncated, coverage: result.coverage, hasMore, ...(hasMore ? { nextOffset: offset + total } : {}) },
           }
         }),
     }

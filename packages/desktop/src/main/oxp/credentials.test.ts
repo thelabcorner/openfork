@@ -2,11 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import {
-  OxpCredentialStore,
-  secureStorageCiphertextIsProtected,
-  type SecureStorageAdapter,
-} from "./credentials-store"
+import { randomUUID } from "node:crypto"
+import { OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID } from "./attachments"
+import { OxpCredentialStore, secureStorageCiphertextIsProtected, type SecureStorageAdapter } from "./credentials-store"
 
 const dirs: string[] = []
 
@@ -108,7 +106,138 @@ describe("OXP secure credential storage", () => {
     expect(await store.getStoredCloudflareRouteToken()).toBe(routeToken)
     const ciphertext = await fs.readFile(path.join(dir, "oxp-secrets.bin"))
     const persisted = await storage.decryptStringAsync(ciphertext)
-    expect(JSON.parse(persisted.result)).toMatchObject({ cloudflareTunnelToken: "cf-secret-token", cloudflareRouteToken: routeToken })
+    expect(JSON.parse(persisted.result)).toMatchObject({
+      cloudflareTunnelToken: "cf-secret-token",
+      cloudflareRouteToken: routeToken,
+    })
+  })
+
+  test("keeps legacy Cloudflare keys and public route tokens stable for the primary attachment", async () => {
+    const dir = await temp()
+    const storage = codec()
+    await seed(dir, storage, {
+      openaiApiKey: "global-openai-key",
+      cloudflareTunnelToken: "legacy-tunnel-token",
+      cloudflareRouteToken: "stable-public-route-token",
+    })
+    const store = new OxpCredentialStore(dir, storage, "win32")
+    expect(await store.getCloudflareTunnelToken(OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID)).toBe("legacy-tunnel-token")
+    expect(await store.getCloudflareRouteToken(OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID)).toBe("stable-public-route-token")
+    await store.setAttachmentCloudflareTunnelToken(OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID, "rotated-token")
+    expect(await store.getCloudflareTunnelToken()).toBe("rotated-token")
+    expect(await store.getStoredCloudflareRouteToken(OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID)).toBe(
+      "stable-public-route-token",
+    )
+    expect(await store.getOpenAiApiKey()).toBe("global-openai-key")
+    const persisted = await storage.decryptStringAsync(await fs.readFile(path.join(dir, "oxp-secrets.bin")))
+    expect(JSON.parse(persisted.result)).toEqual({
+      openaiApiKey: "global-openai-key",
+      cloudflareTunnelToken: "rotated-token",
+      cloudflareRouteToken: "stable-public-route-token",
+    })
+  })
+
+  test("isolates non-primary Cloudflare tunnel and route secrets per attachment", async () => {
+    const dir = await temp()
+    const storage = codec()
+    const store = new OxpCredentialStore(dir, storage, "win32")
+    const first = `cloudflare-${randomUUID()}`
+    const second = `cloudflare-${randomUUID()}`
+    await store.setAttachmentCloudflareTunnelToken(first, "first-token")
+    await store.setAttachmentCloudflareTunnelToken(second, "second-token")
+    const firstRoute = await store.getCloudflareRouteToken(first)
+    const secondRoute = await store.getCloudflareRouteToken(second)
+    expect(firstRoute).not.toBe(secondRoute)
+    expect(await store.getCloudflareTunnelToken(first)).toBe("first-token")
+    expect(await store.getCloudflareTunnelToken(second)).toBe("second-token")
+    expect(await store.getStoredCloudflareRouteToken(first)).toBe(firstRoute)
+    expect(await store.getStoredCloudflareRouteToken(second)).toBe(secondRoute)
+    const persisted = await storage.decryptStringAsync(await fs.readFile(path.join(dir, "oxp-secrets.bin")))
+    expect(JSON.parse(persisted.result)).toEqual({
+      [`cloudflareTunnelToken:${first}`]: "first-token",
+      [`cloudflareRouteToken:${first}`]: firstRoute,
+      [`cloudflareTunnelToken:${second}`]: "second-token",
+      [`cloudflareRouteToken:${second}`]: secondRoute,
+    })
+    await store.deleteAttachmentCredentials(first)
+    expect(await store.getCloudflareTunnelToken(first)).toBeNull()
+    expect(await store.getStoredCloudflareRouteToken(first)).toBeNull()
+    expect(await store.getCloudflareTunnelToken(second)).toBe("second-token")
+    expect(await store.getStoredCloudflareRouteToken(second)).toBe(secondRoute)
+  })
+
+  test("deleting primary Cloudflare credentials preserves siblings and the global OpenAI key", async () => {
+    const dir = await temp()
+    const storage = codec()
+    await seed(dir, storage, {
+      openaiApiKey: "global-openai-key",
+      cloudflareTunnelToken: "primary-token",
+      cloudflareRouteToken: "primary-route",
+    })
+    const store = new OxpCredentialStore(dir, storage, "win32")
+    const secondary = `cloudflare-${randomUUID()}`
+    await store.setAttachmentCloudflareTunnelToken(secondary, "secondary-token")
+    const secondaryRoute = await store.getCloudflareRouteToken(secondary)
+    await store.deleteAttachmentCredentials(OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID)
+    expect(await store.getCloudflareTunnelToken()).toBeNull()
+    expect(await store.getStoredCloudflareRouteToken()).toBeNull()
+    expect(await store.getCloudflareTunnelToken(secondary)).toBe("secondary-token")
+    expect(await store.getStoredCloudflareRouteToken(secondary)).toBe(secondaryRoute)
+    expect(await store.getOpenAiApiKey()).toBe("global-openai-key")
+  })
+
+  test("clearing an attachment tunnel token preserves its stable route token", async () => {
+    const dir = await temp()
+    const store = new OxpCredentialStore(dir, codec(), "win32")
+    const attachmentID = `cloudflare-${randomUUID()}`
+    await store.setAttachmentCloudflareTunnelToken(attachmentID, "temporary-token")
+    const routeToken = await store.getCloudflareRouteToken(attachmentID)
+    await store.setAttachmentCloudflareTunnelToken(attachmentID, "")
+    expect(await store.hasCloudflareTunnelToken(attachmentID)).toBe(false)
+    expect(await store.getStoredCloudflareRouteToken(attachmentID)).toBe(routeToken)
+    await expect(store.getCloudflareTunnelToken("openai-primary")).rejects.toThrow(/attachment ID/)
+  })
+
+  test("atomically restores deleted attachment credentials while preserving siblings and unknown fields", async () => {
+    const dir = await temp()
+    const storage = codec()
+    const secondary = `cloudflare-${randomUUID()}`
+    await seed(dir, storage, {
+      openaiApiKey: "global-openai-key",
+      cloudflareTunnelToken: "primary-token",
+      cloudflareRouteToken: "primary-route",
+      [`cloudflareTunnelToken:${secondary}`]: "secondary-token",
+      [`cloudflareRouteToken:${secondary}`]: "secondary-route",
+      futureField: "keep-me",
+    })
+    const store = new OxpCredentialStore(dir, storage, "win32")
+    await store.deleteAttachmentCredentials(OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID)
+    await store.restoreAttachmentCredentials(OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID, {
+      tunnelToken: "primary-token",
+      routeToken: "primary-route",
+    })
+    expect(await store.getCloudflareTunnelToken()).toBe("primary-token")
+    expect(await store.getStoredCloudflareRouteToken()).toBe("primary-route")
+    expect(await store.getCloudflareTunnelToken(secondary)).toBe("secondary-token")
+    expect(await store.getStoredCloudflareRouteToken(secondary)).toBe("secondary-route")
+    expect(await store.getOpenAiApiKey()).toBe("global-openai-key")
+    await store.deleteAttachmentCredentials(secondary)
+    await store.restoreAttachmentCredentials(secondary, {
+      tunnelToken: "secondary-token",
+      routeToken: "secondary-route",
+    })
+    expect(await store.getCloudflareTunnelToken(secondary)).toBe("secondary-token")
+    expect(await store.getStoredCloudflareRouteToken(secondary)).toBe("secondary-route")
+    await store.restoreAttachmentCredentials(secondary, { tunnelToken: null, routeToken: null })
+    expect(await store.getCloudflareTunnelToken(secondary)).toBeNull()
+    expect(await store.getStoredCloudflareRouteToken(secondary)).toBeNull()
+    const persisted = await storage.decryptStringAsync(await fs.readFile(path.join(dir, "oxp-secrets.bin")))
+    expect(JSON.parse(persisted.result)).toEqual({
+      openaiApiKey: "global-openai-key",
+      cloudflareTunnelToken: "primary-token",
+      cloudflareRouteToken: "primary-route",
+      futureField: "keep-me",
+    })
   })
 
   test("purges the rejected generic credential registry while preserving the purpose-specific OpenAI key", async () => {
@@ -167,6 +296,12 @@ describe("OXP secure credential storage", () => {
 
     expect(await store.getOpenAiApiKey()).toBeNull()
     await expect(store.setOpenAiApiKey("replacement")).rejects.toThrow(/refusing to overwrite/i)
+    await expect(
+      store.restoreAttachmentCredentials(OXP_CLOUDFLARE_PRIMARY_ATTACHMENT_ID, {
+        tunnelToken: "restored-tunnel-token",
+        routeToken: "restored-route-token",
+      }),
+    ).rejects.toThrow(/refusing to overwrite/i)
     expect(await fs.readFile(file)).toEqual(original)
     expect(unreadable).toBeGreaterThan(0)
   })

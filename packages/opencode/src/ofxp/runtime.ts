@@ -29,7 +29,7 @@ const SURFACE_DESCRIPTOR = Object.freeze({
   wire: 1,
   bootstrap: ["hello", "pair.offer"],
   application: ["root.list", "capability.list", "capability.describe", "capability.call", "receipt.get"],
-  planes: ["augmentation", "supervision", "delegation", "messaging"],
+  capabilityPlanes: ["augmentation", "supervision"],
 })
 
 export const SURFACE_FINGERPRINT = `sha256:${createHash("sha256")
@@ -400,7 +400,7 @@ const layer = Layer.effect(
               pairing: true,
               capabilityExchange: true,
               messaging: false,
-              supervision: false,
+              supervision: true,
               delegation: false,
             },
           }

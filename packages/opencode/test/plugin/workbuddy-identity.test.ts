@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { resolveWorkBuddyIdentity, workBuddyClientHeaders, workBuddyUserAgent } from "@/plugin/workbuddy-identity"
+import { installedCliVersion, resolveWorkBuddyIdentity, workBuddyClientHeaders, workBuddyUserAgent } from "@/plugin/workbuddy-identity"
 import {
   upstreamConversationHeaders,
   upstreamGetHeaders,
@@ -23,6 +23,11 @@ function cred(overrides: Partial<Credential> = {}): Credential {
 }
 
 describe("WorkBuddy first-party identity", () => {
+  test("modern installed @genie/agent-cli manifest wins over a stale fallback", () => {
+    expect(installedCliVersion({ name: "@genie/agent-cli", version: "2.165.0" })).toBe("2.165.0")
+    expect(installedCliVersion({ dependencies: { "@tencent-ai/codebuddy-code": { version: "2.137.1" } } })).toBe("2.137.1")
+    expect(installedCliVersion({ name: "unrelated-package", version: "99.0.0" })).toBeUndefined()
+  })
   test("UA matches the official composition and never self-brands", () => {
     const ua = workBuddyUserAgent()
     expect(/^WorkBuddy\/\d+\.\d+\.\d+ WorkBuddy AI\/\d+\.\d+\.\d+ CLI\/\d+\.\d+\.\d+$/.test(ua)).toBe(true)

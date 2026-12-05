@@ -18,7 +18,9 @@ import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { ScrollView } from "@opencode-ai/ui/scroll-view"
 import { useLanguage } from "@/context/language"
 import { useSettings } from "@/context/settings"
+import { continuousSupervisionEnabled } from "@/context/continuous-supervision-default"
 import { useServerSync } from "@/context/server-sync"
+import { showToast } from "@/utils/toast"
 import { DEFAULT_PROMPT as DEFAULT_PROMPT_REVISOR } from "@opencode-ai/core/prompt-revisor-prompt"
 import { DEFAULT_PROMPT as DEFAULT_AUDITOR_PROMPT } from "@opencode-ai/core/goal/auditor-prompt"
 import { DEFAULT_PROMPT as DEFAULT_TITLE_PROMPT, GENERATED_TITLE_TOOL } from "@opencode-ai/core/session/title-prompt"
@@ -26,6 +28,12 @@ import { SettingsListV2 } from "./parts/list"
 import { SettingsModelCatalogScope } from "./parts/model-catalog-scope"
 import { SettingsModelPickerV2 } from "./parts/model-picker"
 import { SettingsRowV2 } from "./parts/row"
+import {
+  autoCompactionPatch,
+  backgroundCompactionPatch,
+  backgroundCompactionState,
+  type BackgroundCompactionConfig,
+} from "./background-compaction-settings"
 import "./settings-v2.css"
 import "./special-agents.css"
 
@@ -83,6 +91,11 @@ const specialAgentTopology = [
     icon: "warning",
     label: "settings.general.section.spadAuditor",
     role: "settings.specialAgents.role.guardrail",
+  },
+  {
+    icon: "shield-check",
+    label: "settings.general.section.continuousSupervision",
+    role: "settings.specialAgents.role.supervision",
   },
   {
     icon: "compact",
@@ -756,11 +769,101 @@ const SpadAuditorSection: Component = () => {
   )
 }
 
+const ContinuousSupervisionSection: Component = () => {
+  const language = useLanguage()
+  const settings = useSettings()
+  const serverSync = useServerSync()
+  const current = () => settings.general.continuousSupervision()
+  // Missing local preference follows the built-in default; an explicit false
+  // still opts out and is preserved across restarts.
+  const enabled = () => continuousSupervisionEnabled(current())
+
+  const setEnabled = (value: boolean) => {
+    const next = current() ?? {}
+    settings.general.setContinuousSupervision({ ...next, enabled: value })
+    void serverSync().updateConfig({
+      experimental: {
+        continuous_supervision: value,
+      },
+    } as unknown as Record<string, unknown>)
+  }
+
+  const selectModel = (model: { providerID: string; modelID: string } | undefined) => {
+    const next = current() ?? {}
+    settings.general.setContinuousSupervision({ ...next, model })
+    void serverSync().updateConfig({
+      experimental: {
+        continuous_supervision: enabled(),
+        continuous_supervision_model: model ? `${model.providerID}/${model.modelID}` : undefined,
+      },
+    } as unknown as Record<string, unknown>)
+  }
+
+  return (
+    <SpecialAgentCard
+      icon="shield-check"
+      title={language.t("settings.general.section.continuousSupervision")}
+      role={language.t("settings.specialAgents.role.supervision")}
+      description={language.t("settings.specialAgents.continuousSupervision.description")}
+    >
+      <SettingsListV2>
+        <SettingsRowV2
+          title={language.t("settings.general.row.continuousSupervisionEnabled.title")}
+          description={language.t("settings.general.row.continuousSupervisionEnabled.description")}
+        >
+          <Switch checked={enabled()} onChange={setEnabled} />
+        </SettingsRowV2>
+        <SettingsRowV2
+          title={language.t("settings.general.row.continuousSupervisionModel.title")}
+          description={language.t("settings.general.row.continuousSupervisionModel.description")}
+        >
+          <SettingsModelPickerV2
+            action="settings-continuous-supervision-model"
+            value={current()?.model}
+            defaultLabel={language.t("settings.general.row.continuousSupervisionModel.default")}
+            onChange={selectModel}
+          />
+        </SettingsRowV2>
+      </SettingsListV2>
+    </SpecialAgentCard>
+  )
+}
+
 const CompactionSection: Component = () => {
   const language = useLanguage()
   const dialog = useDialog()
   const settings = useSettings()
   const serverSync = useServerSync()
+  const [savingCompaction, setSavingCompaction] = createSignal<"auto" | "background" | undefined>()
+  // The generated SDK type predates the V1 experimental flag, but the server
+  // config schema and endpoint already accept and return it.
+  const background = () => backgroundCompactionState(serverSync().data.config as BackgroundCompactionConfig)
+  const setCompactionOption = async (kind: "auto" | "background", enabled: boolean) => {
+    if (savingCompaction()) return
+    if (kind === "auto" && background().available === enabled) return
+    if (kind === "background" && ((!background().available && enabled) || background().enabled === enabled)) return
+    setSavingCompaction(kind)
+    try {
+      const result = await serverSync().updateConfig(
+        (kind === "auto" ? autoCompactionPatch(enabled) : backgroundCompactionPatch(enabled)) as unknown as Record<string, unknown>,
+      )
+      // Some SDK transports return a typed error result instead of rejecting.
+      if (result.error) throw result.error
+      // Read back the canonical server response immediately; bootstrap also
+      // refetches, but relying on its timing makes the switch briefly lie.
+      if (result.data) serverSync().set("config", result.data)
+    } catch (error) {
+      showToast({
+        variant: "error",
+        title: language.t(
+          kind === "auto" ? "settings.general.row.autoCompaction.error" : "settings.general.row.backgroundCompaction.error",
+        ),
+        description: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      setSavingCompaction(undefined)
+    }
+  }
   const selectCompactionModel =
     (tier: "small" | "medium" | "large") => (model: { providerID: string; modelID: string } | undefined) => {
       const next = settings.general.compaction() ?? {}
@@ -790,6 +893,38 @@ const CompactionSection: Component = () => {
       description={language.t("settings.specialAgents.compaction.description")}
     >
       <SettingsListV2>
+        <SettingsRowV2
+          title={language.t("settings.general.row.autoCompaction.title")}
+          description={language.t("settings.general.row.autoCompaction.description")}
+        >
+          <Switch
+            checked={background().available}
+            disabled={!!savingCompaction()}
+            onChange={(value) => void setCompactionOption("auto", value)}
+            hideLabel
+          >
+            {language.t("settings.general.row.autoCompaction.title")}
+          </Switch>
+        </SettingsRowV2>
+        <SettingsRowV2
+          title={language.t("settings.general.row.backgroundCompaction.title")}
+          description={
+            <span>
+              {language.t("settings.general.row.backgroundCompaction.description")}
+              {!background().available && ` ${language.t("settings.general.row.backgroundCompaction.requiresAuto")}`}
+              {savingCompaction() === "background" && ` ${language.t("settings.general.row.backgroundCompaction.saving")}`}
+            </span>
+          }
+        >
+          <Switch
+            checked={background().enabled}
+            disabled={!!savingCompaction() || !background().canToggle}
+            onChange={(value) => void setCompactionOption("background", value)}
+            hideLabel
+          >
+            {language.t("settings.general.row.backgroundCompaction.title")}
+          </Switch>
+        </SettingsRowV2>
         <SettingsRowV2
           title={language.t("settings.general.row.compactionModel.small.title")}
           description={language.t("settings.general.row.compactionModel.small.description")}
@@ -897,6 +1032,7 @@ export const SettingsSpecialAgentsV2: Component = () => {
             <PromptRevisionSection />
             <AuditorSection />
             <SpadAuditorSection />
+            <ContinuousSupervisionSection />
             <CompactionSection />
           </div>
         </SettingsModelCatalogScope>

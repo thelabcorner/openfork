@@ -17,13 +17,9 @@ import type {
   VisualProjectContext,
   WireGuestTabState,
 } from "../main/browser/contracts"
-import type { OxpDesktopState } from "../main/oxp/contracts"
+import type { OxpAttachmentSaveInput, OxpDesktopState } from "../main/oxp/contracts"
 import type { OxpLifecycle } from "../main/oxp/config"
-import type {
-  SidecarOxpAgentCatalog,
-  SidecarOxpGrant,
-  SidecarOxpModelSelection,
-} from "../main/sidecar-protocol"
+import type { SidecarOxpAgentCatalog, SidecarOxpGrant, SidecarOxpModelSelection } from "../main/sidecar-protocol"
 import type { SidecarLivenessEvent } from "../main/sidecar-liveness"
 import type { SidecarControlFetchInput } from "@opencode-ai/app/sidecar-control-request"
 export type { BrowserAnnotationResult } from "../main/browser/contracts"
@@ -77,19 +73,19 @@ export type OxpAPI = {
   subscribe: (cb: (state: OxpDesktopState) => void) => Promise<() => void>
   setEnabled: (enabled: boolean) => Promise<OxpDesktopState>
   setGrant: (patch: Partial<SidecarOxpGrant>) => Promise<OxpDesktopState>
-  setWorkerDefaultModel: (
-    model?: SidecarOxpModelSelection,
-  ) => Promise<OxpDesktopState>
+  setWorkerDefaultModel: (model?: SidecarOxpModelSelection) => Promise<OxpDesktopState>
   listWorkerAgents: (rootID: string) => Promise<SidecarOxpAgentCatalog>
-  setWorkerDefaultAgent: (
-    rootID: string,
-    agent?: string,
-  ) => Promise<OxpDesktopState>
+  setWorkerDefaultAgent: (rootID: string, agent?: string) => Promise<OxpDesktopState>
   addRoot: () => Promise<OxpDesktopState>
   syncProjectRoots: (paths: string[]) => Promise<OxpDesktopState>
   renameRoot: (rootID: string, alias: string) => Promise<OxpDesktopState>
   removeRoot: (rootID: string) => Promise<OxpDesktopState>
   revealRoot: (rootID: string) => Promise<boolean>
+  saveAttachment: (input: OxpAttachmentSaveInput) => Promise<OxpDesktopState>
+  clearAttachmentSecret: (attachmentID: string) => Promise<OxpDesktopState>
+  deleteAttachment: (attachmentID: string) => Promise<OxpDesktopState>
+  connectAttachment: (attachmentID: string) => Promise<OxpDesktopState>
+  disconnectAttachment: (attachmentID: string) => Promise<OxpDesktopState>
   setTunnelID: (value: string) => Promise<OxpDesktopState>
   setCloudflareHostname: (value: string) => Promise<OxpDesktopState>
   setCloudflareTunnelToken: (value: string) => Promise<OxpDesktopState>
@@ -133,8 +129,18 @@ export type BrowserAPI = {
   openTab: (url: string, opts?: { activate?: boolean; newTab?: boolean }) => Promise<{ tabId: string }>
   activateTab: (tabId: string) => Promise<BrowserState>
   closeTab: (tabId: string) => Promise<{ closed: boolean }>
-  registerWebview: (runtimeTabId: string, webContentsId: number, generation: number, lifecycleGeneration: number) => Promise<{ ok: true }>
-  unregisterWebview: (runtimeTabId: string, webContentsId: number | undefined, generation: number | undefined, lifecycleGeneration: number) => Promise<{ ok: true }>
+  registerWebview: (
+    runtimeTabId: string,
+    webContentsId: number,
+    generation: number,
+    lifecycleGeneration: number,
+  ) => Promise<{ ok: true }>
+  unregisterWebview: (
+    runtimeTabId: string,
+    webContentsId: number | undefined,
+    generation: number | undefined,
+    lifecycleGeneration: number,
+  ) => Promise<{ ok: true }>
   getGuestPreloadPath: () => Promise<string>
   assignTab: (tabId: string, owner: HostOwner) => Promise<{ tabId: string; owner: HostOwner }>
   closeRange: (tabId: string, mode: "left" | "right" | "others" | "all") => Promise<{ closed: string[] }>
@@ -156,12 +162,27 @@ export type BrowserAPI = {
   startAnnotation: (tabId: string) => Promise<BrowserAnnotationResult | null>
   cancelAnnotation: (tabId: string) => Promise<void>
   visualHistory: (context: VisualProjectContext, input?: VisualHistoryInput) => Promise<VisualHistoryOutput["history"]>
-  visualArtifact: (context: VisualProjectContext, input: VisualArtifactInput) => Promise<VisualArtifactOutput["artifact"]>
-  visualArtifactPreview: (context: VisualProjectContext, input: VisualArtifactInput) => Promise<VisualArtifactPreview | null>
-  visualApproveRun: (context: VisualProjectContext, runId: string, expected: VisualApprovalExpectation) => Promise<VisualApprovalOutput>
+  visualArtifact: (
+    context: VisualProjectContext,
+    input: VisualArtifactInput,
+  ) => Promise<VisualArtifactOutput["artifact"]>
+  visualArtifactPreview: (
+    context: VisualProjectContext,
+    input: VisualArtifactInput,
+  ) => Promise<VisualArtifactPreview | null>
+  visualApproveRun: (
+    context: VisualProjectContext,
+    runId: string,
+    expected: VisualApprovalExpectation,
+  ) => Promise<VisualApprovalOutput>
 }
 
 export type ElectronAPI = {
+  supervisionCompletionLocalAvailable: (serverURL: string) => Promise<boolean>
+  supervisionConfirmCompletion: (
+    serverURL: string,
+    intent: import("../main/completion-control-contract").CompletionIntent,
+  ) => Promise<import("../main/completion-confirmation").CompletionConfirmationResult>
   sidecarControlFetch: (
     requestID: string,
     input: SidecarControlFetchInput,

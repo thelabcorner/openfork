@@ -12,6 +12,7 @@ export const UsagePaths = {
   modelProfile: "/usage/model-profile",
   pricingCatalog: "/usage/pricing-catalog",
   sessionContext: "/usage/session/:sessionID/context",
+  sessionUsage: "/usage/session/:sessionID/usage",
 } as const
 
 export const UsageSummaryQuery = Schema.Struct({
@@ -82,6 +83,20 @@ export const UsageApi = HttpApi.make("usage").add(
           summary: "Get authoritative session context analytics",
           description:
             "Return a bootstrap-free session context snapshot from durable scalar projections plus the bounded live telemetry overlay. Never hydrates conversation history into the client.",
+        }),
+      ),
+    )
+    .add(
+      HttpApiEndpoint.get("sessionUsage", UsagePaths.sessionUsage, {
+        params: { sessionID: Schema.String },
+        success: described(Usage.SessionUsageProjection, "Compact session usage projection"),
+        error: [ApiNotFoundError],
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "usage.sessionUsage",
+          summary: "Get compact session usage for ACP",
+          description:
+            "Return one exact cumulative session cost from the V1 producer aggregate plus the latest assistant identity/tokens resolved with bounded newest-first indexed message metadata. Never hydrates message Parts or conversation history.",
         }),
       ),
     )

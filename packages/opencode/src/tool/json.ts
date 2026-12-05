@@ -5,8 +5,10 @@ import { createTwoFilesPatch } from "diff"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { InstanceState } from "@/effect/instance-state"
 import { JsonEngine } from "@/json/engine"
-import { assertExternalDirectoryEffect } from "./external-directory"
+import { assertExternalDirectoryEffect, resolvePermissionPath } from "./external-directory"
 import { trimDiff } from "./edit"
+import { atomicWrite } from "./edit/commit"
+import { withLock } from "./file-lock"
 import * as Tool from "./tool"
 import DESCRIPTION from "./json.txt"
 
@@ -17,6 +19,7 @@ type JsonInput = {
   readonly source: string
   readonly abs: string
   readonly rel: string
+  readonly requested?: string
 }
 
 const readJsonInput = Effect.fn("JsonTool.readInput")(function* (
@@ -32,8 +35,8 @@ const readJsonInput = Effect.fn("JsonTool.readInput")(function* (
     return { raw, source: "jsonText", abs: "", rel: "" } satisfies JsonInput
   }
   if (!filePath) throw new Error("Either filePath or jsonText is required")
-  const abs = path.isAbsolute(filePath) ? filePath : path.join(instance.directory, filePath)
-  const normalized = process.platform === "win32" ? FSUtil.normalizePath(abs) : abs
+  const abs = path.resolve(instance.directory, FSUtil.windowsPath(filePath))
+  const normalized = yield* Effect.promise(() => resolvePermissionPath(abs))
   const rel = path.relative(instance.worktree, normalized)
   yield* ctx.ask({ permission: "read", patterns: [rel], always: [rel], metadata: { filepath: normalized } })
   yield* assertExternalDirectoryEffect(ctx, normalized, { kind: "file" })
@@ -46,16 +49,19 @@ const readJsonInput = Effect.fn("JsonTool.readInput")(function* (
     source: "file",
     abs: normalized,
     rel: rel.split(path.sep).join("/"),
+    requested: abs,
   } satisfies JsonInput
 })
 
 const writeJson = Effect.fn("JsonTool.write")(function* (
+  afs: FSUtil.Interface,
   ctx: Tool.Context,
   input: JsonInput,
   before: Uint8Array,
   after: string | Uint8Array,
+  maxBytes: number,
 ) {
-  const beforePreview = Buffer.from(before).toString("base64").slice(0, 64)
+  const beforePreview = typeof after === "string" ? Buffer.from(before).toString("utf8") : Buffer.from(before).toString("base64").slice(0, 64)
   const afterPreview =
     typeof after === "string" ? after : Buffer.from(after).toString("base64").slice(0, 64)
   yield* ctx.ask({
@@ -67,12 +73,24 @@ const writeJson = Effect.fn("JsonTool.write")(function* (
       diff: trimDiff(createTwoFilesPatch(input.rel, input.rel, beforePreview, afterPreview)),
     },
   })
-  yield* Effect.promise(() => fs.writeFile(input.abs, after))
+  yield* withLock(input.abs, Effect.gen(function* () {
+    const conflict = () => new Error(`JSON file ${input.rel} changed while approval was pending. Nothing was written; re-read and reissue the operation.`)
+    if (ctx.abort.aborted) throw new Error("JSON write cancelled before commit; nothing was written.")
+    const canonical = yield* Effect.promise(() => resolvePermissionPath(input.requested ?? input.abs))
+    if (path.relative(input.abs, canonical) !== "") throw conflict()
+    const stat = yield* Effect.promise(() => fs.stat(input.abs).catch(() => undefined))
+    if (!stat?.isFile() || stat.size > maxBytes || stat.size !== before.byteLength) throw conflict()
+    const latest = yield* Effect.promise(() => fs.readFile(input.abs))
+    if (!latest.equals(Buffer.from(before))) throw conflict()
+    if (ctx.abort.aborted) throw new Error("JSON write cancelled before commit; nothing was written.")
+    yield* atomicWrite(afs, input.abs, after)
+  }))
 })
 
-export const JsonTool = Tool.define<typeof Parameters, JsonEngine.Metadata, never>(
+export const JsonTool = Tool.define<typeof Parameters, JsonEngine.Metadata, FSUtil.Service>(
   "json",
   Effect.gen(function* () {
+    const afs = yield* FSUtil.Service
     return {
       exposure: "lazy" as const,
       description: DESCRIPTION,
@@ -117,7 +135,7 @@ export const JsonTool = Tool.define<typeof Parameters, JsonEngine.Metadata, neve
 
           const result = JsonEngine.execute(params, document, compareDocument)
           if (result.write && input.abs) {
-            yield* writeJson(ctx, input, input.raw, result.write.content)
+            yield* writeJson(afs, ctx, input, input.raw, result.write.content, currentLimits.maxBytes)
           }
           const { write: _write, ...toolResult } = result
           return toolResult

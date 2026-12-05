@@ -36,6 +36,10 @@ export const add = Effect.fn("SwarmTaskBatch.add")(function* (
     readonly swarmID: Swarm.ID
     readonly createdByMemberID: Swarm.MemberID
     readonly tasks: readonly DelegateTask[]
+    /** Authenticated native coordinator Session, never supplied by the task author. */
+    readonly attachmentSourceSessionID?: string
+    /** Host-owned validation of exact handles before committing any new task. */
+    readonly validateAttachmentSelection?: (handles: readonly string[]) => Effect.Effect<string | undefined, unknown>
     readonly beforeWrite?: () => Effect.Effect<void, unknown>
   },
 ) {
@@ -56,8 +60,12 @@ export const add = Effect.fn("SwarmTaskBatch.add")(function* (
     else if (!task.title.trim()) fail(index, key, "Task title is required.")
     else if (task.reservedMemberName !== undefined && !memberByName.has(task.reservedMemberName.trim()))
       fail(index, key, "Unknown managed worker: " + task.reservedMemberName)
-    else if (task.attachments?.length)
-      fail(index, key, "Attachment handles require initial delegate with an authorized coordinator manifest.")
+    else if (Object.prototype.hasOwnProperty.call(task.metadata ?? {}, "attachments"))
+      fail(index, key, "attachments is reserved host metadata; use the task's attachments handles field.")
+    else if (task.attachments?.length && !input.attachmentSourceSessionID)
+      fail(index, key, "Staged attachments require the authenticated native coordinator Session; connector-only or forced callers cannot select them.")
+    else if (task.attachments?.length && (task.attachments.length > 16 || task.attachments.some((handle) => !handle.trim())))
+      fail(index, key, "Select 1-16 nonempty attachment handles.")
     else entries.set(key, { task, index, id: stableID(input.swarmID, key) })
   }
 
@@ -101,8 +109,21 @@ export const add = Effect.fn("SwarmTaskBatch.add")(function* (
   for (const [key, entry] of entries)
     if (!reachable.has(key)) fail(entry.index, key, "Cycle or dependency on a cycle.")
 
+  function taskMetadata(task: DelegateTask) {
+    return task.attachments?.length
+      ? {
+          ...(task.metadata ?? {}),
+          attachments: {
+            sourceSessionID: input.attachmentSourceSessionID!,
+            handles: [...task.attachments],
+          },
+        }
+      : task.metadata
+  }
+
   const matches = Effect.fn("SwarmTaskBatch.matches")(function* (task: Swarm.Task, key: string) {
     const requested = entries.get(key)!.task
+    const metadata = taskMetadata(requested)
     const actual = yield* service.dependencies(task.id)
     const expected = (deps.get(key) ?? []).map((d) => ({
       dependsOnTaskID: stableID(input.swarmID, d.key), requirement: d.requirement,
@@ -115,7 +136,7 @@ export const add = Effect.fn("SwarmTaskBatch.add")(function* (
       task.createdByMemberID === input.createdByMemberID &&
       task.reservedMemberID === (requested.reservedMemberName ? memberByName.get(requested.reservedMemberName.trim())?.id : undefined) &&
       isDeepStrictEqual(task.acceptance, requested.acceptance ?? { criteria: [] }) &&
-      isDeepStrictEqual(task.metadata, requested.metadata ?? {}) &&
+      isDeepStrictEqual(task.metadata, metadata ?? {}) &&
       isDeepStrictEqual(
         actual.map((d) => ({ dependsOnTaskID: d.dependsOnTaskID, requirement: d.requirement })).sort(byID),
         expected.sort(byID),
@@ -138,8 +159,18 @@ export const add = Effect.fn("SwarmTaskBatch.add")(function* (
         : { key, index: entry.index, status: "failed", taskId: entry.id, reason: "Stable task key already exists with different intent." })
       continue
     }
+    if (entry.task.attachments?.length) {
+      const problem = input.validateAttachmentSelection
+        ? yield* input.validateAttachmentSelection(entry.task.attachments)
+        : "Attachment source is not verified by this host adapter."
+      if (problem) {
+        fail(entry.index, key, problem)
+        continue
+      }
+    }
     if (input.beforeWrite) yield* input.beforeWrite()
     const task = entry.task
+    const metadata = taskMetadata(task)
     const attempted = yield* service.createTask({
       swarmID: input.swarmID, id: entry.id,
       allowedStatuses: ["active", "paused"],
@@ -149,7 +180,7 @@ export const add = Effect.fn("SwarmTaskBatch.add")(function* (
       createdByMemberID: input.createdByMemberID,
       ...(task.reservedMemberName === undefined ? {} : { reservedMemberID: memberByName.get(task.reservedMemberName.trim())!.id }),
       ...(task.acceptance === undefined ? {} : { acceptance: task.acceptance }),
-      ...(task.metadata === undefined ? {} : { metadata: task.metadata }),
+      ...(metadata === undefined ? {} : { metadata }),
       dependencies: (deps.get(key) ?? []).map((d) => ({ taskID: stableID(input.swarmID, d.key), requirement: d.requirement })),
     }).pipe(
       Effect.map((created) => ({ ok: true as const, created })),

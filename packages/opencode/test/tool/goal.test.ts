@@ -17,7 +17,6 @@ const detail = {
     status: "active",
   },
   criteria: [],
-  steps: [],
 } as any
 
 const goal = Layer.succeed(
@@ -149,6 +148,48 @@ describe("tool.goal", () => {
       expect(captured[0]).toMatchObject({
         userMessageID: "msg_goal_mention_request",
         userText: "create a @goal and start working on implementing the plan e2e.",
+      })
+      expect(GoalCreationPolicy.authorize(captured[0]).allowed).toBe(true)
+    }),
+  )
+
+  it.effect("passes a trusted agent-originated Goal instruction as delegated provenance", () =>
+    Effect.gen(function* () {
+      captured.length = 0
+      const info = yield* GoalTool
+      const tool = yield* info.init()
+      const ctx: Tool.Context = {
+        sessionID: SessionID.make("ses_goal_v1"),
+        messageID: MessageID.make("msg_goal_v1_assistant_agent"),
+        callID: "call_goal_agent",
+        agent: "build",
+        abort: AbortSignal.any([]),
+        messages: [
+          {
+            info: {
+              id: MessageID.make("msg_agent_instruction"),
+              role: "user",
+              provenance: { owner: "host", source: "agent.goal-instruction", ref: "ses_parent_peer" },
+            },
+            parts: [{ type: "text", text: "Create a Goal to implement the agent-directed plan", synthetic: true }],
+          },
+        ] as any,
+        metadata: () => Effect.void,
+        ask: () => Effect.void,
+      }
+
+      yield* tool.execute(
+        { objective: "Implement the agent-directed plan" },
+        ctx,
+      )
+
+      expect(captured).toHaveLength(1)
+      expect(captured[0]).toMatchObject({
+        userMessageID: "msg_agent_instruction",
+        delegated: {
+          source: { kind: "agent", actorRef: "ses_parent_peer", instructionMessageID: "msg_agent_instruction" },
+          instructionText: "Create a Goal to implement the agent-directed plan",
+        },
       })
       expect(GoalCreationPolicy.authorize(captured[0]).allowed).toBe(true)
     }),

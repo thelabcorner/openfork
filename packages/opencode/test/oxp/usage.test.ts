@@ -107,6 +107,7 @@ const fakeUsage = Layer.succeed(
     workload: (request) => Effect.sync(() => { events.push("workload"); workloadCalls.push(request); duringWorkload?.(); return workloadFixture as Usage.WorkloadSnapshot }),
     modelProfile: () => Effect.die("usage test must not read global model profile"),
     pricingCatalog: () => Effect.die("usage test must not read global pricing"),
+    sessionUsage: (id) => Effect.die("usage test must not read session usage for " + id),
     recordMaintenance: () => Effect.die("usage test must not record maintenance"),
     sessionContext: (id) =>
       Effect.sync(() => {

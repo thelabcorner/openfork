@@ -25,6 +25,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Ofxp } from "@opencode-ai/schema/ofxp"
 import { OfxpRoot } from "@/ofxp/root"
 import { OfxpSessionSearch } from "@/ofxp/supervision/session-search"
+import { RecoveryBudget } from "@/session/recovery-budget"
 import { tmpdir } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
@@ -249,8 +250,17 @@ describe("OFXP Session search supervision adapter", () => {
       // This fixture writes PartTable directly, bypassing the producer.
       yield* SessionSearch.repairChunk(db, { maxRows: 32 })
 
+      let scanLeases = 0
       const result = yield* OfxpSessionSearch.execute(
-        { db, peers, roots },
+        {
+          db,
+          peers,
+          roots,
+          withScanDb: (read) => {
+            scanLeases++
+            return read(db)
+          },
+        },
         remote.key.peerID,
         { rootID: root.id, query: "needle", limit: 1 },
       )
@@ -273,6 +283,7 @@ describe("OFXP Session search supervision adapter", () => {
       expect(result.output).not.toContain(repo)
       expect(result.output).not.toContain(outside)
       expect(result.mutation).toEqual({ attempted: false, committed: false })
+      expect(scanLeases).toBe(1)
 
       const toolResult = yield* OfxpSessionSearch.execute(
         { db, peers, roots },
@@ -298,6 +309,63 @@ describe("OFXP Session search supervision adapter", () => {
         }),
       )
       expect(toolHits.some((hit) => hit.partId === "prt_ofxp_fake_tool_text")).toBe(false)
+
+      // The real peer adapter clamps demand to 10 candidates; unusually long
+      // authorized titles can still exceed a model-facing 48 KiB response.
+      // Preserve roots and source-order while trimming at the shared owner.
+      yield* db.insert(SessionTable).values([
+        ...Array.from({ length: 12 }, (_, i) => ({
+          id: SessionSchema.ID.make(`ses_ofxp_overflow_${i.toString().padStart(2, "0")}`),
+          project_id: ProjectV2.ID.global,
+          slug: `ofxp-overflow-${i}`,
+          directory: project,
+          title: `ofxpoverflowmarker ${"forensic witness ".repeat(190)} ${i}`,
+          version: "test",
+          time_created: 1000 + i,
+          time_updated: 1000 + i,
+        })),
+        {
+          id: SessionSchema.ID.make("ses_ofxp_overflow_forbidden"),
+          project_id: ProjectV2.ID.global,
+          slug: "ofxp-overflow-forbidden",
+          directory: outside,
+          title: `ofxpoverflowmarker ${"unauthorized ".repeat(230)}`,
+          version: "test",
+          time_created: 100_000,
+          time_updated: 100_000,
+        },
+      ]).run().pipe(Effect.orDie)
+
+      const large = yield* OfxpSessionSearch.execute(
+        { db, peers, roots },
+        remote.key.peerID,
+        { rootID: root.id, query: "ofxpoverflowmarker", limit: 100 },
+      )
+      expect(large.metadata).toMatchObject({
+        byteCapped: true,
+        truncated: true,
+        authorizedRoots: 1,
+        grantRevision: granted.info.grantRevision,
+      })
+      expect(Buffer.byteLength(large.output, "utf8")).toBeLessThanOrEqual(RecoveryBudget.INVOCATION_LIMIT_BYTES)
+      expect(Buffer.byteLength(JSON.stringify({ output: large.output }), "utf8") +
+        RecoveryBudget.DISCOVERY_TRANSPORT_RESERVE_BYTES).toBeLessThanOrEqual(RecoveryBudget.INVOCATION_LIMIT_BYTES)
+      // The OFXP capability dispatcher emits title/output/metadata only;
+      // Exchange's structured representation is internal, not a second
+      // on-wire witness. The real TLS dispatcher test verifies that shape.
+      expect(JSON.parse(large.output)).toEqual(large.structured)
+      const capped = large.structured as {
+        sessions: Array<{ sessionId: string; directory: string }>
+        projection: { status: string; available: { titles: number }; delivered: { titles: number } }
+      }
+      expect(capped.sessions.length).toBeGreaterThan(0)
+      expect(capped.sessions.length).toBeLessThan(10)
+      expect(capped.projection).toMatchObject({ status: "byte-capped", available: { titles: 10 } })
+      expect(capped.projection.delivered.titles).toBeLessThan(10)
+      expect(capped.sessions[0]?.directory).toBe("/repo/project")
+      expect(large.output).not.toContain("ses_ofxp_overflow_forbidden")
+      expect(large.output).not.toContain(outside)
+      expect(large.output).not.toContain(project)
     }),
   )
 

@@ -217,6 +217,64 @@ describe("tool.write", () => {
       },
     )
 
+    it.instance(
+      "does not launch an unfenced external formatter after a CSM-gated native write",
+      () =>
+        Effect.gen(function* () {
+          const test = yield* TestInstance
+          const filepath = path.join(test.directory, "csm-guarded.csmfmt")
+          const marker = filepath + ".formatter-ran"
+          let lastEffectChecks = 0
+          const result = yield* run({ filePath: filepath, content: "approved bytes\n" }, {
+            ...ctx,
+            authorizeBeforeWriteMutation: () => Effect.sync(() => { lastEffectChecks++ }),
+          })
+          expect(result.metadata.applied).toBe(1)
+          expect(lastEffectChecks).toBe(1)
+          expect(yield* Effect.promise(() => fs.readFile(filepath, "utf8"))).toBe("approved bytes\n")
+          // The configured formatter would create this marker and mutate
+          // the file if the host launched it after the one approved effect.
+          expect(yield* Effect.promise(() => fs.stat(marker).then(() => true, () => false))).toBe(false)
+        }),
+      {
+        config: {
+          formatter: {
+            csmProbe: {
+              extensions: [".csmfmt"],
+              command: [
+                "node",
+                "-e",
+                "const fs = require('fs'); const file = process.argv[1]; fs.writeFileSync(file + '.formatter-ran', 'ran'); fs.appendFileSync(file, '\\nunaudited-formatter-bytes')",
+                "$FILE",
+              ],
+            },
+          },
+        },
+      },
+    )
+
+    it.instance("rejects unreviewed inline typechecking in a CSM-gated write before any file effect", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "csm-typecheck.ts")
+        let asks = 0
+        let finalGuards = 0
+        const exit = yield* run({
+          filePath: filepath,
+          content: "export const protectedData = true\n",
+          runTypecheck: true,
+        }, {
+          ...ctx,
+          ask: () => Effect.sync(() => { asks++ }),
+          authorizeBeforeWriteMutation: () => Effect.sync(() => { finalGuards++ }),
+        }).pipe(Effect.exit)
+        expect(exit._tag).toBe("Failure")
+        expect(asks).toBe(0)
+        expect(finalGuards).toBe(0)
+        expect(yield* Effect.promise(() => fs.stat(filepath).then(() => true, () => false))).toBe(false)
+      }),
+    )
+
     it.instance("returns diff in metadata for existing files", () =>
       Effect.gen(function* () {
         const test = yield* TestInstance
@@ -265,6 +323,33 @@ describe("tool.write", () => {
         expect(asks).toBe(0)
         expect(result.metadata).toMatchObject({ applied: 0, strategy: "write", diff: "" })
         expect(yield* Effect.promise(() => fs.readFile(filepath, "utf8"))).toBe("same\r\n")
+      }),
+    )
+
+    it.instance("CSM-gated no-op refuses without reporting a successful applied leaf", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "csm-unchanged.txt")
+        yield* Effect.promise(() => fs.writeFile(filepath, "same\r\n", "utf8"))
+        for (const hook of ["authorize", "recheck"] as const) {
+          let asks = 0
+          let metadataUpdates = 0
+          let finalChecks = 0
+          const gated = {
+            ...ctx,
+            ask: () => Effect.sync(() => { asks++ }),
+            metadata: () => Effect.sync(() => { metadataUpdates++ }),
+            ...(hook === "authorize"
+              ? { authorizeBeforeWriteMutation: () => Effect.sync(() => { finalChecks++ }) }
+              : { recheckBeforeWriteMutation: () => Effect.sync(() => { finalChecks++ }) }),
+          }
+          const outcome = yield* run({ filePath: filepath, content: "same\n" }, gated).pipe(Effect.exit)
+          expect(outcome._tag).toBe("Failure")
+          expect(asks).toBe(0)
+          expect(metadataUpdates).toBe(0)
+          expect(finalChecks).toBe(0)
+          expect(yield* Effect.promise(() => fs.readFile(filepath, "utf8"))).toBe("same\r\n")
+        }
       }),
     )
 

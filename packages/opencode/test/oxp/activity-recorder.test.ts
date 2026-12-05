@@ -12,6 +12,7 @@ import { OxpActivity } from "@opencode-ai/core/oxp-activity/activity"
 import { OxpActivitySchema } from "@opencode-ai/core/oxp-activity/schema"
 import { RuntimeOwner } from "@opencode-ai/core/runtime-owner"
 import { EventV2 } from "@opencode-ai/core/event"
+import { EventTrace } from "@opencode-ai/core/event-trace"
 import {
   OxpCorrelationRefTable,
   OxpInvocationDetailTable,
@@ -23,6 +24,7 @@ import { Global } from "@opencode-ai/core/global"
 import { OxpActivityIdentity } from "@/oxp/activity-identity"
 import { OxpActivityRecorder } from "@/oxp/activity-recorder"
 import { OxpError } from "@/oxp/error"
+import { projectInvocationDetail, readHistoryPayload } from "@/server/routes/instance/httpapi/handlers/global"
 import { testEffect } from "../lib/effect"
 
 const fakeIdentity = Layer.succeed(
@@ -278,6 +280,38 @@ const retryRecorderIt = testEffect(
 )
 
 describe("OxpActivityRecorder", () => {
+  it.live(
+    "instruments one request sanitization and canonical event encoding without recording secrets",
+    Effect.gen(function* () {
+      EventTrace.configure({ enabled: true })
+      try {
+        const recorder = yield* OxpActivityRecorder.Service
+        const input = {
+          parentCorrelation: chatCorrelation("single-request-capture-trace"),
+          tool: "openfork_batch",
+          args: {
+            rootID: "11111111-1111-4111-8111-111111111111",
+            calls: [{ id: "search", tool: "find", args: { grep: "API_TOKEN=TRACE_SECRET_SENTINEL" } }],
+          },
+        } as const
+        const handle = yield* recorder.begin(input)
+        expect(handle).toBeDefined()
+        yield* recorder.success(handle, input, { output: "ok" })
+        const state = EventTrace.state()
+        expect(state.timings["oxp.history.request.sanitize"]?.count).toBe(1)
+        expect(state.timings["oxp.history.request.clone"]?.count).toBe(1)
+        expect(state.timings["durable.payload.schemaEncode"]?.count).toBeGreaterThanOrEqual(1)
+        expect(state.timings["durable.payload.stringify"]?.count).toBeGreaterThanOrEqual(1)
+        expect(state.histograms["durable.payload.size"]).toBeDefined()
+        expect(JSON.stringify(state)).not.toContain("TRACE_SECRET_SENTINEL")
+        const history = yield* readHistoryPayload(handle!.invocationID)
+        expect(history?.requestCapture?.redacted).toBe(true)
+      } finally {
+        EventTrace.configure({ enabled: false })
+      }
+    }),
+  )
+
   retryRecorderIt.live(
     "does not replay an activity transaction after an ambiguous busy or constraint outcome",
     Effect.gen(function* () {
@@ -506,6 +540,82 @@ describe("OxpActivityRecorder", () => {
       expect(JSON.stringify(detail)).not.toContain("top-secret")
       expect(JSON.stringify(detail)).not.toContain("also-secret")
       expect(JSON.stringify(detail)).not.toContain("hidden-secret")
+    }),
+  )
+
+  it.live(
+    "retains Batch child inputs and returned receipts through permanent history and the detail API",
+    Effect.gen(function* () {
+      const recorder = yield* OxpActivityRecorder.Service
+      const inspection = yield* OxpActivityInspection.Service
+      const input = {
+        parentCorrelation: chatCorrelation("parent-batch-history"),
+        tool: "openfork_batch",
+        args: {
+          rootID: "11111111-1111-4111-8111-111111111111",
+          maxConcurrency: 2,
+          failurePolicy: "fail_fast",
+          calls: [
+            { id: "readme", tool: "read", args: { path: "README.md", offset: 4, limit: 12 } },
+            { id: "search", tool: "find", args: { grep: "API_TOKEN=private-search-token" } },
+            { id: "later", tool: "read", args: { path: "later.ts" } },
+          ],
+        },
+      } as const
+      const handle = yield* recorder.begin(input)
+      expect(handle).toBeDefined()
+      const structured = {
+        batchID: "oxp_batch_capture_test",
+        status: "partial",
+        summary: { requested: 3, started: 2, succeeded: 1, failed: 1, cancelled: 0, skipped: 1 },
+        elapsedMs: 20,
+        peakActiveLeaves: 2,
+        globalConcurrencyCap: 6,
+        results: [
+          { id: "readme", tool: "read", status: "success", durationMs: 8, output: "retained line\nAPI_TOKEN=private-output-token", metadata: { offset: 4, lines: 2 } },
+          { id: "search", tool: "find", status: "error", durationMs: 12, error: { code: "OXP_NOT_FOUND", message: "not found", retryable: false } },
+          { id: "later", tool: "read", status: "skipped" },
+        ],
+      }
+      yield* recorder.success(handle, input, { output: "Batch completed", structured }, undefined, {
+        content: [{ type: "text", text: "Batch completed" }],
+        structuredContent: { output: "Batch completed", data: structured },
+      })
+      const compact = yield* inspection.invocationDetail(handle!.invocationID)
+      const page = yield* inspection.invocations({ activityID: handle!.activityID })
+      expect(page.items[0]?.safe_summary).toMatchObject({
+        batchStatus: "partial", batchRequested: 3, batchSucceeded: 1, batchFailed: 1, batchSkipped: 1,
+        batchChildren: [{ id: "readme", tool: "read" }, { id: "search", tool: "find" }, { id: "later", tool: "read" }],
+      })
+      expect(JSON.stringify({ compact, page })).not.toContain("retained line")
+      expect(JSON.stringify({ compact, page })).not.toContain("private-search-token")
+      const history = yield* readHistoryPayload(handle!.invocationID)
+      expect(history?.requestCapture).toMatchObject({ redacted: true })
+      expect(compact).toBeDefined()
+      const detail = projectInvocationDetail({ row: compact!, history })
+      expect(detail.request).toMatchObject({
+        projection: "captured-request/v1",
+        capture: { redacted: true },
+        args: { rootID: input.args.rootID, maxConcurrency: 2, failurePolicy: "fail_fast", calls: [
+          input.args.calls[0],
+          { id: "search", tool: "find", args: { grep: "API_TOKEN=[redacted]" } },
+          input.args.calls[2],
+        ] },
+      })
+      expect(detail.outcome).toMatchObject({
+        projection: "captured-mcp-result/v1",
+        capture: { redacted: true },
+        structured: {
+          summary: structured.summary,
+          results: [
+            { id: "readme", tool: "read", status: "success", output: "retained line\nAPI_TOKEN=[redacted]" },
+            { id: "search", tool: "find", status: "error", error: { code: "OXP_NOT_FOUND" } },
+            { id: "later", tool: "read", status: "skipped" },
+          ],
+        },
+      })
+      expect(JSON.stringify(detail)).not.toContain("private-search-token")
+      expect(JSON.stringify(detail)).not.toContain("private-output-token")
     }),
   )
 
@@ -921,6 +1031,37 @@ describe("OxpActivityRecorder", () => {
       )
       expect(beginMedian).toBeLessThan(12.5)
       expect(settleMedian).toBeLessThan(10)
+    }),
+  )
+
+  it.live(
+    "retains only structural capability operations in compact history and preserves the full sanitized request",
+    Effect.gen(function* () {
+      const recorder = yield* OxpActivityRecorder.Service
+      const inspection = yield* OxpActivityInspection.Service
+      const input = {
+        parentCorrelation: chatCorrelation("parent-browser-identity"),
+        tool: "capability",
+        args: { action: "call", capability: "browser", args: { operation: "navigate", args: { url: "https://example.test/PRIVATE-BROWSER-PATH" } } },
+      } as const
+      const handle = yield* recorder.begin(input)
+      expect(handle).toBeDefined()
+      const pending = yield* inspection.invocations({ activityID: handle!.activityID })
+      expect(pending.items[0]?.safe_summary).toMatchObject({ namespace: "openfork", capability: "browser", capabilityOperation: "navigate" })
+      expect(JSON.stringify(pending)).not.toContain("PRIVATE-BROWSER-PATH")
+      yield* recorder.success(handle, input, { output: "navigated" })
+      const settled = yield* inspection.invocations({ activityID: handle!.activityID })
+      expect(settled.items[0]?.safe_summary).toMatchObject({ namespace: "openfork", capability: "browser", capabilityOperation: "navigate" })
+      const row = yield* inspection.invocationDetail(handle!.invocationID)
+      expect(row).toBeDefined()
+      const history = yield* readHistoryPayload(handle!.invocationID)
+      const api = projectInvocationDetail({ row: row!, history })
+      expect(api.request).toMatchObject({ projection: "captured-request/v1", args: input.args })
+      const invalid = { ...input, args: { ...input.args, args: { operation: "PRIVATE_OPERATION_TOKEN" } } }
+      const invalidHandle = yield* recorder.begin(invalid)
+      const invalidRows = yield* inspection.invocations({ activityID: invalidHandle!.activityID })
+      expect(invalidRows.items.find((item) => item.id === invalidHandle!.invocationID)?.safe_summary).not.toHaveProperty("capabilityOperation")
+      expect(JSON.stringify(invalidRows)).not.toContain("PRIVATE_OPERATION_TOKEN")
     }),
   )
 

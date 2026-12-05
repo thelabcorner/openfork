@@ -20,7 +20,6 @@ import {
   FocusPayload,
   ListQuery,
   PreparePayload,
-  StepPayload,
   TransitionPayload,
   UpdatePayload,
 } from "../groups/goal"
@@ -43,6 +42,17 @@ const mapError = <A, R>(effect: Effect.Effect<A, Goal.Error, R>): Effect.Effect<
       Effect.fail(
         new ApiError.ConflictError({ message: error.message, resource: error.goalID, code: "goal_transition" }),
       ),
+    ),
+    // The native BEGIN IMMEDIATE ownership/focus fence is a definite
+    // pre-COMMIT refusal, not a transport outage or unknown mutation ACK.
+    // HTTP's existing conflict protocol remains stable; no new public
+    // exception is introduced by the optional OXP-only writer guard.
+    Effect.catchTag("Goal.OwnerChangedError", (error) =>
+      Effect.fail(new ApiError.ConflictError({
+        message: "Native Session ownership or Goal focus changed before the attempted Goal mutation",
+        resource: error.sessionID,
+        code: "goal_owner_changed",
+      })),
     ),
     Effect.catchTag("Goal.ValidationError", () => Effect.fail(new HttpApiError.BadRequest({}))),
   )
@@ -173,11 +183,6 @@ export const goalHandlers = HttpApiBuilder.group(InstanceHttpApi, "goal", (handl
       payload: typeof CriterionPayload.Type
     }) => mapError(goals.updateCriterion({ goalID: ctx.params.goalID, criterionID: ctx.params.criterionID, ...ctx.payload, actor: "user" })))
 
-    const step = Effect.fn("GoalHttpApi.step")((ctx: {
-      params: { goalID: Goal.ID; stepID: GoalModel.StepID }
-      payload: typeof StepPayload.Type
-    }) => mapError(goals.updateStep({ goalID: ctx.params.goalID, stepID: ctx.params.stepID, ...ctx.payload, actor: "user" })))
-
     const evidence = Effect.fn("GoalHttpApi.evidence")((ctx: { params: { goalID: Goal.ID } }) =>
       mapError(goals.evidence(ctx.params.goalID)),
     )
@@ -267,7 +272,6 @@ export const goalHandlers = HttpApiBuilder.group(InstanceHttpApi, "goal", (handl
       .handle("update", update)
       .handle("transition", transition)
       .handle("criterion", criterion)
-      .handle("step", step)
       .handle("evidence", evidence)
       .handle("addEvidence", addEvidence)
       .handle("audit", audit)

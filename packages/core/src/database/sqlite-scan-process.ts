@@ -234,6 +234,9 @@ export class SqliteScanProcessClient {
   private child?: ChildProcess
   private readyPromise?: Promise<void>
   private jobs = new Map<number, Job>()
+  // Reserve the statement before the readiness await, not only after IPC
+  // dispatch. A cancelled caller must never resume against a replacement.
+  private activeRequest?: { cancelled?: Error }
   private nextID = 0
   private stopping = false
   private closePromise?: Promise<void>
@@ -340,6 +343,7 @@ export class SqliteScanProcessClient {
         this.fail(error, child)
       }
       child.on("message",(message: Frame) => {
+        if (this.child !== child) return
         if (message.ready) { started(); return }
         if (message.planDiagnostic) {
           this.onPlanDiagnostic?.(message.planDiagnostic)
@@ -372,11 +376,19 @@ export class SqliteScanProcessClient {
 
   /** Cancellation is safe ONLY for isolated, query-only analytics. */
   cancelActive() {
-    const child = this.child
-    if (!child || this.jobs.size === 0) return
-    this.fail(Object.assign(new Error("SQLite read-only scan cancelled"), {
+    const owner = this.activeRequest
+    if (!owner) return
+    const reason = Object.assign(new Error("SQLite read-only scan cancelled"), {
       name: "SqliteScanCancelled", code: "SQLITE_SCAN_CANCELLED",
-    }), child)
+    })
+    owner.cancelled = reason
+    this.activeRequest = undefined
+    // Retiring the connection also abandons any open read snapshot, even
+    // when interruption precedes the next statement's actual IPC dispatch.
+    this.discardedReadTransaction = true
+    const child = this.child
+    if (!child) return
+    this.fail(reason, child)
     child.kill("SIGKILL")
   }
 
@@ -396,12 +408,29 @@ export class SqliteScanProcessClient {
         code: "SQLITE_SCAN_READONLY_ADMISSION",
       })
     }
+    if (this.activeRequest) throw new Error("SQLite isolated scan requires exclusive statement admission")
     if (this.discardedReadTransaction && /^\s*ROLLBACK\b/i.test(request.query)) {
       this.discardedReadTransaction = false
       return [] as T
     }
     this.discardedReadTransaction = false
+    const owner: { cancelled?: Error } = {}
+    this.activeRequest = owner
+    try {
+      const result = await this.dispatch<T>(request, owner)
+      if (owner.cancelled) throw owner.cancelled
+      return result
+    } catch (cause) {
+      throw owner.cancelled ?? cause
+    } finally {
+      if (this.activeRequest === owner) this.activeRequest = undefined
+    }
+  }
+
+  private async dispatch<T>(request: Query, owner: { cancelled?: Error }): Promise<T> {
     await this.start()
+    if (owner.cancelled) throw owner.cancelled
+    if (this.stopping || this.activeRequest !== owner) throw new Error("SQLite scan request no longer owns admission")
     const child = this.child
     if (!child || !child.connected) throw new Error("SQLite scan subprocess not connected")
     if (this.jobs.size > 0) throw new Error("SQLite isolated scan requires exclusive statement admission")

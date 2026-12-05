@@ -1,12 +1,58 @@
-export type OxpConnectionState =
-  | "disconnected"
-  | "starting"
-  | "connected"
-  | "offline"
-  | "auth-failed"
-  | "unavailable"
+export type OxpConnectionState = "disconnected" | "starting" | "connected" | "offline" | "auth-failed" | "unavailable"
 
 export type OxpEndpointState = "stopped" | "starting" | "ready" | "error"
+
+export type OxpOpenAIAttachmentConfig = {
+  id: string
+  kind: "openai"
+  label: string
+  tunnelID: string
+  autoConnect: boolean
+}
+
+export type OxpCloudflareAttachmentConfig = {
+  id: string
+  kind: "cloudflare"
+  label: string
+  hostname: string
+  autoConnect: boolean
+}
+
+export type OxpAttachmentConfig = OxpOpenAIAttachmentConfig | OxpCloudflareAttachmentConfig
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
+
+export type OxpAttachmentCreate = DistributiveOmit<OxpAttachmentConfig, "id">
+
+export type OxpAttachmentUpdate =
+  | Partial<Omit<OxpOpenAIAttachmentConfig, "id" | "kind">>
+  | Partial<Omit<OxpCloudflareAttachmentConfig, "id" | "kind">>
+
+export type OxpAttachmentSaveInput = {
+  id?: string
+  kind: "openai" | "cloudflare"
+  label: string
+  autoConnect: boolean
+  tunnelID?: string
+  hostname?: string
+  tunnelToken?: string
+}
+
+export type OxpOpenAIAttachmentView = OxpOpenAIAttachmentConfig & {
+  state: OxpConnectionState
+  credentialPresent: boolean
+  lastHandshakeAt?: number
+  detail?: string
+}
+
+export type OxpCloudflareAttachmentView = OxpCloudflareAttachmentConfig & {
+  state: OxpConnectionState
+  credentialPresent: boolean
+  publicUrl?: string
+  detail?: string
+}
+
+export type OxpAttachmentView = OxpOpenAIAttachmentView | OxpCloudflareAttachmentView
 
 export type OxpGrant = {
   read: boolean
@@ -15,6 +61,7 @@ export type OxpGrant = {
   code: boolean
   git: boolean
   integrations: boolean
+  ofxpManagement: boolean
   browser: boolean
   filesReceive: boolean
   filesSend: boolean
@@ -58,7 +105,6 @@ export type OxpAgentCatalog = {
   nativeDefaultAgent: string
 }
 
-
 export type OxpLifecycle = {
   autoConnect: boolean
   launchAtLogin: boolean
@@ -67,7 +113,7 @@ export type OxpLifecycle = {
 }
 
 export type OxpDesktopState = {
-  version: 1
+  version: 2
   stateRevision: number
   enabled: boolean
   connector: { id: string; label: string }
@@ -81,6 +127,7 @@ export type OxpDesktopState = {
   }>
   grant: OxpGrant
   workerPolicy: OxpWorkerPolicy
+  attachments: OxpAttachmentView[]
   endpoint: {
     state: OxpEndpointState
     generation?: number
@@ -144,6 +191,11 @@ export interface OxpPlatform {
   renameRoot(rootID: string, alias: string): Promise<OxpDesktopState>
   removeRoot(rootID: string): Promise<OxpDesktopState>
   revealRoot(rootID: string): Promise<boolean>
+  saveAttachment(input: OxpAttachmentSaveInput): Promise<OxpDesktopState>
+  clearAttachmentSecret(attachmentID: string): Promise<OxpDesktopState>
+  deleteAttachment(attachmentID: string): Promise<OxpDesktopState>
+  connectAttachment(attachmentID: string): Promise<OxpDesktopState>
+  disconnectAttachment(attachmentID: string): Promise<OxpDesktopState>
   setTunnelID(value: string): Promise<OxpDesktopState>
   setCloudflareHostname(value: string): Promise<OxpDesktopState>
   setCloudflareTunnelToken(value: string): Promise<OxpDesktopState>
@@ -174,6 +226,11 @@ const requiredOxpPlatformMethods = [
   "renameRoot",
   "removeRoot",
   "revealRoot",
+  "saveAttachment",
+  "clearAttachmentSecret",
+  "deleteAttachment",
+  "connectAttachment",
+  "disconnectAttachment",
   "setTunnelID",
   "setCloudflareHostname",
   "setCloudflareTunnelToken",

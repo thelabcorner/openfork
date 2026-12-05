@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { Deferred, Effect, ManagedRuntime, Option } from "effect"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { SessionExecutionOwner } from "@opencode-ai/core/session/execution-owner"
 import { SessionMetadataOwnership } from "@opencode-ai/core/session/metadata-ownership"
 import { AppRuntime } from "@/effect/app-runtime"
 import { InstanceStore } from "@/project/instance-store"
@@ -462,6 +463,44 @@ describe("OxpSessionControlV1 supervised turn lifetime", () => {
     }
   }, 60_000)
 
+  test("resume of an empty paused OXP session does not fabricate a provider turn", async () => {
+    const llm = await llmRuntime.runPromise(TestLLMServer)
+    const tmp = await tmpdir({ config: testProviderConfig(llm.url) })
+    try {
+      const session = await AppRuntime.runPromise(
+        inInstance(
+          tmp.path,
+          Session.Service.use((sessions) => sessions.create({ title: "OXP empty resume" })),
+        ),
+      )
+      const target: OxpSessionControl.Target = { directory: tmp.path, sessionID: session.id }
+      const callsBefore = await llmRuntime.runPromise(llm.calls)
+      await controlRuntime.runPromise(OxpSessionControl.Service.use((control) => control.pause(target)))
+      await controlRuntime.runPromise(OxpSessionControl.Service.use((control) => control.resume(target)))
+      await Bun.sleep(100)
+      const snapshot = await AppRuntime.runPromise(
+        inInstance(
+          tmp.path,
+          Effect.gen(function* () {
+            const sessionService = yield* Session.Service
+            const execution = yield* SessionExecutionOwner.Service
+            return {
+              info: yield* sessionService.get(session.id),
+              history: yield* sessionService.messages({ sessionID: session.id }),
+              owner: yield* execution.snapshot(session.id),
+            }
+          }),
+        ),
+      )
+      expect(snapshot.info.pausedAt).toBeUndefined()
+      expect(snapshot.owner.generation).toBe(0)
+      expect(snapshot.history).toHaveLength(0)
+      expect(await llmRuntime.runPromise(llm.calls)).toBe(callsBefore)
+    } finally {
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 60_000)
+
   test("resume drains a paused admitted turn on the layer-owned scope", async () => {
     const llm = await llmRuntime.runPromise(TestLLMServer)
     await llmRuntime.runPromise(
@@ -517,6 +556,188 @@ describe("OxpSessionControlV1 supervised turn lifetime", () => {
       )
 
       expect(text).toContain("session control resume result")
+    } finally {
+      await tmp[Symbol.asyncDispose]()
+    }
+  }, 60_000)
+
+  test("goal create via OXP control focuses a real Goal for the target session", async () => {
+    const tmp = await tmpdir()
+    try {
+      const session = await AppRuntime.runPromise(
+        inInstance(tmp.path, Session.Service.use((sessions) => sessions.create({ title: "OXP goal create" }))),
+      )
+      const target: OxpSessionControl.Target = { directory: tmp.path, sessionID: session.id }
+      const created = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) =>
+          control.goal(target, { action: "create", objective: "Ship the OXP-created release", criteria: ["Release ships"] }),
+        ),
+      )
+      expect(created.action).toBe("create")
+      expect(created.goal.goal.id.startsWith("gol_")).toBe(true)
+      expect(created.goal.goal.objective).toBe("Ship the OXP-created release")
+
+      const status = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) => control.goal(target, { action: "status" })),
+      )
+      expect(status.goal.goal.id).toBe(created.goal.goal.id)
+
+      // Child-session goal creation is refused by GoalAgent directly:
+      const child = await AppRuntime.runPromise(
+        inInstance(tmp.path, Session.Service.use((sessions) => sessions.create({ title: "OXP goal child", parentID: session.id }))),
+      )
+      const childDenied = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) =>
+          control.goal({ directory: tmp.path, sessionID: child.id }, { action: "create", objective: "Must fail for child" }),
+        ).pipe(Effect.exit),
+      )
+      expect(childDenied._tag).toBe("Failure")
+
+      // Cross-session authorization failure: a goal action targeting a session
+      // that does not exist fails closed, never creates a Goal.
+      const missing = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) =>
+          control.goal({ directory: tmp.path, sessionID: "ses_missing_goal_target" }, { action: "create", objective: "Must fail" }),
+        ).pipe(Effect.exit),
+      )
+      expect(missing._tag).toBe("Failure")
+    } finally {
+      await tmp[Symbol.asyncDispose]()
+    }
+  })
+
+  test("authenticated OXP supervisor explicitly resumes a blocked Goal without creating a duplicate", async () => {
+    const tmp = await tmpdir()
+    try {
+      const session = await AppRuntime.runPromise(
+        inInstance(tmp.path, Session.Service.use((sessions) => sessions.create({ title: "OXP Goal resume" }))),
+      )
+      const target: OxpSessionControl.Target = { directory: tmp.path, sessionID: session.id }
+      const created = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) =>
+          control.goal(target, { action: "create", objective: "Complete existing Goal", criteria: ["Finish safely"] }),
+        ),
+      )
+      const blocked = await AppRuntime.runPromise(
+        inInstance(tmp.path, Goal.Service.use((goals) =>
+          goals.transition({
+            id: created.goal.goal.id,
+            expectedRevision: created.goal.goal.revision,
+            action: "block",
+            blocker: "An outdated approval gate",
+          }),
+        )),
+      )
+      expect(blocked.goal.status).toBe("blocked")
+      const resumed = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) =>
+          control.goal(target, { action: "resume", expectedRevision: blocked.goal.revision }),
+        ),
+      )
+      expect(resumed.action).toBe("resume")
+      expect(resumed.goal.goal.status).toBe("active")
+      expect(resumed.goal.goal.blocker).toBeUndefined()
+      expect(resumed.goal.goal.id).toBe(created.goal.goal.id)
+      expect(resumed.goal.goal.objective).toBe("Complete existing Goal")
+      const stale = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) =>
+          control.goal(target, { action: "resume", expectedRevision: blocked.goal.revision }),
+        ).pipe(Effect.exit),
+      )
+      expect(stale._tag).toBe("Failure")
+    } finally {
+      await tmp[Symbol.asyncDispose]()
+    }
+  })
+
+  test("authorized Goal resume is revision-fenced, audited, and wakes as an OXP synthetic turn", async () => {
+    const llm = await llmRuntime.runPromise(TestLLMServer)
+    await llmRuntime.runPromise(llm.pushMatch((hit) => !isTitleRequest(hit), response("resumed Goal work")))
+    const tmp = await tmpdir({ config: testProviderConfig(llm.url) })
+    try {
+      const session = await AppRuntime.runPromise(
+        inInstance(tmp.path, Session.Service.use((sessions) => sessions.create({ title: "OXP Goal resume" }))),
+      )
+      const target: OxpSessionControl.Target = {
+        directory: tmp.path,
+        sessionID: session.id,
+        actorRef: "oxp:fixture-connector",
+      }
+      const blocked = await AppRuntime.runPromise(
+        inInstance(
+          tmp.path,
+          Goal.Service.use((goals) =>
+            Effect.gen(function* () {
+              const created = yield* goals.create({
+                projectID: session.projectID,
+                title: "Resume authorized diagnostic",
+                objective: "Run the already-authorized isolated diagnostic within its existing scope.",
+                criteria: ["Complete the diagnostic"],
+              })
+              const active = yield* goals.transition({
+                id: created.goal.id,
+                expectedRevision: created.goal.revision,
+                action: "start",
+              })
+              yield* goals.focus({ goalID: active.goal.id, sessionID: session.id })
+              return yield* goals.transition({
+                id: active.goal.id,
+                expectedRevision: active.goal.revision,
+                action: "block",
+                blocker: "Recovered authorization is documented; resume explicitly.",
+              })
+            }),
+          ),
+        ),
+      )
+
+      const stale = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) =>
+          control.goal(target, { action: "resume", expectedRevision: blocked.goal.revision - 1 }).pipe(Effect.exit),
+        ),
+      )
+      expect(stale._tag).toBe("Failure")
+      const unfenced = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) =>
+          control.goal(target, { action: "resume" }).pipe(Effect.exit),
+        ),
+      )
+      expect(unfenced._tag).toBe("Failure")
+      const stillBlocked = await AppRuntime.runPromise(
+        inInstance(tmp.path, Goal.Service.use((goals) => goals.get(blocked.goal.id))),
+      )
+      expect(stillBlocked.goal.status).toBe("blocked")
+
+      const resumed = await controlRuntime.runPromise(
+        OxpSessionControl.Service.use((control) =>
+          control.goal(target, { action: "resume", expectedRevision: blocked.goal.revision }),
+        ),
+      )
+      expect(resumed.goal.goal.status).toBe("active")
+      const audit = await AppRuntime.runPromise(
+        inInstance(tmp.path, Goal.Service.use((goals) => goals.audit(blocked.goal.id))),
+      )
+      const resumedEvent = [...audit].reverse().find((event) =>
+        event.type === "transitioned" && event.payload.action === "resume",
+      )
+      expect(resumedEvent).toMatchObject({
+        actor: "agent",
+        type: "transitioned",
+        payload: {
+          action: "resume",
+          source: "oxp.supervisor",
+          actorRef: "oxp:fixture-connector",
+        },
+      })
+      const transcript = await AppRuntime.runPromise(
+        inInstance(tmp.path, Session.Service.use((sessions) => sessions.messages({ sessionID: session.id }))),
+      )
+      expect(transcript.some((message) =>
+        message.info.role === "user" &&
+        message.info.provenance?.owner === "host" &&
+        message.info.provenance.source === "oxp.supervisor",
+      )).toBe(true)
+      expect(assistantText(transcript)).toContain("resumed Goal work")
     } finally {
       await tmp[Symbol.asyncDispose]()
     }

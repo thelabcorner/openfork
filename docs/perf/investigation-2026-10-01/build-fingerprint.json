@@ -1,0 +1,110 @@
+{
+  "at": "2026-10-01T18:36:23.568Z",
+  "pid": 1000,
+  "version": "1.18.30",
+  "packaged": true,
+  "appPath": "C:\\Users\\slooshied\\AppData\\Local\\Programs\\@opencode-aidesktop\\resources\\app.asar",
+  "files": [
+    {
+      "path": "out/main/chunks/node-Cqf3gWVv.js",
+      "bytes": 45732261,
+      "sha256": "7d03e54285068478192c904de08c07705cdfbce484b660588e125e4aa70cd7f2",
+      "markers": [
+        "booting location services",
+        "SessionProcessor",
+        "instance init complete"
+      ]
+    },
+    {
+      "path": "out/renderer/assets/app-shell-ViGnKAPH.js",
+      "bytes": 1453345,
+      "sha256": "a3e47fa2652a28598dc23139d484d27f52270195520f7fc7d2610ae5f4fd2727",
+      "markers": [
+        "agent-list-legacy",
+        "stream repair failed",
+        "repairStreamContent",
+        "dense-working-indicator"
+      ]
+    },
+    {
+      "path": "out/renderer/assets/cpp-B-e1Rzcy.js",
+      "bytes": 626260,
+      "sha256": "f64c20707325eec98bf0214816ec1d4b3db323de1617cf909a59b1a2663d0b20",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/cpp-BmNZqg7e.js",
+      "bytes": 626256,
+      "sha256": "4b7b2601564eeb6017dccf6b193ffa6f29ef2cd4bc707c67af4a2a4f8a203a83",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/cynefin-OW5HDTMX-wZXrkkAp.js",
+      "bytes": 1304922,
+      "sha256": "963afe2fc60beafd3ee2edf64c656a7f463868aa7fc1a21a6558da5421968012",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/cytoscape.esm-CCOtQJxx.js",
+      "bytes": 960215,
+      "sha256": "76722069310242b6c54c5fa00f23dc638208babe9d2df3975e3c312aef0e4c4f",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/emacs-lisp-B416_2zt.js",
+      "bytes": 779969,
+      "sha256": "84242c9428b19f41c7cd7a18e6b9728d292e7bf5f268d7fcd7848229a2a5ea7e",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/emacs-lisp-DbZW1X_J.js",
+      "bytes": 779971,
+      "sha256": "0d2e66db2675e83ec2e3ce8360b829f92dc373a209836a7fd1d907d4a1fbf182",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/ghostty-web-BLrHIvG9.js",
+      "bytes": 1434593,
+      "sha256": "baa5fd210e2789939779726c1e5bf3aa989296dfef524417c30460d16c16c5f8",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/index-PkGm9qAf.js",
+      "bytes": 847621,
+      "sha256": "4605887eadbc04c98aff083eb533fa0254442b40727c507fc7fde8c5f2b4e486",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/markdown.worker-C02_51J5.js",
+      "bytes": 986508,
+      "sha256": "fce8d990f33447c9a41eefc8844abd26ed18106ef250fd82e31f818e33f8f4a6",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/mermaid.core-GSqfs19i.js",
+      "bytes": 1230708,
+      "sha256": "c456892eb98f7f4b6e910065854720df7d9994735513aa793bd8c98d5688b34d",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/project-explorer-editor-pane-J1XjLUGW.js",
+      "bytes": 1458487,
+      "sha256": "048d40dc286cc3a65fb2db3627755d93d22f7bd160e7fc9bcf7f9efba04c1a32",
+      "markers": []
+    },
+    {
+      "path": "out/renderer/assets/session-DsRUWFaT.js",
+      "bytes": 1153685,
+      "sha256": "9bd0b8761f59038a08a4c33d4d5a4618da1099ff9a4a5a21429e2872d0692d26",
+      "markers": [
+        "repairStreamContent"
+      ]
+    },
+    {
+      "path": "out/renderer/assets/wasm-DDgzZJey.js",
+      "bytes": 622490,
+      "sha256": "5935d6a21483c47dde1331e2b66304977eb2064112762cb484c8296e88213b59",
+      "markers": []
+    }
+  ]
+}

@@ -142,12 +142,16 @@ describe("ClaudeAgentRuntime lifecycle", () => {
     // Query options carry the credential-stripped env and preset system prompt.
     expect(fixture.queryCalls.length).toBe(1)
     expect(fixture.queryCalls[0]!.prompt).toBe("hello world")
-    expect(fixture.queryCalls[0]!.options.systemPrompt).toEqual({ type: "preset", preset: "claude_code" })
-    expect(fixture.queryCalls[0]!.options.autoCompactEnabled).toBe(true)
-    expect(fixture.queryCalls[0]!.options.skills).toBe("all")
+    expect(fixture.queryCalls[0]!.options.systemPrompt).toEqual({ type: "preset", preset: "claude_code", snapshot: false })
+    expect(fixture.queryCalls[0]!.options.autoCompactEnabled).toBe(false)
+    expect((fixture.queryCalls[0]!.options.env as Record<string, string>).DISABLE_AUTO_COMPACT).toBe("1")
+    expect(fixture.queryCalls[0]!.options.verbatimPrompts).toBe(true)
+    expect(fixture.queryCalls[0]!.options.skills).toEqual([])
+    expect(fixture.queryCalls[0]!.options.strictMcpConfig).toBe(true)
+    expect(fixture.queryCalls[0]!.options.permissionMode).toBe("dontAsk")
     expect(fixture.queryCalls[0]!.options.settingSources).toEqual(["user", "project", "local"])
     expect(fixture.queryCalls[0]!.options.includePartialMessages).toBe(true)
-    expect(fixture.queryCalls[0]!.options.settings).toEqual({ showThinkingSummaries: true })
+    expect(fixture.queryCalls[0]!.options.settings).toEqual({ disableAllHooks: true, showThinkingSummaries: true })
     expect(fixture.queryCalls[0]!.options.extraArgs).toEqual({ "thinking-display": "summarized" })
 
     const diag = runtime.diagnostics()
@@ -289,7 +293,19 @@ describe("ClaudeAgentRuntime lifecycle", () => {
     await done
     expect(fixture.queryCalls[0]!.options.effort).toBe("high")
     expect(fixture.queryCalls[0]!.options.thinking).toEqual({ type: "adaptive" })
-    expect(fixture.queryCalls[0]!.options.settings).toEqual({ showThinkingSummaries: true })
+    expect(fixture.queryCalls[0]!.options.settings).toEqual({ disableAllHooks: true, showThinkingSummaries: true })
+  })
+
+  test("fast mode is forwarded as an Agent SDK settings flag", async () => {
+    const stream = new StreamController()
+    const fixture = fixtureSdk([stream])
+    const { runtime } = makeRuntime(fixture.module)
+    const done = runtime.run({ prompt: "fast", fastMode: true })
+    stream.push(initEvent)
+    stream.push(resultEvent)
+    stream.end()
+    await done
+    expect(fixture.queryCalls[0]!.options.settings).toEqual({ disableAllHooks: true, showThinkingSummaries: true, fastMode: true })
   })
 
   test("resumeSessionAt is forwarded only with a resumed Claude session", async () => {
@@ -628,5 +644,139 @@ describe("normalizeQueryResult", () => {
   test("rejects non-stream results as sdk-unavailable defects", () => {
     expect(() => normalizeQueryResult(null)).toThrow()
     expect(() => normalizeQueryResult({})).toThrow()
+  })
+})
+
+
+describe("Claude subscription multi-call usage", () => {
+  test("does not treat cumulative Agent SDK turn input as the active context window", async () => {
+    const stream = new StreamController()
+    const fixture = fixtureSdk([stream])
+    const { runtime } = makeRuntime(fixture.module)
+    const done = runtime.run({ prompt: "Use several tools and then finish" })
+
+    stream.push(initEvent)
+    stream.push({
+      type: "assistant",
+      message: {
+        id: "api-response-1",
+        content: [{ type: "text", text: "First step" }],
+        usage: { input_tokens: 50, cache_read_input_tokens: 200_000, output_tokens: 10 },
+      },
+    })
+    stream.push({
+      type: "assistant",
+      message: {
+        id: "api-response-2",
+        content: [{ type: "text", text: "Second step" }],
+        usage: { input_tokens: 5, cache_read_input_tokens: 240_000, cache_creation_input_tokens: 800, output_tokens: 1 },
+      },
+    })
+    // The same Anthropic response may be reported again as a later snapshot.
+    stream.push({
+      type: "assistant",
+      message: {
+        id: "api-response-2",
+        content: [{ type: "text", text: "Second step finished" }],
+        usage: { input_tokens: 9, cache_read_input_tokens: 240_100, cache_creation_input_tokens: 800, output_tokens: 7 },
+      },
+    })
+    stream.push({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "done",
+      usage: {
+        input_tokens: 59,
+        cache_read_input_tokens: 440_100,
+        cache_creation_input_tokens: 800,
+        output_tokens: 200,
+        output_tokens_details: { thinking_tokens: 50 },
+      },
+    })
+    stream.end()
+
+    const outcome = await done
+    expect(outcome.status).toBe("completed")
+    expect(outcome.usage?.cache_read_input_tokens).toBe(440_100) // preserve total billing usage
+    expect(outcome.lastPromptUsage).toEqual({
+      input_tokens: 9,
+      cache_read_input_tokens: 240_100,
+      cache_creation_input_tokens: 800,
+    })
+  })
+})
+
+
+describe("Claude native subscription rate-limit events", () => {
+  const rejection = {
+    type: "rate_limit_event",
+    rate_limit_info: {
+      status: "rejected",
+      rateLimitType: "five_hour",
+      resetsAt: 1794081600,
+    },
+  }
+
+  test("reports the actual subscription reset window only for a failed turn", async () => {
+    const stream = new StreamController()
+    const fixture = fixtureSdk([stream])
+    const { runtime } = makeRuntime(fixture.module)
+    const done = runtime.run({ prompt: "quota state" })
+    stream.push(initEvent)
+    stream.push(rejection)
+    stream.push({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      errors: ["Rate limit reached"],
+      api_error_status: 429,
+    })
+    stream.end()
+    const output = await done
+    expect(output.status).toBe("failed")
+    expect(output.category).toBe("rate_limit")
+    expect(output.message).toContain("Subscription window: five hour")
+    expect(output.message).toContain("Resets at ")
+    expect(output.message).not.toContain("undefined")
+  })
+
+  test("SDK success-tagged HTTP 429 remains a failure, not a completed message", async () => {
+    const stream = new StreamController()
+    const fixture = fixtureSdk([stream])
+    const { runtime } = makeRuntime(fixture.module)
+    const done = runtime.run({ prompt: "exhausted" })
+    stream.push(initEvent)
+    stream.push(rejection)
+    stream.push({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "",
+      api_error_status: 429,
+    })
+    stream.end()
+    const output = await done
+    expect(output.status).toBe("failed")
+    expect(output.category).toBe("rate_limit")
+    expect(output.message).toContain("Claude subscription limit reached")
+    expect(output.message).toContain("Resets at ")
+  })
+
+  test("a quota warning alone must not turn a successful response into an error", async () => {
+    const stream = new StreamController()
+    const fixture = fixtureSdk([stream])
+    const { runtime } = makeRuntime(fixture.module)
+    const done = runtime.run({ prompt: "successful request" })
+    stream.push(initEvent)
+    stream.push({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "allowed_warning", rateLimitType: "five_hour", resetsAt: 1794081600 },
+    })
+    stream.push({ ...resultEvent, result: "OK" })
+    stream.end()
+    const output = await done
+    expect(output.status).toBe("completed")
+    expect(output.resultText).toBe("OK")
   })
 })

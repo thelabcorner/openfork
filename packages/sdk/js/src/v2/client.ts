@@ -2,6 +2,7 @@ export * from "./gen/types.gen.js"
 export type { FileSystemEntry as LocationFileSystemEntry } from "./gen/types.gen.js"
 
 import { createClient } from "./gen/client/client.gen.js"
+import { jsonBodySerializer } from "./gen/core/bodySerializer.gen.js"
 import { type Config } from "./gen/client/types.gen.js"
 import {
   Message as SessionMessageReadClient,
@@ -11,6 +12,34 @@ import {
 import type { Part } from "./gen/types.gen.js"
 import { wrapClientError } from "../error-interceptor.js"
 export { type Config as OpencodeClientConfig }
+
+export type OxpToolCaptureState = {
+  enabled: boolean
+  storedFiles: number
+  storedBytes: number
+  maxFiles: number
+  maxBytes: number
+  sensitive: true
+}
+
+export type SessionUsageProjection = {
+  sessionID: string
+  totalCost: number
+  timeUpdated: number
+  latestAssistant?: {
+    messageID: string
+    providerID?: string
+    modelID?: string
+    cost: number
+    tokens: {
+      input: number
+      output: number
+      reasoning: number
+      cache: { read: number; write: number }
+    }
+    completed?: number
+  }
+}
 
 type TimelinePartsMethod = (input: { sessionID: string; messageID: string; cursor?: string }) => Promise<{
   data?: { data: Part[]; nextCursor?: string }
@@ -43,6 +72,37 @@ export class OpencodeClient extends GeneratedOpencodeClient {
       query,
       throwOnError: true,
       signal: options?.signal,
+    })
+  }
+
+  /** First-party authenticated, bootstrap-free OXP transcript capture controls. */
+  public oxpCaptureGet() {
+    return this.client.get<{ 200: OxpToolCaptureState }, never, true>({
+      url: "/global/oxp/tool-capture",
+      throwOnError: true,
+    })
+  }
+
+  public oxpCaptureSet(enabled: boolean) {
+    return this.client.patch<{ 200: OxpToolCaptureState }, never, true>({
+      url: "/global/oxp/tool-capture",
+      body: { enabled },
+      bodySerializer: jsonBodySerializer.bodySerializer,
+      headers: { "Content-Type": "application/json" },
+      throwOnError: true,
+    })
+  }
+
+  /**
+   * Compact ACP usage projection added after the frozen generated SDK.
+   * Exact cumulative V1 cost plus bounded latest-assistant metadata; never
+   * hydrates the transcript. Remove after the generated API catches up.
+   */
+  public sessionUsage(sessionID: string) {
+    return this.client.get<{ 200: SessionUsageProjection }, { 404: unknown }, true>({
+      url: "/usage/session/{sessionID}/usage",
+      path: { sessionID },
+      throwOnError: true,
     })
   }
 
