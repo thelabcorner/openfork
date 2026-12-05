@@ -198,10 +198,13 @@ export interface OxpActivation {
   readonly tools: readonly ExactMcpTool[]
 }
 
-export class ToolNotFoundError extends Schema.TaggedErrorClass<ToolNotFoundError>()("MCP.ToolNotFoundError", {
-  server: Schema.String,
-  tool: Schema.String,
-}) {}
+export class ToolNotFoundError extends Schema.TaggedErrorClass<ToolNotFoundError>()(
+  "MCP.ToolNotFoundError",
+  {
+    server: Schema.String,
+    tool: Schema.String,
+  },
+) {}
 
 export interface Interface {
   readonly status: () => Effect.Effect<Record<string, Status>>
@@ -217,25 +220,15 @@ export interface Interface {
     readonly args: unknown
     readonly signal?: AbortSignal
     readonly codeOwner?: string
-  }) => Effect.Effect<Awaited<ReturnType<typeof McpCatalog.invokeTool>>, ToolNotFoundError | Error>
-  readonly oxpStatus: () => Effect.Effect<
-    readonly {
-      name: string
-      type: "local" | "remote"
-      enabled: boolean
-      status: "connected" | "disabled" | "failed" | "needs_auth" | "needs_client_registration"
-      nativeStatus: "connected" | "disabled" | "failed" | "needs_auth" | "needs_client_registration"
-    }[]
+  }) => Effect.Effect<
+    Awaited<ReturnType<typeof McpCatalog.invokeTool>>,
+    ToolNotFoundError | Error
   >
+  readonly oxpStatus: () => Effect.Effect<readonly { name: string; type: "local" | "remote"; enabled: boolean; status: "connected" | "disabled" | "failed" | "needs_auth" | "needs_client_registration"; nativeStatus: "connected" | "disabled" | "failed" | "needs_auth" | "needs_client_registration" }[]>
   readonly oxpActivate: (name: string) => Effect.Effect<OxpActivation, NotFoundError | Error>
   readonly oxpCatalog: () => Effect.Effect<readonly ExactMcpTool[]>
   readonly oxpRelease: (name: string) => Effect.Effect<void, NotFoundError>
-  readonly oxpCall: (input: {
-    readonly server: string
-    readonly tool: string
-    readonly args: unknown
-    readonly signal?: AbortSignal
-  }) => Effect.Effect<Awaited<ReturnType<typeof McpCatalog.invokeTool>>, ToolNotFoundError | Error>
+  readonly oxpCall: (input: { readonly server: string; readonly tool: string; readonly args: unknown; readonly signal?: AbortSignal }) => Effect.Effect<Awaited<ReturnType<typeof McpCatalog.invokeTool>>, ToolNotFoundError | Error>
   readonly prompts: () => Effect.Effect<Record<string, PromptInfo & { client: string }>>
   readonly resources: (clientName?: string) => Effect.Effect<Record<string, ResourceInfo & { client: string }>>
   readonly resourceTemplates: (
@@ -615,40 +608,33 @@ const layer = Layer.effect(
     const sweepOxpState = (s: State, now: number) =>
       Effect.forEach(
         Object.keys(s.oxp),
-        (name) =>
-          gateFor(oxpPoolGates, name).withPermits(1)(
-            Effect.gen(function* () {
-              const entry = s.oxp[name]
-              if (!entry || now - entry.lastUsedAt < OXP_IDLE_TTL_MS) return undefined
-              delete s.oxp[name]
-              if (entry.client) yield* Effect.tryPromise(() => entry.client!.close()).pipe(Effect.ignore)
-              return name
-            }),
-          ),
+        (name) => gateFor(oxpPoolGates, name).withPermits(1)(Effect.gen(function* () {
+          const entry = s.oxp[name]
+          if (!entry || now - entry.lastUsedAt < OXP_IDLE_TTL_MS) return undefined
+          delete s.oxp[name]
+          if (entry.client) yield* Effect.tryPromise(() => entry.client!.close()).pipe(Effect.ignore)
+          return name
+        })),
         { concurrency: 8 },
       ).pipe(Effect.map((names) => names.filter((name): name is string => name !== undefined)))
 
     const sweepCodeState = (s: State, now: number) =>
       Effect.forEach(
         [...s.codePins.keys()],
-        (name) =>
-          gateFor(nativePoolGates, name).withPermits(1)(
-            Effect.gen(function* () {
-              const pins = s.codePins.get(name)
-              if (!pins) return undefined
-              for (const [owner, lastUsedAt] of pins) {
-                if (now - lastUsedAt >= NATIVE_CODE_IDLE_TTL_MS) pins.delete(owner)
-              }
-              if (pins.size > 0) return undefined
-              s.codePins.delete(name)
-              const configured = s.config[name] ?? (yield* cfgSvc.get()).mcp?.[name]
-              if (s.manualPins.has(name) || (isMcpConfigured(configured) && configured.enabled !== false))
-                return undefined
-              yield* closeClient(s, name)
-              s.status[name] = { status: "disabled" }
-              return name
-            }),
-          ),
+        (name) => gateFor(nativePoolGates, name).withPermits(1)(Effect.gen(function* () {
+          const pins = s.codePins.get(name)
+          if (!pins) return undefined
+          for (const [owner, lastUsedAt] of pins) {
+            if (now - lastUsedAt >= NATIVE_CODE_IDLE_TTL_MS) pins.delete(owner)
+          }
+          if (pins.size > 0) return undefined
+          s.codePins.delete(name)
+          const configured = s.config[name] ?? (yield* cfgSvc.get()).mcp?.[name]
+          if (s.manualPins.has(name) || (isMcpConfigured(configured) && configured.enabled !== false)) return undefined
+          yield* closeClient(s, name)
+          s.status[name] = { status: "disabled" }
+          return name
+        })),
         { concurrency: 8 },
       ).pipe(Effect.map((names) => names.filter((name): name is string => name !== undefined)))
 
@@ -702,10 +688,7 @@ const layer = Layer.effect(
 
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
-            const clients = [
-              ...Object.values(s.clients),
-              ...Object.values(s.oxp).flatMap((entry) => (entry.client ? [entry.client] : [])),
-            ]
+            const clients = [...Object.values(s.clients), ...Object.values(s.oxp).flatMap((entry) => entry.client ? [entry.client] : [])]
             s.clients = {}
             s.clientConfigDigests = {}
             s.oxp = {}
@@ -738,9 +721,10 @@ const layer = Layer.effect(
         // It is cancelled by InstanceState scope disposal; each eviction shares
         // the per-server gate with calls so active RPCs are never interrupted.
         yield* Effect.forkScoped(
-          Effect.suspend(() =>
-            Effect.all([sweepOxpState(s, Date.now()), sweepCodeState(s, Date.now())], { concurrency: 2 }),
-          ).pipe(Effect.repeat(Schedule.spaced(OXP_IDLE_SWEEP_INTERVAL)), Effect.ignore),
+          Effect.suspend(() => Effect.all([sweepOxpState(s, Date.now()), sweepCodeState(s, Date.now())], { concurrency: 2 })).pipe(
+            Effect.repeat(Schedule.spaced(OXP_IDLE_SWEEP_INTERVAL)),
+            Effect.ignore,
+          ),
         )
 
         return s
@@ -825,21 +809,18 @@ const layer = Layer.effect(
       force = false,
     ) {
       const s = yield* InstanceState.get(state)
-      if (!force && s.clients[name] && s.status[name]?.status === "connected") return s.status[name]!
+      if (!force && s.clients[name] && s.status[name]?.status === "connected" &&
+        s.clientConfigDigests[name] === nativeConfigDigest(mcp)) return s.status[name]!
       const result = yield* create(name, mcp)
 
-      // Backport the October failed-replacement continuity fix without its
-      // unsafe cross-origin retention: only the *same* configured authority
-      // may keep an already healthy transport after a temporary create/list
-      // failure. An explicit disable, auth challenge, changed URL/credential,
-      // or previously revoked catalog must never gain authority this way.
-      if (
-        !result.mcpClient &&
+      // Preserve the healthy published generation on a transient failure of
+      // the *same* endpoint/credentials; do not retain an old authority after
+      // changed configuration, explicit disable or an OAuth challenge.
+      if (!result.mcpClient &&
         result.status.status === "failed" &&
         s.clients[name] &&
         s.status[name]?.status === "connected" &&
-        s.clientConfigDigests[name] === nativeConfigDigest(mcp)
-      ) {
+        s.clientConfigDigests[name] === nativeConfigDigest(mcp)) {
         yield* Effect.logWarning("MCP replacement failed; existing native generation retained", { server: name })
         return s.status[name]!
       }
@@ -852,77 +833,67 @@ const layer = Layer.effect(
       return yield* storeClient(s, name, result.mcpClient, result.defs!, result.instructions, mcp.timeout, mcp)
     })
 
-    const createAndStore = Effect.fn("MCP.createAndStore")(function* (
-      name: string,
-      mcp: ConfigMCPV1.Info,
-      force = false,
-    ) {
+    const createAndStore = Effect.fn("MCP.createAndStore")(function* (name: string, mcp: ConfigMCPV1.Info, force = false) {
       return yield* gateFor(nativePoolGates, name).withPermits(1)(createAndStoreUnderGate(name, mcp, force))
     })
 
     const add = Effect.fn("MCP.add")(function* (name: string, mcp: ConfigMCPV1.Info) {
-      return yield* gateFor(nativePoolGates, name).withPermits(1)(
-        Effect.gen(function* () {
-          const s = yield* InstanceState.get(state)
-          s.config[name] = mcp
-          if (mcp.enabled === false) {
-            // Operator disable overrides agent-owned native pins.
-            s.manualPins.delete(name)
-            s.codePins.delete(name)
-          } else s.manualPins.add(name)
-          yield* createAndStoreUnderGate(name, mcp, true)
-          return { status: s.status }
-        }),
-      )
+      return yield* gateFor(nativePoolGates, name).withPermits(1)(Effect.gen(function* () {
+        const s = yield* InstanceState.get(state)
+        s.config[name] = mcp
+        if (mcp.enabled === false) {
+          // Operator disable overrides agent-owned native pins.
+          s.manualPins.delete(name)
+          s.codePins.delete(name)
+        } else s.manualPins.add(name)
+        yield* createAndStoreUnderGate(name, mcp, true)
+        return { status: s.status }
+      }))
     })
 
     const connect = Effect.fn("MCP.connect")(function* (name: string, codeOwner?: string) {
-      return yield* gateFor(nativePoolGates, name).withPermits(1)(
-        Effect.gen(function* () {
-          const mcp = yield* requireMcpConfig(name)
-          const s = yield* InstanceState.get(state)
-          if (codeOwner) {
-            const owners = s.codePins.get(name) ?? new Map<string, number>()
-            owners.set(codeOwner, Date.now())
-            s.codePins.set(name, owners)
-          } else {
-            s.manualPins.add(name)
-          }
-          const result = yield* createAndStoreUnderGate(name, { ...mcp, enabled: true })
-          if (result.status !== "connected") {
-            if (codeOwner) {
-              const owners = s.codePins.get(name)
-              owners?.delete(codeOwner)
-              if (owners?.size === 0) s.codePins.delete(name)
-            } else {
-              s.manualPins.delete(name)
-            }
-          }
-        }),
-      )
-    })
-
-    const disconnect = Effect.fn("MCP.disconnect")(function* (name: string, codeOwner?: string) {
-      yield* requireMcpConfig(name)
-      yield* gateFor(nativePoolGates, name).withPermits(1)(
-        Effect.gen(function* () {
-          const s = yield* InstanceState.get(state)
+      return yield* gateFor(nativePoolGates, name).withPermits(1)(Effect.gen(function* () {
+        const mcp = yield* requireMcpConfig(name)
+        const s = yield* InstanceState.get(state)
+        if (codeOwner) {
+          const owners = s.codePins.get(name) ?? new Map<string, number>()
+          owners.set(codeOwner, Date.now())
+          s.codePins.set(name, owners)
+        } else {
+          s.manualPins.add(name)
+        }
+        const result = yield* createAndStoreUnderGate(name, { ...mcp, enabled: true })
+        if (result.status !== "connected") {
           if (codeOwner) {
             const owners = s.codePins.get(name)
             owners?.delete(codeOwner)
             if (owners?.size === 0) s.codePins.delete(name)
-            const configured = yield* getMcpConfig(name)
-            if (s.manualPins.has(name) || (s.codePins.get(name)?.size ?? 0) > 0 || configured?.enabled !== false) return
           } else {
-            // Manual Disconnect is authoritative, even if agents hold pins.
             s.manualPins.delete(name)
-            s.codePins.delete(name)
           }
-          yield* closeClient(s, name)
-          delete s.clients[name]
-          s.status[name] = { status: "disabled" }
-        }),
-      )
+        }
+      }))
+    })
+
+    const disconnect = Effect.fn("MCP.disconnect")(function* (name: string, codeOwner?: string) {
+      yield* requireMcpConfig(name)
+      yield* gateFor(nativePoolGates, name).withPermits(1)(Effect.gen(function* () {
+        const s = yield* InstanceState.get(state)
+        if (codeOwner) {
+          const owners = s.codePins.get(name)
+          owners?.delete(codeOwner)
+          if (owners?.size === 0) s.codePins.delete(name)
+          const configured = yield* getMcpConfig(name)
+          if (s.manualPins.has(name) || (s.codePins.get(name)?.size ?? 0) > 0 || configured?.enabled !== false) return
+        } else {
+          // Manual Disconnect is authoritative, even if agents hold pins.
+          s.manualPins.delete(name)
+          s.codePins.delete(name)
+        }
+        yield* closeClient(s, name)
+        delete s.clients[name]
+        s.status[name] = { status: "disabled" }
+      }))
     })
 
     function requestTimeout(s: State, name: string, configured: McpEntry | undefined, fallback?: number) {
@@ -934,14 +905,11 @@ const layer = Layer.effect(
       const entry = s.oxp[name]
       if (!entry?.client || entry.status.status !== "connected") return [] as ExactMcpTool[]
       const timeout = requestTimeout(s, name, cfg.mcp?.[name], cfg.experimental?.mcp_timeout)
-      return entry.defs
-        .slice()
-        .sort((a, b) => a.name.localeCompare(b.name))
-        .map((def) => ({
-          server: name,
-          def,
-          ...(timeout !== undefined ? { timeout } : {}),
-        }))
+      return entry.defs.slice().sort((a, b) => a.name.localeCompare(b.name)).map((def) => ({
+        server: name,
+        def,
+        ...(timeout !== undefined ? { timeout } : {}),
+      }))
     }
 
     const tools = Effect.fn("MCP.tools")(function* () {
@@ -975,14 +943,21 @@ const layer = Layer.effect(
       const config = cfg.mcp ?? {}
       const defaultTimeout = cfg.experimental?.mcp_timeout
 
-      for (const clientName of new Set(
-        [...Object.keys(s.clients), ...s.reconnectable].sort((a, b) => a.localeCompare(b)),
-      )) {
+      for (const clientName of new Set([...Object.keys(s.clients), ...s.reconnectable].sort((a, b) =>
+        a.localeCompare(b),
+      ))) {
         if (s.status[clientName]?.status !== "connected" && !s.reconnectable.has(clientName)) continue
         const listed = s.defs[clientName]
         if (!listed) continue
-        const timeout = requestTimeout(s, clientName, config[clientName], defaultTimeout)
-        for (const def of [...listed].sort((a, b) => a.name.localeCompare(b.name))) {
+        const timeout = requestTimeout(
+          s,
+          clientName,
+          config[clientName],
+          defaultTimeout,
+        )
+        for (const def of [...listed].sort((a, b) =>
+          a.name.localeCompare(b.name),
+        )) {
           result.push({
             server: clientName,
             def,
@@ -1000,86 +975,66 @@ const layer = Layer.effect(
       readonly signal?: AbortSignal
       readonly codeOwner?: string
     }) {
-      return yield* gateFor(nativePoolGates, input.server).withPermits(1)(
-        Effect.gen(function* () {
-          const s = yield* InstanceState.get(state)
-          const saved = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
-          if (!saved) {
+      return yield* gateFor(nativePoolGates, input.server).withPermits(1)(Effect.gen(function* () {
+        const s = yield* InstanceState.get(state)
+        const saved = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
+        if (!saved) {
+          return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
+        }
+        // Reconnect BEFORE dispatch; never replay a call whose first transport
+        // request may already have reached the remote server. A prior
+        // tools/list_changed revocation deleted this catalog, so it cannot
+        // pass the saved-tool guard.
+        if (!s.clients[input.server] && s.reconnectable.has(input.server)) {
+          if (input.signal?.aborted) return yield* Effect.fail(new Error("MCP tool invocation cancelled"))
+          if ((s.reconnectAfter.get(input.server) ?? 0) > Date.now()) {
+            return yield* Effect.fail(new Error("MCP server is unavailable; reconnect cooldown is active"))
+          }
+          const configured = yield* getMcpConfig(input.server)
+          const pinned = s.manualPins.has(input.server) || (s.codePins.get(input.server)?.size ?? 0) > 0
+          if (!configured || !pinned) {
+            yield* closeClient(s, input.server)
+            s.status[input.server] = { status: "disabled" }
             return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
           }
-          // Reconnect BEFORE dispatch; never replay a call whose first transport
-          // request may already have reached the remote server. A prior
-          // tools/list_changed revocation deleted this catalog, so it cannot
-          // pass the saved-tool guard.
-          if (!s.clients[input.server] && s.reconnectable.has(input.server)) {
-            if (input.signal?.aborted) return yield* Effect.fail(new Error("MCP tool invocation cancelled"))
-            if ((s.reconnectAfter.get(input.server) ?? 0) > Date.now()) {
-              return yield* Effect.fail(new Error("MCP server is unavailable; reconnect cooldown is active"))
-            }
-            const configured = yield* getMcpConfig(input.server)
-            const pinned = s.manualPins.has(input.server) || (s.codePins.get(input.server)?.size ?? 0) > 0
-            if (!configured || !pinned) {
+          const attempt = yield* create(input.server, { ...configured, enabled: true })
+          if (!attempt.mcpClient) {
+            s.status[input.server] = attempt.status
+            const terminal = attempt.status.status !== "failed" ||
+              /\b(?:404|410|ENOENT)\b|Invalid MCP URL/i.test(attempt.status.error)
+            if (terminal) {
               yield* closeClient(s, input.server)
-              s.status[input.server] = { status: "disabled" }
-              return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
-            }
-            const attempt = yield* create(input.server, { ...configured, enabled: true })
-            if (!attempt.mcpClient) {
               s.status[input.server] = attempt.status
-              const terminal =
-                attempt.status.status !== "failed" ||
-                /\b(?:404|410|ENOENT)\b|Invalid MCP URL/i.test(attempt.status.error)
-              if (terminal) {
-                yield* closeClient(s, input.server)
-                s.status[input.server] = attempt.status
-                yield* events.publish(ToolsChanged, { server: input.server }).pipe(Effect.ignore)
-              } else {
-                s.reconnectAfter.set(input.server, Date.now() + NATIVE_MCP_RECONNECT_COOLDOWN_MS)
-              }
-              return yield* Effect.fail(new Error("MCP server reconnect failed; no tool call was sent"))
+              yield* events.publish(ToolsChanged, { server: input.server }).pipe(Effect.ignore)
+            } else {
+              s.reconnectAfter.set(input.server, Date.now() + NATIVE_MCP_RECONNECT_COOLDOWN_MS)
             }
-            yield* storeClient(
-              s,
-              input.server,
-              attempt.mcpClient,
-              attempt.defs!,
-              attempt.instructions,
-              configured.timeout,
-              configured,
-            )
-            yield* events.publish(ToolsChanged, { server: input.server }).pipe(Effect.ignore)
-            const current = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
-            if (
-              !current ||
-              JSON.stringify([current.inputSchema, current.outputSchema]) !==
-                JSON.stringify([saved.inputSchema, saved.outputSchema])
-            ) {
-              return yield* Effect.fail(
-                new Error("MCP tool schema changed during reconnect; rediscover before invoking"),
-              )
-            }
+            return yield* Effect.fail(new Error("MCP server reconnect failed; no tool call was sent"))
           }
-          const client = s.clients[input.server]
-          const def = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
-          if (!client || s.status[input.server]?.status !== "connected" || !def) {
-            return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
+          yield* storeClient(s, input.server, attempt.mcpClient, attempt.defs!, attempt.instructions, configured.timeout, configured)
+          yield* events.publish(ToolsChanged, { server: input.server }).pipe(Effect.ignore)
+          const current = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
+          if (!current ||
+            JSON.stringify([current.inputSchema, current.outputSchema]) !== JSON.stringify([saved.inputSchema, saved.outputSchema])) {
+            return yield* Effect.fail(new Error("MCP tool schema changed during reconnect; rediscover before invoking"))
           }
-          const cfg = yield* cfgSvc.get()
-          const timeout = requestTimeout(s, input.server, cfg.mcp?.[input.server], cfg.experimental?.mcp_timeout)
-          return yield* Effect.tryPromise({
-            try: () => McpCatalog.invokeTool(client, def.name, input.args, { timeout, signal: input.signal }),
-            catch: (cause) => (cause instanceof Error ? cause : new Error("Native MCP tool call failed")),
-          }).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                if (!input.codeOwner) return
-                const pins = s.codePins.get(input.server)
-                if (pins?.has(input.codeOwner)) pins.set(input.codeOwner, Date.now())
-              }),
-            ),
-          )
-        }),
-      )
+        }
+        const client = s.clients[input.server]
+        const def = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
+        if (!client || s.status[input.server]?.status !== "connected" || !def) {
+          return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
+        }
+        const cfg = yield* cfgSvc.get()
+        const timeout = requestTimeout(s, input.server, cfg.mcp?.[input.server], cfg.experimental?.mcp_timeout)
+        return yield* Effect.tryPromise({
+          try: () => McpCatalog.invokeTool(client, def.name, input.args, { timeout, signal: input.signal }),
+          catch: (cause) => cause instanceof Error ? cause : new Error("Native MCP tool call failed"),
+        }).pipe(Effect.ensuring(Effect.sync(() => {
+          if (!input.codeOwner) return
+          const pins = s.codePins.get(input.server)
+          if (pins?.has(input.codeOwner)) pins.set(input.codeOwner, Date.now())
+        })))
+      }))
     })
 
     function collectFromConnected<T extends { name: string }>(
@@ -1096,15 +1051,13 @@ const layer = Layer.effect(
             ([name]) => s.status[name]?.status === "connected" && (!targetClientName || name === targetClientName),
           ),
           ([clientName, client]) =>
-            gateFor(nativePoolGates, clientName).withPermits(1)(
-              McpCatalog.fetch(
-                clientName,
-                client,
-                (c) => listFn(c, requestTimeout(s, clientName, cfg.mcp?.[clientName], cfg.experimental?.mcp_timeout)),
-                label,
-                key,
-              ).pipe(Effect.map((items) => Object.entries(items ?? {}))),
-            ),
+            gateFor(nativePoolGates, clientName).withPermits(1)(McpCatalog.fetch(
+              clientName,
+              client,
+              (c) => listFn(c, requestTimeout(s, clientName, cfg.mcp?.[clientName], cfg.experimental?.mcp_timeout)),
+              label,
+              key,
+            ).pipe(Effect.map((items) => Object.entries(items ?? {})))),
           { concurrency: 8 },
         ).pipe(Effect.map((results) => Object.fromEntries<T & { client: string }>(results.flat())))
       })
@@ -1147,23 +1100,17 @@ const layer = Layer.effect(
         return undefined
       }
       const cfg = yield* cfgSvc.get()
-      return yield* gateFor(nativePoolGates, clientName)
-        .withPermits(1)(
-          Effect.tryPromise({
-            try: () => fn(client, requestTimeout(s, clientName, cfg.mcp?.[clientName], cfg.experimental?.mcp_timeout)),
-            catch: (error) => error,
-          }),
-        )
-        .pipe(
-          Effect.tapError((error) =>
-            Effect.logError(`failed to ${label}`, {
-              clientName,
-              ...meta,
-              error: error instanceof Error ? error.message : String(error),
-            }),
-          ),
-          Effect.orElseSucceed(() => undefined),
-        )
+      return yield* gateFor(nativePoolGates, clientName).withPermits(1)(Effect.tryPromise({
+        try: () => fn(client, requestTimeout(s, clientName, cfg.mcp?.[clientName], cfg.experimental?.mcp_timeout)),
+        catch: (error) => error,
+      })).pipe(
+        Effect.tapError((error) => Effect.logError(`failed to ${label}`, {
+          clientName,
+          ...meta,
+          error: error instanceof Error ? error.message : String(error),
+        })),
+        Effect.orElseSucceed(() => undefined),
+      )
     })
 
     const getPrompt = Effect.fn("MCP.getPrompt")(function* (
@@ -1264,7 +1211,9 @@ const layer = Layer.effect(
           if (error instanceof UnauthorizedError && capturedUrl) {
             return Effect.promise(() =>
               pendingOAuthTransports.replace(mcpName, { transport, provider: authProvider }),
-            ).pipe(Effect.as({ authorizationUrl: capturedUrl.toString(), oauthState } satisfies AuthResult))
+            ).pipe(
+              Effect.as({ authorizationUrl: capturedUrl.toString(), oauthState } satisfies AuthResult),
+            )
           }
           return Effect.die(error)
         }),
@@ -1294,15 +1243,7 @@ const layer = Layer.effect(
 
         const s = yield* InstanceState.get(state)
         yield* auth.clearOAuthState(mcpName)
-        return yield* storeClient(
-          s,
-          mcpName,
-          client,
-          listed,
-          client.getInstructions()?.trim(),
-          mcpConfig.timeout,
-          mcpConfig,
-        )
+        return yield* storeClient(s, mcpName, client, listed, client.getInstructions()?.trim(), mcpConfig.timeout, mcpConfig)
       }
 
       const callbackPromise = McpOAuthCallback.waitForCallback(result.oauthState, mcpName)
@@ -1394,22 +1335,12 @@ const layer = Layer.effect(
     const oxpStatus = Effect.fn("MCP.oxpStatus")(function* () {
       const s = yield* InstanceState.get(state)
       const cfg = yield* cfgSvc.get()
-      return Object.entries({ ...(cfg.mcp ?? {}), ...s.config })
-        .flatMap(([name, entry]) => {
-          if (!isMcpConfigured(entry)) return []
-          const status = s.oxp[name]?.status ?? { status: "disabled" as const }
-          const nativeStatus = s.status[name] ?? { status: "disabled" as const }
-          return [
-            {
-              name,
-              type: entry.type,
-              enabled: entry.enabled !== false,
-              status: status.status,
-              nativeStatus: nativeStatus.status,
-            },
-          ]
-        })
-        .sort((a, b) => a.name.localeCompare(b.name))
+      return Object.entries({ ...(cfg.mcp ?? {}), ...s.config }).flatMap(([name, entry]) => {
+        if (!isMcpConfigured(entry)) return []
+        const status = s.oxp[name]?.status ?? { status: "disabled" as const }
+        const nativeStatus = s.status[name] ?? { status: "disabled" as const }
+        return [{ name, type: entry.type, enabled: entry.enabled !== false, status: status.status, nativeStatus: nativeStatus.status }]
+      }).sort((a, b) => a.name.localeCompare(b.name))
     })
 
     const oxpSweepIdle = Effect.fn("MCP.oxpSweepIdle")(function* (now = Date.now()) {
@@ -1435,107 +1366,75 @@ const layer = Layer.effect(
     })
 
     const oxpActivate = Effect.fn("MCP.oxpActivate")(function* (name: string) {
-      return yield* gateFor(oxpPoolGates, name).withPermits(1)(
-        Effect.gen(function* () {
-          const s = yield* InstanceState.get(state)
-          if (s.oxp[name]?.status.status === "connected") {
-            s.oxp[name]!.lastUsedAt = Date.now()
-            return { status: "connected", tools: oxpToolsFor(s, name, yield* cfgSvc.get()) } satisfies OxpActivation
-          }
-          const configured = yield* requireMcpConfig(name)
-          const result = yield* create(name, { ...configured, enabled: true })
-          s.oxp[name] = {
-            client: result.mcpClient,
-            defs: result.defs ?? [],
-            status: result.status,
-            lastUsedAt: Date.now(),
-          }
-          if (!result.mcpClient) {
-            const status =
-              result.status.status === "needs_auth" || result.status.status === "needs_client_registration"
-                ? result.status.status
-                : "failed"
-            return { status, tools: [] } satisfies OxpActivation
-          }
-          const client = result.mcpClient
-          let toolsRevision = 0
-          client.onclose = () => {
-            toolsRevision++
-            if (s.oxp[name]?.client === client) delete s.oxp[name]
-          }
-          if (client.getServerCapabilities()?.tools?.listChanged) {
-            client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-              const active = s.oxp[name]
-              if (active?.client !== client) return
-              const revision = ++toolsRevision
-              // An OXP-only catalog is a distinct execution authority from the
-              // native inventory. Revoke its old definitions immediately; a
-              // failed refresh must never keep an obsolete tool executable.
-              active.defs = []
-              // Refresh exact identities after server-driven schema changes,
-              // serialized against calls/release and without renewing idle time.
-              await s.bridge
-                .promise(
-                  gateFor(oxpPoolGates, name)
-                    .withPermits(1)(
-                      Effect.gen(function* () {
-                        if (s.oxp[name]?.client !== client || toolsRevision !== revision) return
-                        const cfg = yield* cfgSvc.get()
-                        const defs = yield* McpCatalog.defs(
-                          client,
-                          requestTimeout(s, name, cfg.mcp?.[name], cfg.experimental?.mcp_timeout),
-                        )
-                        if (defs && s.oxp[name]?.client === client && toolsRevision === revision)
-                          s.oxp[name]!.defs = defs
-                      }),
-                    )
-                    .pipe(Effect.ignore),
-                )
-                .catch(() => {})
-            })
-          }
+      return yield* gateFor(oxpPoolGates, name).withPermits(1)(Effect.gen(function* () {
+        const s = yield* InstanceState.get(state)
+        if (s.oxp[name]?.status.status === "connected") {
+          s.oxp[name]!.lastUsedAt = Date.now()
           return { status: "connected", tools: oxpToolsFor(s, name, yield* cfgSvc.get()) } satisfies OxpActivation
-        }),
-      )
+        }
+        const configured = yield* requireMcpConfig(name)
+        const result = yield* create(name, { ...configured, enabled: true })
+        s.oxp[name] = { client: result.mcpClient, defs: result.defs ?? [], status: result.status, lastUsedAt: Date.now() }
+        if (!result.mcpClient) {
+          const status = result.status.status === "needs_auth" || result.status.status === "needs_client_registration"
+            ? result.status.status
+            : "failed"
+          return { status, tools: [] } satisfies OxpActivation
+        }
+        const client = result.mcpClient
+        let toolsRevision = 0
+        client.onclose = () => {
+          toolsRevision++
+          if (s.oxp[name]?.client === client) delete s.oxp[name]
+        }
+        if (client.getServerCapabilities()?.tools?.listChanged) {
+          client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
+            const active = s.oxp[name]
+            if (active?.client !== client) return
+            const revision = ++toolsRevision
+            // An OXP-only catalog is a distinct execution authority from the
+            // native inventory. Revoke its old definitions immediately; a
+            // failed refresh must never keep an obsolete tool executable.
+            active.defs = []
+            // Refresh exact identities after server-driven schema changes,
+            // serialized against calls/release and without renewing idle time.
+            await s.bridge.promise(
+              gateFor(oxpPoolGates, name).withPermits(1)(Effect.gen(function* () {
+                if (s.oxp[name]?.client !== client || toolsRevision !== revision) return
+                const cfg = yield* cfgSvc.get()
+                const defs = yield* McpCatalog.defs(client, requestTimeout(s, name, cfg.mcp?.[name], cfg.experimental?.mcp_timeout))
+                if (defs && s.oxp[name]?.client === client && toolsRevision === revision) s.oxp[name]!.defs = defs
+              })).pipe(Effect.ignore),
+            ).catch(() => {})
+          })
+        }
+        return { status: "connected", tools: oxpToolsFor(s, name, yield* cfgSvc.get()) } satisfies OxpActivation
+      }))
     })
 
     const oxpRelease = Effect.fn("MCP.oxpRelease")(function* (name: string) {
-      return yield* gateFor(oxpPoolGates, name).withPermits(1)(
-        Effect.gen(function* () {
-          const s = yield* InstanceState.get(state)
-          if (!(yield* getMcpConfig(name))) return yield* new NotFoundError({ name })
-          const entry = s.oxp[name]
-          delete s.oxp[name]
-          if (entry?.client) yield* Effect.tryPromise(() => entry.client!.close()).pipe(Effect.ignore)
-        }),
-      )
+      return yield* gateFor(oxpPoolGates, name).withPermits(1)(Effect.gen(function* () {
+        const s = yield* InstanceState.get(state)
+        if (!(yield* getMcpConfig(name))) return yield* new NotFoundError({ name })
+        const entry = s.oxp[name]
+        delete s.oxp[name]
+        if (entry?.client) yield* Effect.tryPromise(() => entry.client!.close()).pipe(Effect.ignore)
+      }))
     })
 
-    const oxpCall = Effect.fn("MCP.oxpCall")(function* (input: {
-      server: string
-      tool: string
-      args: unknown
-      signal?: AbortSignal
-    }) {
-      return yield* gateFor(oxpPoolGates, input.server).withPermits(1)(
-        Effect.gen(function* () {
-          const s = yield* InstanceState.get(state)
-          const entry = s.oxp[input.server]
-          const def = entry?.defs.find((candidate) => candidate.name === input.tool)
-          if (!entry?.client || entry.status.status !== "connected" || !def)
-            return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
-          entry.lastUsedAt = Date.now()
-          const cfg = yield* cfgSvc.get()
-          return yield* Effect.tryPromise({
-            try: () =>
-              McpCatalog.invokeTool(entry.client!, def.name, input.args, {
-                timeout: requestTimeout(s, input.server, cfg.mcp?.[input.server], cfg.experimental?.mcp_timeout),
-                signal: input.signal,
-              }),
-            catch: (cause) => (cause instanceof Error ? cause : new Error("OXP MCP call failed")),
-          })
-        }),
-      )
+    const oxpCall = Effect.fn("MCP.oxpCall")(function* (input: { server: string; tool: string; args: unknown; signal?: AbortSignal }) {
+      return yield* gateFor(oxpPoolGates, input.server).withPermits(1)(Effect.gen(function* () {
+        const s = yield* InstanceState.get(state)
+        const entry = s.oxp[input.server]
+        const def = entry?.defs.find((candidate) => candidate.name === input.tool)
+        if (!entry?.client || entry.status.status !== "connected" || !def) return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
+        entry.lastUsedAt = Date.now()
+        const cfg = yield* cfgSvc.get()
+        return yield* Effect.tryPromise({
+          try: () => McpCatalog.invokeTool(entry.client!, def.name, input.args, { timeout: requestTimeout(s, input.server, cfg.mcp?.[input.server], cfg.experimental?.mcp_timeout), signal: input.signal }),
+          catch: (cause) => cause instanceof Error ? cause : new Error("OXP MCP call failed"),
+        })
+      }))
     })
 
     return Service.of({
