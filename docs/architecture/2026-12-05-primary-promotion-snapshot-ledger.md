@@ -258,3 +258,37 @@ original-history reader routing, user grants, untracked primary files or
 the dirty checked-out `main` branch. Advance the isolated promotion branch
 only after its own combined acceptance; real main promotion remains subject
 to a stable owner source baseline and installed validation.
+
+## B17 final isolated promotion and post-merge verification
+
+The narrow active-project path-repair source/test/ledger checkpoint was
+committed on `reconcile/path-repair-selective-20261205` at
+`06fece9ac8c5e715d1d81b1a6dbc17ad0caa456e` after the final
+115-test mutation-tool regression and 23/23 workspace typechecks.
+The parent promotion branch then merged that checkpoint through the
+ordinary two-parent Git merge
+`92b58edbd9be330ec5c0097d7045882bf5569f5c`
+(parents `8d99f76ec2` and `06fece9ac8`) with **no conflicts**.
+`git diff --name-only 06fece9 HEAD` was empty: the merged source tree
+was byte-identical to the locally validated selective backport.
+
+**Exact merged-tree native OXP verifier:**
+`bun packages/opencode/script/verify-oxp-native-parity.ts`
+finished **exit 0, all 8/8 selected release gates passed** in
+`proc_8603bcc04a7f4e55b680977cd6e4d704`. The eight were
+generated transport manifest drift, eager transport import purity,
+Core context occupancy, OXP broker/native parity, bounded batch/fanout
+including real MCP, history-admission WAL outage and mutation safety
+(5/5 fixture tests), native project tool (19/19), and App context
+occupancy (10/10). The WAL outage test's history-unavailable incidents
+were expected fault-injection observations, not a failed release gate.
+
+**Scope boundary:** These are tested local source and disposable
+fixtures, not a signed installer, installed app verdict, operator-approved
+ledger cutover, upstream push or active primary checkout mutation.
+Historical donor `e81cb38e47` is preserved and remains deliberately
+**not** wholly merged. The competing P8 reliability and producer/consumer
+cutover source stays independent, with old-binary exclusion and
+installed WAL/CPU causal proof unresolved. Do not force-advance the dirty
+checked-out `main` ref; preserve its owner changes until a stable
+source baseline can be reconciled and separately approved.
