@@ -6,6 +6,8 @@ const DAY_MS = 24 * 60 * 60 * 1000
 // gap. Freshness breaks lexical ties and near-ties; it does not replace search
 // relevance with an mtime sort.
 const MENTION_RECENCY_BY_DAY = [6, 5, 4, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1] as const
+/** Maximum live-ranker advantage, also the strict top-K proof margin. */
+export const MAX_MENTION_RECENCY_BOOST = Math.max(0, ...MENTION_RECENCY_BY_DAY)
 
 export type MentionFileMetadata = { size: number; mtime: number; lineCount?: number }
 

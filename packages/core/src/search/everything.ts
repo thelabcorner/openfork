@@ -2,10 +2,10 @@ import path from "node:path"
 import { Effect } from "effect"
 import type { Matcher } from "./matcher"
 import {
-  basenameContainsQuerySubsequence,
   omittedSingleTokenScoreUpperBound,
   searchFileMentionsFast,
 } from "./mention-fast"
+import { MAX_MENTION_RECENCY_BOOST } from "./mention-ranking"
 
 /**
  * Instance-qualified pipe for the isolated OpenFork development target.
@@ -906,7 +906,8 @@ type ShadowJob = {
  *                 (cheap boolean) so a 10k-item page aborts mid-fence.
  *   rerank      measuredShadow corpus-order filter + searchFileMentionsFast
  *                 bounded top-K heap. Checks before/after the synchronous scan.
- *   proof       certifyCandidateTopK strict floor > bound + discardedCoverageSafe.
+ *   proof       certifyCandidateTopK strict floor > bound + MAX_RECENCY and
+ *                 same-generation corpus membership for discarded rows.
  *                 Check before certifying so stale CPU never mints proof fields.
  *   publication runShadow job.resolve + pending chain. Final generation guard:
  *                 job.generation !== shadowGeneration always resolves stale with
@@ -1128,7 +1129,10 @@ function skippedShadow(
  *      per row rather than as "nothing was discarded at all" because real
  *      corpora discard the large majority of enumerated rows for root, hidden
  *      and ignore-policy reasons.
- *   2. A STRICT floor. `proofFloor` is only defined for a full page, so a short
+ *   2. A STRICT floor INCLUDING the worst possible live recency advantage.
+ *      The omitted fast-score bound is not enough when a fresh omitted row can
+ *      outrank a stale member of the certified page.
+ *      `proofFloor` is only defined for a full page, so a short
  *      page can never certify. The comparison is strict: equality is reachable
  *      (query `ab` against `aB/x.ts` scores exactly the 34 * 2 bound) and an
  *      equal-scoring omitted row can still win the scorer's tie-break, so
@@ -1143,6 +1147,9 @@ export function certifyCandidateTopK(input: {
   readonly pageLimit: number
   readonly basenameSubsequenceComplete: boolean
   readonly discardedPaths: readonly string[]
+  /** Same search generation as the provider page; never a cached corpus. */
+  readonly corpus?: readonly Matcher.PathEntry[]
+  readonly root?: string
 }): {
   readonly proofFloor?: number
   readonly omittedScoreUpperBound?: number
@@ -1155,14 +1162,33 @@ export function certifyCandidateTopK(input: {
   )
   const proofFloor =
     input.pageScores.length === input.pageLimit ? input.pageScores[input.pageScores.length - 1] : undefined
-  const discardedCoverageSafe = input.discardedPaths.every(
-    (row) => !basenameContainsQuerySubsequence(input.query, row),
-  )
+  // Enumerated-but-discarded rows may still belong to the native corpus,
+  // yet they were never scored. Only same-generation corpus membership
+  // determines whether they can corrupt a supposedly proven native top-K.
+  const discardedCoverageSafe = (() => {
+    if (input.discardedPaths.length === 0) return true
+    if (!input.corpus || !input.root) return false
+    const key = (value: string) => {
+      const normalized = value.replaceAll("\\", "/").replace(/\/+$/, "")
+      return process.platform === "win32" ? normalized.toLowerCase() : normalized
+    }
+    const membership = new Set(input.corpus.map((entry) => key(entry.path)))
+    for (const raw of input.discardedPaths) {
+      if (!path.isAbsolute(raw)) return false
+      // Do not normalize through normalizeCandidate: it drops dot/ignored
+      // segments, but tracked in-corpus paths may include those segments.
+      const relative = path.relative(input.root, raw).replaceAll("\\", "/")
+      // Paths outside the selected corpus root can never affect native top-K.
+      if (!relative || relative === ".." || relative.startsWith("../") || path.isAbsolute(relative)) continue
+      if (membership.has(key(relative))) return false
+    }
+    return true
+  })()
   const provenTopK =
     input.basenameSubsequenceComplete &&
     proofFloor !== undefined &&
     omittedScoreUpperBound !== undefined &&
-    proofFloor > omittedScoreUpperBound &&
+    proofFloor > omittedScoreUpperBound + MAX_MENTION_RECENCY_BOOST &&
     discardedCoverageSafe
   return { proofFloor, omittedScoreUpperBound, discardedCoverageSafe, provenTopK }
 }
@@ -1222,6 +1248,8 @@ function measuredShadow(
     pageLimit: limit,
     basenameSubsequenceComplete: candidateResult.basenameSubsequenceComplete,
     discardedPaths: candidateResult.discardedPaths,
+    root: input.root,
+    corpus: input.corpus,
   })
   return {
     measured: true,

@@ -292,3 +292,59 @@ cutover source stays independent, with old-binary exclusion and
 installed WAL/CPU causal proof unresolved. Do not force-advance the dirty
 checked-out `main` ref; preserve its owner changes until a stable
 source baseline can be reconciled and separately approved.
+
+## B18: isolated Everything top-K certificate soundness convergence
+
+Donor reviewed: `0f83b8d3c900b4383285f98d7afdd3735cbb7994`
+(`fix(search): certify omitted candidates against recency and authoritative corpus membership`, 2026-10-07).
+This is a **semantic backport**, not a whole historical branch merge.
+
+**RED baseline on exact B17 source** (isolated worktree
+`reconcile/search-certificate-20261205`):
+`bun test --timeout 30000` for
+`packages/core/test/search-differential-parity.test.ts`,
+`search-everything.test.ts`, and `search-everything-ipc.test.ts` produced
+**90 passed, 4 failed, 5509 assertions**. Three failures were the
+preexisting deliberate soundness tripwires: a fast-score-only proof margin
+admitted a fresh omitted row, and the basename heuristic incorrectly
+admitted an unscored in-corpus row while vetoing an irrelevant
+out-of-corpus discarded row. The fourth baseline failure was
+test infrastructure: the coverage test expected a measured result from
+an actual Everything IPC daemon, which this isolated environment lacked.
+
+**Source remedy:**
+- `MAX_MENTION_RECENCY_BOOST` is exported directly from the production
+  live-ranking table (`packages/core/src/search/mention-ranking.ts`),
+  not hardcoded in the certificate.
+- A full result page certifies only when its fast-score floor is
+  **strictly greater** than the omitted upper bound **plus** that maximum
+  recency boost. Equality remains unproven.
+- Enumerated-but-discarded rows veto only when they belong to the
+  **authoritative, same-generation native corpus**, with normalized
+  Windows case/roots. An outside-root row is irrelevant; a relative
+  malformed discard or absent root/corpus provenance fails closed.
+- The production `measuredShadow` proof now passes its own root and
+  authoritative corpus to `certifyCandidateTopK`, preserving the
+  existing latest-generation cancellation and native ordering.
+
+**Tests and receipt:**
+- Reused the historical donor's two exact compatible differential fixtures
+  (recency margin and corpus membership) and reconciled stale test labels.
+- Added table/edge regressions for hidden tracked paths, absolute
+  outside-root discarded rows, missing root/corpus witness, and dynamic
+  recency floor equalities.
+- Replaced **only the nondeterministic live-provider assumption in the
+  coverage test** with its existing test-only injected measured provider.
+  The test now verifies that reversed provider listing cannot replace the
+  native corpus's deterministic order; independent IPC unavailable/busy
+  tests are retained unchanged.
+- Exact isolated core triplet after the fix: **97 pass, 0 fail, 5524
+  assertions**, compared to pre-fix **90 pass, 4 fail**.
+- Broader adjacent search/index/session tests: **218 pass, 0 fail,
+  9913 assertions across 14 files** (executed from the Core package). Workspace
+  `bun run typecheck`: **23/23 tasks successful**, exit 0.
+
+**Boundary:** no Everything daemon, installed OpenFork, original dirty
+`main`, independent P8 reliability source, user grants, private ledger
+cutover or remote branch was modified. This certifies local source
+correctness, not installed search-provider parity or release eligibility.

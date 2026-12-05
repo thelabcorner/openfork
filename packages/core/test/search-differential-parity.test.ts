@@ -413,6 +413,8 @@ describe("excluded entries cannot affect counts, proof, highlights, pagination, 
       pageLimit: 1,
       basenameSubsequenceComplete: true,
       discardedPaths: [abs("src", "a-b.ts")],
+      root: ROOT,
+      corpus: [{ path: "src/a-b.ts", isDir: false }],
     })
     expect(basenameContainsQuerySubsequence("ab", abs("src", "a-b.ts"))).toBe(true)
     expect(proof.discardedCoverageSafe).toBe(false)
@@ -424,6 +426,8 @@ describe("excluded entries cannot affect counts, proof, highlights, pagination, 
       pageLimit: 1,
       basenameSubsequenceComplete: true,
       discardedPaths: [abs("node_modules", "pkg", "readme.md"), abs(".git", "objects", "zz.ts")],
+      root: ROOT,
+      corpus: [{ path: "src/a-b.ts", isDir: false }],
     })
     expect(ok.discardedCoverageSafe).toBe(true)
   })
@@ -749,9 +753,9 @@ describe("index-backend recency interplay (characterization for proof-router)", 
     // Required fix shape (proof-router): floor > bound + maxRecencyBoost.
     expect(proofOnFast.proofFloor!).toBeGreaterThan(bound + MAX_BOOST)
     // ...which is satisfied on THIS fixture only by luck of a large margin.
-    // Near the bound it is not: floor == bound + 1 passes today and loses.
+    // Near the bound, the obsolete fast-only gate would pass and lose.
     const tightFloor = bound + 1
-    expect(tightFloor).toBeGreaterThan(bound) // today: PROVEN
+    expect(tightFloor).toBeGreaterThan(bound) // historical fast-only comparison
     expect(tightFloor).not.toBeGreaterThan(bound + MAX_BOOST) // required: NOT proven
     const tightCert = certifyCandidateTopK({
       query: "ab",
@@ -760,19 +764,16 @@ describe("index-backend recency interplay (characterization for proof-router)", 
       basenameSubsequenceComplete: true,
       discardedPaths: [],
     })
-    // The live defect: a page 1 point above the bound certifies, yet a fresh
+    // The former defect: a page 1 point above the fast bound could certify, yet a fresh
     // omitted row at the same fast score wins the visible page by MAX_BOOST.
     //
-    // EXPECTED TO GO RED when proof-router lands the margin: this pins today's
-    // DEFECTIVE behavior. When it does, INVERT it to `.toBe(false)` with a
-    // comment that the margin now refuses this case. Do NOT weaken it and do
-    // NOT retune the fixture to keep the suite green — that would be tuning
-    // toward the bug.
-    expect(tightCert.provenTopK).toBe(true)
+    // Production now refuses this near-bound page even though the obsolete
+    // fast-only test would certify it. Preserve the counterexample.
+    expect(tightCert.provenTopK).toBe(false)
     expect(tightCert.proofFloor! + MAX_BOOST).toBeGreaterThan(tightFloor)
   })
 
-  test("MARGIN GATE (RED until the +MAX_RECENCY_BOOST margin lands): an OMITTED fresh row outranks the certified floor", () => {
+  test("MARGIN GATE: a fresh omitted row cannot outrank a falsely certified floor", () => {
     // THE ACTUAL BUG SHAPE, not in-page reordering. An OMITTED candidate (never
     // enumerated by the certifying source, bounded only by
     // omittedScoreUpperBound) whose FAST score sits just BELOW the page floor.
@@ -806,7 +807,7 @@ describe("index-backend recency interplay (characterization for proof-router)", 
     // Provider path: only the floor row was enumerated; the omitted row is
     // population (1a) — never a candidate, bounded solely by the score bound.
     // The certificate is taken over the fast candidate page (what the router
-    // sees today). floor=68, bound=68 -> floor > bound is 68 > 68 = FALSE.
+    // sees before the stricter margin). floor=68, bound=68 is unproven.
     const fastCert = certifyCandidateTopK({
       query: "ab",
       pageScores: [floorFast],
@@ -814,7 +815,7 @@ describe("index-backend recency interplay (characterization for proof-router)", 
       basenameSubsequenceComplete: true,
       discardedPaths: [],
     })
-    // Today the floor exactly equals the bound, so already UNPROVEN here. Nudge
+    // The floor exactly equals the bound, so it is already UNPROVEN here. Nudge
     // the scenario to the real historical hole: a floor ONE point above the
     // bound (69) with the omitted row at the bound (68). We cannot fabricate a
     // 69-scoring covered row from the real scorer, so we drive the pure
@@ -828,8 +829,8 @@ describe("index-backend recency interplay (characterization for proof-router)", 
       basenameSubsequenceComplete: true,
       discardedPaths: [],
     })
-    // TODAY: 69 > 68 passes, so a router would substitute.
-    expect(historicalCert.provenTopK).toBe(true)
+    // The once-unsound 69 > 68 fast-only shortcut is now rejected.
+    expect(historicalCert.provenTopK).toBe(false)
     // The omitted row (fast 68, <= bound) is admitted by the strict check, and
     // once fresh it beats the stale floor: 68 + 6 = 74 > 69.
     expect(omittedFast).toBeLessThanOrEqual(bound)
@@ -847,10 +848,10 @@ describe("index-backend recency interplay (characterization for proof-router)", 
     expect(visible[0]!.path).toBe(OMITTED_PATH) // omitted fresh row wins the visible page
     expect(visible[0]!.path).not.toBe(FLOOR_PATH) // ...while the certificate returns the floor
 
-    // [MARGIN GATE — RED until proof-router lands the fix] The certificate must
+    // [MARGIN GATE — RESOLVED] The certificate must
     // refuse this page: the required gate is floor > bound + MAX_RECENCY_BOOST.
     // 69 > 68 + 6 = 74 is FALSE, so a correct certificate returns provenTopK
-    // false. Today the bound omits the boost and returns true, so this
+    // false. The historical fast-only gate returned true, so this
     // assertion FAILS — deliberately. Turn it green by landing the margin.
     expect(historicalCert.provenTopK).toBe(false)
   })
@@ -892,7 +893,7 @@ describe("index-backend recency interplay (characterization for proof-router)", 
 // identity, because the ripgrep backend's first disjunct (isConfiguredIgnored)
 // is a config-glob test that can match a TRACKED (in-corpus) file.
 //
-// These assertions are RED against today's code (the veto set is
+// These assertions were RED against the original basename-coverage rule (the veto set was
 // undifferentiated) and turn GREEN when the fix keys on membership.
 // ===========================================================================
 
@@ -915,12 +916,12 @@ function correctVetoes(
   return discarded.filter((d) => corpusKeys.has(keyOf(d.path))).map((d) => d.path)
 }
 
-describe("discard veto keys on corpus membership, not basename coverage (RED until the fix)", () => {
+describe("discard veto keys on same-generation corpus membership, not basename coverage", () => {
   /** Corpus keys in the SAME normalized form `correctVetoes` compares against. */
   const corpusOf = (absolutePaths: readonly string[]) => new Set(absolutePaths.map(keyOf))
 
   test("(A) an OUT-of-corpus row with a COVERED basename must NOT veto", () => {
-    // Query "ab": basename coverage is true, so today's proof vetoes -- but the
+    // Query "ab": basename coverage is true, so the old proof vetoed -- but the
     // row is not in the native corpus and can never be in native top-K.
     const outOfCorpus = { path: abs("node_modules", "a-b.ts"), reason: "not-in-snapshot" as const }
     expect(basenameContainsQuerySubsequence("ab", outOfCorpus.path)).toBe(true) // covered, yet out-of-corpus
@@ -932,15 +933,17 @@ describe("discard veto keys on corpus membership, not basename coverage (RED unt
       pageLimit: 1,
       basenameSubsequenceComplete: true,
       discardedPaths: [outOfCorpus.path],
+      root: ROOT,
+      corpus: [{ path: "src/search.ts", isDir: false }],
     })
     // The correct rule returns no vetoes here.
     expect(correctVetoes([outOfCorpus], corpus)).toEqual([])
-    // [RED] Production vetoes anyway, because it keys on basename coverage.
+    // Production must not veto rows absent from the authoritative corpus.
     expect(proof.discardedCoverageSafe).toBe(true)
   })
 
   test("(B) an IN-corpus UNSCORED row must veto EVEN when its basename is not covered", () => {
-    // Basename coverage is false, so today's proof calls it safe -- but the row
+    // Basename coverage is false, so the old proof called it safe -- but the row
     // IS in the native corpus and was never scored, so no bound covers it.
     const inCorpus = "src/zz.ts"
     const inCorpusAbs = abs("src", "zz.ts")
@@ -953,10 +956,12 @@ describe("discard veto keys on corpus membership, not basename coverage (RED unt
       pageLimit: 1,
       basenameSubsequenceComplete: true,
       discardedPaths: [inCorpusAbs],
+      root: ROOT,
+      corpus: [{ path: inCorpus, isDir: false }, { path: "src/search.ts", isDir: false }],
     })
     // The correct rule DOES veto here.
     expect(correctVetoes([{ path: inCorpusAbs, reason: "in-corpus-unscored" }], corpus)).toEqual([inCorpusAbs])
-    // [RED] Production calls it safe because the basename lacks the subsequence.
+    // Production must veto this unscored authoritative row regardless of coverage.
     expect(proof.discardedCoverageSafe).toBe(false)
   })
 
@@ -981,21 +986,23 @@ describe("discard veto keys on corpus membership, not basename coverage (RED unt
       expectedVetoes,
     )
 
-    // Production's decision per single-row proof, for contrast: it agrees with
-    // coverage, not membership. Assert the two disagree on exactly the two rows
-    // where the axes cross, so the fixture cannot silently become vacuous.
-    const productionVetoes = (path: string) =>
+    // The resolved production rule must agree with corpus membership on all
+    // four axes, not merely the two cases where the old heuristic happened to.
+    const productionVetoes = (candidatePath: string) =>
       !certifyCandidateTopK({
         query: "ab",
         pageScores: [10_000],
         pageLimit: 1,
         basenameSubsequenceComplete: true,
-        discardedPaths: [path],
+        discardedPaths: [candidatePath],
+        root: ROOT,
+        corpus: [inCovered, inUncovered].map((absolute) => ({
+          path: path.relative(ROOT, absolute).replaceAll("\\", "/"),
+          isDir: false,
+        })),
       }).discardedCoverageSafe
     const disagreements = cases.filter((c) => productionVetoes(c.path) !== c.inCorpus)
-    // out-of-corpus+covered (prod vetoes, membership says no) and
-    // in-corpus+uncovered (prod allows, membership says veto) both disagree.
-    expect(disagreements.map((c) => c.path).sort()).toEqual([outCovered, inUncovered].sort())
+    expect(disagreements).toEqual([])
   })
 
   test("(D) membership must come from the SAME generation's corpus (provenance coupling)", () => {
