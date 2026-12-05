@@ -16,6 +16,8 @@ import { toolIdentity, executeTool, settleTool, toolDefinitions } from "./lib/to
 const sessionID = SessionV2.ID.make("ses_webfetch_test")
 const requests: Array<{ readonly url: string; readonly headers: Record<string, string> }> = []
 const assertions: PermissionV2.AssertInput[] = []
+let denyPermission = false
+let correctionFeedback: string | undefined
 let respond = (_request: HttpClientRequest.HttpClientRequest) =>
   Effect.succeed(new Response("hello", { headers: { "content-type": "text/plain" } }))
 
@@ -31,7 +33,12 @@ const http = Layer.succeed(
 const permission = Layer.succeed(
   PermissionV2.Service,
   PermissionV2.Service.of({
-    assert: (input) => Effect.sync(() => assertions.push(input)),
+    assert: (input) => Effect.gen(function* () {
+      assertions.push(input)
+      if (denyPermission) return yield* new PermissionV2.BlockedError({ rules: [] })
+      if (correctionFeedback !== undefined)
+        return yield* new PermissionV2.CorrectedError({ feedback: correctionFeedback })
+    }),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
     get: () => Effect.die("unused"),
@@ -51,6 +58,8 @@ const live = testEffect(toolLayer())
 const reset = () => {
   requests.length = 0
   assertions.length = 0
+  denyPermission = false
+  correctionFeedback = undefined
   respond = () => Effect.succeed(new Response("hello", { headers: { "content-type": "text/plain" } }))
 }
 
@@ -76,6 +85,28 @@ describe("WebFetchTool helpers", () => {
 })
 
 describe("WebFetchTool registration", () => {
+  it.effect("preserves user corrections while blocking network requests on permission failure", () =>
+    Effect.gen(function* () {
+      reset()
+      const registry = yield* ToolRegistry.Service
+      const url = "https://secret.example.test/api?token=hidden"
+      denyPermission = true
+      expect(yield* executeTool(registry, call({ url, format: "text" }))).toEqual({
+        type: "error",
+        value: "Tool request denied by permission policy.",
+      })
+      expect(requests).toEqual([])
+      correctionFeedback = "Use an approved public URL instead."
+      denyPermission = false
+      expect(yield* executeTool(registry, call({ url, format: "text" }))).toEqual({
+        type: "error",
+        value: "Use an approved public URL instead.",
+      })
+      expect(assertions).toHaveLength(2)
+      expect(requests).toEqual([])
+    }),
+  )
+
   it.effect("registers and fetches an ordinary hostname HTTP URL without rewriting it", () =>
     Effect.gen(function* () {
       reset()
