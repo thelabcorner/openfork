@@ -348,3 +348,35 @@ an actual Everything IPC daemon, which this isolated environment lacked.
 `main`, independent P8 reliability source, user grants, private ledger
 cutover or remote branch was modified. This certifies local source
 correctness, not installed search-provider parity or release eligibility.
+
+## B18 merged-tree acceptance checkpoint
+
+Selective Core search donor checkpoint:
+`e66bdf2647e505733e7c264b448fc5fada20b672`,
+merged into `reconcile/main-promotion-snapshot-20261205` via
+two-parent Git merge `9b06de9a4a38f020b1b1c73e28db313ec0eb291a`
+(parents `b21a6b0ef9` and `e66bdf2647`). There were **zero merge conflicts**
+and `git diff --name-only e66bdf2647 9b06de9a4a` was empty:
+the merged source exactly equals the separately tested donor source.
+
+**Post-merge native parity on the merged source tree:**
+`bun packages/opencode/script/verify-oxp-native-parity.ts` ran in
+`opencode-primary-overlay-20261205` as `proc_8b48e9f6f44245f3801ced08fcb8691d`.
+Process exit **0**; all **8/8** selected gates passed: manifest drift,
+transport dependency boundary, Core context projection, broker/native parity,
+batch/fanout/real MCP, WAL history-admission and mutation outage oracle,
+native project tool, and App context occupancy.
+The WAL failure incidents printed by the outage oracle are intentional
+failure-injection evidence with **5/5 fixture tests passing**.
+
+Git verification after the post-merge gates: candidate branch clean,
+`main...HEAD` left/right `0 128`, original primary main still
+`9fe569c0a70fa5abf2c858504e7109543b17d6a7`, with **762 modified
+tracked** and **877 individually untracked** paths. Neither its worktree
+nor its index nor the installed OpenFork was changed by this checkpoint.
+
+The original 2026-10-07 search donor remains intentionally unmerged
+as a **whole ancestry**; its relevant semantics have been transplanted
+and independently tested. Main promotion, signed installer parity, native
+Everything IPC corpus/live ranking evidence, and independent P8 ledger
+authority remain separate acceptance boundaries.
