@@ -27,6 +27,7 @@ import {
   noteWrite as noteSessionWrite,
 } from "./edit/prior-read"
 import { atomicWrite } from "./edit/commit"
+import { describeMutationPathRepair, resolveMutationPaths, type MutationPathRequest } from "./mutation-path"
 import { Option } from "effect"
 import DESCRIPTION from "./patch.txt"
 
@@ -135,6 +136,36 @@ export const runPatchEffect = Effect.fn("PatchExecutor.run")(function* (
       }
 
       const instance = yield* InstanceState.context
+      const routeRequests: MutationPathRequest[] = []
+      const sourceIndices: number[] = []
+      const moveIndices: Array<number | undefined> = []
+      for (const hunk of hunks) {
+        sourceIndices.push(routeRequests.length)
+        routeRequests.push({
+          path: hunk.path, intent: hunk.type === "add" ? "destination" : "source",
+          ...(hunk.type === "add" ? { repairAlone: true, mustBeNew: true } : {}),
+        })
+        if (hunk.type === "update" && hunk.move_path) {
+          moveIndices.push(routeRequests.length)
+          routeRequests.push({ path: hunk.move_path, intent: "destination" })
+        } else {
+          moveIndices.push(undefined)
+        }
+      }
+      const route = yield* resolveMutationPaths(afs, {
+        directory: instance.directory, worktree: instance.worktree, requests: routeRequests,
+      })
+      // Route warnings must become regular per-file plan conflicts.
+      // apply:false and if-clean remain useful dry-run receipts, while
+      // apply:true still fails atomically before permission or mutation.
+      hunks = hunks.map((hunk, index) => {
+        const move = moveIndices[index]
+        return {
+          ...hunk,
+          path: route.paths[sourceIndices[index]!]!,
+          ...(move === undefined ? {} : { move_path: route.paths[move]! }),
+        }
+      })
       const rel = (p: string) => path.relative(instance.worktree, p).replaceAll("\\", "/")
       const absolute = (p: string) => path.resolve(instance.directory, p)
       const pathKey = (p: string) => {
@@ -147,9 +178,23 @@ export const runPatchEffect = Effect.fn("PatchExecutor.run")(function* (
         ...(hunk.type === "update" && hunk.move_path ? { move_path: absolute(hunk.move_path) } : {}),
       }))
 
+      const pathRoutingConflicts: Array<{ path: string; type: FileChange["type"]; reason: string }> = []
+      for (const [index, hunk] of hunks.entries()) {
+        const from = route.hints.get(sourceIndices[index]!)
+        const move = moveIndices[index] === undefined ? undefined : route.hints.get(moveIndices[index]!)
+        const reason = [from, move].filter((value): value is string => !!value).join("; ")
+        if (reason) {
+          pathRoutingConflicts.push({
+            path: hunk.path,
+            type: hunk.type === "update" && hunk.move_path ? "move" : hunk.type,
+            reason,
+          })
+        }
+      }
+
       // ── Build per-file changes, validating EVERY hunk before any write ──
       const fileChanges: FileChange[] = []
-      const planWarnings: string[] = []
+      const planWarnings: string[] = route.repairs.map(describeMutationPathRepair)
       const conflict = (filePath: string, type: FileChange["type"], reason: string): FileChange => ({
         filePath,
         relPath: rel(filePath),
@@ -176,7 +221,7 @@ export const runPatchEffect = Effect.fn("PatchExecutor.run")(function* (
       // disagree, deletes combined with anything, and updates landing on a
       // rename destination are explicit conflicts instead of silent loss.
       const mergedHunks: Patch.Hunk[] = []
-      const earlyConflicts: Array<{ path: string; type: FileChange["type"]; reason: string }> = []
+      const earlyConflicts: Array<{ path: string; type: FileChange["type"]; reason: string }> = [...pathRoutingConflicts]
       const updateIndexByPath = new Map<string, number>()
       const seedByPath = new Map<string, { text: string; bom: boolean }>()
       const deletedPaths = new Set<string>()

@@ -204,3 +204,57 @@ no push and no installed-app restart. Promotion still needs an
 owner-stable, complete source baseline and a final gate on the exact
 merged tree. Do not advance the checked-out dirty branch behind its
 owner's back.
+
+## B17 selective October mutation-path backport (isolated source)
+
+Historical donor `e81cb38e47` contains a genuine unresolved behavior: a model
+may accidentally repeat the current project root in a relative edit, patch or
+write path. This was reproduced **RED** on current B16 source: single-file
+edit read a nonexistent doubly prefixed source, and native patch reported a
+missing file even though the intended exact in-project file existed.
+
+The donor's broad root-discovery implementation is **not** merged wholesale.
+Current edit/write/patch already have newer canonical external-directory
+permission checks, current CSM write admission, stale-content revalidation,
+atomic rollback and byte-preserving line-ending contracts. Historical
+recursive detection of neighboring project roots would introduce a second
+source-selection authority and risk retargeting a sibling checkout.
+
+Instead `reconcile/path-repair-selective-20261205` adds a constrained
+`packages/opencode/src/tool/mutation-path.ts` helper, wired into the
+existing **edit, patch and write** entrypoints. It strips only a proven
+duplicated **active** project/directory prefix; it never enumerates sibling
+repositories, rewrites an absolute path or guesses a missing destination.
+The direct existing file or parent directory always wins. A correction
+requires real existing source/parent evidence plus resolved physical
+containment within the already-selected project. Multi-file paths are
+checked together; a mixed direct-and-repaired source is refused. The
+patch planner presents path ambiguity as an ordinary per-file conflict,
+keeping `apply:false` and `if-clean` nonmutating while `apply:true` fails
+atomically. Edit/write return an actionable error for unverified
+duplicated prefixes. Repair metadata explicitly identifies the
+original requested path and resolved in-project path.
+
+**Executed source receipts:**
+
+- Three original tool-level duplicated-path tests were introduced RED and
+  then passed GREEN for edit, patch and write.
+- Eight new focused resolver tests cover coordinated sources, mixed direct
+  paths, explicit external absolute paths, no sibling search, unverified
+  destination parents, already-present direct parents, ambiguous prefix
+  candidates, traversal, and a real Windows directory-junction escape.
+- A native patch regression proves the `apply:false` conflict plan,
+  `if-clean` conflict result, and atomic refusal of forced apply without
+  the direct source changing or an unwanted add being created.
+- Final exact-source four-file tool suites: **115 passed, 0 failed, 347
+  assertions**; OpenCode `bun run typecheck` exit **0**.
+- New source/test files pass Prettier; changed tracked paths retain
+  their original mixed line endings, and scoped `git diff --check` is clean.
+
+This is a **selective semantic backport**, not an ancestry claim that the
+entire October integration donor is now merged. It does not change the
+installed host, native private ledger, P8 reliability authority, HTTP
+original-history reader routing, user grants, untracked primary files or
+the dirty checked-out `main` branch. Advance the isolated promotion branch
+only after its own combined acceptance; real main promotion remains subject
+to a stable owner source baseline and installed validation.
