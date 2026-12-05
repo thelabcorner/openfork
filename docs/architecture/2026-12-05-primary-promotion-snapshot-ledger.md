@@ -409,3 +409,90 @@ project tool, and App context occupancy. Expected outage-oracle
 `OXP_HISTORY_UNAVAILABLE` incident logs were deliberately injected faults;
 the associated oracle suite passed **5/5** tests. No installed runtime
 parity is inferred from this source-only verification.
+
+## B20 — read-only present-primary main promotion collision certificate
+
+**Exact inputs (2026-12-05):** primary checked-out `main` committed HEAD
+`9fe569c0a70fa5abf2c858504e7109543b17d6a7` with **762** unstaged tracked changed paths, **0** staged
+paths, and **877** untracked paths. Verified integration candidate
+`reconcile/main-promotion-snapshot-20261205` at `aab7ae195c7260f399a69d39c2bf76fc5d342eb7` was clean,
+**0 behind / 130 ahead** of `main`. This is a transient, concurrent
+primary worktree snapshot, **not** an approved frozen main baseline.
+
+**Procedure:** Enumerated candidate changed paths with
+`git diff main..HEAD --name-only -z --no-renames` (1,684 paths,
+including 785 added and 11 deleted); enumerated primary tracked and
+untracked paths independently via read-only Git commands. Compared
+current working files byte-for-byte; performed only CRLF-to-LF
+normalization for semantic equality. For each genuinely divergent
+tracked path, a temporary `git merge-file -p` invocation combined
+primary working file (ours), committed `main:path` (base) and clean
+candidate file (theirs). Temporary input files were released and
+**no primary or candidate source file was written**. Git merge-file
+returns the **number** of conflict regions; return codes greater
+than one are correctly counted as conflicts, not execution errors.
+
+| Tracked primary overlap classification | Count |
+| --- | ---: |
+| Exact byte-identical to candidate | 624 |
+| Same normalized content; CRLF/LF-only difference | 87 |
+| Both absent (same deleted file) | 1 |
+| Clean three-way result equals candidate | 30 |
+| Clean three-way result equals primary | 1 |
+| Clean three-way result combines distinct source edits | 1 |
+| Three-way conflicts (one or more regions) | **18** |
+| **Total** | **762** |
+
+The unique clean primary winner is
+`packages/app/src/components/model-tooltip.tsx` and the clean
+combined result is
+`packages/app/src/components/prompt-input/submit.test.ts`.
+Even these **two** require source-owner approval before adopting
+active uncommitted work into the integration branch.
+
+**Eighteen text-conflicting tracked paths:**
+- `docs/map/surfaces.md`
+- `packages/core/test/migration-checksum.test.ts`
+- `packages/core/test/session-runner-tool-events.test.ts`
+- `packages/llm/src/protocols/openai-chat.ts`
+- `packages/llm/src/protocols/openai-responses.ts`
+- `packages/llm/src/schema/events.ts`
+- `packages/opencode/src/fork/usage-cache.ts`
+- `packages/opencode/src/oxp/prose.ts`
+- `packages/opencode/src/oxp/session.ts`
+- `packages/opencode/src/oxp/transport-manifest.generated.json`
+- `packages/opencode/src/session/compaction.ts`
+- `packages/opencode/src/session/llm/ai-sdk.ts`
+- `packages/opencode/src/session/session.ts`
+- `packages/opencode/test/oxp/file-exchange.test.ts`
+- `packages/opencode/test/oxp/session.test.ts`
+- `packages/opencode/test/server/httpapi-session.test.ts`
+- `packages/opencode/test/session/processor-effect.test.ts`
+- `packages/opencode/test/session/prompt.test.ts`
+
+**Untracked impact:** 684 primary untracked paths collide with files
+introduced or changed by the candidate; **678 are byte-identical**
+and **6 are different**. Another **193 untracked primary files**
+are exclusive to the primary worktree (including build products,
+scratch evidence, and separate in-progress work) and must be preserved
+without a blanket clean/reset.
+
+**Six divergent primary untracked paths (independent P8/OXP ledger):**
+- `docs/plans/sqlite-permanent-resolution/GOAL_RELIABILITY_CHECKPOINT_20261205.md`
+- `docs/plans/sqlite-permanent-resolution/LEDGER.md`
+- `packages/opencode/src/oxp/ledger-claim-authority.ts`
+- `packages/opencode/src/oxp/private-ledger-recorder.ts`
+- `packages/opencode/test/oxp/oxp-isolated-ledger-real-dispatch-20261130.test.ts`
+- `packages/opencode/test/oxp/oxp-ledger-claim-authority-20261201.test.ts`
+
+**Admission decision:** **DO NOT advance checked-out `main`** or
+replay this candidate over its index. A normal fast-forward/merge could
+clobber the 18 source collisions and 6 independent-ledger paths;
+a detached ref update without reconciling working/index state would
+silently sever the current checkout's ownership. First obtain a
+stable owner-approved main snapshot, reconcile these exact paths with
+their owners, preserve the 193 primary-exclusive untracked files and
+all original grants/EventV2 mutations, and rerun scoped tests and the
+8-gate native parity suite on the exact final source. No main ref,
+index, checkout, installed binary, remote branch or P8 ledger
+authority changed in this rehearsal.
