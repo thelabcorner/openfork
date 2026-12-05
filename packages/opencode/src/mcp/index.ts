@@ -39,6 +39,7 @@ import { McpBrowser } from "./browser"
 const DEFAULT_TIMEOUT = 30_000
 export const OXP_IDLE_TTL_MS = 5 * 60_000
 export const NATIVE_CODE_IDLE_TTL_MS = 5 * 60_000
+export const NATIVE_MCP_RECONNECT_COOLDOWN_MS = 15_000
 const OXP_IDLE_SWEEP_INTERVAL = Duration.seconds(30)
 const CLIENT_OPTIONS = {
   capabilities: {
@@ -148,6 +149,9 @@ interface State {
   clients: Record<string, MCPClient>
   defs: Record<string, MCPToolDef[]>
   instructions: Record<string, string>
+  /** Only previously connected, still-authorized native catalogs can be retried. */
+  reconnectable: Set<string>
+  reconnectAfter: Map<string, number>
   // OXP ephemeral servers never enter the native Session/Code client maps.
   oxp: Record<string, { client?: MCPClient; defs: MCPToolDef[]; status: Status; lastUsedAt: number }>
   manualPins: Set<string>
@@ -526,8 +530,18 @@ const layer = Layer.effect(
         if (s.clients[name] !== client) return
         toolsRevision++
         delete s.clients[name]
-        delete s.defs[name]
         delete s.instructions[name]
+        // The saved definitions can guide a *new* call, but never serve as
+        // authorization or proof the replacement server still owns that tool.
+        // A prior tools/list_changed revocation leaves defs absent: do not
+        // resurrect that revoked catalog when the socket subsequently closes.
+        const owned = s.manualPins.has(name) || (s.codePins.get(name)?.size ?? 0) > 0
+        if (owned && s.defs[name]?.length) s.reconnectable.add(name)
+        else {
+          delete s.defs[name]
+          s.reconnectable.delete(name)
+        }
+        s.reconnectAfter.delete(name)
         s.status[name] = { status: "failed", error: "Connection closed" }
         bridge.fork(
           Effect.logWarning("MCP connection closed", { server: name }).pipe(
@@ -625,6 +639,8 @@ const layer = Layer.effect(
           clients: {},
           defs: {},
           instructions: {},
+          reconnectable: new Set(),
+          reconnectAfter: new Map(),
           oxp: {},
           manualPins: new Set(),
           codePins: new Map(),
@@ -665,6 +681,8 @@ const layer = Layer.effect(
             s.oxp = {}
             s.defs = {}
             s.instructions = {}
+            s.reconnectable.clear()
+            s.reconnectAfter.clear()
             yield* Effect.forEach(
               clients,
               (client) =>
@@ -705,6 +723,8 @@ const layer = Layer.effect(
       delete s.clients[name]
       delete s.defs[name]
       delete s.instructions[name]
+      s.reconnectable.delete(name)
+      s.reconnectAfter.delete(name)
       if (!client) return Effect.void
       return Effect.tryPromise(() => client.close()).pipe(Effect.ignore)
     }
@@ -720,6 +740,8 @@ const layer = Layer.effect(
       const bridge = yield* EffectBridge.make()
       const previous = s.clients[name]
       s.status[name] = { status: "connected" }
+      s.reconnectable.delete(name)
+      s.reconnectAfter.delete(name)
       s.clients[name] = client
       s.defs[name] = listed
       if (instructions) s.instructions[name] = instructions
@@ -894,10 +916,10 @@ const layer = Layer.effect(
       const config = cfg.mcp ?? {}
       const defaultTimeout = cfg.experimental?.mcp_timeout
 
-      for (const clientName of Object.keys(s.clients).sort((a, b) =>
+      for (const clientName of new Set([...Object.keys(s.clients), ...s.reconnectable].sort((a, b) =>
         a.localeCompare(b),
-      )) {
-        if (s.status[clientName]?.status !== "connected") continue
+      ))) {
+        if (s.status[clientName]?.status !== "connected" && !s.reconnectable.has(clientName)) continue
         const listed = s.defs[clientName]
         if (!listed) continue
         const timeout = requestTimeout(
@@ -928,6 +950,48 @@ const layer = Layer.effect(
     }) {
       return yield* gateFor(nativePoolGates, input.server).withPermits(1)(Effect.gen(function* () {
         const s = yield* InstanceState.get(state)
+        const saved = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
+        if (!saved) {
+          return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
+        }
+        // Reconnect BEFORE dispatch; never replay a call whose first transport
+        // request may already have reached the remote server. A prior
+        // tools/list_changed revocation deleted this catalog, so it cannot
+        // pass the saved-tool guard.
+        if (!s.clients[input.server] && s.reconnectable.has(input.server)) {
+          if (input.signal?.aborted) return yield* Effect.fail(new Error("MCP tool invocation cancelled"))
+          if ((s.reconnectAfter.get(input.server) ?? 0) > Date.now()) {
+            return yield* Effect.fail(new Error("MCP server is unavailable; reconnect cooldown is active"))
+          }
+          const configured = yield* getMcpConfig(input.server)
+          const pinned = s.manualPins.has(input.server) || (s.codePins.get(input.server)?.size ?? 0) > 0
+          if (!configured || !pinned) {
+            yield* closeClient(s, input.server)
+            s.status[input.server] = { status: "disabled" }
+            return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
+          }
+          const attempt = yield* create(input.server, { ...configured, enabled: true })
+          if (!attempt.mcpClient) {
+            s.status[input.server] = attempt.status
+            const terminal = attempt.status.status !== "failed" ||
+              /\b(?:404|410|ENOENT)\b|Invalid MCP URL/i.test(attempt.status.error)
+            if (terminal) {
+              yield* closeClient(s, input.server)
+              s.status[input.server] = attempt.status
+              yield* events.publish(ToolsChanged, { server: input.server }).pipe(Effect.ignore)
+            } else {
+              s.reconnectAfter.set(input.server, Date.now() + NATIVE_MCP_RECONNECT_COOLDOWN_MS)
+            }
+            return yield* Effect.fail(new Error("MCP server reconnect failed; no tool call was sent"))
+          }
+          yield* storeClient(s, input.server, attempt.mcpClient, attempt.defs!, attempt.instructions, configured.timeout)
+          yield* events.publish(ToolsChanged, { server: input.server }).pipe(Effect.ignore)
+          const current = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
+          if (!current ||
+            JSON.stringify([current.inputSchema, current.outputSchema]) !== JSON.stringify([saved.inputSchema, saved.outputSchema])) {
+            return yield* Effect.fail(new Error("MCP tool schema changed during reconnect; rediscover before invoking"))
+          }
+        }
         const client = s.clients[input.server]
         const def = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
         if (!client || s.status[input.server]?.status !== "connected" || !def) {

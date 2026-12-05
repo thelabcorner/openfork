@@ -34,10 +34,10 @@ type CatalogEntry = {
   key: string
   server: string
   local: string
-  tool: MCP.McpTool
+  tool: Pick<MCP.McpTool, "def" | "timeout">
 }
 
-function groupByServer(mcpTools: Record<string, MCP.McpTool>, servers: readonly string[]): Map<string, CatalogEntry[]> {
+function groupByServer(mcpTools: Record<string, Pick<MCP.McpTool, "def" | "timeout">>, servers: readonly string[]): Map<string, CatalogEntry[]> {
   const byLongest = [...servers].sort((a, b) => b.length - a.length)
   const groups = new Map<string, CatalogEntry[]>()
   for (const key of Object.keys(mcpTools).sort((a, b) => a.localeCompare(b))) {
@@ -200,8 +200,33 @@ export const CodeModeTool = Tool.define(
         const agent = yield* agents.get(ctx.agent)
         const session = yield* sessions.get(ctx.sessionID).pipe(Effect.orDie)
         const ruleset = Permission.merge(agent.permission, session.permission ?? [])
-        const mcpTools = Permission.visibleTools(yield* mcp.tools(), ruleset)
-        const servers = Object.keys(yield* mcp.clients()).map(McpCatalog.sanitize)
+        // Preserve the provider-facing names of already connected tools. The
+        // exact catalog additionally includes recoverable offline servers;
+        // only extend the legacy inventory with their missing entries.
+        // Never use a cached client reference to execute them.
+        const exact = yield* mcp.exactTools()
+        const connected = yield* mcp.clients()
+        const live = yield* mcp.tools()
+        const candidates: Record<string, Pick<MCP.McpTool, "def" | "timeout">> = { ...live }
+        const offlineNames = new Map<string, number>()
+        for (const entry of exact) {
+          if (connected[entry.server]) continue
+          const key = McpCatalog.toolName(entry.server, entry.def.name)
+          offlineNames.set(key, (offlineNames.get(key) ?? 0) + 1)
+        }
+        for (const entry of exact) {
+          if (connected[entry.server]) continue
+          const key = McpCatalog.toolName(entry.server, entry.def.name)
+          // A flattened permission key collision must never grant the model
+          // a second/ambiguous native identity.
+          if (key in candidates || offlineNames.get(key) !== 1) continue
+          candidates[key] = { def: entry.def, timeout: entry.timeout }
+        }
+        const mcpTools = Permission.visibleTools(candidates, ruleset)
+        const servers = [...new Set([
+          ...Object.keys(connected).map(McpCatalog.sanitize),
+          ...exact.map((entry) => McpCatalog.sanitize(entry.server)),
+        ])]
         const catalog = [...groupByServer(mcpTools, servers).values()].flat()
 
         const calls: CallEntry[] = []
