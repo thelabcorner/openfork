@@ -16,6 +16,7 @@ import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionV2 } from "@opencode-ai/core/session"
+import { SessionEvent } from "@opencode-ai/schema/session-event"
 import { ProviderRouteIntent } from "@opencode-ai/schema/model-select/provider-route-intent"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2 } from "@opencode-ai/core/event"
@@ -50,7 +51,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
 import { PROJECT_CONFIG_DIRNAME } from "@opencode-ai/core/storage-identity"
-import { Effect, Layer, Option, Context, Schema, Types, Scope } from "effect"
+import { Effect, Layer, Option, Context, Schema, Types, Scope, DateTime } from "effect"
 import { NonNegativeInt, optional } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -1807,6 +1808,14 @@ const layer: Layer.Layer<
 
     const setTitle = Effect.fn("Session.setTitle")(function* (input: { sessionID: SessionID; title: string }) {
       yield* patch(input.sessionID, { title: input.title }).pipe(Effect.orDie)
+      // SessionV1.Updated alone cannot represent the user's decision to
+      // reapply the same title. Emit the canonical Core rename signal so an
+      // in-flight title generator never overwrites this explicit action.
+      yield* events.publish(SessionEvent.Renamed, {
+        sessionID: input.sessionID,
+        timestamp: yield* DateTime.now,
+        title: input.title,
+      }).pipe(Effect.orDie)
     })
 
     // Pauses only notify through the legacy `session.updated` event (the V1

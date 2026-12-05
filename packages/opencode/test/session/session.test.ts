@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { SessionEvent } from "@opencode-ai/schema/session-event"
 import { EventV2 } from "@opencode-ai/core/event"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -137,6 +138,30 @@ describe("session.created event", () => {
       expect(receivedEvents).toContain("updated")
       expect(receivedEvents.indexOf("created")).toBeLessThan(receivedEvents.indexOf("updated"))
 
+      yield* session.remove(info.id)
+    }),
+  )
+
+  it.instance("publishes canonical Core rename even when a V1 user reapplies the same title", () =>
+    Effect.gen(function* () {
+      const session = yield* SessionNs.Service
+      const events = yield* EventV2Bridge.Service
+      const info = yield* session.create({ title: "Unchanged title" })
+      const renamed = yield* Deferred.make<SessionEvent.Renamed["data"]>()
+      const unsubscribe = yield* events.listenType(SessionEvent.Renamed, (event) => {
+        if (event.data.sessionID === info.id) {
+          Deferred.doneUnsafe(renamed, Effect.succeed(event.data))
+        }
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => unsubscribe)
+
+      yield* session.setTitle({ sessionID: info.id, title: "Unchanged title" })
+      expect(yield* awaitDeferred(renamed, "V1 same-text rename did not reach Core")).toMatchObject({
+        sessionID: info.id,
+        title: "Unchanged title",
+      })
+      expect((yield* session.get(info.id)).title).toBe("Unchanged title")
       yield* session.remove(info.id)
     }),
   )

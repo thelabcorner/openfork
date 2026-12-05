@@ -164,14 +164,17 @@ const layer = Layer.effect(
     const titleLocks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
     // A same-text user rename is still a committed user decision. Comparing only
     // title strings after an LLM request cannot detect it (V2.4.5 donor #68122).
-    // The layer's event projector observes it while the request is pending.
-    yield* events.project(SessionEvent.Renamed, (event) =>
+    // Observe actual V1 and Core title writes while this location-scoped
+    // service lives. A projector would be process-global and leak subscribers
+    // when an Instance is evicted and recreated.
+    const unsubscribeRename = yield* events.listenType(SessionEvent.Renamed, (event) =>
       Ref.update(pending, (map) => {
         const active = map.get(event.data.sessionID)
         if (active) map.set(event.data.sessionID, { ...active, renamed: true })
         return map
       }),
     )
+    yield* Effect.addFinalizer(() => unsubscribeRename)
     const generatedTitleTool = Tool.make({
       description:
         "Commit the final session title. This is the only valid successful completion for title generation. Supply only the title artifact; do not put explanations or reasoning in the title field. IMMEDIATELY END GENERATION after this tool call; do not reason, emit prose, or call another tool afterward.",
