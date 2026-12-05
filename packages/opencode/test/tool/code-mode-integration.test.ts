@@ -119,6 +119,8 @@ function handleCall(name: string, args: Record<string, unknown>) {
 
 let tool: Awaited<ReturnType<typeof buildTool>>["tool"]
 let description: string
+let admittedCalls: MCPToolDef[]
+let mcpTools: Record<string, MCP.McpTool>
 
 async function buildTool() {
   const server = new Server({ name: SERVER, version: "1.0.0" }, { capabilities: { tools: {} } })
@@ -137,6 +139,7 @@ async function buildTool() {
   for (const def of listed) {
     mcpTools[McpCatalog.toolName(SERVER, def.name)] = { def, client: client as unknown as Client }
   }
+  const admittedCalls: MCPToolDef[] = []
 
   const layer = Layer.mergeAll(
     Layer.mock(Plugin.Service, {
@@ -152,9 +155,12 @@ async function buildTool() {
       tools: () => Effect.succeed(mcpTools),
       clients: () => Effect.succeed({ [SERVER]: {} as any }),
       exactTools: () => Effect.succeed(listed.map((def) => ({ server: SERVER, def }))),
-      invokeTool: ({ server, tool, args, signal }) => {
+      invokeTool: ({ server, tool, args, signal, expectedDefinition }) => {
         const prefix = `${McpCatalog.sanitize(server)}_`
         const entry = Object.entries(mcpTools).find(([key, candidate]) => key.startsWith(prefix) && candidate.def.name === tool)?.[1]
+        if (entry && expectedDefinition !== entry.def)
+          return Effect.fail(new Error("Code Mode did not pin the admitted MCP definition"))
+        if (entry) admittedCalls.push(expectedDefinition!)
         return entry
           ? Effect.tryPromise({
               try: () => McpCatalog.invokeTool(entry.client, tool, args, { timeout: entry.timeout, signal }),
@@ -167,6 +173,8 @@ async function buildTool() {
   return {
     tool: await Effect.runPromise(CodeModeTool.pipe(Effect.flatMap(Tool.init), Effect.provide(layer))),
     description: describeCatalog(mcpTools, [SERVER]),
+    admittedCalls,
+    mcpTools,
   }
 }
 
@@ -182,6 +190,8 @@ beforeAll(async () => {
   const built = await buildTool()
   tool = built.tool
   description = built.description
+  admittedCalls = built.admittedCalls
+  mcpTools = built.mcpTools
 })
 
 describe("code mode integration (real MCP server)", () => {
@@ -198,6 +208,14 @@ describe("code mode integration (real MCP server)", () => {
     expect(description).toContain("Do not infer or normalize tool names")
     expect(description).toContain("bracket notation and quotes are part of the path")
     expect(description).not.toContain("total_count")
+  })
+
+  test("passes the exact admitted native MCP definition to the delayed child dispatch", async () => {
+    const before = admittedCalls.length
+    const out = await run("return await tools.fixtures.get_text({ name: 'bound' })")
+    expect(out.output).toBe("hello bound")
+    expect(admittedCalls.length).toBe(before + 1)
+    expect(admittedCalls.at(-1)).toBe(mcpTools["fixtures_get_text"]?.def)
   })
 
   test("calls a text tool and receives its text as the native result", async () => {

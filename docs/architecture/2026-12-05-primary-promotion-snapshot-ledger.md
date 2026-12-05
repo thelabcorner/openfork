@@ -496,3 +496,88 @@ all original grants/EventV2 mutations, and rerun scoped tests and the
 8-gate native parity suite on the exact final source. No main ref,
 index, checkout, installed binary, remote branch or P8 ledger
 authority changed in this rehearsal.
+
+## B21 — pin Code Mode outbound MCP catalog identities across replacements
+
+**Proven missing behavior (not an archaeology-only merge):** Historical
+`integration/all-local-worktrees-20261007` commit `849ff3991e` denied
+a delayed V1 Session MCP invocation when its physical transport was
+rebound. The promoted V1/current Code Mode host invokes MCP through
+`CodeModeTool` instead; its active path captured a cached tool definition
+but later looked up only a server/tool *name* inside `MCP.invokeTool`.
+An operator could replace server A with server B under that same name
+and identical tool schema between Code Mode script admission and child
+tool dispatch. The pending authorized call would execute on B.
+
+**RED proof on `7173622190fbde7fa1a696cdec7fc34336bdaf93`:**
+
+- New real MCP two-HTTP-server lifecycle test submitted an admitted
+  definition from A after replacing the named endpoint with B. It
+  **failed** because the call *succeeded* on B instead of being rejected
+  before any remote side effect (0 pass/1 fail, exit 1;
+  `proc_44a019f2089b4e41963db79e4f2515ea`).
+- New real MCP/Code Mode host test configured an invocation fixture to
+  require the exactly admitted definition. It **failed**:
+  `Code Mode did not pin the admitted MCP definition` (0 pass/1 fail,
+  exit 1; `proc_773405b4d64a4988bd138f5bce8e0a95`).
+
+**Narrow fix:** `src/tool/code-mode.ts` passes the original in-memory
+definition from the Code Mode catalog to the single authoritative
+`MCP.invokeTool` owner as optional `expectedDefinition`. Inside the
+existing **per-server call gate**, before reconnect or remote dispatch,
+MCP rejects a different cached definition with an actionable rediscovery
+error. No registry, provider-visible schema, credential, persistent
+Session or MCP catalog is expanded. Existing Code Mode supervision,
+`ctx.ask`, before/after plugin hooks, cancellation/abort signal and
+per-server execution gate remain intact.
+
+**Additional executable cases:**
+
+- An identical-name/schema replacement server receives **zero**
+  calls from the stale admission; a fresh definition reaches it.
+- A same-name `tools/list_changed` refresh also rejects the stale
+  call before egress; a newly admitted definition remains executable.
+- An unexpected transport close retains the exact old cached
+  definition and the existing permitted one-call reconnect still
+  executes after its schema recheck. A subsequent old script call after
+  the rehydrated catalog may need fresh admission (intentional
+  fail-closed behavior); no tool RPC is retried after uncertain dispatch.
+
+**GREEN evidence on modified candidate:**
+
+- Full `test/mcp/lifecycle.test.ts`: **55 pass, 0 fail, 194 assertions**
+  (`proc_f926f553a74c4794b48d93aa9aa8d06a`).
+- Complete `test/mcp` directory: **123 pass, 0 fail, 382 assertions**
+  across 14 files (`proc_5174f9b1a06947e9a0c6dd596cb217bb`).
+- Real-protocol `test/tool/code-mode-integration.test.ts`:
+  **17 pass, 0 fail, 42 assertions**
+  (`proc_34ebb45c6d9a43299ba232cca74b707b`).
+- Additional `test/tool/code-mode.test.ts`: **41 pass, 0 fail,
+  130 assertions** (`proc_b529dda06981465ca5614437f1e09ca0`).
+- Workspace `bun run typecheck`: **23/23 tasks successful**, exit 0,
+  22 cached and fresh V1 `opencode:typecheck`
+  (`proc_b49408b32400467badf844592b261cb2`).
+- **OXP native parity verifier:** `bun packages/opencode/script/verify-oxp-native-parity.ts`
+completed **all 8/8 selected release gates PASS**, exit 0
+(`proc_f79a1c1c26dc422e90ce7a84282c7843`), including
+real MCP/batch, native project tool, generated manifest and WAL-history
+mutation-safety oracle. The oracle intentionally injected
+`OXP_HISTORY_UNAVAILABLE` incidents and passed all **5/5** negative
+outage tests. These are source-tree OXP release gates, not installed
+or external credential acceptance.
+
+**Scope and parity map:** The executable action-by-surface matrix and
+its reviewed external import/export exceptions are recorded in
+`docs/architecture/tool-surface-parity.md`; the native dispatch seam
+is mapped in `docs/map/architecture.md`. The dedicated OXP MCP
+server/client pool, OFXP peer grants, ACP installed runtime and any
+direct inbound MCP export remain distinct surfaces, not authorized
+by this outbound native catalog token.
+
+**Main promotion still pending:** The shared primary checkout remains
+under active owners at `main` commit `9fe569c0a70f` with the B20
+owner-collision inventory. This B21 isolated candidate never changes
+the primary index/tree, an independent P8 ledger, durable EventV2
+records, user grants, installed Desktop, or remotes. An owner-approved
+primary freeze and 18 tracked / 6 independent-ledger conflict
+reconciliation remain required before a merged-main release claim.

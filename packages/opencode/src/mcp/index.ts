@@ -220,6 +220,8 @@ export interface Interface {
     readonly args: unknown
     readonly signal?: AbortSignal
     readonly codeOwner?: string
+    /** In-memory catalog identity captured when a Code Mode program was admitted. */
+    readonly expectedDefinition?: MCPToolDef
   }) => Effect.Effect<
     Awaited<ReturnType<typeof McpCatalog.invokeTool>>,
     ToolNotFoundError | Error
@@ -974,12 +976,25 @@ const layer = Layer.effect(
       readonly args: unknown
       readonly signal?: AbortSignal
       readonly codeOwner?: string
+      readonly expectedDefinition?: MCPToolDef
     }) {
       return yield* gateFor(nativePoolGates, input.server).withPermits(1)(Effect.gen(function* () {
         const s = yield* InstanceState.get(state)
         const saved = s.defs[input.server]?.find((candidate) => candidate.name === input.tool)
         if (!saved) {
           return yield* new ToolNotFoundError({ server: input.server, tool: input.tool })
+        }
+        // Code Mode captures the exact cached definition before the model's
+        // script can reach a permission/supervision wall. A replacement server
+        // may advertise an identical name and schema; it is still a different
+        // authority, and a queued call must not silently transfer to it.
+        //
+        // An unexpected socket close retains the SAME definition for bounded
+        // on-demand reconnect, so this fence preserves the existing offline
+        // recovery path. Once that reconnect creates a fresh catalog, only
+        // newly admitted programs can use that catalog.
+        if (input.expectedDefinition && saved !== input.expectedDefinition) {
+          return yield* Effect.fail(new Error("MCP tool catalog changed after admission; rediscover before invoking"))
         }
         // Reconnect BEFORE dispatch; never replay a call whose first transport
         // request may already have reached the remote server. A prior

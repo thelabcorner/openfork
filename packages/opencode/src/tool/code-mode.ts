@@ -162,6 +162,7 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
         server: input.entry.server,
         tool: input.entry.tool.def.name,
         args: input.args,
+        expectedDefinition: input.entry.tool.def,
         codeOwner: `code:${input.ctx.sessionID}`,
         signal: AbortSignal.any([input.ctx.abort, controller.signal]),
       }),

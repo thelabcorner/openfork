@@ -282,6 +282,17 @@ and independent external principals. See the
 [universal tool-surface parity contract](../architecture/tool-surface-parity.md)
 and the [OXP-specific evidence ledger](../architecture/oxp-native-tool-parity.md).
 
+Native outbound MCP execution through the confined Code Mode gateway is owned by
+`packages/opencode/src/tool/code-mode.ts` and `src/mcp/index.ts`. At Code
+program admission, the selected cached tool definition remains an in-memory
+identity; before each child RPC, MCP verifies that exact definition under its
+per-server admission gate. A replacement server or `tools/list_changed`
+revision cannot inherit a queued call under the same public name/schema.
+An unexpected transport close retains the original definition for the
+existing bounded, schema-checked first reconnect; there is no automatic
+tool-call replay. The separately authorized OXP MCP pool and OFXP peer
+capabilities do not inherit this native-session binding or export rights.
+
 Two execution generations coexist.
 
 ### Legacy/V1 path

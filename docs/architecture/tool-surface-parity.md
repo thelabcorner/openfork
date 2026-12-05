@@ -139,3 +139,29 @@ executable dispatch, and retired-field payloads are rejected rather than
 silently converted into Goal-level evidence. The Session-scoped native Todo
 list (`todowrite`) is the only mutable execution plan, with real V1/Core adapter,
 HTTP, OXP dispatcher, generated SDK/OpenAPI, and archived-row evidence tests.
+
+## December 5, 2026 — native outbound MCP Code Mode identity
+
+**Action:** one authorized outbound MCP tool invocation from the existing V1
+`execute`/Code Mode tool; this is **not a new native or externally exported
+tool**. `packages/opencode/src/mcp/index.ts` is the sole native MCP
+catalog/transport authority. `src/tool/code-mode.ts` admits the discovered
+tool's exact cached definition and passes it to the MCP owner after the
+existing supervision, plugin and permission checks. The MCP per-server gate
+checks that identity before sending any RPC. Public name or schema equality
+alone is never proof that a newer physical server owns the old call.
+
+| Surface / direction | Concrete execution path and authority | Disposition / executable evidence |
+| --- | --- | --- |
+| Native V1 chat/worker `execute` and confined Code Mode | Existing V1 `ToolRegistry` → `CodeModeTool` → per-child `ctx.ask`/supervision → `MCP.invokeTool(expectedDefinition)` → MCP SDK RPC | **Executable, scoped**: real Code Mode host integration 17/17 and Code Mode tool suite 41/41; old definition rejected before egress, fresh definition accepted |
+| Outbound MCP connection / tool revision | `MCP.tools` and `MCP.exactTools` → exact cached definition; `MCP.invokeTool` validates inside per-server gate before dispatch | **Executable, scoped**: lifecycle 55/55 and full MCP 123/123, including replacement, `tools/list_changed`, no tool replay, cancellation and lease tests |
+| Dropped-but-authorized outbound MCP server | Previously cached definition → existing gated one-call reconnect and fresh schema equality check; new catalog replaces old after reconnect | **Executable, scoped**: pinned offline definition still executes one permitted call; subsequent stale snapshots may require rediscovery |
+| ACP / desktop clients invoking a real native Session | Existing ACP → native V1 Session / `execute` gateway, rather than separate MCP credentials or catalogs | **Shared native path; independent installed/ACP acceptance not claimed** |
+| OXP external MCP server and separate transient OXP client pool | Dedicated `oxpCall`/`oxpActivate` and externally granted OXP action authority; neither imports the native cached-definition token nor inherits a Session | **Reviewed separation**: no new import/export route or privileges; OXP's selected parity verifier is a separate release gate, not proof of Code Mode |
+| OFXP / peer and direct inbound MCP export | No automatic outbound-tool re-export, no inferred peer credential or Session authority | **Not supported by this action**; explicit future export requires independent principal/root authorization and dispatcher tests |
+
+**Negative boundaries:** Same-name and same-schema transport replacement,
+catalog invalidation, and denied permission must never reach an unapproved
+remote MCP tool. This patch does not change discovery visibility, model
+manifest, Session provenance, durable ledger, grants, OXP/OFXP transport
+authority, or independently accepted ACP packaging.

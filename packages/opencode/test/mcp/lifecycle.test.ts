@@ -340,6 +340,39 @@ it.instance("tools() reuses cached definitions until a protocol notification", (
   }),
 )
 
+it.instance("a tools/list_changed replacement invalidates an already admitted matching tool", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer({ capabilities: { tools: { listChanged: true } } })
+    const mcp = yield* MCP.Service
+    yield* mcp.add("relisted-server", remote(server.url))
+    const admitted = (yield* mcp.tools())["relisted-server_test_tool"]!.def
+    yield* Effect.promise(server.sendToolListChanged)
+    yield* pollWithTimeout(
+      Effect.gen(function* () {
+        const current = (yield* mcp.tools())["relisted-server_test_tool"]?.def
+        return current && current !== admitted ? true : undefined
+      }),
+      "MCP tool catalog was not replaced by list_changed",
+    )
+    const stale = yield* mcp.invokeTool({
+      server: "relisted-server",
+      tool: "test_tool",
+      args: { from: "old-list" },
+      expectedDefinition: admitted,
+    }).pipe(Effect.exit)
+    expect(Exit.isFailure(stale)).toBe(true)
+    expect(server.state.toolCalls).toEqual([])
+    const current = (yield* mcp.tools())["relisted-server_test_tool"]!.def
+    yield* mcp.invokeTool({
+      server: "relisted-server",
+      tool: "test_tool",
+      args: { from: "fresh-list" },
+      expectedDefinition: current,
+    })
+    expect(server.state.toolCalls).toEqual([{ name: "test_tool", args: { from: "fresh-list" } }])
+  }),
+)
+
 it.instance("a dropped native MCP client retains its catalog and reconnects before executing one call", () =>
   Effect.gen(function* () {
     const server = yield* lifecycleServer()
@@ -354,10 +387,16 @@ it.instance("a dropped native MCP client retains its catalog and reconnects befo
       "MCP client close did not mark the server disconnected",
     )
     expect((yield* mcp.exactTools()).map((tool) => tool.def.name)).toEqual(["test_tool"])
+    const offlineDefinition = (yield* mcp.exactTools())[0]!.def
     // Legacy client-bearing inventory cannot claim a closed Client object.
     expect(Object.keys(yield* mcp.tools())).toEqual([])
     yield* Effect.promise(server.restart)
-    const result = yield* mcp.invokeTool({ server: "drop-reconnect", tool: "test_tool", args: { id: 1 } })
+    const result = yield* mcp.invokeTool({
+      server: "drop-reconnect",
+      tool: "test_tool",
+      args: { id: 1 },
+      expectedDefinition: offlineDefinition,
+    })
     expect(result.content).toEqual([{ type: "text", text: "called:test_tool" }])
     expect(server.state.toolCalls).toEqual([{ name: "test_tool", args: { id: 1 } }])
     expect((yield* mcp.status())["drop-reconnect"]?.status).toBe("connected")
@@ -788,6 +827,39 @@ it.instance("add() closes the old protocol session when replacing a server", () 
     )
     expect(second.state.aborted).toBe(0)
     expect(Object.keys(yield* mcp.tools())).toEqual(["replace-server_test_tool"])
+  }),
+)
+
+it.instance("an admitted MCP definition never reroutes to a replacement server with the same name and schema", () =>
+  Effect.gen(function* () {
+    const original = yield* lifecycleServer()
+    const replacement = yield* lifecycleServer()
+    const mcp = yield* MCP.Service
+    yield* mcp.add("bound-server", remote(original.url))
+    const admitted = (yield* mcp.tools())["bound-server_test_tool"]!.def
+
+    // Same public server/tool/schema names, but a different physical transport.
+    yield* mcp.add("bound-server", remote(replacement.url))
+    const stale = yield* mcp.invokeTool({
+      server: "bound-server",
+      tool: "test_tool",
+      args: { from: "admitted-before-replace" },
+      expectedDefinition: admitted,
+    }).pipe(Effect.exit)
+    expect(Exit.isFailure(stale)).toBe(true)
+    expect(original.state.toolCalls).toEqual([])
+    expect(replacement.state.toolCalls).toEqual([])
+
+    const current = (yield* mcp.tools())["bound-server_test_tool"]!.def
+    expect(current).not.toBe(admitted)
+    const accepted = yield* mcp.invokeTool({
+      server: "bound-server",
+      tool: "test_tool",
+      args: { from: "current" },
+      expectedDefinition: current,
+    })
+    expect(accepted.content).toEqual([{ type: "text", text: "called:test_tool" }])
+    expect(replacement.state.toolCalls).toEqual([{ name: "test_tool", args: { from: "current" } }])
   }),
 )
 
