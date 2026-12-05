@@ -20,6 +20,7 @@ import { AppProcess } from "@opencode-ai/core/process"
 import { TypecheckScope } from "./typecheck-scope"
 import { globalReadCache, noteWrite as noteSessionWrite } from "./edit/prior-read"
 import { adaptWriteTerminators } from "@opencode-ai/core/line-ending"
+import { describeMutationPathRepair, resolveMutationPaths } from "./mutation-path"
 
 export const Parameters = Schema.Struct({
   content: Schema.String.annotate({ description: "The content to write to the file" }),
@@ -54,9 +55,15 @@ export const WriteTool = Tool.define(
             return yield* Effect.fail(new Error("CSM-gated write cannot run inline typecheck; authorize it separately"))
           }
           const instance = yield* InstanceState.context
-          const requestedPath = path.isAbsolute(params.filePath)
-            ? path.resolve(params.filePath)
-            : path.resolve(instance.directory, params.filePath)
+          const route = yield* resolveMutationPaths(fs, {
+            directory: instance.directory,
+            worktree: instance.worktree,
+            requests: [{ path: params.filePath, intent: "destination", repairAlone: true }],
+          })
+          const routeHint = route.hints.get(0)
+          if (routeHint) throw new Error(routeHint + " Requested path: " + params.filePath)
+          const requestedPath = route.paths[0]!
+          const routeWarning = route.repairs[0] ? describeMutationPathRepair(route.repairs[0]) : undefined
           const target = yield* resolveWithin(fs, instance.worktree, requestedPath)
           const filepath = target.real
           if (!target.inside) yield* assertExternalDirectoryEffect(ctx, filepath)
@@ -88,6 +95,7 @@ export const WriteTool = Tool.define(
             }
             const metadata = {
               diff: "",
+              ...(routeWarning ? { repaired: true, requestedFilepath: params.filePath } : {}),
               filediff: { file: filepath, patch: "", additions: 0, deletions: 0 },
               diagnostics: {},
               filepath,
@@ -96,7 +104,7 @@ export const WriteTool = Tool.define(
               strategy: "write",
             }
             yield* ctx.metadata({ metadata })
-            return { title: relative, output: "No changes to write (applied=0).", metadata }
+            return { title: relative, output: "No changes to write (applied=0)." + (routeWarning ? "\n\n" + routeWarning : ""), metadata }
           }
 
           const plannedDiff = trimDiff(createTwoFilesPatch(filepath, filepath, contentOld, contentNew))
@@ -196,7 +204,7 @@ export const WriteTool = Tool.define(
           const diff = trimDiff(createTwoFilesPatch(filepath, filepath, contentOld, finalContent))
           const filediff = { file: filepath, patch: diff, additions, deletions }
 
-          let output = "Wrote file successfully."
+          let output = "Wrote file successfully." + (routeWarning ? "\n\n" + routeWarning : "")
           if (params.runTypecheck && TypecheckScope.isTsFile(filepath)) {
             const app = yield* Effect.serviceOption(AppProcess.Service)
             if (Option.isSome(app)) {
@@ -234,6 +242,7 @@ export const WriteTool = Tool.define(
             exists,
             applied: 1,
             strategy: "write",
+            ...(routeWarning ? { repaired: true, requestedFilepath: params.filePath } : {}),
           }
           yield* ctx.metadata({ metadata })
           return {

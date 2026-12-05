@@ -779,4 +779,20 @@ describe("tool.edit", () => {
       }),
     )
   })
+
+  it.instance("repairs one duplicated active-project prefix for a uniquely existing source", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const directory = path.join(test.directory, "verified-source")
+      yield* Effect.promise(() => fs.mkdir(directory))
+      const existing = path.join(directory, "edit.txt")
+      yield* put(existing, "original\n")
+      const requested = path.join(path.basename(test.directory), "verified-source", "edit.txt")
+      const result = yield* run({ filePath: requested, oldString: "original", newString: "repaired" })
+      expect(yield* load(existing)).toBe("repaired\n")
+      expect(result.output).toContain("Verified active project path repair")
+      expect(result.metadata).toMatchObject({ repaired: true, requestedFilepath: requested })
+    }),
+  )
+
 })

@@ -864,4 +864,56 @@ describe("tool.patch", () => {
     }),
     { git: true },
   )
+
+  it.instance("never mixes a correctly rooted update with a corrected add path", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const root = test.directory
+      yield* Effect.promise(() => fs.mkdir(path.join(root, "verified")))
+      const source = path.join(root, "direct.txt")
+      yield* writeText(source, "before\n")
+      const requested = path.join(path.basename(root), "verified", "added.txt").replaceAll("\\", "/")
+      const patch = [
+        "*** Begin Patch",
+        "*** Update File: direct.txt", "@@", "-before", "+after",
+        "*** Add File: " + requested, "+should never appear",
+        "*** End Patch",
+      ].join("\n")
+      const { ctx, calls } = makeCtx()
+      const dry = yield* execute({ patchText: patch, apply: false }, ctx)
+      expect(dry.metadata.applied).toBe(false)
+      expect(dry.metadata.conflicts).toBeGreaterThan(0)
+      expect(dry.output).toContain("CONFLICT")
+      const conditional = yield* execute({ patchText: patch }, ctx)
+      expect(conditional.metadata.applied).toBe(false)
+      expect(conditional.output).toContain("CONFLICT")
+      yield* expectFailure(execute({ patchText: patch, apply: true }, ctx), "cannot be mixed")
+      expect(calls.length).toBe(0)
+      expect(yield* readText(source)).toBe("before\n")
+      expect(yield* Effect.promise(() =>
+        fs.stat(path.join(root, "verified", "added.txt")).catch(() => undefined),
+      )).toBeUndefined()
+      expect(yield* Effect.promise(() => fs.stat(path.join(root, requested)).catch(() => undefined))).toBeUndefined()
+    }),
+    { git: true },
+  )
+
+  it.instance("repairs duplicated project prefix for a verified patch source without applying to the duplicate directory", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const directory = path.join(test.directory, "verified-patch")
+      yield* Effect.promise(() => fs.mkdir(directory))
+      const existing = path.join(directory, "original.txt")
+      yield* writeText(existing, "before\n")
+      const requested = path.join(path.basename(test.directory), "verified-patch", "original.txt").replaceAll("\\", "/")
+      const patch = ["*** Begin Patch", "*** Update File: " + requested, "@@", "-before", "+after", "*** End Patch"].join("\n")
+      const { ctx } = makeCtx()
+      const result = yield* execute({ patchText: patch, apply: true }, ctx)
+      expect(result.metadata.applied).toBe(true)
+      expect(yield* readText(existing)).toBe("after\n")
+      expect(yield* Effect.promise(() => fs.stat(path.join(test.directory, requested)).catch(() => undefined))).toBeUndefined()
+    }),
+    { git: true },
+  )
+
 })

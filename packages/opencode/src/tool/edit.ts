@@ -26,6 +26,7 @@ import { buildPlan, type EditPlan } from "./edit/plan"
 import { absorbDeletionNewline, healInput } from "./edit/heal"
 import * as Fingerprint from "./edit/fingerprint"
 import { commitPlan, resolveWithin, type CommitServices } from "./edit/commit"
+import { describeMutationPathRepair, resolveMutationPaths } from "./mutation-path"
 import { enforce as enforcePriorReadEffect, globalReadCache } from "./edit/prior-read"
 import { buildLineIndex, lineNumberAt } from "./edit/line-index"
 import type { LineRange } from "./edit/prior-read"
@@ -352,7 +353,21 @@ export const EditTool = Tool.define<
           }
 
           const instance = yield* InstanceState.context
-          const filePath = path.isAbsolute(filePathParam) ? filePathParam : path.join(instance.directory, filePathParam)
+          const route = yield* resolveMutationPaths(afs, {
+            directory: instance.directory,
+            worktree: instance.worktree,
+            requests: [{ path: filePathParam, intent: params.oldString === "" ? "destination" : "source",
+              repairAlone: params.oldString === "" }],
+          })
+          const routeHint = route.hints.get(0)
+          if (routeHint) throw new Error(routeHint + " Requested path: " + filePathParam)
+          const filePath = route.paths[0]!
+          const routeWarning = route.repairs[0] ? describeMutationPathRepair(route.repairs[0]) : undefined
+          const withRoute = (result: { title: string; output: string; metadata: Record<string, unknown> }) =>
+            routeWarning
+              ? { ...result, output: result.output + "\n\n" + routeWarning,
+                  metadata: { ...result.metadata, repaired: true, requestedFilepath: filePathParam } }
+              : result
           // Symlink-aware containment (D10): an in-worktree link pointing
           // outside must trigger the same approval as a directly-external path.
           const within = yield* resolveWithin(afs, instance.worktree, filePath)
@@ -400,7 +415,7 @@ export const EditTool = Tool.define<
                 ),
               runTypecheckBlock,
             }).pipe(Effect.orDie)
-            return result as unknown as Tool.ExecuteResult<EditMetadata>
+            return withRoute(result) as unknown as Tool.ExecuteResult<EditMetadata>
           }
 
           if (params.newString !== undefined) {
@@ -420,7 +435,7 @@ export const EditTool = Tool.define<
               ),
             runTypecheckBlock,
           }).pipe(Effect.orDie)
-          return result as unknown as Tool.ExecuteResult<EditMetadata>
+          return withRoute(result) as unknown as Tool.ExecuteResult<EditMetadata>
         }),
     }
   }),

@@ -496,4 +496,19 @@ describe("tool.write", () => {
       }),
     )
   })
+
+  it.instance("repairs one duplicated active-project prefix only when the destination parent already exists", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const directory = path.join(test.directory, "verified-parent")
+      yield* Effect.promise(() => fs.mkdir(directory))
+      const requested = path.join(path.basename(test.directory), "verified-parent", "new.txt")
+      const result = yield* run({ filePath: requested, content: "from the active project" })
+      expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "new.txt"), "utf8"))).toBe("from the active project")
+      expect(result.output).toContain("active project")
+      expect(result.metadata.filepath).toBe(path.join(directory, "new.txt"))
+      expect(yield* Effect.promise(() => fs.stat(path.join(test.directory, requested)).catch(() => undefined))).toBeUndefined()
+    }),
+  )
+
 })
