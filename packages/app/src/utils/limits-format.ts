@@ -94,6 +94,13 @@ export interface ProviderResult {
   configured: boolean
   error?: string
   planLabel?: string | null
+  /** Selected official quota source; IDs are opaque digests, never credentials. */
+  account?: {
+    id: string
+    source: "go-auth" | "shared-pool" | "active-vault" | "console" | "opencode-auth"
+    label: string
+    scopeID?: string
+  }
   usage: {
     windows: Record<string, UsageWindow>
     models?: Record<string, ProviderModelUsage>

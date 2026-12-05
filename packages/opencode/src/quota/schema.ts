@@ -224,6 +224,18 @@ export const ResetAgendaResult = Schema.Struct({
 })
 export type ResetAgendaResult = Schema.Schema.Type<typeof ResetAgendaResult>
 
+/** Opaque account provenance for one official quota request, never a bearer key.
+ * The source identifies which configured route won precedence; scopeID, when
+ * present, is a one-way digest of the selected workspace/organization.
+ */
+export const QuotaAccount = Schema.Struct({
+  id: Schema.String,
+  source: Schema.Literals(["go-auth", "shared-pool", "active-vault", "console", "opencode-auth"]),
+  label: Schema.String,
+  scopeID: Schema.optional(Schema.String),
+})
+export type QuotaAccount = Schema.Schema.Type<typeof QuotaAccount>
+
 export const ProviderResult = Schema.Struct({
   providerId: Schema.String,
   providerName: Schema.String,
@@ -231,6 +243,7 @@ export const ProviderResult = Schema.Struct({
   configured: Schema.Boolean,
   error: Schema.optional(Schema.String),
   planLabel: Schema.optional(Schema.NullOr(Schema.String)),
+  account: Schema.optional(QuotaAccount),
   usage: Schema.NullOr(ProviderUsage),
   fetchedAt: Schema.Finite,
   /**

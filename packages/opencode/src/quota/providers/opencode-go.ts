@@ -1,4 +1,5 @@
 import { Effect, Exit } from "effect"
+import { createHash } from "node:crypto"
 import { DEFAULT_SERVER } from "@opencode-ai/core/plugin/provider/opencode-console"
 import type { Auth } from "@/auth"
 import type { ForkCredentials } from "@/fork/credentials"
@@ -8,6 +9,7 @@ import { stableZenIdentity } from "@/plugin/zen-accounts"
 import { buildResult, toUsageWindow } from "../format"
 import { NEXT_REFRESH_NOW } from "./http"
 import type { Adapter } from "../registry"
+import type { QuotaAccount } from "../schema"
 import { authKey } from "./key"
 
 /**
@@ -25,6 +27,14 @@ import { authKey } from "./key"
 
 const ALIASES = ["opencode-go", "opencode"]
 const NAME = "OpenCode Go"
+
+// Only one-way identities cross the quota API boundary. A Console account
+// can switch organizations without changing its account ID; keep the org
+// selection distinct without publishing the org ID or access token.
+const opaqueID = (kind: string, value: string) =>
+  `${kind}-${createHash("sha256").update(value).digest("hex").slice(0, 12)}`
+const scopeID = (workspaceID: string | undefined) =>
+  workspaceID === undefined ? {} : { scopeID: opaqueID("scope", workspaceID) }
 
 /** A selected, membership-verified Console account, not an auth.json alias.
  * The Go adapter only consumes this explicit authority; obtaining/refreshing
@@ -67,15 +77,24 @@ export const opencodeGo = (
     Effect.gen(function* () {
       const directGo = yield* authKey(auth, ["opencode-go"], { excludeOAuth: true })
       if (directGo) {
-        return snapshotToResult(yield* usageCache.get(stableZenIdentity(directGo.key), directGo.key, directGo.workspaceID))
+        return snapshotToResult(
+          yield* usageCache.get(stableZenIdentity(directGo.key), directGo.key, directGo.workspaceID),
+          { id: stableZenIdentity(directGo.key), source: "go-auth", label: "Direct Go key", ...scopeID(directGo.workspaceID) },
+        )
       }
       const poolAccounts = zenQuotaAccounts()
       const poolDefault = poolAccounts.find((account) => account.isDefault) ?? poolAccounts[0]
       if (poolDefault) {
-        return snapshotToResult(yield* usageCache.get(poolDefault.accountId, poolDefault.apiKey))
+        return snapshotToResult(
+          yield* usageCache.get(poolDefault.accountId, poolDefault.apiKey),
+          { id: poolDefault.accountId, source: "shared-pool", label: poolDefault.label },
+        )
       }
       const active = yield* credentials.active()
-      if (active) return snapshotToResult(yield* usageCache.get(stableZenIdentity(active.key), active.key))
+      if (active) return snapshotToResult(
+        yield* usageCache.get(stableZenIdentity(active.key), active.key),
+        { id: stableZenIdentity(active.key), source: "active-vault", label: active.label },
+      )
       // Console OAuth tokens must never be submitted to /zen/go/v1/usage.
       // Preserve fork Go-key/vault precedence, then read the exact selected
       // Console account and org through its own verified source.
@@ -102,18 +121,24 @@ export const opencodeGo = (
             })
           }
           const { accountID, accessToken, orgID } = selected.value
-          return snapshotToResult(yield* usageCache.getConsole(accountID, accessToken, orgID))
+          return snapshotToResult(
+            yield* usageCache.getConsole(accountID, accessToken, orgID),
+            { id: opaqueID("console", accountID), source: "console", label: "Selected Console organization", ...scopeID(orgID) },
+          )
         }
       }
       const resolved = yield* authKey(auth, ["opencode"], { excludeOAuth: true })
       if (!resolved) {
         return buildResult({ providerId: "opencode-go", providerName: NAME, ok: false, configured: false, error: "Not configured" })
       }
-      return snapshotToResult(yield* usageCache.get(stableZenIdentity(resolved.key), resolved.key, resolved.workspaceID))
+      return snapshotToResult(
+        yield* usageCache.get(stableZenIdentity(resolved.key), resolved.key, resolved.workspaceID),
+        { id: stableZenIdentity(resolved.key), source: "opencode-auth", label: "OpenCode API key", ...scopeID(resolved.workspaceID) },
+      )
     }),
 })
 
-function snapshotToResult(snapshot: OfficialSnapshot): ReturnType<typeof buildResult> {
+function snapshotToResult(snapshot: OfficialSnapshot, account: QuotaAccount): ReturnType<typeof buildResult> {
   const usage = snapshot.snapshot
   // The gate holds one remote read per OFFICIAL_TTL_MS, so a refresh before
   // that expires just re-serves this same snapshot.
@@ -124,6 +149,7 @@ function snapshotToResult(snapshot: OfficialSnapshot): ReturnType<typeof buildRe
       providerName: NAME,
       ok: false,
       configured: true,
+      account,
       error: "Usage data unavailable",
       fetchedAt: snapshot.fetchedAt || undefined,
       nextRefreshAt,
@@ -140,6 +166,7 @@ function snapshotToResult(snapshot: OfficialSnapshot): ReturnType<typeof buildRe
     providerName: NAME,
     ok: true,
     configured: true,
+    account,
     usage: { windows },
     fetchedAt: snapshot.fetchedAt || undefined,
     nextRefreshAt,

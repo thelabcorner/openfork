@@ -13,6 +13,7 @@ import { codex } from "../../src/quota/providers/codex"
 import { nvidia } from "../../src/quota/providers/nvidia"
 import { resetNvidiaUsage, trackNvidiaRequest } from "../../src/quota/providers/nvidia-usage"
 import { resetZenPoolForTest, setTestZenVaultCredentials } from "../../src/plugin/zen"
+import { stableZenIdentity } from "../../src/plugin/zen-accounts"
 
 function authWith(entries: Record<string, Auth.Info>): Auth.Interface {
   return {
@@ -220,6 +221,7 @@ describe("QuotaProviders", () => {
     expect(await run(adapter.configured())).toBe(true)
     const first = await run(adapter.fetch())
     expect(first.ok).toBe(true)
+    expect(first.account).toEqual({ id: stableZenIdentity("go-key"), source: "active-vault", label: "main" })
     expect(first.usage?.windows["5h"].usedPercent).toBe(42)
     expect(first.usage?.windows["5h"].remainingPercent).toBe(58)
     expect(first.usage?.windows.weekly.usedPercent).toBe(10)
@@ -256,6 +258,14 @@ describe("QuotaProviders", () => {
 
       const result = await run(adapter.fetch())
       expect(result.ok).toBe(true)
+      expect(result.account).toEqual({
+        id: stableZenIdentity("direct-go-usage-key"),
+        source: "go-auth",
+        label: "Direct Go key",
+        scopeID: expect.stringMatching(/^scope-[a-f0-9]{12}$/),
+      })
+      expect(JSON.stringify(result)).not.toContain("direct-go-usage-key")
+      expect(JSON.stringify(result)).not.toContain("wrk_selected")
       expect(authorization ?? "").toBe("Bearer direct-go-usage-key")
       expect(String(workspace)).toBe("wrk_selected")
     } finally {
@@ -272,6 +282,7 @@ describe("QuotaProviders", () => {
     const result = await run(adapter.fetch())
     expect(result.configured).toBe(false)
     expect(result.ok).toBe(false)
+    expect(result.account).toBeUndefined()
   })
 
   test("legacy unscoped OAuth tokens are never misrouted as OpenCode Go API keys", async () => {
@@ -324,6 +335,15 @@ describe("QuotaProviders", () => {
     expect(await run(adapter.configured())).toBe(true)
     const result = await run(adapter.fetch())
     expect(result.ok).toBe(true)
+    expect(result.account).toEqual({
+      id: expect.stringMatching(/^console-[a-f0-9]{12}$/),
+      source: "console",
+      label: "Selected Console organization",
+      scopeID: expect.stringMatching(/^scope-[a-f0-9]{12}$/),
+    })
+    expect(JSON.stringify(result)).not.toContain("console-1")
+    expect(JSON.stringify(result)).not.toContain("org_selected")
+    expect(JSON.stringify(result)).not.toContain("selected-token")
     expect(result.usage?.windows["5h"].usedPercent).toBe(25)
     expect(requests).toEqual([{
       url: "https://opencode.ai/console/api/go/status",
@@ -383,6 +403,56 @@ describe("QuotaProviders", () => {
     expect((await run(adapter.fetch())).usage?.windows["5h"].usedPercent).toBe(3)
     expect(consoleCalls).toBe(0)
     expect(urls).toEqual(["https://opencode.ai/zen/go/v1/usage"])
+  })
+
+  test("shared-pool quota reports its chosen account identity and label instead of credential secrets", async () => {
+    setTestZenVaultCredentials([
+      { apiKey: "private-default-key", label: "Home plan", isDefault: true },
+      { apiKey: "private-other-key", label: "Other plan" },
+    ])
+    try {
+      const calls: Array<string | null> = []
+      const cache = createOfficialUsageCache({
+        fetch: async (_url, init) => {
+          calls.push(new Headers(init?.headers).get("authorization"))
+          return new Response(JSON.stringify({
+            usage: { rolling: { percent: 7, resetsAt: "2026-12-31T15:00:00Z" } },
+          }), { status: 200 })
+        },
+      })
+      const result = await run(opencodeGo(authWith({}), credentialsWith(undefined), cache).fetch())
+      expect(result.account).toEqual({
+        id: stableZenIdentity("private-default-key"),
+        source: "shared-pool",
+        label: "Home plan",
+      })
+      expect(calls).toEqual(["Bearer private-default-key"])
+      expect(JSON.stringify(result)).not.toContain("private-default-key")
+      expect(JSON.stringify(result)).not.toContain("private-other-key")
+    } finally {
+      setTestZenVaultCredentials(undefined)
+      resetZenPoolForTest()
+    }
+  })
+
+  test("fallback OpenCode key usage retains opaque organization provenance on a failed read", async () => {
+    const adapter = opencodeGo(
+      authWith({ opencode: { type: "api", key: "secret-fallback-key", metadata: { orgID: "org-private" } } }),
+      credentialsWith(undefined),
+      createOfficialUsageCache({
+        fetch: async () => new Response("unavailable", { status: 503 }),
+      }),
+    )
+    const result = await run(adapter.fetch())
+    expect(result.ok).toBe(false)
+    expect(result.account).toEqual({
+      id: stableZenIdentity("secret-fallback-key"),
+      source: "opencode-auth",
+      label: "OpenCode API key",
+      scopeID: expect.stringMatching(/^scope-[a-f0-9]{12}$/),
+    })
+    expect(JSON.stringify(result)).not.toContain("secret-fallback-key")
+    expect(JSON.stringify(result)).not.toContain("org-private")
   })
 })
 

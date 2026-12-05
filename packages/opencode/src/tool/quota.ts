@@ -55,6 +55,7 @@ type ProviderView = {
   kind: "provider"
   providerID: string
   providerName: string
+  account?: ProviderResult["account"]
   ok: boolean
   configured: boolean
   planLabel?: string | null
@@ -179,6 +180,9 @@ function projectProvider(result: ProviderResult, detail: "summary" | "windows" |
     kind: "provider",
     providerID: result.providerId,
     providerName: result.providerName,
+    // The lazy quota tool's summary and overview must not reveal configured
+    // account labels. Explicit accounts/full detail is the disclosure boundary.
+    ...(result.account && (detail === "accounts" || detail === "full") ? { account: result.account } : {}),
     ok: result.ok,
     configured: result.configured,
     ...(result.planLabel !== undefined ? { planLabel: result.planLabel } : {}),
@@ -252,6 +256,7 @@ function providerOutput(view: ProviderView) {
   const lines = [
     `${view.providerName} (${view.providerID}) — ${view.ok ? "ok" : "unavailable"}`,
     view.planLabel ? `Plan: ${view.planLabel}` : undefined,
+    view.account ? `Account: ${view.account.label} (${view.account.source} · ${view.account.id}${view.account.scopeID ? ` · ${view.account.scopeID}` : ""})` : undefined,
     view.error ? `Error: ${view.error}` : undefined,
   ].filter((line): line is string => !!line)
   for (const window of view.windows) {

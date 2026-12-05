@@ -252,6 +252,38 @@ describe("tool.quota", () => {
       expect(encoded).toContain("wb-opaque")
     }).pipe(Effect.provide(Layer.succeed(Quota.Service, quota)))
   })
+  it.effect("Go quota metadata exposes only opaque source provenance when account detail is requested", () => {
+    const quota = Quota.Service.of({
+      providers: () => Effect.succeed({ providers: [] }),
+      get: () => Effect.succeed({
+        providerId: "opencode-go",
+        providerName: "OpenCode Go",
+        ok: true,
+        configured: true,
+        account: {
+          id: "zen-bace12345fed",
+          source: "shared-pool" as const,
+          label: "Private plan label",
+          scopeID: "scope-0123456789ab",
+        },
+        usage: { windows: {} },
+        fetchedAt: 1,
+      }),
+      resetsForProvider: () => Effect.die("unused"),
+      resets: () => Effect.die("unused"),
+    })
+    return Effect.gen(function* () {
+      const tool = yield* Tool.init(yield* QuotaTool)
+      const summary = yield* tool.execute({ action: "get", providerID: "opencode-go" }, ctx)
+      expect(JSON.stringify(summary)).not.toContain("Private plan label")
+      expect(JSON.stringify(summary)).not.toContain("zen-bace12345fed")
+      const accounts = yield* tool.execute({ action: "get", providerID: "opencode-go", detail: "accounts" }, ctx)
+      expect(accounts.output).toContain("Private plan label")
+      expect(accounts.output).toContain("shared-pool")
+      expect(JSON.stringify(accounts.metadata)).toContain("scope-0123456789ab")
+      expect(JSON.stringify(accounts)).not.toContain("Bearer ")
+    }).pipe(Effect.provide(Layer.succeed(Quota.Service, quota)))
+  })
 })
 
 describe("tool.usage", () => {
