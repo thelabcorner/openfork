@@ -41,6 +41,26 @@ const APP_IDS = {
   prod: "ai.openfork.desktop",
 } as const
 const packagedIcons = "icons/prod"
+// Keep the existing signed/unsigned Desktop release footprint stable until
+// a real embedded-host and packaged-artifact acceptance run has passed.
+// The merged ACP package remains usable for explicit development/testing.
+const includeEmbeddedRuntime = channel !== "dev" && process.env.OPENFORK_EMBEDDED_RUNTIME_PACKAGING === "1"
+
+/**
+ * Assemble the embedded runtime artifact immediately before packing.
+ *
+ * `beforePack` is the only correct hook: the artifact's entrypoint is
+ * `out/main/sidecar.js`, which electron-vite produces during `build`, i.e. after
+ * `prebuild`. Running this from prebuild would always fail closed on a missing
+ * entrypoint. Running it here guarantees the artifact exists before
+ * electron-builder copies it into the install tree.
+ *
+ * Packaging is opt-in even for beta/prod until installed-host acceptance.
+ * Dev-channel packaging stays unblocked, matching worktree-store behavior.
+ */
+async function buildEmbeddedRuntimeArtifact() {
+  await execFileAsync("bun", ["./scripts/build-embedded-runtime-artifact.ts", "--clean"], { cwd: packageDir })
+}
 
 const getBase = (appId: string): Configuration => ({
   artifactName: "openfork-desktop-${os}-${arch}.${ext}",
@@ -48,6 +68,7 @@ const getBase = (appId: string): Configuration => ({
     output: "dist",
     buildResources: "resources",
   },
+  ...(includeEmbeddedRuntime ? { beforePack: buildEmbeddedRuntimeArtifact } : {}),
   // OpenFork now publishes installers. Without a provider, electron-builder's
   // update-info step (`computeChannelNames`) dereferences a null publish config
   // and throws after the artifacts are already built. Point the feed at the
@@ -76,8 +97,12 @@ const getBase = (appId: string): Configuration => ({
     "!resources/openfork-cli*",
     "!resources/opencode-cli*",
     "!resources/tunnel/**/*",
-      "!resources/cloudflared/**/*",
+    "!resources/cloudflared/**/*",
     "!resources/worktree-store/**/*",
+    // The embedded runtime artifact ships only through extraResources, never
+    // inside app.asar. Excluding it here keeps a single copy in the install tree
+    // and guarantees the asar copy cannot be mistaken for the deliverable.
+    "!resources/openfork-runtime/**/*",
   ],
   extraResources: [
     {
@@ -126,6 +151,16 @@ const getBase = (appId: string): Configuration => ({
       from: "resources/worktree-store/",
       to: "worktree-store/",
     },
+    ...(includeEmbeddedRuntime
+      ? [
+          {
+            // Opt-in, independently verified embedded OpenFork runtime for
+            // cross-host ACP consumers. Never ship the build inside app.asar.
+            from: "resources/openfork-runtime/",
+            to: "openfork-runtime/",
+          },
+        ]
+      : []),
   ],
   mac: {
     category: "public.app-category.developer-tools",

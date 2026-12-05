@@ -30,6 +30,7 @@ resources/openfork-cli*
 resources/tunnel
 resources/cloudflared
 resources/worktree-store
+resources/openfork-runtime
 resources/icons
 resources/*.metainfo.xml
 

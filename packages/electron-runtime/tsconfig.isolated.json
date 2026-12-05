@@ -1,0 +1,19 @@
+{
+  "$comment": "Isolated gate: includes ONLY src/ with node ambient types. With no `extends` and an include that names no other package, this config cannot see packages/app, packages/core, or any workspace package, so diagnostic masking from a truncated dependency tree is structurally impossible. Tests are excluded because `bun:test` needs bun's ambient types, which this config deliberately withholds.",
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "allowJs": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "lib": ["ESNext"],
+    "types": ["node"]
+  },
+  "include": ["src"]
+}

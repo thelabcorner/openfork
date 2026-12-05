@@ -38,6 +38,8 @@
       "packages/desktop",
       "packages/effect-drizzle-sqlite",
       "packages/effect-sqlite-node",
+      "packages/electron-runtime",
+      "packages/embedded-runtime-artifact",
       "packages/http-recorder",
       "packages/httpapi-codegen",
       "packages/llm",
