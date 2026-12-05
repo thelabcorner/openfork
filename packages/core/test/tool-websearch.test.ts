@@ -72,10 +72,12 @@ const assertions: PermissionV2.AssertInput[] = []
 let responseBody = payload("search results")
 let makeResponse = () => new Response(responseBody, { status: 200 })
 let config: WebSearchTool.Config = { enableExa: false, enableParallel: false }
+let permissionDecision: "allow" | "blocked" | "corrected" = "allow"
 
 beforeEach(() => {
   responseBody = payload("search results")
   makeResponse = () => new Response(responseBody, { status: 200 })
+  permissionDecision = "allow"
 })
 
 const http = Layer.succeed(
@@ -95,7 +97,12 @@ const http = Layer.succeed(
 const permission = Layer.succeed(
   PermissionV2.Service,
   PermissionV2.Service.of({
-    assert: (input) => Effect.sync(() => assertions.push(input)),
+    assert: (input) => Effect.gen(function* () {
+      assertions.push(input)
+      if (permissionDecision === "blocked") return yield* new PermissionV2.BlockedError({ rules: [] })
+      if (permissionDecision === "corrected")
+        return yield* new PermissionV2.CorrectedError({ feedback: "Narrow the search to official documentation." })
+    }),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
     get: () => Effect.die("unused"),
@@ -136,6 +143,32 @@ const it = testEffect(
 )
 
 describe("WebSearchTool registration", () => {
+  it.effect("denial and corrections prevent Exa/Parallel network traffic and preserve feedback", () =>
+    Effect.gen(function* () {
+      requests.length = 0
+      assertions.length = 0
+      config = { provider: "parallel", enableExa: false, enableParallel: false, parallelApiKey: "private-key" }
+      const registry = yield* ToolRegistry.Service
+      const call = (id: string) => ({
+        sessionID,
+        ...toolIdentity,
+        call: { type: "tool-call" as const, id, name: "websearch", input: { query: "sensitive search" } },
+      })
+      permissionDecision = "blocked"
+      expect(yield* executeTool(registry, call("call-search-blocked"))).toEqual({
+        type: "error",
+        value: "Tool request denied by permission policy.",
+      })
+      permissionDecision = "corrected"
+      expect(yield* executeTool(registry, call("call-search-corrected"))).toEqual({
+        type: "error",
+        value: "Narrow the search to official documentation.",
+      })
+      expect(requests).toEqual([])
+      expect(assertions.map((input) => input.action)).toEqual(["websearch", "websearch"])
+    }),
+  )
+
   it.effect("registers websearch, asserts query permission, and calls Exa", () =>
     Effect.gen(function* () {
       requests.length = 0

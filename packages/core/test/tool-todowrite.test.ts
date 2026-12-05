@@ -20,14 +20,16 @@ import { toolIdentity, executeTool, settleTool, toolDefinitions } from "./lib/to
 const sessionID = SessionV2.ID.make("ses_todowrite_tool_test")
 const assertions: PermissionV2.AssertInput[] = []
 let deny = false
+let correction = false
 
 const permission = Layer.succeed(
   PermissionV2.Service,
   PermissionV2.Service.of({
-    assert: (input) =>
-      Effect.sync(() => assertions.push(input)).pipe(
-        Effect.andThen(deny ? Effect.fail(new PermissionV2.BlockedError({ rules: [] })) : Effect.void),
-      ),
+    assert: (input) => Effect.gen(function* () {
+      assertions.push(input)
+      if (deny) return yield* new PermissionV2.BlockedError({ rules: [] })
+      if (correction) return yield* new PermissionV2.CorrectedError({ feedback: "Keep the existing todo list." })
+    }),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
     get: () => Effect.die("unused"),
@@ -55,6 +57,7 @@ const it = testEffect(
 const setup = Effect.gen(function* () {
   assertions.length = 0
   deny = false
+  correction = false
   const { db } = yield* Database.Service
   yield* db
     .insert(ProjectTable)
@@ -116,10 +119,26 @@ describe("TodoWriteTool", () => {
         yield* executeTool(registry, call([{ content: "blocked", status: "completed", priority: "high" }])),
       ).toEqual({
         type: "error",
-        value: "Unable to update todos",
+        value: "Tool request denied by permission policy.",
       })
       expect(yield* service.get(sessionID)).toEqual([{ content: "keep", status: "pending", priority: "low" }])
       expect(assertions).toMatchObject([{ sessionID, action: "todowrite", resources: ["*"], save: ["*"] }])
+    }),
+  )
+
+  it.effect("a correction preserves the existing todo list and returns actionable feedback", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const registry = yield* ToolRegistry.Service
+      const service = yield* SessionTodo.Service
+      const original = [{ content: "retain work", status: "pending" as const, priority: "low" as const }]
+      yield* service.update({ sessionID, todos: original })
+      correction = true
+      expect(yield* executeTool(registry, call([
+        { content: "overwrite work", status: "completed", priority: "high" },
+      ]))).toEqual({ type: "error", value: "Keep the existing todo list." })
+      expect(yield* service.get(sessionID)).toEqual(original)
+      expect(assertions.map((input) => input.action)).toEqual(["todowrite"])
     }),
   )
 })

@@ -1,6 +1,5 @@
 export * as TodoWriteTool from "./todowrite"
 
-import { ToolFailure } from "@opencode-ai/llm"
 import { Effect, Layer, Schema } from "effect"
 import { makeLocationNode } from "../effect/app-node"
 import { PermissionV2 } from "../permission"
@@ -8,6 +7,7 @@ import { SessionTodo } from "../session/todo"
 import { ToolRegistry } from "./registry"
 import { Tool } from "./tool"
 import { Tools } from "./tools"
+import { toolFailure } from "./permission-failure"
 
 export const name = "todowrite"
 
@@ -48,7 +48,7 @@ const layer = Layer.effectDiscard(
               })
               yield* todos.update({ sessionID: context.sessionID, todos: input.todos })
               return { todos: input.todos }
-            }).pipe(Effect.mapError(() => new ToolFailure({ message: "Unable to update todos" }))),
+            }).pipe(Effect.mapError((error) => toolFailure(error, "Unable to update todos"))),
         }),
       })
       .pipe(Effect.orDie)
