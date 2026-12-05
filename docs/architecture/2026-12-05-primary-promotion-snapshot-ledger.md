@@ -581,3 +581,73 @@ the primary index/tree, an independent P8 ledger, durable EventV2
 records, user grants, installed Desktop, or remotes. An owner-approved
 primary freeze and 18 tracked / 6 independent-ledger conflict
 reconciliation remain required before a merged-main release claim.
+
+## B22 — keep the shown permission stable under concurrent delegated requests
+
+**Upstream candidate:** donor `01c3c3ffb4` (2026-12-05 V2 audit) fixes
+display selection when another permission arrives. OpenFork's UI is
+V2/new-layout first, but its canonical runtime remains V1/fork;
+the concrete owner here is
+`packages/app/src/pages/session/composer/session-composer-state.ts`
+and its breadth-first selection helper
+`session-request-tree.ts`. Upstream's request-provider files do not
+exist in this fork; the donor change was **semantically adapted**, not
+cherry-picked or treated as a compatibility requirement.
+
+**Reproduced bug:** A shown, pending delegated-session permission can
+jump to an earlier BFS sibling when that sibling issues a second
+request. That silently changes the subject of the rendered Allow/Deny
+buttons while the user is reading the prompt. Two RED tests against
+the promoted candidate at `63732f7b8c2a9fd013c0d3fa2d244a822d14858a`
+failed: arrival changed the selection from `perm-second` to
+`perm-first`; even an explicitly preferred child lost to a newly
+pending parent (`proc_f20a60d8c061435493500cb0296a4a2e`).
+
+**Implementation:** Extend `sessionPermissionRequest` with optional
+`shownID`. If a previous request is still pending, passes the existing
+auto-response eligibility filter, and belongs to the selected Session
+subtree, retain that exact request. Otherwise use the existing
+root-first, breadth-first selection. The actual composer `createMemo`
+passes its preceding result's ID to the helper. The fast root pending
+path remains unchanged when there is no previous selection; no new
+polling, subscriptions, permission grants, backend queue ownership or
+question ordering is introduced.
+
+**Verification:**
+
+- Pure request-tree and composer tests: **21 pass, 0 fail, 36
+  assertions** (`proc_f3bc67021a384287ba5d2e387c05a3a0`).
+- A separate **browser-mode Solid reactive regression** covers
+  new sibling arrival, settlement, and changing the selected Session:
+  **1 pass, 4 assertions**, `proc_f888173b8ba3419e8eb86f5c9655fcca`.
+  This is deliberately a `.browser.test.ts` case: the normal
+  `--conditions=solid` unit harness resolves Solid's server-side
+  implementation and cannot prove client signal propagation.
+- Full canonical `bun run --cwd packages/app test`: exit 0,
+  **2,920 unit pass / 1 skip**, 6 snapshots, 169,106 assertions;
+  **71 browser integration pass**, 460 assertions; and **26 browser
+  reactivity pass**, 68,363 assertions, on the source fix
+  (`proc_0da818e2a89e4b30a5d1a5e4d7aa00e4`).
+- After adding the browser-only reactive test, the complete
+  `test:browser:reactivity` suite: **27 pass, 0 fail, 68,367
+  assertions**, `proc_66f0d2aebfef4e2f94512697eca2d4ef`.
+- Full workspace `bun run typecheck`: **23/23 successful**, exit 0,
+  `proc_ece000a4326d4c62a81270b9e3be11df`.
+- One earlier concurrent full-App run failed only the unrelated
+  project-explorer 50k slicing timer (41.9 ms against a 16 ms
+  threshold); that exact suite passed 18/18 standalone with a 4.7 ms
+  max slice (`proc_d62edc4cbabb4f25bb5e0ddc31132a77`), and
+  the non-overlapping full App rerun passed at 4.05 ms. The
+  interrupted second run's OXP process handle was retired and no
+  result was inferred; the later successful full run is authoritative.
+  Timing comparisons across isolated passes are not production
+  performance certification.
+
+**Preservation / promotion:** Only two composer source files,
+the pure request-tree test, one browser-reactivity test, and the B22
+audit/ledger were touched. No new tool is registered; this changes
+UI-only request presentation, not Session/permission authority or
+inbound MCP exports. The primary checkout remains dirty and active,
+and the B20 18 tracked / 6 ledger divergences still require owners'
+approved stable baseline before `main` promotion. Do not infer an
+installed Desktop UI acceptance from source-level tests.

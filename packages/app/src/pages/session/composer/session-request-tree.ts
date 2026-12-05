@@ -48,7 +48,22 @@ export function sessionPermissionRequest(
   request: Record<string, PermissionRequest[] | undefined>,
   sessionID?: string,
   include?: (item: PermissionRequest) => boolean,
+  shownID?: string,
 ) {
+  // A new request elsewhere in the delegated tree must not replace the
+  // permission already on screen: the response buttons target the displayed
+  // request ID. Keep it only while it remains pending, eligible and inside
+  // the selected session tree. This uses the same cycle-safe traversal as
+  // initial selection and adds no extra work when there is no shown request.
+  if (shownID) {
+    const shown = sessionTreeRequest(
+      session,
+      request,
+      sessionID,
+      (item) => item.id === shownID && (include?.(item) ?? true),
+    )
+    if (shown) return shown
+  }
   return sessionTreeRequest(session, request, sessionID, include)
 }
 

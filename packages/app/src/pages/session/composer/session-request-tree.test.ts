@@ -24,6 +24,24 @@ describe("session request tree traversal", () => {
     expect(sessionPermissionRequest(children, requests, "root", (item) => item.id === "a1")?.id).toBe("a1")
   })
 
+  test("keeps the shown permission when a pending request arrives in an earlier sibling", () => {
+    const tree = new Map([["root", ["first", "second"]]])
+    const shown = sessionPermissionRequest(tree, { second: [permission("perm-second")] }, "root")
+    expect(shown?.id).toBe("perm-second")
+
+    const pending = { first: [permission("perm-first")], second: [permission("perm-second")] }
+    expect(sessionPermissionRequest(tree, pending, "root", undefined, shown?.id)?.id).toBe("perm-second")
+    expect(sessionPermissionRequest(tree, { first: pending.first }, "root", undefined, shown?.id)?.id).toBe("perm-first")
+  })
+
+  test("does not keep a shown permission after filtering or switching away from its tree", () => {
+    const tree = new Map([["root", ["child"]], ["elsewhere", ["other"]]])
+    const requests = { root: [permission("perm-root")], child: [permission("perm-child")], other: [permission("perm-other")] }
+    expect(sessionPermissionRequest(tree, requests, "root", undefined, "perm-child")?.id).toBe("perm-child")
+    expect(sessionPermissionRequest(tree, requests, "root", (item) => item.id !== "perm-child", "perm-child")?.id).toBe("perm-root")
+    expect(sessionPermissionRequest(tree, requests, "elsewhere", undefined, "perm-child")?.id).toBe("perm-other")
+  })
+
   test("stops immediately when the root has a matching request", () => {
     let readCount = 0
     const children = new Map([["root", ["child"]]])

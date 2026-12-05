@@ -47,10 +47,10 @@ export function createSessionComposerController(options?: {
     return sessionQuestionRequest(sync().data.session, sync().data.question, params.id)
   })
 
-  const permissionRequest = createMemo((): PermissionRequest | undefined => {
+  const permissionRequest = createMemo((shown: PermissionRequest | undefined): PermissionRequest | undefined => {
     return sessionPermissionRequest(sync().data.session, sync().data.permission, params.id, (item) => {
       return !permission.autoResponds(item, sdk().directory)
-    })
+    }, shown?.id)
   })
 
   const blocked = createMemo(() => {
