@@ -16,6 +16,8 @@ export const CAPABILITY_DESCRIPTIONS = Object.freeze({
     "Inspect, search, read and render PDFs within approved roots. Return page-grounded text and PNG/JPEG visual pages for vision models; never OCR, edit or write PDF content.",
   browser:
     "Control the shared Desktop browser through OXP without creating a Session. Uses connector-owned tab isolation; SnapEye visual operations require an approved root.",
+  clipboard:
+    "Read or replace plain text on the paired desktop clipboard. Lazy and action-approved on demand; no paste, monitoring, shell fallback or workspace-root clipboard grant.",
   code: OxpCode.DESCRIPTION,
   "file.transfer":
     "Save a ChatGPT-provided native file into an approved root. This path does not perform OpenAI API auth; authenticated OpenAI Files use direct openai_files.",

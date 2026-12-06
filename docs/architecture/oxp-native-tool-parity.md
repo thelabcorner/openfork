@@ -419,6 +419,7 @@ root, then run the OXP parity and capability tests.
 | `@bash` | `process` | augmentation | default |
 | `@browser` | `browser` | augmentation | default |
 | `@checkpoint` | `openfork_session.checkpoint` | supervision | lazy |
+| `@clipboard` | `clipboard` | augmentation | lazy |
 | `@code` | `code` | augmentation | default |
 | `@download` | `download` | augmentation | lazy |
 | `@dream` | `openfork_worker` | delegation | lazy |

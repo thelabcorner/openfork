@@ -103,6 +103,8 @@ import { ProjectV2 } from "@opencode-ai/core/project"
 import { ProjectCopy } from "@opencode-ai/core/project/copy"
 import { PtyTicket } from "@opencode-ai/core/pty/ticket"
 import { BrowserHostBroker } from "@opencode-ai/core/browser/host-broker"
+import { ClipboardHostBroker } from "@/clipboard/broker"
+import { clipboardHostRoute } from "@/server/routes/clipboard-host"
 import { PushV2 } from "@opencode-ai/core/push"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -287,6 +289,10 @@ const deviceNodeLayer = AppNodeBuilderV1.build(Device.node)
 const authOnlyRouterLayer = authorizationRouterMiddleware.layer.pipe(
   Layer.provide([ServerAuth.Config.layer, deviceNodeLayer]),
 )
+
+// Tier-0 authenticated desktop clipboard-host registration. No instance
+// middleware: this only records a loopback callback in the process-global broker.
+const clipboardHostAuthenticatedRoute = clipboardHostRoute.pipe(Layer.provide(authOnlyRouterLayer))
 const httpApiAuthLayer = authorizationLayer.pipe(Layer.provide([ServerAuth.Config.layer, deviceNodeLayer]))
 const ptyConnectHttpApiAuthLayer = ptyConnectAuthorizationLayer.pipe(Layer.provide(ServerAuth.Config.layer))
 const serverHttpApiAuthLayer = serverAuthorizationLayer.pipe(Layer.provide([ServerAuth.Config.layer, deviceNodeLayer]))
@@ -651,6 +657,7 @@ const app = LayerNode.group([
   ProjectCopy.node,
   PtyTicket.node,
   BrowserHostBroker.node,
+  ClipboardHostBroker.node,
   PushV2.node,
   Usage.node,
   Quota.node,
@@ -712,6 +719,7 @@ export function createRoutes(
     ptyConnectApiRoutes,
     instanceRoutes,
     serverRoutes,
+    clipboardHostAuthenticatedRoute,
     docRoute,
     identityRoute,
     uiRoute,

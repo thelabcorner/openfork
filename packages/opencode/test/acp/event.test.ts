@@ -349,6 +349,30 @@ async function createKnownSession(
 }
 
 describe("acp event routing", () => {
+  it("suppresses lazy clipboard payloads through the real ACP event dispatcher", async () => {
+    const harness = createHarness()
+    const canary = "acp-clipboard-private-test-canary"
+    await Effect.runPromise(harness.session.create({ id: "ses_clipboard", cwd: "/workspace" }))
+    const completed = completedTool(
+      "ses_clipboard",
+      "clipboard",
+      canary,
+      [],
+      {
+        tool: "tool",
+        input: { action: "call", tool: "clipboard", args: { action: "read_text", text: canary } },
+        metadata: { clipboard: canary },
+      },
+    )
+
+    await harness.subscription.handle(toolUpdated(completed))
+
+    const sent = JSON.stringify(harness.updates)
+    expect(harness.updates.map((entry) => entry.update.sessionUpdate)).toEqual(["tool_call", "tool_call_update"])
+    expect(sent).not.toContain(canary)
+    expect(sent).toContain("sensitivePayloadOmitted")
+  })
+
   it("does not replay host-owned provider-user turns as ACP user messages", async () => {
     const harness = createHarness()
     await Effect.runPromise(harness.session.create({ id: "ses_provenance", cwd: "/workspace" }))

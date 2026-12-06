@@ -72,6 +72,7 @@ import { DirectoryActivityFence } from "@opencode-ai/core/directory-activity-fen
 import { SessionExecution } from "@opencode-ai/core/session/execution"
 import * as SessionExecutionLocal from "@opencode-ai/core/session/execution/local"
 import { BrowserHostBroker } from "@opencode-ai/core/browser/host-broker"
+import { ClipboardHostBroker } from "@/clipboard/broker"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { filesystem, requestExecutor } from "@opencode-ai/core/effect/app-node-platform"
 import { Goal } from "@opencode-ai/core/goal"
@@ -205,6 +206,9 @@ export const AppLayer = AppNodeBuilderV1.build(
     // Browser host broker: needed by the session-delete orphan path (CLI +
     // httpapi) and transitively by the browser tools via BrokerClient.
     BrowserHostBroker.node,
+    // Authenticated desktop clipboard broker: process-global so the served
+    // hello route and the native clipboard tool share one registration.
+    ClipboardHostBroker.node,
     // Tier-0 process-global WakaTime exporter. Direct AppRuntime execution
     // (CLI commands, TUI worker, delegated/remote agents) never builds the
     // httpapi served graph, so the exporter has to be reachable here too or

@@ -36,6 +36,7 @@ describe("native/OXP parity architecture contract", () => {
       "github",
       "quota",
       "plan_exit",
+ // No authenticated paired desktop owner / confidential OXP payload egress.
     ])
     const ids = OxpToolCoverage.ENTRIES.map((entry) => entry.native)
     expect(new Set(ids).size).toBe(ids.length)

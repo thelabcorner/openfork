@@ -72,6 +72,8 @@ backend contracts.
 - [OXP internal error diagnostics](../architecture/oxp-internal-diagnostics.md)
 - [OXP upstream authentication boundary](../specs/oxp-upstream-auth-boundary.md)
 - [Universal executable tool parity: native sessions, Code, OXP, OFXP, ACP, MCP and future entry points](../architecture/tool-surface-parity.md)
+- [Clipboard V1: bound desktop-only text and sensitive-payload requirements](../architecture/2026-12-05-lazy-clipboard-tool-spec.md)
+- [Clipboard V1 action-by-surface implementation and exception ledger](../architecture/2026-12-05-lazy-clipboard-v1-surface-matrix.md)
 - [Dreamer: read-only background historical investigation](../architecture/dreamer-background-agent.md)
 - [OXP native tool exposure parity](../architecture/oxp-native-tool-parity.md)
 - [Agent Experience: progressive tool descriptions](../architecture/ax-tool-descriptions.md)

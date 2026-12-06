@@ -3,7 +3,7 @@ export * as ExternalToolCoverage from "./tool-coverage"
 import type { Ofxp } from "@opencode-ai/schema/ofxp"
 
 export type CoverageKind = "augmentation" | "supervision" | "delegation" | "parent-native" | "transport"
-export type OfxpMode = "capability" | "semantic" | "alias" | "intrinsic"
+export type OfxpMode = "capability" | "semantic" | "alias" | "intrinsic" | "unsupported"
 export type OfxpPlane = Ofxp.Plane | "intrinsic"
 
 export interface OfxpEquivalent {
@@ -79,6 +79,7 @@ const entries = [
   { native: "sympy", kind: "augmentation", oxp: "sympy", ofxp: eq("sympy", "capability", "augmentation", ["process"]), note: "Bounded symbolic-computation subprocess capability." },
   { native: "patch", kind: "augmentation", oxp: "patch", ofxp: eq("patch", "capability", "augmentation", ["write"]), note: "Canonical guarded multi-file patch capability." },
   { native: "apply_patch", kind: "augmentation", oxp: "patch", ofxp: eq("patch", "alias", "augmentation", ["write"]), note: "Provider-specific apply_patch spelling projects to the same patch owner." },
+  { native: "clipboard", kind: "augmentation", oxp: "clipboard", ofxp: eq("clipboard", "unsupported", "intrinsic", []), note: "One lazy typed clipboard owner; OXP uses the progressive broker and requires an independently authenticated connector-to-desktop binding plus one-use action consent. A root/process/browser grant never authorizes clipboard access. OFXP and inbound MCP remain reviewed unsupported exceptions." },
   { native: "browser", kind: "augmentation", oxp: "browser", ofxp: eq("browser", "capability", "augmentation", ["browser"]), note: "Shared Desktop browser with external-principal isolation and explicit browser authority." },
   { native: "ofxp", kind: "augmentation", oxp: "ofxp", ofxp: eq("peer", "intrinsic", "intrinsic", []), note: "OFXP is the peer broker itself and is never recursively re-exported through a peer." },
   { native: "code", kind: "augmentation", oxp: "code", ofxp: eq("code", "capability", "augmentation", ["code"]), note: "Full five-action Code remains Session-owned on native/ACP; OXP/OFXP expose first-class stateless search/describe/run over the same confined engine, with every leaf retaining transport authority." },

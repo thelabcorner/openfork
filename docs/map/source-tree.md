@@ -46,6 +46,7 @@ docs/                 documentation
 | Plugin tool contracts and registration APIs | `packages/plugin/src` (see its `AGENTS.md`) |
 | Cross-surface executable tool mapping / disposition (not proof of dispatch) | `packages/opencode/src/exchange/tool-coverage.ts` |
 | Native + lazy tool exposure policy | `packages/opencode/src/tool/registry.ts`, `packages/opencode/src/tool/exposure.ts` |
+| On-demand Clipboard V1 source (installed desktop acceptance pending) | `packages/opencode/src/tool/clipboard.ts`, `packages/opencode/src/clipboard/{typed,broker,history}.ts`, `packages/opencode/src/oxp/clipboard.ts`, `packages/opencode/src/server/routes/clipboard-host.ts`, `packages/desktop/src/main/clipboard`, `packages/desktop/native/clipboard`, `docs/architecture/2026-12-05-lazy-clipboard-v1-surface-matrix.md` |
 | Code search/describe/run gateway | `packages/opencode/src/tool/code.ts`, `packages/codemode` |
 | Full local HTTP API composition | `packages/opencode/src/server/routes/instance/httpapi` |
 | OXP external-agent semantics / MCP endpoint / parent-tool continuity | `packages/opencode/src/oxp` |

@@ -341,6 +341,7 @@ export const openWithServices = Effect.fn("CapabilityInvocationGateway.openWithS
       const { frameID, depth } = allocated
       yield* publishProgress(allocated.progress)
       const hookID = hookToolID(registration)
+      const sensitiveClipboard = hookID === "clipboard"
       const authority: Capability.InvocationAuthority = {
         ruleset: input.context.permissionRuleset ?? [],
         ...(input.executionID ? { executionID: input.executionID } : {}),
@@ -355,15 +356,16 @@ export const openWithServices = Effect.fn("CapabilityInvocationGateway.openWithS
       const leafContext: Tool.Context = {
         ...input.context,
         abort: childAbort,
+        ...(sensitiveClipboard ? { retention: "none" as const } : {}),
         // Keep the real provider/root call identity for permission and question UI.
         callID: input.context.callID,
         partID: input.context.partID,
         metadata: (value) =>
           updateFrame(frameID, (frame) => ({
             ...frame,
-            ...(value.title ? { title: value.title.slice(0, 256) } : {}),
+            ...(value.title ? { title: sensitiveClipboard ? "Clipboard" : value.title.slice(0, 256) } : {}),
             ...(value.metadata
-              ? { metadata: boundMetadata(value.metadata as Record<string, unknown>, configured.maxTraceMetadataBytes) }
+              ? { metadata: sensitiveClipboard ? { sensitivePayloadOmitted: true } : boundMetadata(value.metadata as Record<string, unknown>, configured.maxTraceMetadataBytes) }
               : {}),
           })),
         ask: (request) => {
@@ -409,6 +411,7 @@ export const openWithServices = Effect.fn("CapabilityInvocationGateway.openWithS
       }
 
       const semantic = Effect.gen(function* () {
+        if (sensitiveClipboard) return yield* registration.invokeSemantic(invocation.args, leafContext)
         yield* plugin.trigger(
           "tool.execute.before",
           { tool: hookID, sessionID: leafContext.sessionID, callID: leafContext.callID },

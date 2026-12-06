@@ -1,0 +1,9 @@
+{
+  "name": "@opencode-ai/desktop-clipboard-native",
+  "private": true,
+  "version": "0.0.0",
+  "description": "OpenFork Win32 clipboard ownership-window addon",
+  "scripts": {
+    "build": "node ./build.mjs"
+  }
+}

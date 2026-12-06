@@ -45,6 +45,7 @@ not matching catalog names or a transport coverage entry.
 - Check per-action schemas, lazy exposure, caller/root/Session authority,
   denial/revocation, side effects, cancellation, output and error behavior.
   Never invent a `Tool.Context` or implicitly inherit local credentials.
+  - `clipboard` is a lazy V1 identity with separately consented desktop authority: a Session/workspace root, ordinary plugin hook or remote peer grant is never a clipboard grant. The source-wired Windows owner requires exact desktop/OS user/session/generation plus visible one-use action approval; when unpaired or unapproved it fails closed. Source tests do not certify an installed desktop.
   MCP import and MCP export are different trust boundaries.
 - Update executable dispatch tests, action-level matrix, reviewed exceptions,
   parity ledger, and `docs/map` together. OXP-only verification does not

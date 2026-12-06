@@ -65,6 +65,7 @@ import * as Truncate from "./truncate"
 import { ApplyPatchTool } from "./apply_patch"
 import { PatchTool } from "./patch"
 import { BrowserTool } from "./browser"
+import { ClipboardTool, bindingNode as clipboardBindingNode, serviceNode as clipboardServiceNode } from "./clipboard"
 import { OfxpTool } from "./ofxp"
 import { CodeTool } from "./code"
 import { RuntimeRefreshTool } from "./runtime-refresh"
@@ -156,6 +157,7 @@ const snapshotReadOnlyTools = new Set([
   "symbols",
   "sympy",
   "lsp",
+  "clipboard",
   // Delegators do not own the leaf operation lifetime. Their nested tools are
   // independently guarded at the same registry boundary.
   "task",
@@ -229,7 +231,7 @@ const delegatedPermissionTools = new Set([FindTool.id, WebTool.id, BrowserTool.i
 // registration must never extend these two inspection leaves.
 const dreamerAllows = (toolID: string) => toolID === "memory" || toolID === "session"
 
-const nonCodeCallableTools = new Set(["invalid", TOOL_ACCESS_ID, "code"])
+const nonCodeCallableTools = new Set(["invalid", TOOL_ACCESS_ID, "code", "clipboard"])
 
 const durableCapabilityTools = new Set([
   "background",
@@ -443,6 +445,7 @@ const layer = Layer.effect(
     const sympytool = yield* SympyTool
     const patchTool = yield* PatchTool
     const browsertool = yield* BrowserTool
+    const clipboardtool = yield* ClipboardTool
     const ofxptool = yield* OfxpTool
     const codeTool = yield* CodeTool
     const runtimeRefreshTool = yield* RuntimeRefreshTool
@@ -506,6 +509,7 @@ const layer = Layer.effect(
           lsp: Tool.init(lsptool),
           plan: Tool.init(plan),
           browser: Tool.init(browsertool),
+          clipboard: Tool.init(clipboardtool),
           ofxp: Tool.init(ofxptool),
           code: Tool.init(codeTool),
           runtimeRefresh: Tool.init(runtimeRefreshTool),
@@ -572,6 +576,7 @@ const layer = Layer.effect(
             tool.patchTool,
             tool.patch,
             tool.browser,
+            tool.clipboard,
             tool.ofxp,
             tool.code,
             tool.runtimeRefresh,
@@ -1043,6 +1048,8 @@ export const node = LayerNode.make({
     Symbols.node,
     RipgrepBinary.node,
     BrokerClient.node,
+    clipboardBindingNode,
+    clipboardServiceNode,
     OfxpRuntime.node,
     Memory.node,
     SavedCodeCatalog.node,

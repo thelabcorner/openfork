@@ -31,6 +31,7 @@ import { OxpWrite } from "./write"
 import { OxpMcp } from "./mcp"
 import { OxpFileExchange } from "./file-exchange"
 import { OxpBrowser } from "./browser"
+import { OxpClipboard } from "./clipboard"
 import { OxpWeb } from "./web"
 import { OxpMemory } from "./memory"
 import { OxpLsp } from "./lsp"
@@ -331,6 +332,7 @@ const layer = Layer.effect(
     const mcp = yield* OxpMcp.Service
     const fileExchange = yield* OxpFileExchange.Service
     const browser = yield* OxpBrowser.Service
+    const clipboard = yield* OxpClipboard.Service
     const web = yield* OxpWeb.Service
     const memory = yield* OxpMemory.Service
     const lsp = yield* OxpLsp.Service
@@ -413,6 +415,27 @@ const layer = Layer.effect(
             Schema.decodeUnknownEffect(OxpBrowser.Parameters)(input, { onExcessProperty: "error" }).pipe(
               Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OXP browser arguments" })),
               Effect.flatMap((params) => browser.execute(params, context?.parentConversationRef, signal)),
+            ),
+        },
+      ],
+      [
+        "clipboard",
+        {
+          id: "clipboard",
+          namespace: "openfork",
+          description: OxpProse.capabilityDescription("clipboard"),
+          nativeToolID: "clipboard",
+          // Catalog visibility is not clipboard authority. The exact connector
+          // must have a separately paired desktop and one-use action approval.
+          authority: "catalog",
+          exposure: "brokered",
+          workspaceTier: 0,
+          mutation: "write",
+          schema: OxpClipboard.Parameters,
+          execute: (input, signal) =>
+            Schema.decodeUnknownEffect(OxpClipboard.Parameters)(input, { onExcessProperty: "error" }).pipe(
+              Effect.mapError(() => new OxpError.InvalidArgument({ detail: "Invalid OXP clipboard arguments" })),
+              Effect.flatMap((params) => clipboard.execute(params, signal)),
             ),
         },
       ],
@@ -1508,6 +1531,7 @@ export const node = makeGlobalNode({
     OxpMcp.node,
     OxpFileExchange.node,
     OxpBrowser.node,
+    OxpClipboard.node,
     OxpWeb.node,
     OxpMemory.node,
     OxpLsp.node,
