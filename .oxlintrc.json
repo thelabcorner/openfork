@@ -47,7 +47,7 @@
   "options": {
     "typeAware": true
   },
-  "ignorePatterns": ["**/node_modules", "**/dist", "**/.build", "**/.sst", "**/*.d.ts", "**/sdk.gen.ts"],
+  "ignorePatterns": ["**/node_modules", "**/dist", "**/.build", "**/.sst", "**/*.d.ts", "**/sdk.gen.ts", "docs/plans/startup-investigation/raw/backend-link-predev-steps.ts"],
   "overrides": [
     {
       // SolidJS runs a `createMemo` body immediately, so a memo that reads a
