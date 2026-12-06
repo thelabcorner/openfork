@@ -59,20 +59,49 @@ jobs:
               break
             fi
           done
+          zig_cc=""
           if [ -z "$compiler" ]; then
-            if ! command -v sudo >/dev/null 2>&1 || ! command -v apt-get >/dev/null 2>&1; then
-              echo "::error::No C++20 compiler and no apt-get/sudo on the self-hosted runner"
+            for candidate in clang++-20 clang++-19 clang++-18 clang++-17 clang++-16 clang++-15 clang++-14 clang++; do
+              if command -v "$candidate" >/dev/null 2>&1 && supports_cpp20 "$candidate"; then
+                compiler="$(command -v "$candidate")"
+                break
+              fi
+            done
+          fi
+          if [ -z "$compiler" ]; then
+            # The homelab WSL2 runner has sudo disabled (nosuid); never modify
+            # host packages. Provision a SHA-256-pinned self-contained compiler
+            # in this job's temporary directory instead.
+            if ! command -v curl >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+              echo "::error::A verified C++20 compiler requires curl, sha256sum and tar"
               exit 1
             fi
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq g++-12
-            compiler="$(command -v g++-12)"
+            zig_home="$RUNNER_TEMP/openfork-ci-zig-0.14.1"
+            mkdir -p "$zig_home"
+            archive="$zig_home/zig-x86_64-linux-0.14.1.tar.xz"
+            curl --fail --location --silent --show-error --retry 3               "https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz"               --output "$archive"
+            printf '24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  %s\n' "$archive" | sha256sum -c -
+            tar -xJf "$archive" -C "$zig_home"
+            zig="$zig_home/zig-x86_64-linux-0.14.1/zig"
+            if [ ! -x "$zig" ]; then
+              echo "::error::Verified Zig archive contains no executable"
+              exit 1
+            fi
+            compiler="$zig_home/zig-cxx"
+            zig_cc="$zig_home/zig-cc"
+            printf '#!/bin/sh\nexec "%s" c++ "$@"\n' "$zig" > "$compiler"
+            printf '#!/bin/sh\nexec "%s" cc "$@"\n' "$zig" > "$zig_cc"
+            chmod 700 "$compiler" "$zig_cc"
             if ! supports_cpp20 "$compiler"; then
-              echo "::error::Provisioned g++-12 does not compile C++20"
+              echo "::error::Verified Zig compiler fails the C++20 concepts probe"
               exit 1
             fi
           fi
-          cc="$(printf '%s' "$compiler" | sed 's|g++|gcc|')"
+          if [ -n "$zig_cc" ]; then
+            cc="$zig_cc"
+          else
+            cc="$(printf '%s' "$compiler" | sed -e 's|clang++|clang|' -e 's|g++|gcc|')"
+          fi
           if [ ! -x "$cc" ]; then
             echo "::error::Matching C compiler missing for $compiler"
             exit 1
