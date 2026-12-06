@@ -185,14 +185,25 @@ it.live("tool execution produces non-empty session diff (snapshot race)", () =>
       expect(tool?.state.status).toBe("completed")
       if (!user) throw new Error("Expected user message")
 
-      // Poll for the turn diff — summarize() is fire-and-forget.
-      let diff: Array<{ file?: string }> = []
-      for (let i = 0; i < 50; i++) {
-        diff = yield* summary.diff({ sessionID: session.id, messageID: user.info.id })
-        if (diff.length > 0) break
-        yield* Effect.sleep("100 millis")
-      }
+      // A mutating tool must retain distinct pre- and post-mutation immutable
+      // trees on the actual step boundaries. A completed tool alone does not
+      // provide the baseline that the V1 summary projector requires.
+      const parts = allMsgs.flatMap((message) => message.parts)
+      const start = parts.find(
+        (part): part is SessionV1.StepStartPart => part.type === "step-start" && typeof part.snapshot === "string",
+      )
+      const finish = parts.find(
+        (part): part is SessionV1.StepFinishPart => part.type === "step-finish" && typeof part.snapshot === "string",
+      )
+      expect(start?.snapshot).toBeDefined()
+      expect(finish?.snapshot).toBeDefined()
+      expect(start?.snapshot).not.toBe(finish?.snapshot)
+
+      // The durable step boundaries must resolve the diff immediately after
+      // prompt.loop, even if the asynchronous summary projection has not run.
+      const diff = yield* summary.diff({ sessionID: session.id, messageID: user.info.id })
       expect(diff.length).toBeGreaterThan(0)
+      expect(diff.some((entry) => entry.file?.replaceAll("\\", "/").endsWith("race-test.txt"))).toBe(true)
     }),
     { git: true, config: providerCfg },
   ),

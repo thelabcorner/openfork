@@ -180,6 +180,8 @@ interface ProcessorContext extends Input {
   baselineFiber: Fiber.Fiber<string | undefined>
   workspaceMutationObserved: boolean
   snapshot: string | undefined
+  /** The original durable step-start part, enriched with its pre-mutation tree. */
+  stepStartPart: SessionV1.StepStartPart | undefined
   blocked: boolean
   needsCompaction: boolean
   needsRecovery: { readonly prompt: string } | undefined
@@ -269,6 +271,7 @@ const layer = Layer.effect(
         baselineFiber,
         workspaceMutationObserved: false,
         snapshot: undefined,
+        stepStartPart: undefined,
         blocked: false,
         needsCompaction: false,
         needsRecovery: undefined,
@@ -999,14 +1002,17 @@ const layer = Layer.effect(
           case "provider-error":
             throw new Error(value.message)
 
-          case "step-start":
-            yield* session.updatePart({
+          case "step-start": {
+            const part: SessionV1.StepStartPart = {
               id: PartID.ascending(),
               messageID: ctx.assistantMessage.id,
               sessionID: ctx.sessionID,
               type: "step-start",
-            })
+            }
+            ctx.stepStartPart = part
+            yield* session.updatePart(part)
             return
+          }
 
           case "step-finish": {
             // Snapshot is auxiliary step enrichment, not a prerequisite for
@@ -1108,6 +1114,13 @@ const layer = Layer.effect(
               tokens: usage.tokens,
             })
             markPhase("step-part-persistence")
+            // Record the baseline on the SAME step-start Part, not a new Part.
+            // Only certify a pair when both immutable trees completed within
+            // the existing enrichment budget. Summary's narrow V1 projection
+            // requires a real start/finish pair to produce the user-facing diff.
+            if (beforeSnapshot && completedSnapshot && ctx.stepStartPart) {
+              yield* session.updatePart({ ...ctx.stepStartPart, snapshot: beforeSnapshot })
+            }
             yield* session.updatePart({
               id: PartID.ascending(),
               reason: value.reason,
@@ -1140,6 +1153,7 @@ const layer = Layer.effect(
             }
             ctx.snapshot = undefined
             ctx.workspaceMutationObserved = false
+            ctx.stepStartPart = undefined
             // Arm the next provider step at the same pre-mutation boundary.
             // Snapshot is single-flight, so an unchanged project normally
             // reuses the just-completed materialization.

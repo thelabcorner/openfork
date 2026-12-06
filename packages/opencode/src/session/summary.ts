@@ -129,7 +129,20 @@ const layer = Layer.effect(
       // on every diff inspector request hydrates unrelated tool/Part payloads.
       const message = yield* sessions.messageInfo({ sessionID: input.sessionID, messageID: input.messageID })
       if (!message || message.role !== "user") return []
-      const diffs = message.summary?.diffs ?? []
+      const stored = message.summary?.diffs ?? []
+      // The summary projector is asynchronous. When the completed mutating
+      // tool's immutable step boundaries are already durable but MessageUpdated
+      // has not projected its diff, recover from the narrow V1 turn envelope
+      // instead of exposing a transient (or permanently stale) empty diff.
+      // Do not hydrate the whole Session history for this inspector request.
+      let diffs = stored
+      if (stored.length === 0) {
+        const { from, to } = yield* MessageV2.turnSnapshotEnvelope({
+          sessionID: input.sessionID,
+          messageID: input.messageID,
+        }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+        if (from && to && from !== to) diffs = yield* snapshot.diffFull(from, to)
+      }
       return diffs.map((item) => {
         if (item.file === undefined) return item
         const file = unquoteGitPath(item.file)
