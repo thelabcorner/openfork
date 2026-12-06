@@ -10,6 +10,7 @@ import { Tool } from "@/tool/tool"
 import { ToolInterrupt } from "@/tool/interrupt"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
+import * as ClipboardHistory from "@/clipboard/history"
 import { isLazyTool, TOOL_ACCESS_ID } from "@/tool/access"
 import { BrokerContract } from "@/tool/broker-contract"
 import { Truncate } from "@/tool/truncate"
@@ -413,7 +414,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       return snapshot
     })
 
-  const context = (args: Record<string, unknown>, options: ToolExecutionOptions, killable?: AbortSignal): Tool.Context => ({
+  const context = (name: string, args: Record<string, unknown>, options: ToolExecutionOptions, killable?: AbortSignal): Tool.Context => ({
     sessionID: input.session.id,
     abort: killable ?? options.abortSignal!,
     messageID: input.processor.message.id,
@@ -435,26 +436,25 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     agent: input.agent.name,
     messages: input.messages,
     metadata: (val) => {
-      if (!acceptMetadata(options.toolCallId, val.metadata)) return Effect.void
+      const retainedMetadata = ClipboardHistory.durableMetadata(name, args, val.metadata)
+      if (!acceptMetadata(options.toolCallId, retainedMetadata)) return Effect.void
       return input.processor
         .updateToolCall(options.toolCallId, (match) => {
           if (!["running", "pending"].includes(match.state.status)) return match
           return {
             ...match,
             state: {
-              title: val.title,
-              metadata: val.metadata,
+              title: ClipboardHistory.isClipboardCall(name, args) ? "Clipboard" : val.title,
+              metadata: retainedMetadata,
               status: "running",
-              input: args,
+              input: ClipboardHistory.durableInput(name, args),
               time: match.state.status === "running" ? match.state.time : { start: Date.now() },
             },
           }
         })
         .pipe(
-          // Tool.Context.metadata is a no-error progress channel. A durable part
-          // read failure is diagnosed in the processor/finalizer and must not
-          // abort the tool payload that is already executing; it is never
-          // replayed or turned into a synthetic result.
+          // Keep the established fail-safe progress channel and preserve the
+          // original typed part-read diagnostic for transient history faults.
           Effect.asVoid,
           Effect.catchTag("SessionPartReadError", (error) =>
             Effect.logWarning("tool progress part read failed", {
@@ -497,7 +497,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     },
     invokeCapability: (ref, nestedArgs) =>
       Effect.gen(function* () {
-        const root = context(args, options, killable)
+        const root = context(name, args, options, killable)
         const capabilitySnapshot = yield* capabilitySnapshotFor(options)
         const gateway = yield* CapabilityInvocationGateway.open({
           snapshot: capabilitySnapshot,
@@ -537,7 +537,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         yield* input.dispatchFence.allow({ source: "provider_tool", name, callID: options.toolCallId })
         if (options.toolCallId)
           yield* (input.processor.startToolCall?.(options.toolCallId, name, args) ?? Effect.void)
-        return yield* invoke(context(args, options, killable))
+        return yield* invoke(context(name, args, options, killable))
       })
       return yield* (killable ? Effect.raceFirst(execution, abortSignalEffect(killable)) : execution).pipe(
         Effect.onExit((exit) => {
@@ -574,11 +574,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       inputSchema: jsonSchema(schema),
       execute(args, options) {
         return executeTracked(item.id, toRecord(args), options, (ctx) => Effect.gen(function* () {
-              yield* plugin.trigger(
+               if (!ClipboardHistory.isClipboardCall(item.id, args)) yield* plugin.trigger(
                 "tool.execute.before",
-                { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
+                 { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
                 { args },
-              )
+               )
               const result = yield* item.execute(args, ctx)
               const output = {
                 ...result,
@@ -589,11 +589,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                   messageID: input.processor.message.id,
                 })),
               }
-              yield* plugin.trigger(
+               if (!ClipboardHistory.isClipboardCall(item.id, args)) yield* plugin.trigger(
                 "tool.execute.after",
-                { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args },
+                 { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args },
                 output,
-              )
+               )
               return output
         }))
       },

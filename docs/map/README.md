@@ -78,6 +78,8 @@ backend contracts.
 - [Native lazy Docker: scoped observation, Code Mode, OXP and OFXP](../architecture/docker-tool.md)
 - [Read-only lazy PDF tool: page-grounded search, bookmarks, AX, OXP/OFXP and scope limits](../architecture/pdf-readonly-agent-experience-2026-10-31.md)
 - [OFXP executable plane parity and the OXP single-entry route](../architecture/ofxp-executable-parity.md)
+- [Clipboard V1: bound desktop-only text and sensitive-payload requirements](../architecture/2026-12-05-lazy-clipboard-tool-spec.md)
+- [Clipboard V1 action-by-surface implementation and exception ledger](../architecture/2026-12-05-lazy-clipboard-v1-surface-matrix.md)
 - [Dreamer: read-only background historical investigation](../architecture/dreamer-background-agent.md)
 - [Memory evidence resolution: trusted native Session IDs and external-root boundaries](../architecture/memory-evidence-provenance.md)
 - [AX: Session/Memory discovery vs durable original-source recovery budgets (November 28)](../architecture/ax-session-memory-recovery-budget-2026-11-28.md)

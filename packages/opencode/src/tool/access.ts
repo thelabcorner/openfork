@@ -207,6 +207,14 @@ export function createToolAccessTool(
           discovery: `Call ${TOOL_ACCESS_ID} with action="describe" and tool="${target.id}"`,
         })
         const args = normalizeBrokerArgs(params.args, { broker: "tool" })
+        // Clipboard payloads must traverse the real Session gateway. The legacy
+        // unit/non-Session fallback runs plugin hooks on raw arguments.
+        if (target.id === "clipboard" && !ctx.invokeCapability) {
+          return yield* Effect.fail(new Tool.InvalidArgumentsError({
+            tool: TOOL_ACCESS_ID,
+            detail: "Clipboard requires an authenticated active Session and paired desktop. No shell or plugin fallback is available",
+          }))
+        }
         const result = ctx.invokeCapability
           ? yield* ctx.invokeCapability(Capability.nativeIdentity(target.id).ref, args)
           : yield* Effect.gen(function* () {

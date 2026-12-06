@@ -310,6 +310,43 @@ afterAll(async () => fs.rm(suite, { recursive: true, force: true }))
 
 describe("OxpCapability", () => {
   it.live(
+    "keeps the real clipboard broker lazy, focused and denied without a paired desktop",
+    Effect.gen(function* () {
+      const config = yield* OxpConfig.Service
+      const broker = yield* OxpCapability.Service
+      yield* config.setEnabled(true)
+      const all = yield* broker.list(undefined, "all")
+      const defaults = yield* broker.list(undefined, "default")
+      expect(all.filter((entry) => entry.id === "clipboard")).toHaveLength(1)
+      expect(defaults.some((entry) => entry.id === "clipboard")).toBe(false)
+
+      const read = yield* broker.describe("clipboard", "read_text")
+      const write = yield* broker.describe("clipboard", "write_text")
+      expect(read.contract).not.toBe(write.contract)
+      expect(JSON.stringify(write.inputSchema)).toContain("write_text")
+      expect(JSON.stringify(read.inputSchema)).not.toContain("write_text")
+
+      const cross = yield* broker.execute({
+        action: "call",
+        capability: "clipboard",
+        contract: write.contract,
+        args: { action: "read_text" },
+      }).pipe(Effect.flip)
+      expect(cross._tag).toBe("OXP_INVALID_ARGUMENT")
+
+      const canary = "private-clipboard-broker-test-payload"
+      const noDesktop = yield* broker.execute({
+        action: "call",
+        capability: "clipboard",
+        contract: write.contract,
+        args: { action: "write_text", text: canary },
+      }).pipe(Effect.flip)
+      expect(noDesktop._tag).toBe("OXP_DEPENDENCY_UNAVAILABLE")
+      expect(JSON.stringify(noDesktop)).not.toContain(canary)
+    }),
+  )
+
+  it.live(
     "describes one focused browser operation and rejects its contract for a different action",
     Effect.gen(function* () {
       const config = yield* OxpConfig.Service
@@ -545,6 +582,7 @@ describe("OxpCapability", () => {
       expect(rows.map((row) => row.id)).toEqual([
         "archive",
         "browser",
+        "clipboard",
         "code",
         "docker",
         "download",
@@ -759,6 +797,7 @@ describe("OxpCapability", () => {
       const exceptional = new Set([
         "archive",
         "browser",
+        "clipboard",
         "code",
         "download",
         "edit",
@@ -867,6 +906,7 @@ describe("OxpCapability", () => {
       const lazyRows = yield* capability.list(undefined, "lazy")
       expect(lazyRows.map((row) => row.id)).toEqual([
         "archive",
+        "clipboard",
         "docker",
         "download",
         "json",
@@ -898,6 +938,7 @@ describe("OxpCapability", () => {
       const brokerDefaultRows = JSON.parse(brokerDefault.output) as Array<{ id: string; load: string }>
       expect(brokerDefaultRows.map((row) => row.id)).toEqual([
         "archive",
+        "clipboard",
         "docker",
         "download",
         "json",

@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { getCACertificates, setDefaultCACertificates } from "node:tls"
 import type { Event } from "electron"
-import { app, BrowserWindow } from "electron"
+import { app, BrowserWindow, dialog } from "electron"
 import { Deferred, Effect, Fiber } from "effect"
 import type { ServerReadyData } from "../preload/types"
 import { checkAppExists, resolveAppPath } from "./apps"
@@ -53,10 +53,13 @@ import { spawnWslSidecar } from "./wsl/sidecar"
 import { migrate } from "./migrate"
 import { cleanupStoreFiles } from "./store-cleanup"
 import { startBackgroundCli } from "./background-cli"
-import { setNativeTranslations } from "./native-translations"
+import { nativeT, setNativeTranslations } from "./native-translations"
 import { createDesktopNotifications } from "./notification-target"
 import { reconcileWindowsNotificationIdentity } from "./notification-identity"
 import { BrowserEngine, resolveGuestPreloadPath } from "./browser"
+import { ClipboardHost } from "./clipboard/host"
+import { createWindowsNativeBackend } from "./clipboard/win32-backend"
+import { loadWindowsClipboardNative } from "./clipboard/win32-native"
 import { registerBrowserIpcHandlers } from "./ipc"
 import { RendererTrust } from "./browser/renderer-trust"
 import { wireWebviewHardening } from "./windows"
@@ -94,6 +97,7 @@ const sidecarReadiness = createSidecarReadiness<ServerReadyData>()
 let localCompletionTarget: LocalCompletionTarget | undefined
 let sidecarShutdownRequested = false
 let browserEngine: BrowserEngine | null = null
+let clipboardHost: ClipboardHost | null = null
 const pendingDeepLinks: string[] = []
 const sidecarStatus = createSidecarStatus()
 function useEnvProxy() {
@@ -711,8 +715,67 @@ const main = Effect.gen(function* () {
       ),
     )
   }
+  // One authenticated Windows desktop owner. Loading the N-API identity and
+  // registering the loopback host never read or alter the OS clipboard.
+  // Read/write occur only after a scoped action approval and native lock.
+  if (SIDECAR_VERSION === "v1" && process.platform === "win32") {
+    yield* Effect.promise(async () => {
+      const native = loadWindowsClipboardNative()
+      const identity = native.identity()
+      if (!identity.ok || !identity.userSID || !identity.sessionId) {
+        throw new Error("Interactive Windows desktop identity is unavailable")
+      }
+      const host = new ClipboardHost({
+        identity: {
+          desktopID: randomUUID(),
+          osUserID: identity.userSID,
+          osSessionID: identity.sessionId,
+          deviceLabel: app.getName(),
+        },
+        backend: createWindowsNativeBackend({ loadNative: () => native }),
+        sidecarProvider: () => {
+          const ready = sidecarReadiness.get()
+          return ready
+            ? { url: ready.url, username: ready.username ?? "opencode", password: ready.password ?? "" }
+            : null
+        },
+        approve: async ({ binding, action }) => {
+          const caller = binding.principalID.startsWith("oxp:") ? "ChatGPT" : "OpenFork agent"
+          const result = await dialog.showMessageBox({
+            type: "question",
+            title: nativeT("desktop.clipboard.approval.title"),
+            message: nativeT(
+              action === "read" ? "desktop.clipboard.approval.read" : "desktop.clipboard.approval.write",
+              { caller },
+            ),
+            detail: nativeT("desktop.clipboard.approval.detail", { device: app.getName() }),
+            buttons: [
+              nativeT("desktop.clipboard.approval.deny"),
+              nativeT("desktop.clipboard.approval.allow"),
+            ],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+          })
+          return result.response === 1
+        },
+        logger: {
+          log: (message, metadata) => writeLog("desktop", message, metadata),
+          error: (message, metadata) => writeLog("desktop", message, metadata, "error"),
+        },
+      })
+      clipboardHost = host
+      await host.start()
+    }).pipe(
+      Effect.catch(() => Effect.sync(() => {
+        clipboardHost = null
+        logger.warn("Windows clipboard host is unavailable; clipboard actions remain disabled")
+      })),
+    )
+  }
   app.once("will-quit", () => {
     void browserEngine?.stop()
+    void clipboardHost?.stop()
   })
 })
 Effect.runFork(main)

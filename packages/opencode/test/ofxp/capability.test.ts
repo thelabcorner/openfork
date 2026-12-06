@@ -259,6 +259,44 @@ describe("OFXP capability exchange", () => {
     expect(revokedCode.result.output).not.toContain("fixture-server")
   }), 30_000)
 
+  it.live("refuses clipboard discovery and executable dispatch for a peer with broad read/write grants", Effect.gen(function* () {
+    const tmp = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (item) => Effect.promise(() => item[Symbol.asyncDispose]()))
+    const source = identity("Clipboard-negative-peer")
+    const peers = yield* OfxpPeer.Service
+    const roots = yield* OfxpRoot.Service
+    const capabilities = yield* OfxpCapability.Service
+    const trusted = yield* peers.trust({ identity: source.identity })
+    yield* peers.setGrant({
+      peerID: source.key.peerID,
+      expectedRevision: trusted.info.grantRevision,
+      grant: { ...Ofxp.DENY_GRANT, read: true, write: true },
+    })
+    const root = yield* roots.approve(source.key.peerID, tmp.path, "fixture")
+    const peer = { peerID: source.key.peerID } as Parameters<OfxpCapability.Interface["dispatch"]>[0]
+    const listing = Schema.decodeUnknownSync(Ofxp.CapabilityListResponse)(
+      yield* capabilities.dispatch(peer, "capability.list", { rootID: root.id }),
+    )
+    expect(listing.ok).toBe(true)
+    if (!listing.ok) throw new Error(listing.error.message)
+    expect(listing.capabilities.map((item) => item.id)).not.toContain("clipboard")
+
+    const described = Schema.decodeUnknownSync(Ofxp.CapabilityDescribeResponse)(
+      yield* capabilities.dispatch(peer, "capability.describe", { capability: "clipboard" }),
+    )
+    expect(described.ok).toBe(false)
+
+    const canary = "private-ofxp-clipboard-negative"
+    const attempted = Schema.decodeUnknownSync(Ofxp.CapabilityResponse)(
+      yield* capabilities.dispatch(
+        peer,
+        "capability.call",
+        call(source.key.peerID, root.id, { action: "write_text", text: canary }, "unauthorized", "clipboard"),
+      ),
+    )
+    expect(attempted.ok).toBe(false)
+    expect(JSON.stringify(attempted)).not.toContain(canary)
+  }))
+
   it.live("executes a TLS-authenticated remote read only inside the calling peer's approved root", Effect.gen(function* () {
     const tmp = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (item) => Effect.promise(() => item[Symbol.asyncDispose]()))
     const repo = path.join(tmp.path, "repo")

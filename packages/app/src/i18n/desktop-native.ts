@@ -97,6 +97,12 @@ export const DESKTOP_NATIVE_ENGLISH = {
   "desktop.dialog.chooseFile": "Choose a file",
   "desktop.dialog.saveFile": "Save file",
   "desktop.dialog.files": "Files",
+  "desktop.clipboard.approval.title": "Clipboard access",
+  "desktop.clipboard.approval.read": "Allow {{caller}} to read text from your Windows clipboard?",
+  "desktop.clipboard.approval.write": "Allow {{caller}} to replace the text on your Windows clipboard?",
+  "desktop.clipboard.approval.detail": "Device: {{device}}. Clipboard text shared with an agent may be processed by its model. This does not paste into an app.",
+  "desktop.clipboard.approval.allow": "Allow once",
+  "desktop.clipboard.approval.deny": "Deny",
   "desktop.server.local": "Local Server",
   "desktop.sidecar.unresponsive.title": "Local server is unresponsive",
   "desktop.sidecar.unresponsive.description":

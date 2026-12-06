@@ -22,6 +22,7 @@ import type { OxpResult } from "./result"
 import type { ParentCorrelation } from "./parent-tool-epoch"
 import { BOUNDARY_CONTEXT_SCHEMA, requestContextChars } from "./context-footprint"
 import { OxpToolTranscript } from "./tool-transcript"
+import { historyInput, historyOutcome, isClipboardCall } from "./clipboard-history"
 
 export interface Handle {
   readonly activityID: OxpActivitySchema.ActivityID
@@ -1306,7 +1307,8 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
         ),
       )
 
-    const beginRaw = Effect.fn("OxpActivityRecorder.beginRaw")(function* (input: BeginInput) {
+    const beginRaw = Effect.fn("OxpActivityRecorder.beginRaw")(function* (rawInput: BeginInput) {
+      const input = historyInput(rawInput)
       const prepareAt = performance.now()
       const args = record(input.args)
       const rootID = text(args, "rootID", 128)
@@ -1492,21 +1494,23 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
 
     const success = (handle: Handle | undefined, input: BeginInput, result: OxpResult.CapabilityResult, resultContextChars?: number, mcpResponse?: CallToolResult) => {
       if (!handle) return Effect.void
-      const args = record(input.args)
+      const sensitive = isClipboardCall(input.tool, input.args)
+      const safeInput = historyInput(input)
+      const args = record(safeInput.args)
       const action = text(args, "action", 256)
       const startedAt = performance.now()
       OxpAdmissionDiagnostics.increment("settleCalls")
       return Effect.suspend(() => {
         let optionalSettlementFailed = false
         return Effect.gen(function* () {
-          yield* linkAll(handle.invocationID, resultLinks(input.tool, action, input.args, result))
+          if (!sensitive) yield* linkAll(handle.invocationID, resultLinks(input.tool, action, input.args, result))
           yield* recordWrite(() => activity.settle({
             invocationID: handle.invocationID,
             status: result.mutation?.committed ? "committed" : "success",
             mutationAttempted: result.mutation?.attempted ?? false,
             mutationCommitted: result.mutation?.committed ?? false,
-            summary: safeSummary(input, result),
-            detail: outcomeDetail(input, result),
+            summary: sensitive ? undefined : safeSummary(safeInput, result),
+            detail: sensitive ? undefined : outcomeDetail(safeInput, result),
             ...(resultContextChars === undefined
               ? {}
               : {
@@ -1527,13 +1531,15 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
               }),
             ),
           )
-          const outcomeRecord = outcomeTranscriptRecord(result, mcpResponse)
+          const outcomeRecord = sensitive ? historyOutcome() : outcomeTranscriptRecord(result, mcpResponse)
           const captured = record(outcomeRecord.capture)
-          let payloadAvailable = true
-          try {
-            if (JSON.stringify(outcomeRecord).length === 0) payloadAvailable = false
-          } catch {
-            payloadAvailable = false
+          let payloadAvailable = !sensitive
+          if (payloadAvailable) {
+            try {
+              if (JSON.stringify(outcomeRecord).length === 0) payloadAvailable = false
+            } catch {
+              payloadAvailable = false
+            }
           }
           yield* OxpHistoryRecorder.settle(events, {
             activityID: handle.activityID,
@@ -1579,13 +1585,14 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
 
     const failure = (handle: Handle | undefined, input: BeginInput, error: OxpError.Error, resultContextChars?: number, mcpResponse?: CallToolResult) => {
       if (!handle) return Effect.void
+      const sensitive = isClipboardCall(input.tool, input.args)
       const startedAt = performance.now()
       OxpAdmissionDiagnostics.increment("settleCalls")
       return Effect.suspend(() => {
         let optionalSettlementFailed = false
         return Effect.gen(function* () {
           void mcpResponse
-          yield* linkAll(handle.invocationID, errorLinks(input.tool, error))
+          if (!sensitive) yield* linkAll(handle.invocationID, errorLinks(input.tool, error))
           const committed = error.metadata?.committed === true
           const settledStatus = status(error)
           yield* recordWrite(() => activity.settle({
@@ -1594,8 +1601,8 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
             errorCode: error._tag,
             mutationAttempted: committed,
             mutationCommitted: committed,
-            summary: safeSummary(input),
-            detail: failureDetail(error),
+            summary: sensitive ? undefined : safeSummary(input),
+            detail: sensitive ? undefined : failureDetail(error),
             ...(resultContextChars === undefined
               ? {}
               : {
@@ -1616,7 +1623,7 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
               }),
             ),
           )
-          const failureOutcome = losslessRecord({ error: { code: error._tag, message: error.message } })
+          const failureOutcome = sensitive ? historyOutcome() : losslessRecord({ error: { code: error._tag, message: error.message } })
           yield* OxpHistoryRecorder.settle(events, {
             activityID: handle.activityID,
             invocationID: handle.invocationID,
@@ -1624,8 +1631,8 @@ function recoverableHostRun(value: string): RuntimeOwner.ID | undefined {
             errorCode: error._tag,
             mutationAttempted: committed,
             mutationCommitted: committed,
-            outcome: failureOutcome,
-            payloadState: "inline",
+            ...(sensitive ? {} : { outcome: failureOutcome }),
+            payloadState: sensitive ? "unavailable" : "inline",
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.sync(() => reportFailure(cause, input, "settle")).pipe(

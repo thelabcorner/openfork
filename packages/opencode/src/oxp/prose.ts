@@ -16,6 +16,8 @@ export const CAPABILITY_DESCRIPTIONS = Object.freeze({
     "Read, inspect, search and visually render local PDFs without modifying them. Render selected pages/regions to PNG/JPEG images delivered as actual MCP image content, useful only to vision-capable models. Page citations, bounded outputs and authorized roots; never performs OCR, editing, filling or PDF writing.",
   browser:
     "Inspect and control existing Chrome/Desktop tabs without creating a Session. For requests involving an already-open tab, call browser status (no special flags): it lists owned tabs and bounded user-tab titles/origins/IDs. Choose the requested tab, explicitly claim its tabId, then inspect or interact using that same tabId. Never assume discovery grants control; other agents' tabs stay hidden. SnapEye needs an approved root.",
+  clipboard:
+    "Read or replace plain text on the paired desktop clipboard. Lazy and action-approved on demand; no paste, monitoring, shell fallback or workspace-root clipboard grant.",
   code: OxpCode.DESCRIPTION,
   "file.transfer":
     "Save a ChatGPT-provided native file into an approved root. This path does not perform OpenAI API auth; authenticated OpenAI Files use direct openai_files.",

@@ -165,3 +165,9 @@ catalog invalidation, and denied permission must never reach an unapproved
 remote MCP tool. This patch does not change discovery visibility, model
 manifest, Session provenance, durable ledger, grants, OXP/OFXP transport
 authority, or independently accepted ACP packaging.
+
+## December 5, 2026 — clipboard V1 security gate (not yet activated)
+
+The [clipboard V1 contract](./2026-12-05-lazy-clipboard-tool-spec.md) and its [source-evidence/action matrix](./2026-12-05-lazy-clipboard-v1-surface-matrix.md) are explicit limits on any clipboard tool implementation. A workspace root, a browser/renderer clipboard gesture, an ACP client, an OXP/OFXP grant or the model itself does **not** identify or authorize the actual Windows desktop clipboard. One lazy native V1 identity, one typed domain owner and one authenticated interactive desktop owner are required; the tool must not be added to the eager catalog or exported as a generic MCP capability.
+
+Tool-call inputs/outputs cross ordinary V1 Session persistence (`session/processor.ts`), so raw `write_text.text` and `read_text` results **must not** enter durable ToolParts, recovery/recall, EventV2, activity, Code traces, ACP progress, errors or plugin hooks. Existing Electron `clipboard.writeText()` cannot satisfy revision-guarded atomic replacement or verified write receipts. Until those independent custody, approval, Windows adapter and dispatcher proofs pass, deny or omit clipboard execution on every unsupported surface. A catalog/checklist success alone does not authorize or certify clipboard.

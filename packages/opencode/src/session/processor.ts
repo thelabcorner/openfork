@@ -1,6 +1,7 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import * as CodeInputAdmission from "@/code/input-admission"
+import * as ClipboardHistory from "@/clipboard/history"
 import { Image } from "@/image/image"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Context, Scope, Schema, Option } from "effect"
@@ -516,12 +517,12 @@ const layer = Layer.effect(
           state: {
             status: "completed",
             input: match.part.state.input,
-            output: omitted === 0 ? output.output
-              : `${output.output}\n\n[${omitted} image${omitted === 1 ? "" : "s"} omitted: could not be resized below the image size limit.]`,
-            metadata: output.metadata,
-            title: output.title,
+            output: ClipboardHistory.durableOutput(match.part.tool, match.part.state.input, omitted === 0 ? output.output
+              : `${output.output}\n\n[${omitted} image${omitted === 1 ? "" : "s"} omitted: could not be resized below the image size limit.]`),
+            metadata: ClipboardHistory.durableMetadata(match.part.tool, match.part.state.input, output.metadata) ?? {},
+            title: ClipboardHistory.isClipboardCall(match.part.tool, match.part.state.input) ? "Clipboard" : output.title,
             time: { start: match.part.state.status === "running" ? match.part.state.time.start : Date.now(), end: Date.now() },
-            attachments: attachments.length ? attachments : undefined,
+            attachments: ClipboardHistory.isClipboardCall(match.part.tool, match.part.state.input) ? undefined : attachments.length ? attachments : undefined,
           },
         })
         // The per-call mutex and nonterminal-state guard above make this the
@@ -550,10 +551,10 @@ const layer = Layer.effect(
             state: {
               status: "error",
              input: match.part.state.input,
-             error: errorMessage(error),
+             error: ClipboardHistory.durableError(match.part.tool, match.part.state.input, errorMessage(error)),
              // Keep streamed progress metadata on ordinary failures, but mark
              // genuine AbortErrors without relying on user-controlled strings.
-             metadata: { ...priorMetadata, ...(interrupted ? { interrupted: true } : {}) },
+             metadata: { ...(ClipboardHistory.durableMetadata(match.part.tool, match.part.state.input, priorMetadata) ?? {}), ...(interrupted ? { interrupted: true } : {}) },
               time: { start: match.part.state.status === "running" ? match.part.state.time.start : Date.now(), end: Date.now() },
             },
           })
@@ -706,7 +707,7 @@ const layer = Layer.effect(
         yield* ensureToolCall({ id, name })
         yield* updateToolCall(id, (part) => part.state.status !== "pending" ? part : {
           ...part,
-          state: { status: "running", input: args, time: { start: Date.now() } },
+          state: { status: "running", input: ClipboardHistory.durableInput(name, args), time: { start: Date.now() } },
         })
         executingHostTools.add(id)
       })
@@ -881,7 +882,7 @@ const layer = Layer.effect(
             }
             yield* ensureToolCall(value)
             const input = isRecord(value.input) ? value.input : { value: value.input }
-            const durableInput = value.name === "code" ? CodeInputAdmission.durableInput(input) : input
+            const durableInput = ClipboardHistory.durableInput(value.name, value.name === "code" ? CodeInputAdmission.durableInput(input) : input)
             if (toolMayMutateWorkspace(value.name, input)) {
               ctx.workspaceMutationObserved = true
             }
@@ -908,6 +909,7 @@ const layer = Layer.effect(
 
             if (
               recentParts.length === DOOM_LOOP_THRESHOLD &&
+              !ClipboardHistory.isClipboardCall(value.name, input) &&
               recentParts.every(
                 (part) =>
                   part.type === "tool" &&
@@ -955,7 +957,7 @@ const layer = Layer.effect(
             yield* completeToolCall(value.id, rawOutput)
             const settled = yield* readToolCall(value.id)
             const output = settled?.part.state.status === "completed" ? settled.part.state : rawOutput
-            if (toolCall) {
+             if (toolCall && !ClipboardHistory.isClipboardCall(toolCall.part.tool, toolCall.part.state.input)) {
               const resource = toolResourceKey(toolCall.part.tool, toolCall.part.state.input)
               const resultAction = ctx.spad?.pushToolResult(
                 resource,
@@ -978,8 +980,8 @@ const layer = Layer.effect(
           case "tool-error": {
             const toolCall = yield* readToolCall(value.id)
             const error = value.error ?? new Error(value.message)
-            yield* failToolCall(value.id, error)
-            if (toolCall) {
+             yield* failToolCall(value.id, error)
+             if (toolCall && !ClipboardHistory.isClipboardCall(toolCall.part.tool, toolCall.part.state.input)) {
               const resource = toolResourceKey(toolCall.part.tool, toolCall.part.state.input)
               const resultAction = ctx.spad?.pushToolResult(
                 resource,

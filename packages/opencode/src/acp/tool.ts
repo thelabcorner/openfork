@@ -1,6 +1,7 @@
 import { isAbsolute, resolve } from "path"
 import type { ToolCall, ToolCallContent, ToolCallLocation, ToolCallUpdate, ToolKind } from "@agentclientprotocol/sdk"
 import { sniffAttachmentMime } from "@/util/media"
+import * as ClipboardHistory from "@/clipboard/history"
 
 export type ToolInput = Record<string, unknown>
 
@@ -105,6 +106,9 @@ export function toLocations(toolName: string, input: ToolInput, cwd?: string): T
 }
 
 export function completedToolContent(toolName: string, state: CompletedToolState): ToolCallContent[] {
+  if (ClipboardHistory.isClipboardCall(toolName, state.input)) {
+    return [{ type: "content", content: { type: "text", text: ClipboardHistory.durableOutput(toolName, state.input, state.output) } }]
+  }
   const text =
     toolName.toLocaleLowerCase() === "read" ? (readDisplayText(state.metadata) ?? state.output) : state.output
   const content: ToolCallContent[] = [
@@ -148,6 +152,16 @@ export function pendingToolCall(input: {
   readonly state: { readonly input: ToolInput; readonly title?: string }
   readonly cwd?: string
 }): ToolCall {
+  if (ClipboardHistory.isClipboardCall(input.toolName, input.state.input)) {
+    return {
+      toolCallId: input.toolCallId,
+      title: "Clipboard",
+      kind: "other",
+      status: "pending",
+      locations: [],
+      rawInput: { sensitivePayloadOmitted: true },
+    }
+  }
   return {
     toolCallId: input.toolCallId,
     title: toolTitle(input.toolName, input.state.input, input.state.title),
@@ -165,6 +179,16 @@ export function runningToolUpdate(input: {
   readonly output?: string
   readonly cwd?: string
 }): ToolCallUpdate {
+  if (ClipboardHistory.isClipboardCall(input.toolName, input.state.input)) {
+    return {
+      toolCallId: input.toolCallId,
+      status: "in_progress",
+      kind: "other",
+      title: "Clipboard",
+      locations: [],
+      rawInput: { sensitivePayloadOmitted: true },
+    }
+  }
   const content = input.output
     ? [
         {
@@ -194,6 +218,9 @@ export function duplicateRunningToolUpdate(input: {
   readonly state: RunningToolState
   readonly cwd?: string
 }): ToolCallUpdate {
+  if (ClipboardHistory.isClipboardCall(input.toolName, input.state.input)) {
+    return runningToolUpdate(input)
+  }
   return {
     toolCallId: input.toolCallId,
     status: "in_progress",
@@ -210,6 +237,15 @@ export function completedToolUpdate(input: {
   readonly state: CompletedToolState & { readonly title?: string }
   readonly cwd?: string
 }): ToolCallUpdate {
+  if (ClipboardHistory.isClipboardCall(input.toolName, input.state.input)) {
+    return {
+      toolCallId: input.toolCallId,
+      status: "completed",
+      title: "Clipboard",
+      content: completedToolContent(input.toolName, input.state),
+      rawOutput: { sensitivePayloadOmitted: true },
+    }
+  }
   return {
     toolCallId: input.toolCallId,
     status: "completed",
@@ -225,6 +261,21 @@ export function errorToolUpdate(input: {
   readonly state: ErrorToolState
   readonly cwd?: string
 }): ToolCallUpdate {
+  if (ClipboardHistory.isClipboardCall(input.toolName, input.state.input)) {
+    return {
+      toolCallId: input.toolCallId,
+      status: "failed",
+      kind: "other",
+      title: "Clipboard",
+      locations: [],
+      rawInput: { sensitivePayloadOmitted: true },
+      content: [{
+        type: "content",
+        content: { type: "text", text: ClipboardHistory.durableError(input.toolName, input.state.input, input.state.error) },
+      }],
+      rawOutput: { sensitivePayloadOmitted: true },
+    }
+  }
   return {
     toolCallId: input.toolCallId,
     status: "failed",
