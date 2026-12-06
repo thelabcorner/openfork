@@ -156,8 +156,12 @@ jobs:
         working-directory: packages/desktop
         run: bun run test:worktree-store
 
+      # App bunfig.toml scopes discovery to src; the repo-level bunfig
+      # intentionally disallows tests from root. Exercise both utility
+      # contracts from the package's supported test root.
       - name: App utility tests
-        run: bun test packages/app/test/utils
+        working-directory: packages/app
+        run: bun test src/utils/limits-format.test.ts src/utils/limits-format-contract.test.ts
 
       # The model-selector logic the desktop and the PWA now share, plus the
       # PWA's own selector wiring. Typecheck alone cannot catch a reordering

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { formatCountdownSeconds, toneForRemaining, colorForTone, formatPercent, displayWindowLabel, sortWindows, worstRemainingFromWindows, resolveTierGate, tierGateState, forkWindowToUsageWindow } from "../../src/utils/limits-format"
+import { formatCountdownSeconds, toneForRemaining, colorForTone, formatPercent, displayWindowLabel, sortWindows, worstRemainingFromWindows, resolveTierGate, tierGateState, forkWindowToUsageWindow } from "./limits-format"
 
 describe("LimitsFormat", () => {
   test("tone and color mapping", () => {
