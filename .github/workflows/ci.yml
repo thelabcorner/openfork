@@ -115,8 +115,34 @@ jobs:
       - name: Install workspace
         run: bun install --frozen-lockfile
 
+      # The type-aware tsgolint worker was SIGKILLed after 11 minutes in
+      # CI run 47611858909. Preserve full lint coverage and rule severity,
+      # but bound concurrent Rust and Go lint workers and record memory events.
       - name: Lint
-        run: bun run lint
+        shell: bash
+        env:
+          GOMAXPROCS: '2'
+        run: |
+          set -uo pipefail
+          events=/sys/fs/cgroup/memory.events
+          before_oom=0
+          if [ -r "$events" ]; then
+            before_oom="$(awk '$1 == "oom_kill" { print $2 }' "$events")"
+          fi
+          for stat in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.peak; do
+            if [ -r "$stat" ]; then
+              printf 'CI lint %s: ' "$stat"
+              cat "$stat"
+            fi
+          done
+          status=0
+          bun oxlint --threads=2 || status=$?
+          if [ -r "$events" ]; then
+            after_oom="$(awk '$1 == "oom_kill" { print $2 }' "$events")"
+            printf 'CI lint cgroup oom_kill delta: %s\n' "$((after_oom - before_oom))"
+            cat "$events"
+          fi
+          exit "$status"
 
       - name: Typecheck
         run: bun run typecheck
