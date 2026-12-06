@@ -149,8 +149,15 @@ jobs:
           fi
           exit "$status"
 
+      # The 2.25 GiB homelab pool retained multiple concurrent tsgo workers,
+      # saturating its cgroup and taking the GitHub runner offline. Keep every
+      # package check; admit one TypeScript process at a time with a Go heap
+      # budget and a bounded Go scheduler (Turbo strict-mode env passthrough).
       - name: Typecheck
-        run: bun run typecheck
+        env:
+          GOMAXPROCS: '2'
+          GOMEMLIMIT: '1536MiB'
+        run: bun turbo typecheck --concurrency=1
 
       # Fail-closed channel behavior and the staged-layout/runtime-discovery
       # contract for the managed worktree-store sidecar. Focused on purpose: the
