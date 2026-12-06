@@ -49,8 +49,11 @@ jobs:
         run: |
           set -euo pipefail
           supports_cpp20() {
-            printf '#include <concepts>\nstatic_assert(std::integral<int>);\n' |
-              "$1" -std=gnu++20 -x c++ -fsyntax-only - >/dev/null 2>&1
+            # Probe an actual C++ file, as node-gyp does; stdin-based compiler
+            # drivers can behave differently from real native source builds.
+            probe="$RUNNER_TEMP/openfork-ci-cxx20-probe.cpp"
+            printf '#include <concepts>\nstatic_assert(std::integral<int>);\n' > "$probe"
+            "$1" -std=gnu++20 -fsyntax-only "$probe" >/dev/null 2>&1
           }
           compiler=""
           for candidate in g++-14 g++-13 g++-12 g++-11 g++; do
@@ -59,7 +62,7 @@ jobs:
               break
             fi
           done
-          zig_cc=""
+          cc=""
           if [ -z "$compiler" ]; then
             for candidate in clang++-20 clang++-19 clang++-18 clang++-17 clang++-16 clang++-15 clang++-14 clang++; do
               if command -v "$candidate" >/dev/null 2>&1 && supports_cpp20 "$candidate"; then
@@ -68,38 +71,33 @@ jobs:
               fi
             done
           fi
-          if [ -z "$compiler" ]; then
-            # The homelab WSL2 runner has sudo disabled (nosuid); never modify
-            # host packages. Provision a SHA-256-pinned self-contained compiler
-            # in this job's temporary directory instead.
-            if ! command -v curl >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
-              echo "::error::A verified C++20 compiler requires curl, sha256sum and tar"
-              exit 1
-            fi
-            zig_home="$RUNNER_TEMP/openfork-ci-zig-0.14.1"
-            mkdir -p "$zig_home"
-            archive="$zig_home/zig-x86_64-linux-0.14.1.tar.xz"
-            curl --fail --location --silent --show-error --retry 3               "https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz"               --output "$archive"
-            printf '24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  %s\n' "$archive" | sha256sum -c -
-            tar -xJf "$archive" -C "$zig_home"
-            zig="$zig_home/zig-x86_64-linux-0.14.1/zig"
-            if [ ! -x "$zig" ]; then
-              echo "::error::Verified Zig archive contains no executable"
-              exit 1
-            fi
-            compiler="$zig_home/zig-cxx"
-            zig_cc="$zig_home/zig-cc"
-            printf '#!/bin/sh\nexec "%s" c++ "$@"\n' "$zig" > "$compiler"
-            printf '#!/bin/sh\nexec "%s" cc "$@"\n' "$zig" > "$zig_cc"
-            chmod 700 "$compiler" "$zig_cc"
-            if ! supports_cpp20 "$compiler"; then
-              echo "::error::Verified Zig compiler fails the C++20 concepts probe"
-              exit 1
+          if [ -z "$compiler" ] && command -v g++ >/dev/null 2>&1 &&
+             command -v gcc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+            # GCC 9/10 accepts GNU's draft C++20 spelling, -std=gnu++2a,
+            # but node-gyp 13 now passes -std=gnu++20. Do not disable
+            # install scripts or mutate the self-hosted runner's sudo policy.
+            probe="$RUNNER_TEMP/openfork-ci-cxx20-probe.cpp"
+            if g++ -std=gnu++2a -fsyntax-only "$probe" >/dev/null 2>&1; then
+              driver="$(command -v g++)"
+              wrapper="$RUNNER_TEMP/openfork-ci-gxx-cxx20-compat"
+              printf '%s\n' '#!/usr/bin/env python3' 'import os, sys' 'driver = os.environ["OPENFORK_NATIVE_CXX"]' 'args = ["-std=gnu++2a" if arg == "-std=gnu++20" else arg for arg in sys.argv[1:]]' 'os.execv(driver, [driver, *args])' > "$wrapper"
+              chmod 700 "$wrapper"
+              export OPENFORK_NATIVE_CXX="$driver"
+              echo "OPENFORK_NATIVE_CXX=$driver" >> "$GITHUB_ENV"
+              compiler="$wrapper"
+              cc="$(command -v gcc)"
+              if ! supports_cpp20 "$compiler"; then
+                echo "::error::Draft C++20 compiler wrapper failed the concepts probe"
+                exit 1
+              fi
+              echo "::notice::Using existing GCC with its C++20 dialect spelling -std=gnu++2a"
             fi
           fi
-          if [ -n "$zig_cc" ]; then
-            cc="$zig_cc"
-          else
+          if [ -z "$compiler" ]; then
+            echo "::error::No available GCC or Clang supports the C++20 concepts needed by native bindings"
+            exit 1
+          fi
+          if [ -z "$cc" ]; then
             cc="$(printf '%s' "$compiler" | sed -e 's|clang++|clang|' -e 's|g++|gcc|')"
           fi
           if [ ! -x "$cc" ]; then
