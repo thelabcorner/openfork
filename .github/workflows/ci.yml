@@ -115,13 +115,15 @@ jobs:
       - name: Install workspace
         run: bun install --frozen-lockfile
 
-      # The type-aware tsgolint worker was SIGKILLed after 11 minutes in
-      # CI run 47611858909. Preserve full lint coverage and rule severity,
-      # but bound concurrent Rust and Go lint workers and record memory events.
+      # Hosted run 47616824488 proved the 2.25-GiB cgroup OOM-killed
+      # tsgolint even at two threads (oom_kill +1). Keep every configured
+      # type-aware rule, lint each Git-owned code file exactly once in
+      # sequential isolated subprocesses, and preserve cgroup evidence.
       - name: Lint
         shell: bash
         env:
-          GOMAXPROCS: '2'
+          GOMAXPROCS: '1'
+          GOMEMLIMIT: '1536MiB'
         run: |
           set -uo pipefail
           events=/sys/fs/cgroup/memory.events
@@ -136,7 +138,7 @@ jobs:
             fi
           done
           status=0
-          bun oxlint --threads=2 || status=$?
+          bun script/ci-oxlint-shards.ts || status=$?
           if [ -r "$events" ]; then
             after_oom="$(awk '$1 == "oom_kill" { print $2 }' "$events")"
             printf 'CI lint cgroup oom_kill delta: %s\n' "$((after_oom - before_oom))"

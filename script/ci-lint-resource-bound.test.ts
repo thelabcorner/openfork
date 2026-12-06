@@ -8,8 +8,8 @@ const oxlint = readFileSync(resolve(root, ".oxlintrc.json"), "utf8")
 
 test("CI retains type-aware lint across all inputs with bounded workers", () => {
   const lint = ci.split("\n      - name: Lint\n")[1]?.split("\n      - name: Typecheck\n")[0] ?? ""
-  expect(lint).toContain("GOMAXPROCS: '2'")
-  expect(lint).toContain("bun oxlint --threads=2")
+  expect(lint).toContain("GOMAXPROCS: '1'")
+  expect(lint).toContain("bun script/ci-oxlint-shards.ts")
   expect(lint).not.toContain("continue-on-error")
   expect(lint).not.toContain("--no-type-aware")
   expect(lint).toContain('exit "$status"')
