@@ -104,3 +104,7 @@ packages/browser-visual/.interop-*/
 **/.opencode-runtime-locks/
 **/.openfork-runtime-locks/
 packages/desktop/test/.electron-ipc-gate-*/
+
+# A stray Windows NUL device alias can appear as an untracked Core file.
+# Exclude it before Turbo enumerates and hashes workspace inputs (Win32 error 1).
+/packages/core/NUL
