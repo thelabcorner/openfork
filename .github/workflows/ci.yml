@@ -76,8 +76,12 @@ jobs:
             # GCC 9/10 accepts GNU's draft C++20 spelling, -std=gnu++2a,
             # but node-gyp 13 now passes -std=gnu++20. Do not disable
             # install scripts or mutate the self-hosted runner's sudo policy.
-            probe="$RUNNER_TEMP/openfork-ci-cxx20-probe.cpp"
-            if g++ -std=gnu++2a -fsyntax-only "$probe" >/dev/null 2>&1; then
+            # GCC's pre-standard draft mode may lack <concepts> even when it
+            # can compile this node-addon-api binding. Test dialect admission
+            # here, then require the real native install to compile in CI.
+            draft_probe="$RUNNER_TEMP/openfork-ci-draft-cxx20-probe.cpp"
+            printf 'int main() { return 0; }\n' > "$draft_probe"
+            if g++ -std=gnu++2a -fsyntax-only "$draft_probe" >/dev/null 2>&1; then
               driver="$(command -v g++)"
               wrapper="$RUNNER_TEMP/openfork-ci-gxx-cxx20-compat"
               printf '%s\n' '#!/usr/bin/env python3' 'import os, sys' 'driver = os.environ["OPENFORK_NATIVE_CXX"]' 'args = ["-std=gnu++2a" if arg == "-std=gnu++20" else arg for arg in sys.argv[1:]]' 'os.execv(driver, [driver, *args])' > "$wrapper"
@@ -86,11 +90,11 @@ jobs:
               echo "OPENFORK_NATIVE_CXX=$driver" >> "$GITHUB_ENV"
               compiler="$wrapper"
               cc="$(command -v gcc)"
-              if ! supports_cpp20 "$compiler"; then
-                echo "::error::Draft C++20 compiler wrapper failed the concepts probe"
+              if ! "$compiler" -std=gnu++20 -fsyntax-only "$draft_probe" >/dev/null 2>&1; then
+                echo "::error::GCC dialect compatibility wrapper failed real-file compilation"
                 exit 1
               fi
-              echo "::notice::Using existing GCC with its C++20 dialect spelling -std=gnu++2a"
+              echo "::notice::Legacy GCC accepts -std=gnu++2a; native addon compilation remains mandatory"
             fi
           fi
           if [ -z "$compiler" ]; then
